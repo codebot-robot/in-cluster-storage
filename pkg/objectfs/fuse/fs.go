@@ -1191,6 +1191,7 @@ func (fs *ObjectFS) Create(cancel <-chan struct{}, input *fuse.CreateIn, name st
 		Mode:        input.Mode,
 		Uid:         input.Uid,
 		Gid:         input.Gid,
+		RequestId:   nextRequestID(),
 		Exclusive:   input.Flags&syscall.O_EXCL != 0,
 		Truncate:    truncate,
 	})

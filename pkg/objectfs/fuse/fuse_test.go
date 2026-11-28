@@ -7612,14 +7612,17 @@ func TestFUSECreateOperationsSetDistinctRequestIDs(t *testing.T) {
 	rawFS := NewObjectFS(capture, "vol-1", pb.WriteMode_FSYNC, nil)
 
 	var entryOut fuse.EntryOut
+	var createOut fuse.CreateOut
 	rawFS.Mkdir(nil, &fuse.MkdirIn{InHeader: fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID}}, "d1", &entryOut)
 	rawFS.Mkdir(nil, &fuse.MkdirIn{InHeader: fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID}}, "d2", &entryOut)
 	rawFS.Symlink(nil, &fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID}, "/target", "sym", &entryOut)
 	rawFS.Link(nil, &fuse.LinkIn{InHeader: fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID}, Oldnodeid: 2}, "hard", &entryOut)
 	rawFS.Mknod(nil, &fuse.MknodIn{InHeader: fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID}, Mode: syscall.S_IFIFO | 0644}, "fifo", &entryOut)
+	rawFS.Create(nil, &fuse.CreateIn{InHeader: fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID}, Flags: syscall.O_CREAT | syscall.O_EXCL, Mode: 0644}, "reg1", &createOut)
+	rawFS.Create(nil, &fuse.CreateIn{InHeader: fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID}, Mode: 0644}, "reg2", &createOut)
 
-	if len(capture.keys) != 5 {
-		t.Fatalf("got %d captured request IDs, want 5", len(capture.keys))
+	if len(capture.keys) != 7 {
+		t.Fatalf("got %d captured request IDs, want 7", len(capture.keys))
 	}
 	for i, key := range capture.keys {
 		if len(key) != 16 {
@@ -7630,12 +7633,6 @@ func TestFUSECreateOperationsSetDistinctRequestIDs(t *testing.T) {
 				t.Fatalf("calls %d and %d received identical request ID %x", j, i, key)
 			}
 		}
-	}
-
-	var createOut fuse.CreateOut
-	rawFS.Create(nil, &fuse.CreateIn{InHeader: fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID}, Mode: 0644}, "reg", &createOut)
-	if len(capture.keys) != 6 || len(capture.keys[5]) != 0 {
-		t.Fatalf("Create request ID: got %x, want empty", capture.keys[len(capture.keys)-1])
 	}
 }
 
