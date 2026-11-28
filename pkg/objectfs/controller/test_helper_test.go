@@ -32,6 +32,18 @@ import (
 // skipping per-record WAL fsync.
 // The production controller binary uses NewServer, which always retains per-record fsync.
 func NewTestServer(t testing.TB, backend ObjectStorageBackend, opts ...ServerOption) *Server {
+	server := newTestServerWithoutCleanup(t, backend, opts...)
+	t.Cleanup(func() {
+		if err := server.Close(); err != nil {
+			t.Errorf("server.Close failed on test cleanup: %v", err)
+		}
+	})
+	return server
+}
+
+// newTestServerWithoutCleanup constructs and starts a test Server without registering
+// server.Close in t.Cleanup, for tests that must skip Close after detecting a deadlock.
+func newTestServerWithoutCleanup(t testing.TB, backend ObjectStorageBackend, opts ...ServerOption) *Server {
 	var server *Server
 	if target := InspectServerTarget(opts...); target != "" {
 		metadataDir := t.TempDir()
@@ -70,12 +82,6 @@ func NewTestServer(t testing.TB, backend ObjectStorageBackend, opts ...ServerOpt
 	if err := server.Start(t.Context()); err != nil {
 		t.Fatalf("server.Start failed: %v", err)
 	}
-
-	t.Cleanup(func() {
-		if err := server.Close(); err != nil {
-			t.Errorf("server.Close failed on test cleanup: %v", err)
-		}
-	})
 	return server
 }
 
