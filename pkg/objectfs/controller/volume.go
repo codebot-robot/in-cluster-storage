@@ -3874,6 +3874,17 @@ func (v *Volume) CreateFile(ctx context.Context, request *pb.CreateFileRequest) 
 				return nil, nil, fmt.Errorf("file %q already exists: %w", name, syscall.EEXIST)
 			}
 			if exclusive {
+				if dirEntryCreatedByRequest(existingEntry, requestID, syscall.S_IFREG) {
+					// Return the existing regular file untouched (same inode,
+					// no truncation, no mode change) when this is a repeat of
+					// the exclusive create that created the directory entry.
+					// Safe because the matching request_id proves this caller
+					// created the entry and missed the first reply; any writes
+					// since are preserved and we still wait for durability.
+					scoped.Log(ctx).V(2).Info("returning existing file for repeat exclusive CreateFile",
+						"volume", v.volumeID, "parentInode", parentInodeID, "name", name, "inode", childInode.Row.GetIno())
+					return v.toEntryAttr(childInode.Row, name, childInode.RedirectURL), v.makeMetadataWaitFn(v.lastCommitSeq.Load()), nil
+				}
 				return nil, nil, fmt.Errorf("file %q already exists: %w", name, syscall.EEXIST)
 			}
 			if !truncate {
@@ -4085,9 +4096,7 @@ func (v *Volume) CreateFile(ctx context.Context, request *pb.CreateFileRequest) 
 			Ino:       childInodeID,
 			IsDir:     false,
 			Mode:      mode,
-		}
-		if fileType != syscall.S_IFREG {
-			dirEntryMsg.RequestId = requestID
+			RequestId: requestID,
 		}
 		if _, err := tx.Insert(ctx, dirEntryMsg); err != nil {
 			return nil, nil, fmt.Errorf("failed to log directory entry: %w", err)
