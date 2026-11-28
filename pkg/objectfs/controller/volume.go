@@ -2227,10 +2227,10 @@ func (v *Volume) commitTxLocked(ctx context.Context, tx *sds.Tx) (uint64, error)
 		return 0, err
 	}
 	v.applyTxChangesLocked(ctx, tx)
-	// This is the only place lastCommitSeq advances, under v.mu when the transaction
-	// commits. It lives here (not in makeWaitFn, where it used to be a side effect
-	// of building a waiter) because sync barriers read it whether or not anyone built
-	// a waiter.
+	// Advance lastCommitSeq under v.mu when a transaction commits (recovery, replay,
+	// and snapshot restore paths also update it under v.mu). It lives here (not in
+	// makeWaitFn, where it used to be a side effect of building a waiter) because
+	// sync barriers read it whether or not anyone built a waiter.
 	if commitSeq > v.lastCommitSeq.Load() {
 		v.lastCommitSeq.Store(commitSeq)
 	}
