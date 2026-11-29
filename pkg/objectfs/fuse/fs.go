@@ -1646,11 +1646,12 @@ func (fs *ObjectFS) SetXAttr(cancel <-chan struct{}, input *fuse.SetXAttrIn, att
 	}
 
 	resp, err := fs.client.SetXAttr(ctx, &pb.SetXAttrRequest{
-		VolumeId: fs.volumeID,
-		Inode:    input.NodeId,
-		Name:     attr,
-		Value:    data,
-		Flags:    flags,
+		VolumeId:  fs.volumeID,
+		Inode:     input.NodeId,
+		Name:      attr,
+		Value:     data,
+		Flags:     flags,
+		RequestId: nextRequestID(),
 	})
 	if err != nil {
 		return fs.grpcErrorToStatus(ctx, "SetXAttr", err)
@@ -1667,9 +1668,10 @@ func (fs *ObjectFS) RemoveXAttr(cancel <-chan struct{}, header *fuse.InHeader, a
 	defer cancelFunc()
 
 	resp, err := fs.client.RemoveXAttr(ctx, &pb.RemoveXAttrRequest{
-		VolumeId: fs.volumeID,
-		Inode:    header.NodeId,
-		Name:     attr,
+		VolumeId:  fs.volumeID,
+		Inode:     header.NodeId,
+		Name:      attr,
+		RequestId: nextRequestID(),
 	})
 	if err != nil {
 		return fs.grpcErrorToStatus(ctx, "RemoveXAttr", err)

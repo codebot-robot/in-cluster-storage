@@ -7607,6 +7607,16 @@ func (c *captureRequestIDClient) Rename(_ context.Context, request *pb.RenameReq
 	return &pb.RenameResponse{Error: int32(syscall.EIO)}, nil
 }
 
+func (c *captureRequestIDClient) SetXAttr(_ context.Context, request *pb.SetXAttrRequest, _ ...grpc.CallOption) (*pb.SetXAttrResponse, error) {
+	c.keys = append(c.keys, request.GetRequestId())
+	return &pb.SetXAttrResponse{Error: int32(syscall.EIO)}, nil
+}
+
+func (c *captureRequestIDClient) RemoveXAttr(_ context.Context, request *pb.RemoveXAttrRequest, _ ...grpc.CallOption) (*pb.RemoveXAttrResponse, error) {
+	c.keys = append(c.keys, request.GetRequestId())
+	return &pb.RemoveXAttrResponse{Error: int32(syscall.EIO)}, nil
+}
+
 func TestFUSECreateOperationsSetDistinctRequestIDs(t *testing.T) {
 	capture := &captureRequestIDClient{}
 	rawFS := NewObjectFS(capture, "vol-1", pb.WriteMode_FSYNC, nil)
@@ -7739,5 +7749,30 @@ func TestFUSERenameSetsDistinctRequestIDs(t *testing.T) {
 	}
 	if bytes.Equal(capture.keys[0], capture.keys[1]) {
 		t.Fatalf("Rename calls received identical request ID %x", capture.keys[0])
+	}
+}
+
+func TestFUSEXAttrOperationsSetDistinctRequestIDs(t *testing.T) {
+	capture := &captureRequestIDClient{}
+	rawFS := NewObjectFS(capture, "vol-1", pb.WriteMode_FSYNC, nil)
+
+	header := &fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID}
+	rawFS.SetXAttr(nil, &fuse.SetXAttrIn{InHeader: *header, Flags: unix.XATTR_CREATE}, "user.a", []byte("val"))
+	rawFS.SetXAttr(nil, &fuse.SetXAttrIn{InHeader: *header, Flags: unix.XATTR_REPLACE}, "user.b", []byte("val"))
+	rawFS.RemoveXAttr(nil, header, "user.a")
+	rawFS.RemoveXAttr(nil, header, "user.b")
+
+	if len(capture.keys) != 4 {
+		t.Fatalf("got %d captured request IDs, want 4", len(capture.keys))
+	}
+	for i, key := range capture.keys {
+		if len(key) != 16 {
+			t.Fatalf("call %d: got %d-byte request ID, want 16", i, len(key))
+		}
+		for j := range i {
+			if bytes.Equal(capture.keys[j], key) {
+				t.Fatalf("calls %d and %d received identical request ID %x", j, i, key)
+			}
+		}
 	}
 }
