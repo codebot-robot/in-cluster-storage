@@ -3448,12 +3448,14 @@ func (x *GetXAttrResponse) GetError() int32 {
 }
 
 type SetXAttrRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	VolumeId      string                 `protobuf:"bytes,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
-	Inode         uint64                 `protobuf:"varint,2,opt,name=inode,proto3" json:"inode,omitempty"`
-	Name          string                 `protobuf:"bytes,3,opt,name=name,proto3" json:"name,omitempty"`
-	Value         []byte                 `protobuf:"bytes,4,opt,name=value,proto3" json:"value,omitempty"`
-	Flags         SetXAttrRequest_Flags  `protobuf:"varint,5,opt,name=flags,proto3,enum=objectfs.v1alpha1.SetXAttrRequest_Flags" json:"flags,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	VolumeId string                 `protobuf:"bytes,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
+	Inode    uint64                 `protobuf:"varint,2,opt,name=inode,proto3" json:"inode,omitempty"`
+	Name     string                 `protobuf:"bytes,3,opt,name=name,proto3" json:"name,omitempty"`
+	Value    []byte                 `protobuf:"bytes,4,opt,name=value,proto3" json:"value,omitempty"`
+	Flags    SetXAttrRequest_Flags  `protobuf:"varint,5,opt,name=flags,proto3,enum=objectfs.v1alpha1.SetXAttrRequest_Flags" json:"flags,omitempty"`
+	// Idempotency key chosen by the caller; a repeat of the same request carries the same key; empty means none.
+	RequestId     []byte `protobuf:"bytes,6,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3521,6 +3523,13 @@ func (x *SetXAttrRequest) GetFlags() SetXAttrRequest_Flags {
 		return x.Flags
 	}
 	return SetXAttrRequest_FLAGS_NONE
+}
+
+func (x *SetXAttrRequest) GetRequestId() []byte {
+	if x != nil {
+		return x.RequestId
+	}
+	return nil
 }
 
 type SetXAttrResponse struct {
@@ -3672,10 +3681,12 @@ func (x *ListXAttrResponse) GetError() int32 {
 }
 
 type RemoveXAttrRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	VolumeId      string                 `protobuf:"bytes,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
-	Inode         uint64                 `protobuf:"varint,2,opt,name=inode,proto3" json:"inode,omitempty"`
-	Name          string                 `protobuf:"bytes,3,opt,name=name,proto3" json:"name,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	VolumeId string                 `protobuf:"bytes,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
+	Inode    uint64                 `protobuf:"varint,2,opt,name=inode,proto3" json:"inode,omitempty"`
+	Name     string                 `protobuf:"bytes,3,opt,name=name,proto3" json:"name,omitempty"`
+	// Idempotency key chosen by the caller; a repeat of the same request carries the same key; empty means none.
+	RequestId     []byte `protobuf:"bytes,4,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3729,6 +3740,13 @@ func (x *RemoveXAttrRequest) GetName() string {
 		return x.Name
 	}
 	return ""
+}
+
+func (x *RemoveXAttrRequest) GetRequestId() []byte {
+	if x != nil {
+		return x.RequestId
+	}
+	return nil
 }
 
 type RemoveXAttrResponse struct {
@@ -5890,8 +5908,10 @@ type Inode struct {
 	XattrCount     *uint32                `protobuf:"varint,19,opt,name=xattr_count,json=xattrCount,proto3,oneof" json:"xattr_count,omitempty"`
 	// Idempotency key of the most recent unlink or rmdir of an entry in this directory.
 	LastRemovalRequestId []byte `protobuf:"bytes,20,opt,name=last_removal_request_id,json=lastRemovalRequestId,proto3" json:"last_removal_request_id,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// Idempotency key of the most recent keyed xattr change on this inode.
+	LastXattrRequestId []byte `protobuf:"bytes,21,opt,name=last_xattr_request_id,json=lastXattrRequestId,proto3" json:"last_xattr_request_id,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *Inode) Reset() {
@@ -6060,6 +6080,13 @@ func (x *Inode) GetXattrCount() uint32 {
 func (x *Inode) GetLastRemovalRequestId() []byte {
 	if x != nil {
 		return x.LastRemovalRequestId
+	}
+	return nil
+}
+
+func (x *Inode) GetLastXattrRequestId() []byte {
+	if x != nil {
+		return x.LastXattrRequestId
 	}
 	return nil
 }
@@ -6673,13 +6700,15 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x04name\x18\x03 \x01(\tR\x04name\">\n" +
 	"\x10GetXAttrResponse\x12\x14\n" +
 	"\x05value\x18\x01 \x01(\fR\x05value\x12\x14\n" +
-	"\x05error\x18\x02 \x01(\x05R\x05error\"\xec\x01\n" +
+	"\x05error\x18\x02 \x01(\x05R\x05error\"\x8b\x02\n" +
 	"\x0fSetXAttrRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x14\n" +
 	"\x05inode\x18\x02 \x01(\x04R\x05inode\x12\x12\n" +
 	"\x04name\x18\x03 \x01(\tR\x04name\x12\x14\n" +
 	"\x05value\x18\x04 \x01(\fR\x05value\x12>\n" +
-	"\x05flags\x18\x05 \x01(\x0e2(.objectfs.v1alpha1.SetXAttrRequest.FlagsR\x05flags\"<\n" +
+	"\x05flags\x18\x05 \x01(\x0e2(.objectfs.v1alpha1.SetXAttrRequest.FlagsR\x05flags\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x06 \x01(\fR\trequestId\"<\n" +
 	"\x05Flags\x12\x0e\n" +
 	"\n" +
 	"FLAGS_NONE\x10\x00\x12\x10\n" +
@@ -6692,11 +6721,13 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x05inode\x18\x02 \x01(\x04R\x05inode\"[\n" +
 	"\x11ListXAttrResponse\x120\n" +
 	"\x06xattrs\x18\x01 \x03(\v2\x18.objectfs.v1alpha1.XAttrR\x06xattrs\x12\x14\n" +
-	"\x05error\x18\x02 \x01(\x05R\x05error\"[\n" +
+	"\x05error\x18\x02 \x01(\x05R\x05error\"z\n" +
 	"\x12RemoveXAttrRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x14\n" +
 	"\x05inode\x18\x02 \x01(\x04R\x05inode\x12\x12\n" +
-	"\x04name\x18\x03 \x01(\tR\x04name\"+\n" +
+	"\x04name\x18\x03 \x01(\tR\x04name\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x04 \x01(\fR\trequestId\"+\n" +
 	"\x13RemoveXAttrResponse\x12\x14\n" +
 	"\x05error\x18\x01 \x01(\x05R\x05error\"b\n" +
 	"\x10ListBlobsRequest\x12\x19\n" +
@@ -6852,7 +6883,7 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x17GetExclusiveHoldRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\"P\n" +
 	"\x18GetExclusiveHoldResponse\x124\n" +
-	"\x04hold\x18\x01 \x01(\v2 .objectfs.v1alpha1.ExclusiveHoldR\x04hold\"\xab\x05\n" +
+	"\x04hold\x18\x01 \x01(\v2 .objectfs.v1alpha1.ExclusiveHoldR\x04hold\"\xde\x05\n" +
 	"\x05Inode\x12\x15\n" +
 	"\x03ino\x18\x01 \x01(\x04H\x00R\x03ino\x88\x01\x01\x12\x12\n" +
 	"\x04mode\x18\x02 \x01(\rR\x04mode\x12\x12\n" +
@@ -6877,7 +6908,8 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"parent_ino\x18\x12 \x01(\x04H\x01R\tparentIno\x88\x01\x01\x12$\n" +
 	"\vxattr_count\x18\x13 \x01(\rH\x02R\n" +
 	"xattrCount\x88\x01\x01\x125\n" +
-	"\x17last_removal_request_id\x18\x14 \x01(\fR\x14lastRemovalRequestIdB\x06\n" +
+	"\x17last_removal_request_id\x18\x14 \x01(\fR\x14lastRemovalRequestId\x121\n" +
+	"\x15last_xattr_request_id\x18\x15 \x01(\fR\x12lastXattrRequestIdB\x06\n" +
 	"\x04_inoB\r\n" +
 	"\v_parent_inoB\x0e\n" +
 	"\f_xattr_count\"\xbb\x01\n" +

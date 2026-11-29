@@ -1506,7 +1506,7 @@ func (s *Server) SetXAttr(ctx context.Context, req *pb.SetXAttrRequest) (*pb.Set
 	if err != nil {
 		return nil, volInitError(err)
 	}
-	if err := vol.SetXAttr(ctx, req.GetInode(), req.GetName(), req.GetValue(), req.GetFlags()); err != nil {
+	if err := vol.SetXAttr(ctx, req); err != nil {
 		if rpcErr := checkRPCErr(err); rpcErr != nil {
 			return nil, rpcErr
 		}
@@ -1538,7 +1538,7 @@ func (s *Server) RemoveXAttr(ctx context.Context, req *pb.RemoveXAttrRequest) (*
 	if err != nil {
 		return nil, volInitError(err)
 	}
-	if err := vol.RemoveXAttr(ctx, req.GetInode(), req.GetName()); err != nil {
+	if err := vol.RemoveXAttr(ctx, req); err != nil {
 		if rpcErr := checkRPCErr(err); rpcErr != nil {
 			return nil, rpcErr
 		}

@@ -3276,8 +3276,14 @@ func (v *Volume) GetXAttr(ctx context.Context, inodeID uint64, name string) ([]b
 	return append([]byte(nil), xattr.GetValue()...), nil
 }
 
-// SetXAttr sets the value of the named extended attribute on inodeID.
-func (v *Volume) SetXAttr(ctx context.Context, inodeID uint64, name string, value []byte, flags pb.SetXAttrRequest_Flags) error {
+// SetXAttr sets the value of the named extended attribute on the target inode.
+func (v *Volume) SetXAttr(ctx context.Context, request *pb.SetXAttrRequest) error {
+	inodeID := request.GetInode()
+	name := request.GetName()
+	value := request.GetValue()
+	flags := request.GetFlags()
+	requestID := request.GetRequestId()
+
 	if len(name) > MaxXAttrNameLength {
 		return fmt.Errorf("xattr name %q exceeds maximum length: %w", name, syscall.ENAMETOOLONG)
 	}
@@ -3320,6 +3326,17 @@ func (v *Volume) SetXAttr(ctx context.Context, inodeID uint64, name string, valu
 		}
 
 		if flags == pb.SetXAttrRequest_FLAGS_CREATE && exists {
+			if inodeXAttrChangedByRequest(node.Row, requestID) {
+				// Return success without modifying the attribute or inode when
+				// this is a repeat of the create-only SetXAttr that already
+				// committed on this inode. Safe because the matching
+				// last_xattr_request_id proves this caller's request already
+				// succeeded and its reply was lost; we write nothing and still
+				// wait for durability of the prior commit.
+				scoped.Log(ctx).V(2).Info("returning success for repeat create-only SetXAttr",
+					"volume", v.volumeID, "inode", inodeID, "name", name)
+				return v.makeMetadataWaitFn(v.lastCommitSeq.Load()), nil, nil
+			}
 			return nil, nil, fmt.Errorf("xattr %q already exists: %w", name, syscall.EEXIST)
 		}
 		if flags == pb.SetXAttrRequest_FLAGS_REPLACE && !exists {
@@ -3332,6 +3349,9 @@ func (v *Volume) SetXAttr(ctx context.Context, inodeID uint64, name string, valu
 			if !exists {
 				count := row.GetXattrCount() + 1
 				row.XattrCount = &count
+			}
+			if len(requestID) > 0 {
+				row.LastXattrRequestId = requestID
 			}
 		})
 
@@ -3371,7 +3391,7 @@ func (v *Volume) SetXAttr(ctx context.Context, inodeID uint64, name string, valu
 			return err
 		}
 	}
-	if v.broadcaster != nil {
+	if attr != nil && v.broadcaster != nil {
 		v.broadcaster.Broadcast(v.volumeID, &pb.WatchVolumeResponse{
 			EventType:      pb.WatchEventType_EVENT_MODIFIED,
 			Attr:           attr,
@@ -3409,8 +3429,12 @@ func (v *Volume) ListXAttr(ctx context.Context, inodeID uint64) ([]*pb.XAttr, er
 	return xattrs, nil
 }
 
-// RemoveXAttr removes the named extended attribute from inodeID.
-func (v *Volume) RemoveXAttr(ctx context.Context, inodeID uint64, name string) error {
+// RemoveXAttr removes the named extended attribute from the target inode.
+func (v *Volume) RemoveXAttr(ctx context.Context, request *pb.RemoveXAttrRequest) error {
+	inodeID := request.GetInode()
+	name := request.GetName()
+	requestID := request.GetRequestId()
+
 	if len(name) > MaxXAttrNameLength {
 		return fmt.Errorf("xattr name %q exceeds maximum length: %w", name, syscall.ENAMETOOLONG)
 	}
@@ -3449,6 +3473,17 @@ func (v *Volume) RemoveXAttr(ctx context.Context, inodeID uint64, name string) e
 			return nil, nil, err
 		}
 		if !exists {
+			if inodeXAttrChangedByRequest(node.Row, requestID) {
+				// Return success without modifying the inode when this is a
+				// repeat of the RemoveXAttr that already removed the attribute
+				// on this inode. Safe because the matching
+				// last_xattr_request_id proves this caller's request already
+				// succeeded and its reply was lost; we write nothing and still
+				// wait for durability of the prior commit.
+				scoped.Log(ctx).V(2).Info("returning success for repeat RemoveXAttr",
+					"volume", v.volumeID, "inode", inodeID, "name", name)
+				return v.makeMetadataWaitFn(v.lastCommitSeq.Load()), nil, nil
+			}
 			return nil, nil, fmt.Errorf("xattr %q not found on inode %d: %w", name, inodeID, syscall.ENODATA)
 		}
 
@@ -3460,6 +3495,9 @@ func (v *Volume) RemoveXAttr(ctx context.Context, inodeID uint64, name string) e
 				row.XattrCount = &count
 			} else {
 				row.XattrCount = proto.Uint32(0)
+			}
+			if len(requestID) > 0 {
+				row.LastXattrRequestId = requestID
 			}
 		})
 
@@ -3488,7 +3526,7 @@ func (v *Volume) RemoveXAttr(ctx context.Context, inodeID uint64, name string) e
 			return err
 		}
 	}
-	if v.broadcaster != nil {
+	if attr != nil && v.broadcaster != nil {
 		v.broadcaster.Broadcast(v.volumeID, &pb.WatchVolumeResponse{
 			EventType:      pb.WatchEventType_EVENT_MODIFIED,
 			Attr:           attr,
@@ -3641,6 +3679,12 @@ func dirEntryCreatedByRequest(entry *pb.DirEntry, requestID []byte, fileType uin
 // most recent entry removal. A request without a key never matches.
 func parentRemovedByRequest(parentInode *pb.Inode, requestID []byte) bool {
 	return parentInode != nil && len(requestID) > 0 && bytes.Equal(parentInode.GetLastRemovalRequestId(), requestID)
+}
+
+// inodeXAttrChangedByRequest reports whether inode records requestID as its
+// most recent keyed xattr change. A request without a key never matches.
+func inodeXAttrChangedByRequest(inode *pb.Inode, requestID []byte) bool {
+	return inode != nil && len(requestID) > 0 && bytes.Equal(inode.GetLastXattrRequestId(), requestID)
 }
 
 func (v *Volume) Mkdir(ctx context.Context, request *pb.MkdirRequest) (*pb.EntryAttr, error) {

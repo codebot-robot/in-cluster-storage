@@ -46,7 +46,7 @@ func TestMetadataStreamTypeResolution_ReversedTableOrder(t *testing.T) {
 	if err := vol1.PersistConsistencyMode(ctx, pb.ConsistencyMode_CLOSE_TO_OPEN); err != nil {
 		t.Fatalf("PersistConsistencyMode failed: %v", err)
 	}
-	if err := vol1.SetXAttr(ctx, 1, "user.tag", []byte("val"), 0); err != nil {
+	if err := vol1.SetXAttr(ctx, &pb.SetXAttrRequest{Inode: 1, Name: "user.tag", Value: []byte("val")}); err != nil {
 		t.Fatalf("SetXAttr failed: %v", err)
 	}
 	if err := vol1.stream.Flush(ctx); err != nil {
