@@ -30,6 +30,7 @@ import (
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/go-logr/logr"
 	"github.com/hanwen/go-fuse/v2/fuse"
@@ -259,9 +260,12 @@ func (fs *ObjectFS) getOrLoadManifest(ctx context.Context, inode uint64) (*fileM
 		return m, nil
 	}
 
-	resp, err := fs.client.GetManifest(ctx, &pb.GetManifestRequest{
+	request := &pb.GetManifestRequest{
 		VolumeId: fs.volumeID,
 		Inode:    inode,
+	}
+	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.GetManifestResponse, error) {
+		return fs.client.GetManifest(ctx, request)
 	})
 	if err != nil {
 		return nil, err
@@ -829,10 +833,13 @@ func (fs *ObjectFS) Lookup(cancel <-chan struct{}, header *fuse.InHeader, name s
 	ctx, cancelFunc := fs.makeContext(cancel)
 	defer cancelFunc()
 
-	resp, err := fs.client.Lookup(ctx, &pb.LookupRequest{
+	request := &pb.LookupRequest{
 		VolumeId:    fs.volumeID,
 		ParentInode: header.NodeId,
 		Name:        name,
+	}
+	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.LookupResponse, error) {
+		return fs.client.Lookup(ctx, request)
 	})
 	if err != nil {
 		return fs.grpcErrorToStatus(ctx, "Lookup", err)
@@ -852,9 +859,12 @@ func (fs *ObjectFS) GetAttr(cancel <-chan struct{}, input *fuse.GetAttrIn, out *
 	ctx, cancelFunc := fs.makeContext(cancel)
 	defer cancelFunc()
 
-	resp, err := fs.client.GetAttr(ctx, &pb.GetAttrRequest{
+	request := &pb.GetAttrRequest{
 		VolumeId: fs.volumeID,
 		Inode:    input.NodeId,
+	}
+	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.GetAttrResponse, error) {
+		return fs.client.GetAttr(ctx, request)
 	})
 	if err != nil {
 		return fs.grpcErrorToStatus(ctx, "GetAttr", err)
@@ -889,10 +899,13 @@ func (fs *ObjectFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *
 			}
 			syncCancel()
 			truncGen := fs.cache.Truncate(input.NodeId, int64(input.Size), time.Now())
-			resp, err := fs.client.TruncateFile(ctx, &pb.TruncateFileRequest{
+			request := &pb.TruncateFileRequest{
 				VolumeId: fs.volumeID,
 				Inode:    input.NodeId,
 				Size:     int64(input.Size),
+			}
+			resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.TruncateFileResponse, error) {
+				return fs.client.TruncateFile(ctx, request)
 			})
 			if err != nil {
 				return fs.grpcErrorToStatus(ctx, "TruncateFile", err)
@@ -916,34 +929,36 @@ func (fs *ObjectFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *
 	hasOtherAttrs := input.Valid&(fuse.FATTR_MODE|fuse.FATTR_UID|fuse.FATTR_GID|fuse.FATTR_ATIME|fuse.FATTR_ATIME_NOW|fuse.FATTR_MTIME|fuse.FATTR_MTIME_NOW|fuse.FATTR_CTIME) != 0
 
 	if hasOtherAttrs {
-		req := &pb.SetAttrRequest{
+		request := &pb.SetAttrRequest{
 			VolumeId: fs.volumeID,
 			Inode:    input.NodeId,
 		}
 		if input.Valid&fuse.FATTR_MODE != 0 {
-			req.Mode = proto.Uint32(input.Mode)
+			request.Mode = proto.Uint32(input.Mode)
 		}
 		if input.Valid&fuse.FATTR_UID != 0 {
-			req.Uid = proto.Uint32(input.Uid)
+			request.Uid = proto.Uint32(input.Uid)
 		}
 		if input.Valid&fuse.FATTR_GID != 0 {
-			req.Gid = proto.Uint32(input.Gid)
+			request.Gid = proto.Uint32(input.Gid)
 		}
 		if input.Valid&fuse.FATTR_ATIME_NOW != 0 {
-			req.AtimeNow = true
+			request.AtimeNow = true
 		} else if input.Valid&fuse.FATTR_ATIME != 0 {
-			req.Atime = timestamppb.New(time.Unix(int64(input.Atime), int64(input.Atimensec)))
+			request.Atime = timestamppb.New(time.Unix(int64(input.Atime), int64(input.Atimensec)))
 		}
 		if input.Valid&fuse.FATTR_MTIME_NOW != 0 {
-			req.MtimeNow = true
+			request.MtimeNow = true
 		} else if input.Valid&fuse.FATTR_MTIME != 0 {
-			req.Mtime = timestamppb.New(time.Unix(int64(input.Mtime), int64(input.Mtimensec)))
+			request.Mtime = timestamppb.New(time.Unix(int64(input.Mtime), int64(input.Mtimensec)))
 		}
 		if input.Valid&fuse.FATTR_CTIME != 0 {
-			req.Ctime = timestamppb.New(time.Unix(int64(input.Ctime), int64(input.Ctimensec)))
+			request.Ctime = timestamppb.New(time.Unix(int64(input.Ctime), int64(input.Ctimensec)))
 		}
 
-		resp, err := fs.client.SetAttr(ctx, req)
+		resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.SetAttrResponse, error) {
+			return fs.client.SetAttr(ctx, request)
+		})
 		if err != nil {
 			return fs.grpcErrorToStatus(ctx, "SetAttr", err)
 		}
@@ -954,9 +969,12 @@ func (fs *ObjectFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *
 	}
 
 	if finalAttr == nil {
-		resp, err := fs.client.GetAttr(ctx, &pb.GetAttrRequest{
+		request := &pb.GetAttrRequest{
 			VolumeId: fs.volumeID,
 			Inode:    input.NodeId,
+		}
+		resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.GetAttrResponse, error) {
+			return fs.client.GetAttr(ctx, request)
 		})
 		if err != nil {
 			return fs.grpcErrorToStatus(ctx, "GetAttr", err)
@@ -1034,12 +1052,15 @@ func (fs *ObjectFS) Fallocate(cancel <-chan struct{}, input *fuse.FallocateIn) f
 			ctx, cancelFunc := fs.makeContext(cancel)
 			defer cancelFunc()
 
-			resp, err := fs.client.PunchHole(ctx, &pb.PunchHoleRequest{
+			request := &pb.PunchHoleRequest{
 				VolumeId: fs.volumeID,
 				Inode:    input.NodeId,
 				Offset:   offset,
 				Length:   length,
 				KeepSize: punchKeepSize,
+			}
+			resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.PunchHoleResponse, error) {
+				return fs.client.PunchHole(ctx, request)
 			})
 			if err != nil {
 				return fs.grpcErrorToStatus(ctx, "PunchHole", err)
@@ -1084,9 +1105,12 @@ func (fs *ObjectFS) Fallocate(cancel <-chan struct{}, input *fuse.FallocateIn) f
 			if clientSize, hasSize := fs.cache.GetSize(input.NodeId); hasSize {
 				curSize = clientSize
 			} else {
-				attrResp, err := fs.client.GetAttr(ctx, &pb.GetAttrRequest{
+				attrRequest := &pb.GetAttrRequest{
 					VolumeId: fs.volumeID,
 					Inode:    input.NodeId,
+				}
+				attrResp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.GetAttrResponse, error) {
+					return fs.client.GetAttr(ctx, attrRequest)
 				})
 				if err != nil {
 					return fs.grpcErrorToStatus(ctx, "Fallocate:GetAttr", err)
@@ -1100,10 +1124,13 @@ func (fs *ObjectFS) Fallocate(cancel <-chan struct{}, input *fuse.FallocateIn) f
 			targetSize := offset + length
 			if targetSize > curSize {
 				truncGen := fs.cache.Truncate(input.NodeId, targetSize, time.Now())
-				resp, err := fs.client.TruncateFile(ctx, &pb.TruncateFileRequest{
+				truncateRequest := &pb.TruncateFileRequest{
 					VolumeId: fs.volumeID,
 					Inode:    input.NodeId,
 					Size:     targetSize,
+				}
+				resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.TruncateFileResponse, error) {
+					return fs.client.TruncateFile(ctx, truncateRequest)
 				})
 				if err != nil {
 					return fs.grpcErrorToStatus(ctx, "Fallocate:TruncateFile", err)
@@ -1150,7 +1177,7 @@ func (fs *ObjectFS) Mkdir(cancel <-chan struct{}, input *fuse.MkdirIn, name stri
 	ctx, cancelFunc := fs.makeContext(cancel)
 	defer cancelFunc()
 
-	resp, err := fs.client.Mkdir(ctx, &pb.MkdirRequest{
+	request := &pb.MkdirRequest{
 		VolumeId:    fs.volumeID,
 		ParentInode: input.NodeId,
 		Name:        name,
@@ -1158,6 +1185,9 @@ func (fs *ObjectFS) Mkdir(cancel <-chan struct{}, input *fuse.MkdirIn, name stri
 		Uid:         input.Uid,
 		Gid:         input.Gid,
 		RequestId:   nextRequestID(),
+	}
+	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.MkdirResponse, error) {
+		return fs.client.Mkdir(ctx, request)
 	})
 	if err != nil {
 		return fs.grpcErrorToStatus(ctx, "Mkdir", err)
@@ -1184,7 +1214,7 @@ func (fs *ObjectFS) Create(cancel <-chan struct{}, input *fuse.CreateIn, name st
 	defer cancelFunc()
 
 	truncate := input.Flags&syscall.O_TRUNC != 0
-	resp, err := fs.client.CreateFile(ctx, &pb.CreateFileRequest{
+	request := &pb.CreateFileRequest{
 		VolumeId:    fs.volumeID,
 		ParentInode: input.NodeId,
 		Name:        name,
@@ -1194,6 +1224,9 @@ func (fs *ObjectFS) Create(cancel <-chan struct{}, input *fuse.CreateIn, name st
 		RequestId:   nextRequestID(),
 		Exclusive:   input.Flags&syscall.O_EXCL != 0,
 		Truncate:    truncate,
+	}
+	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.CreateFileResponse, error) {
+		return fs.client.CreateFile(ctx, request)
 	})
 	if err != nil {
 		return fs.grpcErrorToStatus(ctx, "CreateFile", err)
@@ -1230,7 +1263,7 @@ func (fs *ObjectFS) Mknod(cancel <-chan struct{}, input *fuse.MknodIn, name stri
 	ctx, cancelFunc := fs.makeContext(cancel)
 	defer cancelFunc()
 
-	resp, err := fs.client.CreateFile(ctx, &pb.CreateFileRequest{
+	request := &pb.CreateFileRequest{
 		VolumeId:    fs.volumeID,
 		ParentInode: input.NodeId,
 		Name:        name,
@@ -1241,6 +1274,9 @@ func (fs *ObjectFS) Mknod(cancel <-chan struct{}, input *fuse.MknodIn, name stri
 		RequestId:   nextRequestID(),
 		Exclusive:   true,
 		NoHandle:    true,
+	}
+	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.CreateFileResponse, error) {
+		return fs.client.CreateFile(ctx, request)
 	})
 	if err != nil {
 		return fs.grpcErrorToStatus(ctx, "CreateFile", err)
@@ -1266,11 +1302,14 @@ func (fs *ObjectFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name s
 	ctx, cancelFunc := fs.makeContext(cancel)
 	defer cancelFunc()
 
-	resp, err := fs.client.Unlink(ctx, &pb.UnlinkRequest{
+	request := &pb.UnlinkRequest{
 		VolumeId:    fs.volumeID,
 		ParentInode: header.NodeId,
 		Name:        name,
 		RequestId:   nextRequestID(),
+	}
+	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.UnlinkResponse, error) {
+		return fs.client.Unlink(ctx, request)
 	})
 	if err != nil {
 		return fs.grpcErrorToStatus(ctx, "Unlink", err)
@@ -1291,11 +1330,14 @@ func (fs *ObjectFS) Rmdir(cancel <-chan struct{}, header *fuse.InHeader, name st
 	ctx, cancelFunc := fs.makeContext(cancel)
 	defer cancelFunc()
 
-	resp, err := fs.client.Rmdir(ctx, &pb.RmdirRequest{
+	request := &pb.RmdirRequest{
 		VolumeId:    fs.volumeID,
 		ParentInode: header.NodeId,
 		Name:        name,
 		RequestId:   nextRequestID(),
+	}
+	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.RmdirResponse, error) {
+		return fs.client.Rmdir(ctx, request)
 	})
 	if err != nil {
 		return fs.grpcErrorToStatus(ctx, "Rmdir", err)
@@ -1316,13 +1358,16 @@ func (fs *ObjectFS) Rename(cancel <-chan struct{}, input *fuse.RenameIn, oldName
 	ctx, cancelFunc := fs.makeContext(cancel)
 	defer cancelFunc()
 
-	resp, err := fs.client.Rename(ctx, &pb.RenameRequest{
+	request := &pb.RenameRequest{
 		VolumeId:       fs.volumeID,
 		OldParentInode: input.NodeId,
 		OldName:        oldName,
 		NewParentInode: input.Newdir,
 		NewName:        newName,
 		RequestId:      nextRequestID(),
+	}
+	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.RenameResponse, error) {
+		return fs.client.Rename(ctx, request)
 	})
 	if err != nil {
 		return fs.grpcErrorToStatus(ctx, "Rename", err)
@@ -1345,10 +1390,13 @@ func (fs *ObjectFS) Open(cancel <-chan struct{}, input *fuse.OpenIn, out *fuse.O
 	ctx, cancelFunc := fs.makeContext(cancel)
 	defer cancelFunc()
 
-	resp, err := fs.client.Open(ctx, &pb.OpenRequest{
+	request := &pb.OpenRequest{
 		VolumeId: fs.volumeID,
 		Inode:    input.NodeId,
 		Flags:    input.Flags,
+	}
+	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.OpenResponse, error) {
+		return fs.client.Open(ctx, request)
 	})
 	if err != nil {
 		return fs.grpcErrorToStatus(ctx, "Open", err)
@@ -1406,9 +1454,12 @@ func (fs *ObjectFS) ReadDir(cancel <-chan struct{}, input *fuse.ReadIn, out *fus
 	ctx, cancelFunc := fs.makeContext(cancel)
 	defer cancelFunc()
 
-	resp, err := fs.client.ReadDir(ctx, &pb.ReadDirRequest{
+	request := &pb.ReadDirRequest{
 		VolumeId: fs.volumeID,
 		Inode:    input.NodeId,
+	}
+	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.ReadDirResponse, error) {
+		return fs.client.ReadDir(ctx, request)
 	})
 	if err != nil {
 		return fs.grpcErrorToStatus(ctx, "ReadDir", err)
@@ -1443,9 +1494,12 @@ func (fs *ObjectFS) ReadDirPlus(cancel <-chan struct{}, input *fuse.ReadIn, out 
 	ctx, cancelFunc := fs.makeContext(cancel)
 	defer cancelFunc()
 
-	resp, err := fs.client.ReadDir(ctx, &pb.ReadDirRequest{
+	request := &pb.ReadDirRequest{
 		VolumeId: fs.volumeID,
 		Inode:    input.NodeId,
+	}
+	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.ReadDirResponse, error) {
+		return fs.client.ReadDir(ctx, request)
 	})
 	if err != nil {
 		return fs.grpcErrorToStatus(ctx, "ReadDir", err)
@@ -1485,7 +1539,7 @@ func (fs *ObjectFS) Symlink(cancel <-chan struct{}, header *fuse.InHeader, point
 	ctx, cancelFunc := fs.makeContext(cancel)
 	defer cancelFunc()
 
-	resp, err := fs.client.Symlink(ctx, &pb.SymlinkRequest{
+	request := &pb.SymlinkRequest{
 		VolumeId:    fs.volumeID,
 		ParentInode: header.NodeId,
 		Name:        linkName,
@@ -1493,6 +1547,9 @@ func (fs *ObjectFS) Symlink(cancel <-chan struct{}, header *fuse.InHeader, point
 		Uid:         header.Uid,
 		Gid:         header.Gid,
 		RequestId:   nextRequestID(),
+	}
+	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.SymlinkResponse, error) {
+		return fs.client.Symlink(ctx, request)
 	})
 	if err != nil {
 		return fs.grpcErrorToStatus(ctx, "Symlink", err)
@@ -1515,9 +1572,12 @@ func (fs *ObjectFS) Readlink(cancel <-chan struct{}, header *fuse.InHeader) ([]b
 	ctx, cancelFunc := fs.makeContext(cancel)
 	defer cancelFunc()
 
-	resp, err := fs.client.Readlink(ctx, &pb.ReadlinkRequest{
+	request := &pb.ReadlinkRequest{
 		VolumeId: fs.volumeID,
 		Inode:    header.NodeId,
+	}
+	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.ReadlinkResponse, error) {
+		return fs.client.Readlink(ctx, request)
 	})
 	if err != nil {
 		return nil, fs.grpcErrorToStatus(ctx, "Readlink", err)
@@ -1535,12 +1595,15 @@ func (fs *ObjectFS) Link(cancel <-chan struct{}, input *fuse.LinkIn, filename st
 	ctx, cancelFunc := fs.makeContext(cancel)
 	defer cancelFunc()
 
-	resp, err := fs.client.Link(ctx, &pb.LinkRequest{
+	request := &pb.LinkRequest{
 		VolumeId:       fs.volumeID,
 		OldInode:       input.Oldnodeid,
 		NewParentInode: input.NodeId,
 		NewName:        filename,
 		RequestId:      nextRequestID(),
+	}
+	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.LinkResponse, error) {
+		return fs.client.Link(ctx, request)
 	})
 	if err != nil {
 		return fs.grpcErrorToStatus(ctx, "Link", err)
@@ -1569,10 +1632,13 @@ func (fs *ObjectFS) GetXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr
 	ctx, cancelFunc := fs.makeContext(cancel)
 	defer cancelFunc()
 
-	resp, err := fs.client.GetXAttr(ctx, &pb.GetXAttrRequest{
+	request := &pb.GetXAttrRequest{
 		VolumeId: fs.volumeID,
 		Inode:    header.NodeId,
 		Name:     attr,
+	}
+	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.GetXAttrResponse, error) {
+		return fs.client.GetXAttr(ctx, request)
 	})
 	if err != nil {
 		return 0, fs.grpcErrorToStatus(ctx, "GetXAttr", err)
@@ -1601,9 +1667,12 @@ func (fs *ObjectFS) ListXAttr(cancel <-chan struct{}, header *fuse.InHeader, des
 	ctx, cancelFunc := fs.makeContext(cancel)
 	defer cancelFunc()
 
-	resp, err := fs.client.ListXAttr(ctx, &pb.ListXAttrRequest{
+	request := &pb.ListXAttrRequest{
 		VolumeId: fs.volumeID,
 		Inode:    header.NodeId,
+	}
+	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.ListXAttrResponse, error) {
+		return fs.client.ListXAttr(ctx, request)
 	})
 	if err != nil {
 		return 0, fs.grpcErrorToStatus(ctx, "ListXAttr", err)
@@ -1645,13 +1714,16 @@ func (fs *ObjectFS) SetXAttr(cancel <-chan struct{}, input *fuse.SetXAttrIn, att
 		return fuse.EINVAL
 	}
 
-	resp, err := fs.client.SetXAttr(ctx, &pb.SetXAttrRequest{
+	request := &pb.SetXAttrRequest{
 		VolumeId:  fs.volumeID,
 		Inode:     input.NodeId,
 		Name:      attr,
 		Value:     data,
 		Flags:     flags,
 		RequestId: nextRequestID(),
+	}
+	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.SetXAttrResponse, error) {
+		return fs.client.SetXAttr(ctx, request)
 	})
 	if err != nil {
 		return fs.grpcErrorToStatus(ctx, "SetXAttr", err)
@@ -1667,11 +1739,14 @@ func (fs *ObjectFS) RemoveXAttr(cancel <-chan struct{}, header *fuse.InHeader, a
 	ctx, cancelFunc := fs.makeContext(cancel)
 	defer cancelFunc()
 
-	resp, err := fs.client.RemoveXAttr(ctx, &pb.RemoveXAttrRequest{
+	request := &pb.RemoveXAttrRequest{
 		VolumeId:  fs.volumeID,
 		Inode:     header.NodeId,
 		Name:      attr,
 		RequestId: nextRequestID(),
+	}
+	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.RemoveXAttrResponse, error) {
+		return fs.client.RemoveXAttr(ctx, request)
 	})
 	if err != nil {
 		return fs.grpcErrorToStatus(ctx, "RemoveXAttr", err)
@@ -1814,11 +1889,14 @@ func (fs *ObjectFS) Read(cancel <-chan struct{}, input *fuse.ReadIn, buf []byte)
 
 		// Tier 4: Fallback to controller ReadFile RPC
 		readGen := fs.cache.GetGeneration(input.NodeId)
-		resp, err := fs.client.ReadFile(fCtx, &pb.ReadFileRequest{
+		request := &pb.ReadFileRequest{
 			VolumeId: fs.volumeID,
 			Inode:    input.NodeId,
 			Offset:   uc.chunkStart,
 			Size:     cs,
+		}
+		resp, err := grpcutil.Retry(fCtx, func(ctx context.Context) (*pb.ReadFileResponse, error) {
+			return fs.client.ReadFile(ctx, request)
 		})
 		if err != nil {
 			return nil, 0, fs.grpcErrorToStatus(fCtx, "ReadFile", err), err
@@ -1957,9 +2035,12 @@ func (fs *ObjectFS) Write(cancel <-chan struct{}, input *fuse.WriteIn, data []by
 		clientSize, hasSize := fs.cache.GetSize(input.NodeId)
 		if !hasSize {
 			ctx, cancelFunc := fs.makeContext(cancel)
-			resp, err := fs.client.GetAttr(ctx, &pb.GetAttrRequest{
+			request := &pb.GetAttrRequest{
 				VolumeId: fs.volumeID,
 				Inode:    input.NodeId,
+			}
+			resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.GetAttrResponse, error) {
+				return fs.client.GetAttr(ctx, request)
 			})
 			cancelFunc()
 			if err != nil {
@@ -2013,11 +2094,14 @@ func (fs *ObjectFS) Write(cancel <-chan struct{}, input *fuse.WriteIn, data []by
 			if _, ok := fs.cache.GetChunk(input.NodeId, int(i)); !ok {
 				ctx, cancelFunc := fs.makeSyncContext(cancel)
 				readGen := fs.cache.GetGeneration(input.NodeId)
-				resp, err := fs.client.ReadFile(ctx, &pb.ReadFileRequest{
+				request := &pb.ReadFileRequest{
 					VolumeId: fs.volumeID,
 					Inode:    input.NodeId,
 					Offset:   chunkStart,
 					Size:     cs,
+				}
+				resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.ReadFileResponse, error) {
+					return fs.client.ReadFile(ctx, request)
 				})
 				cancelFunc()
 				if err != nil {
@@ -2057,10 +2141,13 @@ const MaxSyncRunBytes = 2 * 1024 * 1024
 func (fs *ObjectFS) pushDirtyChunksToStaging(ctx context.Context, inode uint64) (int64, [][]int, map[int]Generation, error) {
 	dirtySize, sizeGen, hasDirtySize := fs.cache.GetDirtySize(inode)
 	if hasDirtySize {
-		resp, err := fs.client.TruncateFile(ctx, &pb.TruncateFileRequest{
+		truncateRequest := &pb.TruncateFileRequest{
 			VolumeId: fs.volumeID,
 			Inode:    inode,
 			Size:     dirtySize,
+		}
+		resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.TruncateFileResponse, error) {
+			return fs.client.TruncateFile(ctx, truncateRequest)
 		})
 		if err != nil {
 			fs.logRPCError(ctx, "TruncateFile", err)
@@ -2152,12 +2239,15 @@ func (fs *ObjectFS) pushDirtyChunksToStaging(ctx context.Context, inode uint64) 
 			}
 		}
 
-		resp, err := fs.client.WriteFile(ctx, &pb.WriteFileRequest{
+		writeRequest := &pb.WriteFileRequest{
 			VolumeId:  fs.volumeID,
 			Inode:     inode,
 			Offset:    chunkOffset,
 			Data:      data,
 			WriteMode: fs.writeMode,
+		}
+		resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.WriteFileResponse, error) {
+			return fs.client.WriteFile(ctx, writeRequest)
 		})
 		if err != nil {
 			fs.logRPCError(ctx, "WriteFile", err)
@@ -2169,11 +2259,14 @@ func (fs *ObjectFS) pushDirtyChunksToStaging(ctx context.Context, inode uint64) 
 			// hasn't pushed anything yet), mark any pushed runs clean, then retry this run.
 			if !drained {
 				drained = true
-				fResp, fErr := fs.client.Fsync(ctx, &pb.FsyncRequest{
+				fsyncRequest := &pb.FsyncRequest{
 					VolumeId:     fs.volumeID,
 					Inode:        inode,
 					Blocking:     true,
 					StagingEpoch: lastEpoch,
+				}
+				fResp, fErr := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
+					return fs.client.Fsync(ctx, fsyncRequest)
 				})
 				if fErr != nil {
 					fs.logRPCError(ctx, "Fsync(ENOSPC)", fErr)
@@ -2273,11 +2366,14 @@ func (fs *ObjectFS) syncVolumeBlocking(ctx context.Context) error {
 		return nil
 	}
 
-	resp, err := fs.client.Fsync(ctx, &pb.FsyncRequest{
+	request := &pb.FsyncRequest{
 		VolumeId:     fs.volumeID,
 		Inode:        1,
 		Blocking:     true,
 		StagingEpoch: lastEpoch,
+	}
+	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
+		return fs.client.Fsync(ctx, request)
 	})
 	if err != nil {
 		fs.logRPCError(ctx, "Fsync(volume)", err)
@@ -2331,12 +2427,15 @@ func (fs *ObjectFS) syncVolumeNonBlocking(ctx context.Context, trigger pb.FsyncR
 		return nil
 	}
 
-	resp, err := fs.client.Fsync(ctx, &pb.FsyncRequest{
+	request := &pb.FsyncRequest{
 		VolumeId:     fs.volumeID,
 		Inode:        1,
 		Blocking:     false,
 		StagingEpoch: lastEpoch,
 		Trigger:      trigger,
+	}
+	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
+		return fs.client.Fsync(ctx, request)
 	})
 	if err != nil {
 		fs.logRPCError(ctx, "Fsync(volume)", err)
@@ -2405,12 +2504,15 @@ func (fs *ObjectFS) syncClosedInodes(ctx context.Context) error {
 	for _, item := range pending {
 		item := item
 		g.Go(func() error {
-			resp, err := fs.client.Fsync(gctx, &pb.FsyncRequest{
+			request := &pb.FsyncRequest{
 				VolumeId:     fs.volumeID,
 				Inode:        item.inode,
 				Blocking:     false,
 				StagingEpoch: item.epoch,
 				Trigger:      pb.FsyncRequest_SYNC_TRIGGER_CLOSE,
+			}
+			resp, err := grpcutil.Retry(gctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
+				return fs.client.Fsync(ctx, request)
 			})
 			if err != nil {
 				fs.logRPCError(gctx, "Fsync", err)
@@ -2426,12 +2528,15 @@ func (fs *ObjectFS) syncClosedInodes(ctx context.Context) error {
 				if reErr != nil {
 					return reErr
 				}
-				retryResp, rErr := fs.client.Fsync(gctx, &pb.FsyncRequest{
+				retryRequest := &pb.FsyncRequest{
 					VolumeId:     fs.volumeID,
 					Inode:        item.inode,
 					Blocking:     false,
 					StagingEpoch: newEpoch,
 					Trigger:      pb.FsyncRequest_SYNC_TRIGGER_CLOSE,
+				}
+				retryResp, rErr := grpcutil.Retry(gctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
+					return fs.client.Fsync(ctx, retryRequest)
 				})
 				if rErr != nil {
 					fs.logRPCError(gctx, "Fsync(retry)", rErr)
@@ -2475,12 +2580,15 @@ func (fs *ObjectFS) syncAndFsyncLocked(ctx context.Context, inode uint64, blocki
 		return nil
 	}
 
-	resp, err := fs.client.Fsync(ctx, &pb.FsyncRequest{
+	request := &pb.FsyncRequest{
 		VolumeId:     fs.volumeID,
 		Inode:        inode,
 		Blocking:     blocking,
 		StagingEpoch: epoch,
 		Trigger:      trigger,
+	}
+	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
+		return fs.client.Fsync(ctx, request)
 	})
 	if err != nil {
 		fs.logRPCError(ctx, "Fsync", err)
@@ -2492,12 +2600,15 @@ func (fs *ObjectFS) syncAndFsyncLocked(ctx context.Context, inode uint64, blocki
 		if reErr != nil {
 			return reErr
 		}
-		retryResp, rErr := fs.client.Fsync(ctx, &pb.FsyncRequest{
+		retryRequest := &pb.FsyncRequest{
 			VolumeId:     fs.volumeID,
 			Inode:        inode,
 			Blocking:     blocking,
 			StagingEpoch: newEpoch,
 			Trigger:      trigger,
+		}
+		retryResp, rErr := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
+			return fs.client.Fsync(ctx, retryRequest)
 		})
 		if rErr != nil {
 			fs.logRPCError(ctx, "Fsync(retry)", rErr)
@@ -2573,10 +2684,13 @@ func (fs *ObjectFS) Release(cancel <-chan struct{}, input *fuse.ReleaseIn) {
 	ctx, cancelFunc := fs.makeContext(cancel)
 	defer cancelFunc()
 
-	resp, err := fs.client.Release(ctx, &pb.ReleaseRequest{
+	request := &pb.ReleaseRequest{
 		VolumeId: fs.volumeID,
 		Inode:    input.NodeId,
 		Fh:       input.Fh,
+	}
+	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.ReleaseResponse, error) {
+		return fs.client.Release(ctx, request)
 	})
 	if err != nil {
 		fs.logRPCError(ctx, "Release", err)
@@ -2604,7 +2718,10 @@ func (fs *ObjectFS) StatFs(cancel <-chan struct{}, input *fuse.InHeader, out *fu
 	ctx, cancelFunc := fs.makeContext(cancel)
 	defer cancelFunc()
 
-	resp, err := fs.client.GetVolumeStats(ctx, &pb.GetVolumeStatsRequest{VolumeId: fs.volumeID})
+	request := &pb.GetVolumeStatsRequest{VolumeId: fs.volumeID}
+	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.GetVolumeStatsResponse, error) {
+		return fs.client.GetVolumeStats(ctx, request)
+	})
 	if err != nil {
 		fs.logRPCError(ctx, "GetVolumeStats", err)
 		return fuse.EIO
