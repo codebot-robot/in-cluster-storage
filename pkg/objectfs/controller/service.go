@@ -123,6 +123,9 @@ func volInitError(err error) error {
 	if err == nil {
 		return nil
 	}
+	if errors.Is(err, objectstore.ErrUnavailable) {
+		return grpcutil.ResendStatus("object store unavailable", time.Second)
+	}
 	if _, ok := status.FromError(err); ok {
 		return err
 	}
