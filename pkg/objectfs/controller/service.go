@@ -1088,6 +1088,23 @@ func (s *Server) CreateVolumeFromSnapshot(ctx context.Context, newVolumeID, sour
 	return nil
 }
 
+// withVolume resolves the volume for volumeID and runs body with it.
+// Empty volumeID returns codes.InvalidArgument; volume lookup or load failures
+// are mapped with volInitError.
+func withVolume[Response any](ctx context.Context, s *Server, volumeID string,
+	body func(volume *Volume) (Response, error)) (Response, error) {
+	if volumeID == "" {
+		var zero Response
+		return zero, status.Error(codes.InvalidArgument, "volume_id is required")
+	}
+	volume, err := s.getOrCreateVolume(volumeID)
+	if err != nil {
+		var zero Response
+		return zero, volInitError(err)
+	}
+	return body(volume)
+}
+
 // RestoreSnapshot restores the volume filesystem state to a specific snapshot in-place.
 // The restore operation is logged to the stream and published as a fresh snapshot,
 // making it durable across controller restarts and rebuilds.
@@ -1114,449 +1131,355 @@ func (s *Server) RestoreSnapshot(ctx context.Context, req *pb.RestoreSnapshotReq
 		s.restoringMu.Unlock()
 	}()
 
-	vol, err := s.getOrCreateVolume(volumeID)
-	if err != nil {
-		return nil, volInitError(err)
-	}
+	return withVolume(ctx, s, volumeID,
+		func(volume *Volume) (*pb.RestoreSnapshotResponse, error) {
+			snapshotInfo, err := volume.RestoreSnapshot(ctx, req.GetSnapshotName())
+			if err != nil {
+				if errors.Is(err, ErrSnapshotNotFound) {
+					return nil, status.Errorf(codes.NotFound, "snapshot %q not found", req.GetSnapshotName())
+				}
+				return nil, status.Errorf(codes.Internal, "failed to restore snapshot: %v", err)
+			}
 
-	snapshotInfo, err := vol.RestoreSnapshot(ctx, req.GetSnapshotName())
-	if err != nil {
-		if errors.Is(err, ErrSnapshotNotFound) {
-			return nil, status.Errorf(codes.NotFound, "snapshot %q not found", req.GetSnapshotName())
-		}
-		return nil, status.Errorf(codes.Internal, "failed to restore snapshot: %v", err)
-	}
-
-	return &pb.RestoreSnapshotResponse{
-		Snapshot: snapshotInfo,
-	}, nil
+			return &pb.RestoreSnapshotResponse{
+				Snapshot: snapshotInfo,
+			}, nil
+		})
 }
 
 func (s *Server) GetAttr(ctx context.Context, req *pb.GetAttrRequest) (*pb.GetAttrResponse, error) {
-	if req.GetVolumeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
-	}
-	vol, err := s.getOrCreateVolume(req.GetVolumeId())
-	if err != nil {
-		return nil, volInitError(err)
-	}
-	attr, err := vol.GetAttr(ctx, req.GetInode())
-	if err != nil {
-		return &pb.GetAttrResponse{Error: volErrToSyscall(err)}, nil
-	}
-	return &pb.GetAttrResponse{Attr: attr}, nil
+	return withVolume(ctx, s, req.GetVolumeId(),
+		func(volume *Volume) (*pb.GetAttrResponse, error) {
+			attr, err := volume.GetAttr(ctx, req.GetInode())
+			if err != nil {
+				return &pb.GetAttrResponse{Error: volErrToSyscall(err)}, nil
+			}
+			return &pb.GetAttrResponse{Attr: attr}, nil
+		})
 }
 
 func (s *Server) SetAttr(ctx context.Context, req *pb.SetAttrRequest) (*pb.SetAttrResponse, error) {
-	if req.GetVolumeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
-	}
-	vol, err := s.getOrCreateVolume(req.GetVolumeId())
-	if err != nil {
-		return nil, volInitError(err)
-	}
-	if req.Size != nil {
-		if _, err := vol.TruncateFile(ctx, req.GetInode(), req.GetSize()); err != nil {
-			if rpcErr := checkRPCErr(err); rpcErr != nil {
-				return nil, rpcErr
+	return withVolume(ctx, s, req.GetVolumeId(),
+		func(volume *Volume) (*pb.SetAttrResponse, error) {
+			if req.Size != nil {
+				if _, err := volume.TruncateFile(ctx, req.GetInode(), req.GetSize()); err != nil {
+					if rpcErr := checkRPCErr(err); rpcErr != nil {
+						return nil, rpcErr
+					}
+					return &pb.SetAttrResponse{Error: volErrToSyscall(err)}, nil
+				}
 			}
-			return &pb.SetAttrResponse{Error: volErrToSyscall(err)}, nil
-		}
-	}
 
-	var atime, mtime, ctime *time.Time
-	if req.GetAtime() != nil {
-		t := req.GetAtime().AsTime()
-		atime = &t
-	}
-	if req.GetMtime() != nil {
-		t := req.GetMtime().AsTime()
-		mtime = &t
-	}
-	if req.GetCtime() != nil {
-		t := req.GetCtime().AsTime()
-		ctime = &t
-	}
+			var atime, mtime, ctime *time.Time
+			if req.GetAtime() != nil {
+				t := req.GetAtime().AsTime()
+				atime = &t
+			}
+			if req.GetMtime() != nil {
+				t := req.GetMtime().AsTime()
+				mtime = &t
+			}
+			if req.GetCtime() != nil {
+				t := req.GetCtime().AsTime()
+				ctime = &t
+			}
 
-	attr, err := vol.SetAttr(ctx, req.GetInode(), req.Mode, req.Uid, req.Gid, atime, req.GetAtimeNow(), mtime, req.GetMtimeNow(), ctime, req.GetCtimeNow())
-	if err != nil {
-		if rpcErr := checkRPCErr(err); rpcErr != nil {
-			return nil, rpcErr
-		}
-		return &pb.SetAttrResponse{Error: volErrToSyscall(err)}, nil
-	}
-	return &pb.SetAttrResponse{Attr: attr}, nil
+			attr, err := volume.SetAttr(ctx, req.GetInode(), req.Mode, req.Uid, req.Gid, atime, req.GetAtimeNow(), mtime, req.GetMtimeNow(), ctime, req.GetCtimeNow())
+			if err != nil {
+				if rpcErr := checkRPCErr(err); rpcErr != nil {
+					return nil, rpcErr
+				}
+				return &pb.SetAttrResponse{Error: volErrToSyscall(err)}, nil
+			}
+			return &pb.SetAttrResponse{Attr: attr}, nil
+		})
 }
 
 func (s *Server) Lookup(ctx context.Context, req *pb.LookupRequest) (*pb.LookupResponse, error) {
-	if req.GetVolumeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
-	}
-	vol, err := s.getOrCreateVolume(req.GetVolumeId())
-	if err != nil {
-		return nil, volInitError(err)
-	}
-	attr, err := vol.Lookup(ctx, req.GetParentInode(), req.GetName())
-	if err != nil {
-		return &pb.LookupResponse{Error: volErrToSyscall(err)}, nil
-	}
-	return &pb.LookupResponse{Attr: attr}, nil
+	return withVolume(ctx, s, req.GetVolumeId(),
+		func(volume *Volume) (*pb.LookupResponse, error) {
+			attr, err := volume.Lookup(ctx, req.GetParentInode(), req.GetName())
+			if err != nil {
+				return &pb.LookupResponse{Error: volErrToSyscall(err)}, nil
+			}
+			return &pb.LookupResponse{Attr: attr}, nil
+		})
 }
 
 func (s *Server) ReadDir(ctx context.Context, req *pb.ReadDirRequest) (*pb.ReadDirResponse, error) {
-	if req.GetVolumeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
-	}
-	vol, err := s.getOrCreateVolume(req.GetVolumeId())
-	if err != nil {
-		return nil, volInitError(err)
-	}
-	entries, err := vol.ReadDir(ctx, req.GetInode())
-	if err != nil {
-		return &pb.ReadDirResponse{Error: volErrToSyscall(err)}, nil
-	}
-	return &pb.ReadDirResponse{Entries: entries}, nil
+	return withVolume(ctx, s, req.GetVolumeId(),
+		func(volume *Volume) (*pb.ReadDirResponse, error) {
+			entries, err := volume.ReadDir(ctx, req.GetInode())
+			if err != nil {
+				return &pb.ReadDirResponse{Error: volErrToSyscall(err)}, nil
+			}
+			return &pb.ReadDirResponse{Entries: entries}, nil
+		})
 }
 
 func (s *Server) Mkdir(ctx context.Context, req *pb.MkdirRequest) (*pb.MkdirResponse, error) {
-	if req.GetVolumeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
-	}
-	vol, err := s.getOrCreateVolume(req.GetVolumeId())
-	if err != nil {
-		return nil, volInitError(err)
-	}
-	attr, err := vol.Mkdir(ctx, req)
-	if err != nil {
-		if rpcErr := checkRPCErr(err); rpcErr != nil {
-			return nil, rpcErr
-		}
-		return &pb.MkdirResponse{Error: volErrToSyscall(err)}, nil
-	}
-	return &pb.MkdirResponse{Attr: attr, StreamPosition: attr.GetStreamPosition()}, nil
+	return withVolume(ctx, s, req.GetVolumeId(),
+		func(volume *Volume) (*pb.MkdirResponse, error) {
+			attr, err := volume.Mkdir(ctx, req)
+			if err != nil {
+				if rpcErr := checkRPCErr(err); rpcErr != nil {
+					return nil, rpcErr
+				}
+				return &pb.MkdirResponse{Error: volErrToSyscall(err)}, nil
+			}
+			return &pb.MkdirResponse{Attr: attr, StreamPosition: attr.GetStreamPosition()}, nil
+		})
 }
 
 func (s *Server) CreateFile(ctx context.Context, req *pb.CreateFileRequest) (*pb.CreateFileResponse, error) {
-	if req.GetVolumeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
-	}
-	vol, err := s.getOrCreateVolume(req.GetVolumeId())
-	if err != nil {
-		return nil, volInitError(err)
-	}
-	attr, err := vol.CreateFile(ctx, req)
-	if err != nil {
-		if rpcErr := checkRPCErr(err); rpcErr != nil {
-			return nil, rpcErr
-		}
-		return &pb.CreateFileResponse{Error: volErrToSyscall(err)}, nil
-	}
-	var fh uint64
-	if !req.GetNoHandle() {
-		fh = vol.AllocFh(attr.GetInode().GetIno())
-	}
-	return &pb.CreateFileResponse{Attr: attr, Fh: fh, StreamPosition: attr.GetStreamPosition()}, nil
+	return withVolume(ctx, s, req.GetVolumeId(),
+		func(volume *Volume) (*pb.CreateFileResponse, error) {
+			attr, err := volume.CreateFile(ctx, req)
+			if err != nil {
+				if rpcErr := checkRPCErr(err); rpcErr != nil {
+					return nil, rpcErr
+				}
+				return &pb.CreateFileResponse{Error: volErrToSyscall(err)}, nil
+			}
+			var fh uint64
+			if !req.GetNoHandle() {
+				fh = volume.AllocFh(attr.GetInode().GetIno())
+			}
+			return &pb.CreateFileResponse{Attr: attr, Fh: fh, StreamPosition: attr.GetStreamPosition()}, nil
+		})
 }
 
 func (s *Server) ReadFile(ctx context.Context, req *pb.ReadFileRequest) (*pb.ReadFileResponse, error) {
-	if req.GetVolumeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
-	}
-	vol, err := s.getOrCreateVolume(req.GetVolumeId())
-	if err != nil {
-		return nil, volInitError(err)
-	}
-	data, totalSize, redirectURL, err := vol.ReadFile(ctx, req.GetInode(), req.GetOffset(), req.GetSize())
-	if err != nil {
-		if rpcErr := checkRPCErr(err); rpcErr != nil {
-			return nil, rpcErr
-		}
-		return &pb.ReadFileResponse{Error: volErrToSyscall(err)}, nil
-	}
+	return withVolume(ctx, s, req.GetVolumeId(),
+		func(volume *Volume) (*pb.ReadFileResponse, error) {
+			data, totalSize, redirectURL, err := volume.ReadFile(ctx, req.GetInode(), req.GetOffset(), req.GetSize())
+			if err != nil {
+				if rpcErr := checkRPCErr(err); rpcErr != nil {
+					return nil, rpcErr
+				}
+				return &pb.ReadFileResponse{Error: volErrToSyscall(err)}, nil
+			}
 
-	eof := (req.GetOffset() + int64(len(data))) >= totalSize
-	return &pb.ReadFileResponse{
-		Data:        data,
-		RedirectUrl: redirectURL,
-		Eof:         eof,
-		TotalSize:   totalSize,
-	}, nil
+			eof := (req.GetOffset() + int64(len(data))) >= totalSize
+			return &pb.ReadFileResponse{
+				Data:        data,
+				RedirectUrl: redirectURL,
+				Eof:         eof,
+				TotalSize:   totalSize,
+			}, nil
+		})
 }
 
 func (s *Server) WriteFile(ctx context.Context, req *pb.WriteFileRequest) (*pb.WriteFileResponse, error) {
-	if req.GetVolumeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
-	}
-	vol, err := s.getOrCreateVolume(req.GetVolumeId())
-	if err != nil {
-		return nil, volInitError(err)
-	}
-	bytesWritten, newSize, modTime, stagingEpoch, err := vol.WriteFileWithEpoch(ctx, req.GetInode(), req.GetOffset(), req.GetData(), req.GetWriteMode())
-	if err != nil {
-		if rpcErr := checkRPCErr(err); rpcErr != nil {
-			return nil, rpcErr
-		}
-		return &pb.WriteFileResponse{Error: volErrToSyscall(err)}, nil
-	}
-	return &pb.WriteFileResponse{
-		BytesWritten:   bytesWritten,
-		NewSize:        newSize,
-		ModTime:        timestamppb.New(modTime),
-		StagingEpoch:   stagingEpoch,
-		StreamPosition: vol.Position(),
-	}, nil
+	return withVolume(ctx, s, req.GetVolumeId(),
+		func(volume *Volume) (*pb.WriteFileResponse, error) {
+			bytesWritten, newSize, modTime, stagingEpoch, err := volume.WriteFileWithEpoch(ctx, req.GetInode(), req.GetOffset(), req.GetData(), req.GetWriteMode())
+			if err != nil {
+				if rpcErr := checkRPCErr(err); rpcErr != nil {
+					return nil, rpcErr
+				}
+				return &pb.WriteFileResponse{Error: volErrToSyscall(err)}, nil
+			}
+			return &pb.WriteFileResponse{
+				BytesWritten:   bytesWritten,
+				NewSize:        newSize,
+				ModTime:        timestamppb.New(modTime),
+				StagingEpoch:   stagingEpoch,
+				StreamPosition: volume.Position(),
+			}, nil
+		})
 }
 
 func (s *Server) TruncateFile(ctx context.Context, req *pb.TruncateFileRequest) (*pb.TruncateFileResponse, error) {
-	if req.GetVolumeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
-	}
-	vol, err := s.getOrCreateVolume(req.GetVolumeId())
-	if err != nil {
-		return nil, volInitError(err)
-	}
-	attr, err := vol.TruncateFile(ctx, req.GetInode(), req.GetSize())
-	if err != nil {
-		if rpcErr := checkRPCErr(err); rpcErr != nil {
-			return nil, rpcErr
-		}
-		return &pb.TruncateFileResponse{Error: volErrToSyscall(err)}, nil
-	}
-	return &pb.TruncateFileResponse{Attr: attr, StreamPosition: attr.GetStreamPosition()}, nil
+	return withVolume(ctx, s, req.GetVolumeId(),
+		func(volume *Volume) (*pb.TruncateFileResponse, error) {
+			attr, err := volume.TruncateFile(ctx, req.GetInode(), req.GetSize())
+			if err != nil {
+				if rpcErr := checkRPCErr(err); rpcErr != nil {
+					return nil, rpcErr
+				}
+				return &pb.TruncateFileResponse{Error: volErrToSyscall(err)}, nil
+			}
+			return &pb.TruncateFileResponse{Attr: attr, StreamPosition: attr.GetStreamPosition()}, nil
+		})
 }
 
 func (s *Server) PunchHole(ctx context.Context, req *pb.PunchHoleRequest) (*pb.PunchHoleResponse, error) {
-	if req.GetVolumeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
-	}
-	vol, err := s.getOrCreateVolume(req.GetVolumeId())
-	if err != nil {
-		return nil, volInitError(err)
-	}
-	attr, err := vol.PunchHole(ctx, req.GetInode(), req.GetOffset(), req.GetLength(), req.GetKeepSize())
-	if err != nil {
-		if rpcErr := checkRPCErr(err); rpcErr != nil {
-			return nil, rpcErr
-		}
-		return &pb.PunchHoleResponse{Error: volErrToSyscall(err)}, nil
-	}
-	return &pb.PunchHoleResponse{Attr: attr, StreamPosition: attr.GetStreamPosition()}, nil
+	return withVolume(ctx, s, req.GetVolumeId(),
+		func(volume *Volume) (*pb.PunchHoleResponse, error) {
+			attr, err := volume.PunchHole(ctx, req.GetInode(), req.GetOffset(), req.GetLength(), req.GetKeepSize())
+			if err != nil {
+				if rpcErr := checkRPCErr(err); rpcErr != nil {
+					return nil, rpcErr
+				}
+				return &pb.PunchHoleResponse{Error: volErrToSyscall(err)}, nil
+			}
+			return &pb.PunchHoleResponse{Attr: attr, StreamPosition: attr.GetStreamPosition()}, nil
+		})
 }
 
 func (s *Server) Unlink(ctx context.Context, req *pb.UnlinkRequest) (*pb.UnlinkResponse, error) {
-	if req.GetVolumeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
-	}
-	vol, err := s.getOrCreateVolume(req.GetVolumeId())
-	if err != nil {
-		return nil, volInitError(err)
-	}
-	pos, err := vol.Unlink(ctx, req)
-	if err != nil {
-		if rpcErr := checkRPCErr(err); rpcErr != nil {
-			return nil, rpcErr
-		}
-		return &pb.UnlinkResponse{Success: false, Error: volErrToSyscall(err)}, nil
-	}
-	return &pb.UnlinkResponse{Success: true, StreamPosition: pos}, nil
+	return withVolume(ctx, s, req.GetVolumeId(),
+		func(volume *Volume) (*pb.UnlinkResponse, error) {
+			pos, err := volume.Unlink(ctx, req)
+			if err != nil {
+				if rpcErr := checkRPCErr(err); rpcErr != nil {
+					return nil, rpcErr
+				}
+				return &pb.UnlinkResponse{Success: false, Error: volErrToSyscall(err)}, nil
+			}
+			return &pb.UnlinkResponse{Success: true, StreamPosition: pos}, nil
+		})
 }
 
 func (s *Server) Rmdir(ctx context.Context, req *pb.RmdirRequest) (*pb.RmdirResponse, error) {
-	if req.GetVolumeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
-	}
-	vol, err := s.getOrCreateVolume(req.GetVolumeId())
-	if err != nil {
-		return nil, volInitError(err)
-	}
-	pos, err := vol.Rmdir(ctx, req)
-	if err != nil {
-		if rpcErr := checkRPCErr(err); rpcErr != nil {
-			return nil, rpcErr
-		}
-		return &pb.RmdirResponse{Success: false, Error: volErrToSyscall(err)}, nil
-	}
-	return &pb.RmdirResponse{Success: true, StreamPosition: pos}, nil
+	return withVolume(ctx, s, req.GetVolumeId(),
+		func(volume *Volume) (*pb.RmdirResponse, error) {
+			pos, err := volume.Rmdir(ctx, req)
+			if err != nil {
+				if rpcErr := checkRPCErr(err); rpcErr != nil {
+					return nil, rpcErr
+				}
+				return &pb.RmdirResponse{Success: false, Error: volErrToSyscall(err)}, nil
+			}
+			return &pb.RmdirResponse{Success: true, StreamPosition: pos}, nil
+		})
 }
 
 func (s *Server) Rename(ctx context.Context, req *pb.RenameRequest) (*pb.RenameResponse, error) {
-	if req.GetVolumeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
-	}
-	vol, err := s.getOrCreateVolume(req.GetVolumeId())
-	if err != nil {
-		return nil, volInitError(err)
-	}
-	attr, err := vol.Rename(ctx, req)
-	if err != nil {
-		if rpcErr := checkRPCErr(err); rpcErr != nil {
-			return nil, rpcErr
-		}
-		return &pb.RenameResponse{Error: volErrToSyscall(err)}, nil
-	}
-	return &pb.RenameResponse{Attr: attr, StreamPosition: attr.GetStreamPosition()}, nil
+	return withVolume(ctx, s, req.GetVolumeId(),
+		func(volume *Volume) (*pb.RenameResponse, error) {
+			attr, err := volume.Rename(ctx, req)
+			if err != nil {
+				if rpcErr := checkRPCErr(err); rpcErr != nil {
+					return nil, rpcErr
+				}
+				return &pb.RenameResponse{Error: volErrToSyscall(err)}, nil
+			}
+			return &pb.RenameResponse{Attr: attr, StreamPosition: attr.GetStreamPosition()}, nil
+		})
 }
 
 func (s *Server) Fsync(ctx context.Context, req *pb.FsyncRequest) (*pb.FsyncResponse, error) {
-	if req.GetVolumeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
-	}
-	vol, err := s.getOrCreateVolume(req.GetVolumeId())
-	if err != nil {
-		return nil, volInitError(err)
-	}
-	stagingEpoch, pos, err := vol.FsyncWithEpoch(ctx, req.GetInode(), req.GetBlocking(), req.GetStagingEpoch(), req.GetTrigger())
-	if err != nil {
-		if rpcErr := checkRPCErr(err); rpcErr != nil {
-			return nil, rpcErr
-		}
-		return &pb.FsyncResponse{Success: false, Error: volErrToSyscall(err), StagingEpoch: stagingEpoch, StreamPosition: pos}, nil
-	}
-	return &pb.FsyncResponse{Success: true, StagingEpoch: stagingEpoch, StreamPosition: pos}, nil
+	return withVolume(ctx, s, req.GetVolumeId(),
+		func(volume *Volume) (*pb.FsyncResponse, error) {
+			stagingEpoch, pos, err := volume.FsyncWithEpoch(ctx, req.GetInode(), req.GetBlocking(), req.GetStagingEpoch(), req.GetTrigger())
+			if err != nil {
+				if rpcErr := checkRPCErr(err); rpcErr != nil {
+					return nil, rpcErr
+				}
+				return &pb.FsyncResponse{Success: false, Error: volErrToSyscall(err), StagingEpoch: stagingEpoch, StreamPosition: pos}, nil
+			}
+			return &pb.FsyncResponse{Success: true, StagingEpoch: stagingEpoch, StreamPosition: pos}, nil
+		})
 }
 
 func (s *Server) Symlink(ctx context.Context, req *pb.SymlinkRequest) (*pb.SymlinkResponse, error) {
-	if req.GetVolumeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
-	}
-	vol, err := s.getOrCreateVolume(req.GetVolumeId())
-	if err != nil {
-		return nil, volInitError(err)
-	}
-	attr, err := vol.Symlink(ctx, req)
-	if err != nil {
-		if rpcErr := checkRPCErr(err); rpcErr != nil {
-			return nil, rpcErr
-		}
-		return &pb.SymlinkResponse{Error: volErrToSyscall(err)}, nil
-	}
-	return &pb.SymlinkResponse{Attr: attr, StreamPosition: attr.GetStreamPosition()}, nil
+	return withVolume(ctx, s, req.GetVolumeId(),
+		func(volume *Volume) (*pb.SymlinkResponse, error) {
+			attr, err := volume.Symlink(ctx, req)
+			if err != nil {
+				if rpcErr := checkRPCErr(err); rpcErr != nil {
+					return nil, rpcErr
+				}
+				return &pb.SymlinkResponse{Error: volErrToSyscall(err)}, nil
+			}
+			return &pb.SymlinkResponse{Attr: attr, StreamPosition: attr.GetStreamPosition()}, nil
+		})
 }
 
 func (s *Server) Readlink(ctx context.Context, req *pb.ReadlinkRequest) (*pb.ReadlinkResponse, error) {
-	if req.GetVolumeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
-	}
-	vol, err := s.getOrCreateVolume(req.GetVolumeId())
-	if err != nil {
-		return nil, volInitError(err)
-	}
-	target, err := vol.Readlink(ctx, req.GetInode())
-	if err != nil {
-		return &pb.ReadlinkResponse{Error: volErrToSyscall(err)}, nil
-	}
-	return &pb.ReadlinkResponse{Target: target}, nil
+	return withVolume(ctx, s, req.GetVolumeId(),
+		func(volume *Volume) (*pb.ReadlinkResponse, error) {
+			target, err := volume.Readlink(ctx, req.GetInode())
+			if err != nil {
+				return &pb.ReadlinkResponse{Error: volErrToSyscall(err)}, nil
+			}
+			return &pb.ReadlinkResponse{Target: target}, nil
+		})
 }
 
 func (s *Server) Link(ctx context.Context, req *pb.LinkRequest) (*pb.LinkResponse, error) {
-	if req.GetVolumeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
-	}
-	vol, err := s.getOrCreateVolume(req.GetVolumeId())
-	if err != nil {
-		return nil, volInitError(err)
-	}
-	attr, err := vol.Link(ctx, req)
-	if err != nil {
-		if rpcErr := checkRPCErr(err); rpcErr != nil {
-			return nil, rpcErr
-		}
-		return &pb.LinkResponse{Error: volErrToSyscall(err)}, nil
-	}
-	return &pb.LinkResponse{Attr: attr, StreamPosition: attr.GetStreamPosition()}, nil
+	return withVolume(ctx, s, req.GetVolumeId(),
+		func(volume *Volume) (*pb.LinkResponse, error) {
+			attr, err := volume.Link(ctx, req)
+			if err != nil {
+				if rpcErr := checkRPCErr(err); rpcErr != nil {
+					return nil, rpcErr
+				}
+				return &pb.LinkResponse{Error: volErrToSyscall(err)}, nil
+			}
+			return &pb.LinkResponse{Attr: attr, StreamPosition: attr.GetStreamPosition()}, nil
+		})
 }
 
 func (s *Server) Open(ctx context.Context, req *pb.OpenRequest) (*pb.OpenResponse, error) {
-	if req.GetVolumeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
-	}
-	vol, err := s.getOrCreateVolume(req.GetVolumeId())
-	if err != nil {
-		return nil, volInitError(err)
-	}
-	fh, attr, pos, err := vol.Open(ctx, req.GetInode(), req.GetFlags())
-	if err != nil {
-		return &pb.OpenResponse{Error: volErrToSyscall(err)}, nil
-	}
-	return &pb.OpenResponse{Fh: fh, Attr: attr, StreamPosition: pos}, nil
+	return withVolume(ctx, s, req.GetVolumeId(),
+		func(volume *Volume) (*pb.OpenResponse, error) {
+			fh, attr, pos, err := volume.Open(ctx, req.GetInode(), req.GetFlags())
+			if err != nil {
+				return &pb.OpenResponse{Error: volErrToSyscall(err)}, nil
+			}
+			return &pb.OpenResponse{Fh: fh, Attr: attr, StreamPosition: pos}, nil
+		})
 }
 
 func (s *Server) Release(ctx context.Context, req *pb.ReleaseRequest) (*pb.ReleaseResponse, error) {
-	if req.GetVolumeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
-	}
-	vol, err := s.getOrCreateVolume(req.GetVolumeId())
-	if err != nil {
-		return nil, volInitError(err)
-	}
-	if err := vol.Release(ctx, req.GetInode(), req.GetFh()); err != nil {
-		return &pb.ReleaseResponse{Error: volErrToSyscall(err)}, nil
-	}
-	return &pb.ReleaseResponse{}, nil
+	return withVolume(ctx, s, req.GetVolumeId(),
+		func(volume *Volume) (*pb.ReleaseResponse, error) {
+			if err := volume.Release(ctx, req.GetInode(), req.GetFh()); err != nil {
+				return &pb.ReleaseResponse{Error: volErrToSyscall(err)}, nil
+			}
+			return &pb.ReleaseResponse{}, nil
+		})
 }
 
 func (s *Server) GetXAttr(ctx context.Context, req *pb.GetXAttrRequest) (*pb.GetXAttrResponse, error) {
-	if req.GetVolumeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
-	}
-	vol, err := s.getOrCreateVolume(req.GetVolumeId())
-	if err != nil {
-		return nil, volInitError(err)
-	}
-	val, err := vol.GetXAttr(ctx, req.GetInode(), req.GetName())
-	if err != nil {
-		return &pb.GetXAttrResponse{Error: volErrToSyscall(err)}, nil
-	}
-	return &pb.GetXAttrResponse{Value: val}, nil
+	return withVolume(ctx, s, req.GetVolumeId(),
+		func(volume *Volume) (*pb.GetXAttrResponse, error) {
+			val, err := volume.GetXAttr(ctx, req.GetInode(), req.GetName())
+			if err != nil {
+				return &pb.GetXAttrResponse{Error: volErrToSyscall(err)}, nil
+			}
+			return &pb.GetXAttrResponse{Value: val}, nil
+		})
 }
 
 func (s *Server) SetXAttr(ctx context.Context, req *pb.SetXAttrRequest) (*pb.SetXAttrResponse, error) {
-	if req.GetVolumeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
-	}
-	vol, err := s.getOrCreateVolume(req.GetVolumeId())
-	if err != nil {
-		return nil, volInitError(err)
-	}
-	if err := vol.SetXAttr(ctx, req); err != nil {
-		if rpcErr := checkRPCErr(err); rpcErr != nil {
-			return nil, rpcErr
-		}
-		return &pb.SetXAttrResponse{Error: volErrToSyscall(err)}, nil
-	}
-	return &pb.SetXAttrResponse{}, nil
+	return withVolume(ctx, s, req.GetVolumeId(),
+		func(volume *Volume) (*pb.SetXAttrResponse, error) {
+			if err := volume.SetXAttr(ctx, req); err != nil {
+				if rpcErr := checkRPCErr(err); rpcErr != nil {
+					return nil, rpcErr
+				}
+				return &pb.SetXAttrResponse{Error: volErrToSyscall(err)}, nil
+			}
+			return &pb.SetXAttrResponse{}, nil
+		})
 }
 
 func (s *Server) ListXAttr(ctx context.Context, req *pb.ListXAttrRequest) (*pb.ListXAttrResponse, error) {
-	if req.GetVolumeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
-	}
-	vol, err := s.getOrCreateVolume(req.GetVolumeId())
-	if err != nil {
-		return nil, volInitError(err)
-	}
-	xattrs, err := vol.ListXAttr(ctx, req.GetInode())
-	if err != nil {
-		return &pb.ListXAttrResponse{Error: volErrToSyscall(err)}, nil
-	}
-	return &pb.ListXAttrResponse{Xattrs: xattrs}, nil
+	return withVolume(ctx, s, req.GetVolumeId(),
+		func(volume *Volume) (*pb.ListXAttrResponse, error) {
+			xattrs, err := volume.ListXAttr(ctx, req.GetInode())
+			if err != nil {
+				return &pb.ListXAttrResponse{Error: volErrToSyscall(err)}, nil
+			}
+			return &pb.ListXAttrResponse{Xattrs: xattrs}, nil
+		})
 }
 
 func (s *Server) RemoveXAttr(ctx context.Context, req *pb.RemoveXAttrRequest) (*pb.RemoveXAttrResponse, error) {
-	if req.GetVolumeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
-	}
-	vol, err := s.getOrCreateVolume(req.GetVolumeId())
-	if err != nil {
-		return nil, volInitError(err)
-	}
-	if err := vol.RemoveXAttr(ctx, req); err != nil {
-		if rpcErr := checkRPCErr(err); rpcErr != nil {
-			return nil, rpcErr
-		}
-		return &pb.RemoveXAttrResponse{Error: volErrToSyscall(err)}, nil
-	}
-	return &pb.RemoveXAttrResponse{}, nil
+	return withVolume(ctx, s, req.GetVolumeId(),
+		func(volume *Volume) (*pb.RemoveXAttrResponse, error) {
+			if err := volume.RemoveXAttr(ctx, req); err != nil {
+				if rpcErr := checkRPCErr(err); rpcErr != nil {
+					return nil, rpcErr
+				}
+				return &pb.RemoveXAttrResponse{Error: volErrToSyscall(err)}, nil
+			}
+			return &pb.RemoveXAttrResponse{}, nil
+		})
 }
 
 // Broadcaster returns the EventBroadcaster for the server.
@@ -1702,18 +1625,14 @@ func (s *Server) GetBlob(req *pb.GetBlobRequest, stream pb.ObjectFSController_Ge
 }
 
 func (s *Server) GetManifest(ctx context.Context, req *pb.GetManifestRequest) (*pb.GetManifestResponse, error) {
-	if req.GetVolumeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
-	}
-	vol, err := s.getOrCreateVolume(req.GetVolumeId())
-	if err != nil {
-		return nil, volInitError(err)
-	}
-	resp, err := vol.GetManifest(ctx, req.GetInode())
-	if err != nil {
-		return &pb.GetManifestResponse{Error: volErrToSyscall(err)}, nil
-	}
-	return resp, nil
+	return withVolume(ctx, s, req.GetVolumeId(),
+		func(volume *Volume) (*pb.GetManifestResponse, error) {
+			resp, err := volume.GetManifest(ctx, req.GetInode())
+			if err != nil {
+				return &pb.GetManifestResponse{Error: volErrToSyscall(err)}, nil
+			}
+			return resp, nil
+		})
 }
 
 func parseSnapshotTime(name string) time.Time {
@@ -1813,97 +1732,89 @@ func (s *Server) ListVolumes(ctx context.Context, req *pb.ListVolumesRequest) (*
 }
 
 func (s *Server) ListSnapshots(ctx context.Context, req *pb.ListSnapshotsRequest) (*pb.ListSnapshotsResponse, error) {
-	if req.GetVolumeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
-	}
-	vol, err := s.getOrCreateVolume(req.GetVolumeId())
-	if err != nil {
-		return nil, volInitError(err)
-	}
-	allSnapshots, err := vol.ListSnapshots(ctx)
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to list snapshots: %v", err)
-	}
-
-	var fromTime, toTime time.Time
-	if req.GetFromTime() != nil {
-		fromTime = req.GetFromTime().AsTime()
-	}
-	if req.GetToTime() != nil {
-		toTime = req.GetToTime().AsTime()
-	}
-	fromSnapshot := req.GetFromSnapshot()
-
-	var snapInfos []*pb.SnapshotInfo
-	for _, ptr := range allSnapshots {
-		name := ptr.GetName()
-		if name == "" {
-			name = path.Base(ptr.GetLocation())
-		}
-		if fromSnapshot != "" && (name <= fromSnapshot || ptr.GetLocation() <= fromSnapshot) {
-			continue
-		}
-		info := &pb.SnapshotInfo{
-			Name:      name,
-			Position:  ptr.GetPosition(),
-			CreatedAt: ptr.GetCreatedAt(),
-		}
-		if info.CreatedAt == nil {
-			t := parseSnapshotTime(name)
-			if !t.IsZero() {
-				info.CreatedAt = timestamppb.New(t)
+	return withVolume(ctx, s, req.GetVolumeId(),
+		func(volume *Volume) (*pb.ListSnapshotsResponse, error) {
+			allSnapshots, err := volume.ListSnapshots(ctx)
+			if err != nil {
+				return nil, status.Errorf(codes.Internal, "failed to list snapshots: %v", err)
 			}
-		}
-		if info.CreatedAt != nil {
-			st := info.CreatedAt.AsTime()
-			if !fromTime.IsZero() && st.Before(fromTime) {
-				continue
-			}
-			if !toTime.IsZero() && st.After(toTime) {
-				continue
-			}
-		}
-		snapInfos = append(snapInfos, info)
-	}
 
-	limit := int(req.GetLimit())
-	endOfData := true
-	if limit > 0 && len(snapInfos) > limit {
-		snapInfos = snapInfos[:limit]
-		endOfData = false
-	}
+			var fromTime, toTime time.Time
+			if req.GetFromTime() != nil {
+				fromTime = req.GetFromTime().AsTime()
+			}
+			if req.GetToTime() != nil {
+				toTime = req.GetToTime().AsTime()
+			}
+			fromSnapshot := req.GetFromSnapshot()
 
-	return &pb.ListSnapshotsResponse{
-		Snapshots: snapInfos,
-		EndOfData: endOfData,
-	}, nil
+			var snapInfos []*pb.SnapshotInfo
+			for _, ptr := range allSnapshots {
+				name := ptr.GetName()
+				if name == "" {
+					name = path.Base(ptr.GetLocation())
+				}
+				if fromSnapshot != "" && (name <= fromSnapshot || ptr.GetLocation() <= fromSnapshot) {
+					continue
+				}
+				info := &pb.SnapshotInfo{
+					Name:      name,
+					Position:  ptr.GetPosition(),
+					CreatedAt: ptr.GetCreatedAt(),
+				}
+				if info.CreatedAt == nil {
+					t := parseSnapshotTime(name)
+					if !t.IsZero() {
+						info.CreatedAt = timestamppb.New(t)
+					}
+				}
+				if info.CreatedAt != nil {
+					st := info.CreatedAt.AsTime()
+					if !fromTime.IsZero() && st.Before(fromTime) {
+						continue
+					}
+					if !toTime.IsZero() && st.After(toTime) {
+						continue
+					}
+				}
+				snapInfos = append(snapInfos, info)
+			}
+
+			limit := int(req.GetLimit())
+			endOfData := true
+			if limit > 0 && len(snapInfos) > limit {
+				snapInfos = snapInfos[:limit]
+				endOfData = false
+			}
+
+			return &pb.ListSnapshotsResponse{
+				Snapshots: snapInfos,
+				EndOfData: endOfData,
+			}, nil
+		})
 }
 
 func (s *Server) CreateSnapshot(ctx context.Context, req *pb.CreateSnapshotRequest) (*pb.CreateSnapshotResponse, error) {
-	if req.GetVolumeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
-	}
-	vol, err := s.getOrCreateVolume(req.GetVolumeId())
-	if err != nil {
-		return nil, volInitError(err)
-	}
-	snapName, err := vol.CreateSnapshot(ctx, req.GetName())
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to create snapshot: %v", err)
-	}
+	return withVolume(ctx, s, req.GetVolumeId(),
+		func(volume *Volume) (*pb.CreateSnapshotResponse, error) {
+			snapName, err := volume.CreateSnapshot(ctx, req.GetName())
+			if err != nil {
+				return nil, status.Errorf(codes.Internal, "failed to create snapshot: %v", err)
+			}
 
-	snapInfo, err := vol.GetSnapshotInfo(ctx, snapName)
-	if err != nil {
-		snapInfo = &pb.SnapshotInfo{
-			Name:      snapName,
-			CreatedAt: timestamppb.Now(),
-		}
-	}
+			snapInfo, err := volume.GetSnapshotInfo(ctx, snapName)
+			if err != nil {
+				snapInfo = &pb.SnapshotInfo{
+					Name:      snapName,
+					CreatedAt: timestamppb.Now(),
+				}
+			}
 
-	return &pb.CreateSnapshotResponse{
-		SnapshotName: snapName,
-		Snapshot:     snapInfo,
-	}, nil
+			return &pb.CreateSnapshotResponse{
+				SnapshotName: snapName,
+				Snapshot:     snapInfo,
+			}, nil
+		})
 }
 
 func (s *Server) findVolume(ctx context.Context, volumeID string) (*Volume, error) {
@@ -1958,98 +1869,88 @@ const (
 )
 
 func (s *Server) GetVolumeStats(ctx context.Context, req *pb.GetVolumeStatsRequest) (*pb.GetVolumeStatsResponse, error) {
-	if req.GetVolumeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
-	}
-	vol, err := s.getOrCreateVolume(req.GetVolumeId())
-	if err != nil {
-		return nil, volInitError(err)
-	}
+	return withVolume(ctx, s, req.GetVolumeId(),
+		func(volume *Volume) (*pb.GetVolumeStatsResponse, error) {
+			st := volume.Stats()
 
-	st := vol.Stats()
+			totalBytes := int64(defaultNominalCapacityBytes)
+			usedBytes := st.Stats.GetLogicalBytes()
+			availBytes := totalBytes - usedBytes
+			if availBytes < 0 {
+				availBytes = 0
+			}
 
-	totalBytes := int64(defaultNominalCapacityBytes)
-	usedBytes := st.Stats.GetLogicalBytes()
-	availBytes := totalBytes - usedBytes
-	if availBytes < 0 {
-		availBytes = 0
-	}
+			totalInodes := int64(defaultNominalTotalInodes)
+			usedInodes := st.Stats.GetInodesFile() + st.Stats.GetInodesDir() + st.Stats.GetInodesSymlink() + st.Stats.GetInodesOther()
+			freeInodes := totalInodes - usedInodes
+			if freeInodes < 0 {
+				freeInodes = 0
+			}
 
-	totalInodes := int64(defaultNominalTotalInodes)
-	usedInodes := st.Stats.GetInodesFile() + st.Stats.GetInodesDir() + st.Stats.GetInodesSymlink() + st.Stats.GetInodesOther()
-	freeInodes := totalInodes - usedInodes
-	if freeInodes < 0 {
-		freeInodes = 0
-	}
+			var degraded *pb.Degraded
+			if deg := volume.Degraded(); deg != nil {
+				degraded = &pb.Degraded{
+					Code:    pb.Degraded_WAL_STREAM_DEGRADED,
+					Message: deg.Error(),
+					Since:   timestamppb.New(deg.At),
+				}
+			}
 
-	var degraded *pb.Degraded
-	if deg := vol.Degraded(); deg != nil {
-		degraded = &pb.Degraded{
-			Code:    pb.Degraded_WAL_STREAM_DEGRADED,
-			Message: deg.Error(),
-			Since:   timestamppb.New(deg.At),
-		}
-	}
-
-	return &pb.GetVolumeStatsResponse{
-		Stats:          st.Stats,
-		TotalBytes:     totalBytes,
-		UsedBytes:      usedBytes,
-		AvailableBytes: availBytes,
-		TotalInodes:    totalInodes,
-		UsedInodes:     usedInodes,
-		FreeInodes:     freeInodes,
-		Error:          0,
-		Degraded:       degraded,
-	}, nil
+			return &pb.GetVolumeStatsResponse{
+				Stats:          st.Stats,
+				TotalBytes:     totalBytes,
+				UsedBytes:      usedBytes,
+				AvailableBytes: availBytes,
+				TotalInodes:    totalInodes,
+				UsedInodes:     usedInodes,
+				FreeInodes:     freeInodes,
+				Error:          0,
+				Degraded:       degraded,
+			}, nil
+		})
 }
 
 // Checkpoint requests an immediate checkpoint commit on an exclusive-local volume and waits
 // for the mounting node daemon to acknowledge it. Only exclusive-local mounts act on the event;
 // FUSE mounts ignore it.
 func (s *Server) Checkpoint(ctx context.Context, req *pb.CheckpointRequest) (*pb.CheckpointResponse, error) {
-	if req.GetVolumeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
-	}
 	volumeID := req.GetVolumeId()
+	return withVolume(ctx, s, volumeID,
+		func(_ *Volume) (*pb.CheckpointResponse, error) {
+			requestID := uuid.NewString()
+			ch := make(chan uint64, 1)
 
-	if _, err := s.getOrCreateVolume(volumeID); err != nil {
-		return nil, volInitError(err)
-	}
+			s.checkpointMu.Lock()
+			s.checkpointWaiters[requestID] = ch
+			s.checkpointMu.Unlock()
 
-	requestID := uuid.NewString()
-	ch := make(chan uint64, 1)
+			defer func() {
+				s.checkpointMu.Lock()
+				delete(s.checkpointWaiters, requestID)
+				s.checkpointMu.Unlock()
+			}()
 
-	s.checkpointMu.Lock()
-	s.checkpointWaiters[requestID] = ch
-	s.checkpointMu.Unlock()
+			// Broadcast checkpoint request to all active watchers on this volume
+			s.broadcaster.Broadcast(volumeID, &pb.WatchVolumeResponse{
+				EventType:           pb.WatchEventType_EVENT_CHECKPOINT_REQUEST,
+				CheckpointRequestId: requestID,
+			})
 
-	defer func() {
-		s.checkpointMu.Lock()
-		delete(s.checkpointWaiters, requestID)
-		s.checkpointMu.Unlock()
-	}()
+			// Server-side timeout: return DeadlineExceeded if no exclusive-local mount acks within 60s
+			timer := time.NewTimer(60 * time.Second)
+			defer timer.Stop()
 
-	// Broadcast checkpoint request to all active watchers on this volume
-	s.broadcaster.Broadcast(volumeID, &pb.WatchVolumeResponse{
-		EventType:           pb.WatchEventType_EVENT_CHECKPOINT_REQUEST,
-		CheckpointRequestId: requestID,
-	})
-
-	// Server-side timeout: return DeadlineExceeded if no exclusive-local mount acks within 60s
-	timer := time.NewTimer(60 * time.Second)
-	defer timer.Stop()
-
-	select {
-	case pos := <-ch:
-		return &pb.CheckpointResponse{
-			StreamPosition: pos,
-		}, nil
-	case <-timer.C:
-		return nil, status.Errorf(codes.DeadlineExceeded, "checkpoint timed out after 60s waiting for exclusive-local mount acknowledgement on volume %s", volumeID)
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
+			select {
+			case pos := <-ch:
+				return &pb.CheckpointResponse{
+					StreamPosition: pos,
+				}, nil
+			case <-timer.C:
+				return nil, status.Errorf(codes.DeadlineExceeded, "checkpoint timed out after 60s waiting for exclusive-local mount acknowledgement on volume %s", volumeID)
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		})
 }
 
 // AckCheckpoint acknowledges completion of an explicit checkpoint commit by a node daemon.
