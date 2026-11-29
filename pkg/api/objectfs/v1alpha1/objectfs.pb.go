@@ -5906,9 +5906,15 @@ type Inode struct {
 	Rdev           uint32                 `protobuf:"varint,17,opt,name=rdev,proto3" json:"rdev,omitempty"`
 	ParentIno      *uint64                `protobuf:"varint,18,opt,name=parent_ino,json=parentIno,proto3,oneof" json:"parent_ino,omitempty"`
 	XattrCount     *uint32                `protobuf:"varint,19,opt,name=xattr_count,json=xattrCount,proto3,oneof" json:"xattr_count,omitempty"`
-	// Idempotency key of the most recent unlink or rmdir of an entry in this directory.
+	// Idempotency key of the most recent keyed unlink or rmdir of an entry in
+	// this directory only; it allows replay of one operation. A second keyed
+	// removal in the same directory overwrites it, after which a late repeat of
+	// the first gets the ordinary error (ENOENT). Never cleared.
 	LastRemovalRequestId []byte `protobuf:"bytes,20,opt,name=last_removal_request_id,json=lastRemovalRequestId,proto3" json:"last_removal_request_id,omitempty"`
-	// Idempotency key of the most recent keyed xattr change on this inode.
+	// Idempotency key of the most recent keyed xattr change on this inode only;
+	// it allows replay of one operation. A second keyed xattr change on the same
+	// inode overwrites it, after which a late repeat of the first gets the
+	// ordinary error (EEXIST or ENODATA). Never cleared.
 	LastXattrRequestId []byte `protobuf:"bytes,21,opt,name=last_xattr_request_id,json=lastXattrRequestId,proto3" json:"last_xattr_request_id,omitempty"`
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache

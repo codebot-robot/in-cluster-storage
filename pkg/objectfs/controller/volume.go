@@ -3677,13 +3677,29 @@ func dirEntryCreatedByRequest(entry *pb.DirEntry, requestID []byte, fileType uin
 }
 
 // parentRemovedByRequest reports whether parentInode records requestID as its
-// most recent entry removal. A request without a key never matches.
+// most recent keyed entry removal. A request without a key never matches.
+//
+// The slot holds the key of the most recent keyed unlink or rmdir in this
+// directory only, so it allows replay of one operation; it is never cleared,
+// and a second keyed removal in the same directory overwrites it, after which
+// a late repeat of the first gets the ordinary ENOENT error. One slot is
+// usually enough from a single node because the kernel serialises directory
+// removals per directory and the retry happens inside that one FUSE operation,
+// but not when several nodes remove entries in the same directory concurrently.
 func parentRemovedByRequest(parentInode *pb.Inode, requestID []byte) bool {
 	return parentInode != nil && len(requestID) > 0 && bytes.Equal(parentInode.GetLastRemovalRequestId(), requestID)
 }
 
 // inodeXAttrChangedByRequest reports whether inode records requestID as its
 // most recent keyed xattr change. A request without a key never matches.
+//
+// The slot holds the key of the most recent keyed xattr change on this inode
+// only, so it allows replay of one operation; it is never cleared, and a
+// second keyed xattr change on the same inode overwrites it, after which a
+// late repeat of the first gets the ordinary EEXIST or ENODATA error. One slot
+// is usually enough from a single node because the kernel serialises xattr
+// operations per inode and the retry happens inside that one FUSE operation,
+// but not when several nodes change xattrs on the same inode concurrently.
 func inodeXAttrChangedByRequest(inode *pb.Inode, requestID []byte) bool {
 	return inode != nil && len(requestID) > 0 && bytes.Equal(inode.GetLastXattrRequestId(), requestID)
 }

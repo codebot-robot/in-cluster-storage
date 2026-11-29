@@ -730,9 +730,15 @@ message Inode {
   uint32 rdev = 17;
   optional uint64 parent_ino = 18;
   optional uint32 xattr_count = 19;
-  // Idempotency key of the most recent unlink or rmdir of an entry in this directory.
+  // Idempotency key of the most recent keyed unlink or rmdir of an entry in
+  // this directory only; it allows replay of one operation. A second keyed
+  // removal in the same directory overwrites it, after which a late repeat of
+  // the first gets the ordinary error (ENOENT). Never cleared.
   bytes last_removal_request_id = 20;
-  // Idempotency key of the most recent keyed xattr change on this inode.
+  // Idempotency key of the most recent keyed xattr change on this inode only;
+  // it allows replay of one operation. A second keyed xattr change on the same
+  // inode overwrites it, after which a late repeat of the first gets the
+  // ordinary error (EEXIST or ENODATA). Never cleared.
   bytes last_xattr_request_id = 21;
 }
 
