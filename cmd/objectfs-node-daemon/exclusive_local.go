@@ -30,11 +30,16 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
+	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+// requestedCheckpointTimeout bounds a controller-requested checkpoint replay
+// to match the controller's 60s wait for AckCheckpoint.
+const requestedCheckpointTimeout = 60 * time.Second
 
 func isExclusiveLocalDir(volumeDir string) bool {
 	if fi, err := os.Stat(filepath.Join(volumeDir, "upper")); err == nil && fi.IsDir() {
@@ -180,10 +185,13 @@ func (d *objectFSDriver) publishExclusiveLocal(ctx context.Context, req *csi.Nod
 	// 1. Acquire exclusive hold from controller before touching local state or materialising.
 	// If another node holds the lease, controller returns codes.Aborted, which we surface as
 	// a retryable CSI error so kubelet retries publish with backoff.
-	acqResp, err := client.AcquireExclusive(ctx, &pb.AcquireExclusiveRequest{
+	acquireRequest := &pb.AcquireExclusiveRequest{
 		VolumeId: volumeID,
 		NodeId:   d.nodeID,
 		MountId:  mountID,
+	}
+	acqResp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.AcquireExclusiveResponse, error) {
+		return client.AcquireExclusive(ctx, acquireRequest)
 	})
 	if err != nil {
 		st, ok := status.FromError(err)
@@ -201,10 +209,13 @@ func (d *objectFSDriver) publishExclusiveLocal(ctx context.Context, req *csi.Nod
 		if !publishSuccess {
 			relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer relCancel()
-			if _, relErr := client.ReleaseExclusive(relCtx, &pb.ReleaseExclusiveRequest{
+			releaseRequest := &pb.ReleaseExclusiveRequest{
 				VolumeId: volumeID,
 				NodeId:   d.nodeID,
 				MountId:  mountID,
+			}
+			if _, relErr := grpcutil.Retry(relCtx, func(ctx context.Context) (*pb.ReleaseExclusiveResponse, error) {
+				return client.ReleaseExclusive(ctx, releaseRequest)
 			}); relErr != nil {
 				log.Info("failed to release hold on publish failure", "mount", mountID, "err", relErr)
 			}
@@ -337,12 +348,12 @@ func (d *objectFSDriver) startExclusiveLocalSync(
 	var cpMu sync.Mutex
 	manifestPath := filepath.Join(volumeDir, "checkpoint.json")
 
-	doCheckpoint := func() (uint64, error) {
+	doCheckpoint := func(checkpointCtx context.Context) (uint64, error) {
 		cpMu.Lock()
 		defer cpMu.Unlock()
 
-		if ctx.Err() != nil {
-			return 0, ctx.Err()
+		if checkpointCtx.Err() != nil {
+			return 0, checkpointCtx.Err()
 		}
 
 		manifest, err := LoadCheckpointManifest(manifestPath)
@@ -350,16 +361,16 @@ func (d *objectFSDriver) startExclusiveLocalSync(
 			return 0, fmt.Errorf("load checkpoint manifest: %w", err)
 		}
 
-		opList, err := ScanUpperLayer(ctx, lowerPath, upperPath, manifest)
+		opList, err := ScanUpperLayer(checkpointCtx, lowerPath, upperPath, manifest)
 		if err != nil {
 			return 0, fmt.Errorf("scan upper layer: %w", err)
 		}
 
-		if ctx.Err() != nil {
-			return 0, ctx.Err()
+		if checkpointCtx.Err() != nil {
+			return 0, checkpointCtx.Err()
 		}
 
-		commitSeq, err := ReplayOperations(ctx, client, volumeID, opList)
+		commitSeq, err := ReplayOperations(checkpointCtx, client, volumeID, opList)
 		if err != nil {
 			return 0, fmt.Errorf("replay operations: %w", err)
 		}
@@ -367,7 +378,7 @@ func (d *objectFSDriver) startExclusiveLocalSync(
 			return 0, fmt.Errorf("update checkpoint manifest: %w", err)
 		}
 		if err := SaveCheckpointManifest(manifestPath, manifest); err != nil {
-			scoped.Log(ctx).Info("failed to save checkpoint manifest", "err", err)
+			scoped.Log(checkpointCtx).Info("failed to save checkpoint manifest", "err", err)
 		}
 		return commitSeq, nil
 	}
@@ -388,7 +399,10 @@ func (d *objectFSDriver) startExclusiveLocalSync(
 					if ctx.Err() != nil {
 						return
 					}
-					if _, err := doCheckpoint(); err != nil {
+					checkpointCtx, checkpointCancel := context.WithTimeout(ctx, interval)
+					_, err := doCheckpoint(checkpointCtx)
+					checkpointCancel()
+					if err != nil {
 						if ctx.Err() != nil {
 							return
 						}
@@ -436,7 +450,9 @@ func (d *objectFSDriver) startExclusiveLocalSync(
 				if ev.GetEventType() == pb.WatchEventType_EVENT_CHECKPOINT_REQUEST {
 					requestID := ev.GetCheckpointRequestId()
 					scoped.Log(ctx).Info("received EVENT_CHECKPOINT_REQUEST, executing checkpoint", "requestID", requestID)
-					commitSeq, cpErr := doCheckpoint()
+					checkpointCtx, checkpointCancel := context.WithTimeout(ctx, requestedCheckpointTimeout)
+					commitSeq, cpErr := doCheckpoint(checkpointCtx)
+					checkpointCancel()
 					if cpErr != nil {
 						if ctx.Err() != nil {
 							return
@@ -479,10 +495,13 @@ func (d *objectFSDriver) startExclusiveLocalSync(
 					return
 				case <-ticker.C:
 					ctxTimeout, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-					resp, err := client.RenewExclusive(ctxTimeout, &pb.RenewExclusiveRequest{
+					renewRequest := &pb.RenewExclusiveRequest{
 						VolumeId: volumeID,
 						NodeId:   d.nodeID,
 						MountId:  mountID,
+					}
+					resp, err := grpcutil.Retry(ctxTimeout, func(ctx context.Context) (*pb.RenewExclusiveResponse, error) {
+						return client.RenewExclusive(ctx, renewRequest)
 					})
 					cancel()
 					if err != nil {
@@ -529,10 +548,13 @@ func (d *objectFSDriver) unpublishExclusiveLocal(ctx context.Context, req *csi.N
 	//
 	// Synchronously renew the hold at the top of unpublish so the lease is immediately fresh.
 	renewCtx, renewCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	if resp, renewErr := client.RenewExclusive(renewCtx, &pb.RenewExclusiveRequest{
+	renewRequest := &pb.RenewExclusiveRequest{
 		VolumeId: volumeID,
 		NodeId:   d.nodeID,
 		MountId:  mountID,
+	}
+	if resp, renewErr := grpcutil.Retry(renewCtx, func(ctx context.Context) (*pb.RenewExclusiveResponse, error) {
+		return client.RenewExclusive(ctx, renewRequest)
 	}); renewErr != nil {
 		st, ok := status.FromError(renewErr)
 		if ok && (st.Code() == codes.FailedPrecondition || st.Code() == codes.Aborted) {
@@ -595,10 +617,13 @@ func (d *objectFSDriver) unpublishExclusiveLocal(ctx context.Context, req *csi.N
 	// 7. Release exclusive hold AFTER the final checkpoint has committed, never before.
 	relCtx, relCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer relCancel()
-	if _, relErr := client.ReleaseExclusive(relCtx, &pb.ReleaseExclusiveRequest{
+	releaseRequest := &pb.ReleaseExclusiveRequest{
 		VolumeId: volumeID,
 		NodeId:   d.nodeID,
 		MountId:  mountID,
+	}
+	if _, relErr := grpcutil.Retry(relCtx, func(ctx context.Context) (*pb.ReleaseExclusiveResponse, error) {
+		return client.ReleaseExclusive(ctx, releaseRequest)
 	}); relErr != nil {
 		log.Info("failed to release exclusive hold after checkpoint", "err", relErr)
 	} else {

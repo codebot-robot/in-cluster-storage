@@ -28,6 +28,7 @@ import (
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sys/unix"
@@ -67,9 +68,12 @@ func applyXAttrs(ctx context.Context, client pb.ObjectFSControllerClient, volume
 	if xattrCount != nil && *xattrCount == 0 {
 		return nil
 	}
-	resp, err := client.ListXAttr(ctx, &pb.ListXAttrRequest{
+	request := &pb.ListXAttrRequest{
 		VolumeId: volumeID,
 		Inode:    ino,
+	}
+	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.ListXAttrResponse, error) {
+		return client.ListXAttr(ctx, request)
 	})
 	if err != nil {
 		return fmt.Errorf("ListXAttr %s (ino %d): %w", path, ino, err)
@@ -102,9 +106,12 @@ func (d *objectFSDriver) materialiseVolume(ctx context.Context, client pb.Object
 	var totalBytes int64
 
 	// Stat root inode
-	rootAttrResp, err := client.GetAttr(ctx, &pb.GetAttrRequest{
+	rootAttrRequest := &pb.GetAttrRequest{
 		VolumeId: volumeID,
 		Inode:    1,
+	}
+	rootAttrResp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.GetAttrResponse, error) {
+		return client.GetAttr(ctx, rootAttrRequest)
 	})
 	if err == nil && rootAttrResp.GetError() == 0 && rootAttrResp.GetAttr() != nil && rootAttrResp.GetAttr().GetInode() != nil {
 		rootIno := rootAttrResp.GetAttr().GetInode()
@@ -125,9 +132,12 @@ func (d *objectFSDriver) materialiseVolume(ctx context.Context, client pb.Object
 		curr := queue[0]
 		queue = queue[1:]
 
-		resp, err := client.ReadDir(ctx, &pb.ReadDirRequest{
+		readDirRequest := &pb.ReadDirRequest{
 			VolumeId: volumeID,
 			Inode:    curr.ino,
+		}
+		resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.ReadDirResponse, error) {
+			return client.ReadDir(ctx, readDirRequest)
 		})
 		if err != nil {
 			return fmt.Errorf("ReadDir %d (%s) failed: %w", curr.ino, curr.relPath, err)
@@ -165,9 +175,12 @@ func (d *objectFSDriver) materialiseVolume(ctx context.Context, client pb.Object
 			} else if fileType == uint32(syscall.S_IFLNK) || ino.GetSymlinkTarget() != "" {
 				target := ino.GetSymlinkTarget()
 				if target == "" {
-					rlResp, err := client.Readlink(ctx, &pb.ReadlinkRequest{
+					readlinkRequest := &pb.ReadlinkRequest{
 						VolumeId: volumeID,
 						Inode:    ino.GetIno(),
+					}
+					rlResp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.ReadlinkResponse, error) {
+						return client.Readlink(ctx, readlinkRequest)
 					})
 					if err != nil {
 						return fmt.Errorf("Readlink %d: %w", ino.GetIno(), err)
@@ -367,9 +380,12 @@ func (d *objectFSDriver) downloadFile(ctx context.Context, client pb.ObjectFSCon
 
 	var manifest *pb.GetManifestResponse
 	if d.diskCache != nil {
-		mResp, mErr := client.GetManifest(ctx, &pb.GetManifestRequest{
+		manifestRequest := &pb.GetManifestRequest{
 			VolumeId: volumeID,
 			Inode:    f.inode,
+		}
+		mResp, mErr := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.GetManifestResponse, error) {
+			return client.GetManifest(ctx, manifestRequest)
 		})
 		if mErr == nil && mResp.GetError() == 0 {
 			manifest = mResp
@@ -421,11 +437,14 @@ func (d *objectFSDriver) downloadFile(ctx context.Context, client pb.ObjectFSCon
 
 		// 3. Fallback to controller ReadFile RPC
 		if len(chunkData) == 0 {
-			readResp, readErr := client.ReadFile(ctx, &pb.ReadFileRequest{
+			readRequest := &pb.ReadFileRequest{
 				VolumeId: volumeID,
 				Inode:    f.inode,
 				Offset:   offset,
 				Size:     readLen,
+			}
+			readResp, readErr := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.ReadFileResponse, error) {
+				return client.ReadFile(ctx, readRequest)
 			})
 			if readErr != nil {
 				closeAndRemove(ctx, out, tmpPath)

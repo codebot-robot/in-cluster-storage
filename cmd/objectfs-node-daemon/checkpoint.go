@@ -32,6 +32,7 @@ import (
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
+	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
@@ -910,10 +911,13 @@ func resolveInode(ctx context.Context, client pb.ObjectFSControllerClient, volum
 			currIno = ino
 			continue
 		}
-		resp, err := client.Lookup(ctx, &pb.LookupRequest{
+		lookupRequest := &pb.LookupRequest{
 			VolumeId:    volumeID,
 			ParentInode: currIno,
 			Name:        part,
+		}
+		resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.LookupResponse, error) {
+			return client.Lookup(ctx, lookupRequest)
 		})
 		if err != nil {
 			return 0, fmt.Errorf("lookup %q under ino %d: %w", part, currIno, err)
@@ -947,10 +951,13 @@ func ReplayOperations(ctx context.Context, client pb.ObjectFSControllerClient, v
 				log.V(4).Info("resolveInode parent for unlink (skipping)", "path", op.Path, "err", err)
 				continue
 			}
-			resp, err := client.Unlink(ctx, &pb.UnlinkRequest{
+			unlinkRequest := &pb.UnlinkRequest{
 				VolumeId:    volumeID,
 				ParentInode: parentIno,
 				Name:        op.Name,
+			}
+			resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.UnlinkResponse, error) {
+				return client.Unlink(ctx, unlinkRequest)
 			})
 			if err != nil {
 				return 0, fmt.Errorf("unlink %s (parent %d, name %s): %w", op.Path, parentIno, op.Name, err)
@@ -969,10 +976,13 @@ func ReplayOperations(ctx context.Context, client pb.ObjectFSControllerClient, v
 				log.V(4).Info("resolveInode parent for rmdir (skipping)", "path", op.Path, "err", err)
 				continue
 			}
-			resp, err := client.Rmdir(ctx, &pb.RmdirRequest{
+			rmdirRequest := &pb.RmdirRequest{
 				VolumeId:    volumeID,
 				ParentInode: parentIno,
 				Name:        op.Name,
+			}
+			resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.RmdirResponse, error) {
+				return client.Rmdir(ctx, rmdirRequest)
 			})
 			if err != nil {
 				return 0, fmt.Errorf("rmdir %s (parent %d, name %s): %w", op.Path, parentIno, op.Name, err)
@@ -993,13 +1003,16 @@ func ReplayOperations(ctx context.Context, client pb.ObjectFSControllerClient, v
 			if mode == 0 {
 				mode = 0755
 			}
-			resp, err := client.Mkdir(ctx, &pb.MkdirRequest{
+			mkdirRequest := &pb.MkdirRequest{
 				VolumeId:    volumeID,
 				ParentInode: parentIno,
 				Name:        op.Name,
 				Mode:        mode,
 				Uid:         op.Uid,
 				Gid:         op.Gid,
+			}
+			resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.MkdirResponse, error) {
+				return client.Mkdir(ctx, mkdirRequest)
 			})
 			if err != nil {
 				return 0, fmt.Errorf("mkdir %s: %w", op.Path, err)
@@ -1021,7 +1034,7 @@ func ReplayOperations(ctx context.Context, client pb.ObjectFSControllerClient, v
 			if mode == 0 {
 				mode = 0644
 			}
-			resp, err := client.CreateFile(ctx, &pb.CreateFileRequest{
+			createRequest := &pb.CreateFileRequest{
 				VolumeId:       volumeID,
 				ParentInode:    parentIno,
 				Name:           op.Name,
@@ -1031,6 +1044,9 @@ func ReplayOperations(ctx context.Context, client pb.ObjectFSControllerClient, v
 				InitialContent: op.Data,
 				Truncate:       true,
 				NoHandle:       true,
+			}
+			resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.CreateFileResponse, error) {
+				return client.CreateFile(ctx, createRequest)
 			})
 			if err != nil {
 				return 0, fmt.Errorf("create file %s: %w", op.Path, err)
@@ -1048,13 +1064,16 @@ func ReplayOperations(ctx context.Context, client pb.ObjectFSControllerClient, v
 			if err != nil {
 				return 0, fmt.Errorf("resolve parent for symlink %s: %w", op.Path, err)
 			}
-			resp, err := client.Symlink(ctx, &pb.SymlinkRequest{
+			symlinkRequest := &pb.SymlinkRequest{
 				VolumeId:    volumeID,
 				ParentInode: parentIno,
 				Name:        op.Name,
 				Target:      op.Target,
 				Uid:         op.Uid,
 				Gid:         op.Gid,
+			}
+			resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.SymlinkResponse, error) {
+				return client.Symlink(ctx, symlinkRequest)
 			})
 			if err != nil {
 				return 0, fmt.Errorf("symlink %s: %w", op.Path, err)
@@ -1072,10 +1091,13 @@ func ReplayOperations(ctx context.Context, client pb.ObjectFSControllerClient, v
 			if err != nil {
 				return 0, fmt.Errorf("resolve inode for truncate %s: %w", op.Path, err)
 			}
-			resp, err := client.TruncateFile(ctx, &pb.TruncateFileRequest{
+			truncateRequest := &pb.TruncateFileRequest{
 				VolumeId: volumeID,
 				Inode:    ino,
 				Size:     op.Size,
+			}
+			resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.TruncateFileResponse, error) {
+				return client.TruncateFile(ctx, truncateRequest)
 			})
 			if err != nil {
 				return 0, fmt.Errorf("truncate file %s: %w", op.Path, err)
@@ -1090,12 +1112,15 @@ func ReplayOperations(ctx context.Context, client pb.ObjectFSControllerClient, v
 			if err != nil {
 				return 0, fmt.Errorf("resolve inode for write %s: %w", op.Path, err)
 			}
-			resp, err := client.WriteFile(ctx, &pb.WriteFileRequest{
+			writeRequest := &pb.WriteFileRequest{
 				VolumeId:  volumeID,
 				Inode:     ino,
 				Offset:    op.Offset,
 				Data:      op.Data,
 				WriteMode: pb.WriteMode_FSYNC,
+			}
+			resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.WriteFileResponse, error) {
+				return client.WriteFile(ctx, writeRequest)
 			})
 			if err != nil {
 				return 0, fmt.Errorf("write file %s (offset %d): %w", op.Path, op.Offset, err)
@@ -1111,23 +1136,25 @@ func ReplayOperations(ctx context.Context, client pb.ObjectFSControllerClient, v
 				log.V(4).Info("resolve inode for setAttr", "path", op.Path, "err", err)
 				continue
 			}
-			req := &pb.SetAttrRequest{
+			setAttrRequest := &pb.SetAttrRequest{
 				VolumeId: volumeID,
 				Inode:    ino,
 			}
 			if op.Mode != 0 {
-				req.Mode = proto.Uint32(op.Mode)
+				setAttrRequest.Mode = proto.Uint32(op.Mode)
 			}
 			if op.Uid != 0 {
-				req.Uid = proto.Uint32(op.Uid)
+				setAttrRequest.Uid = proto.Uint32(op.Uid)
 			}
 			if op.Gid != 0 {
-				req.Gid = proto.Uint32(op.Gid)
+				setAttrRequest.Gid = proto.Uint32(op.Gid)
 			}
 			if !op.Mtime.IsZero() {
-				req.Mtime = timestamppb.New(op.Mtime)
+				setAttrRequest.Mtime = timestamppb.New(op.Mtime)
 			}
-			resp, err := client.SetAttr(ctx, req)
+			resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.SetAttrResponse, error) {
+				return client.SetAttr(ctx, setAttrRequest)
+			})
 			if err != nil {
 				return 0, fmt.Errorf("setAttr %s: %w", op.Path, err)
 			}
@@ -1141,12 +1168,15 @@ func ReplayOperations(ctx context.Context, client pb.ObjectFSControllerClient, v
 			if err != nil {
 				return 0, fmt.Errorf("resolve inode for setXAttr %s: %w", op.Path, err)
 			}
-			resp, err := client.SetXAttr(ctx, &pb.SetXAttrRequest{
+			setXAttrRequest := &pb.SetXAttrRequest{
 				VolumeId: volumeID,
 				Inode:    ino,
 				Name:     op.Name,
 				Value:    op.Value,
 				Flags:    pb.SetXAttrRequest_FLAGS_NONE,
+			}
+			resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.SetXAttrResponse, error) {
+				return client.SetXAttr(ctx, setXAttrRequest)
 			})
 			if err != nil {
 				return 0, fmt.Errorf("setXAttr %s (%s): %w", op.Path, op.Name, err)
@@ -1161,10 +1191,13 @@ func ReplayOperations(ctx context.Context, client pb.ObjectFSControllerClient, v
 			if err != nil {
 				return 0, fmt.Errorf("resolve inode for removeXAttr %s: %w", op.Path, err)
 			}
-			resp, err := client.RemoveXAttr(ctx, &pb.RemoveXAttrRequest{
+			removeXAttrRequest := &pb.RemoveXAttrRequest{
 				VolumeId: volumeID,
 				Inode:    ino,
 				Name:     op.Name,
+			}
+			resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.RemoveXAttrResponse, error) {
+				return client.RemoveXAttr(ctx, removeXAttrRequest)
 			})
 			if err != nil {
 				return 0, fmt.Errorf("removeXAttr %s (%s): %w", op.Path, op.Name, err)
@@ -1186,10 +1219,13 @@ func ReplayOperations(ctx context.Context, client pb.ObjectFSControllerClient, v
 	// Issue blocking fsync per touched inode
 	var lastStreamPos uint64
 	for ino := range touchedInodes {
-		fsyncResp, err := client.Fsync(ctx, &pb.FsyncRequest{
+		fsyncRequest := &pb.FsyncRequest{
 			VolumeId: volumeID,
 			Inode:    ino,
 			Blocking: true,
+		}
+		fsyncResp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
+			return client.Fsync(ctx, fsyncRequest)
 		})
 		if err != nil {
 			return 0, fmt.Errorf("fsync ino %d: %w", ino, err)
