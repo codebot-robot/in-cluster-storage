@@ -3276,8 +3276,13 @@ func (v *Volume) GetXAttr(ctx context.Context, inodeID uint64, name string) ([]b
 	return append([]byte(nil), xattr.GetValue()...), nil
 }
 
-// SetXAttr sets the value of the named extended attribute on inodeID.
-func (v *Volume) SetXAttr(ctx context.Context, inodeID uint64, name string, value []byte, flags pb.SetXAttrRequest_Flags) error {
+// SetXAttr sets the value of the named extended attribute on the target inode.
+func (v *Volume) SetXAttr(ctx context.Context, request *pb.SetXAttrRequest) error {
+	inodeID := request.GetInode()
+	name := request.GetName()
+	value := request.GetValue()
+	flags := request.GetFlags()
+
 	if len(name) > MaxXAttrNameLength {
 		return fmt.Errorf("xattr name %q exceeds maximum length: %w", name, syscall.ENAMETOOLONG)
 	}
@@ -3409,8 +3414,11 @@ func (v *Volume) ListXAttr(ctx context.Context, inodeID uint64) ([]*pb.XAttr, er
 	return xattrs, nil
 }
 
-// RemoveXAttr removes the named extended attribute from inodeID.
-func (v *Volume) RemoveXAttr(ctx context.Context, inodeID uint64, name string) error {
+// RemoveXAttr removes the named extended attribute from the target inode.
+func (v *Volume) RemoveXAttr(ctx context.Context, request *pb.RemoveXAttrRequest) error {
+	inodeID := request.GetInode()
+	name := request.GetName()
+
 	if len(name) > MaxXAttrNameLength {
 		return fmt.Errorf("xattr name %q exceeds maximum length: %w", name, syscall.ENAMETOOLONG)
 	}
