@@ -83,8 +83,9 @@ func nextRetryDelay(err error, backoff time.Duration) (time.Duration, time.Durat
 	return min(max(backoff, minimumRetryDelay), maximumRetryDelay), min(backoff*2, maximumRetryDelay)
 }
 
-// Retry calls call until it succeeds, fails with anything other than
-// codes.Unavailable, or ctx ends. On codes.Unavailable it waits the server's
+// Retry invokes call until it succeeds, returns an error whose gRPC code is
+// not codes.Unavailable, or ctx ends. Only codes.Unavailable is retried, and
+// call must be safe to repeat. Before retrying, Retry waits the server's
 // RetryInfo delay when present, otherwise a back-off starting at
 // minimumRetryDelay and doubling on each attempt, clamped to
 // [minimumRetryDelay, maximumRetryDelay]. When ctx ends, Retry returns the

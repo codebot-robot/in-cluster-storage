@@ -148,6 +148,25 @@ func TestRetry_FakeCall(t *testing.T) {
 		}
 	})
 
+	t.Run("does not wait past context during long RetryInfo delay", func(t *testing.T) {
+		resendErr := ResendStatus("busy", 1*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		attempts := 0
+		start := time.Now()
+		_, err := Retry(ctx, func(context.Context) (int, error) {
+			attempts++
+			return 0, resendErr
+		})
+		elapsed := time.Since(start)
+		if err != resendErr || attempts != 1 {
+			t.Fatalf("got (err=%v, attempts=%d), want (%v, 1)", err, attempts, resendErr)
+		}
+		if elapsed < 90*time.Millisecond || elapsed > 200*time.Millisecond {
+			t.Fatalf("elapsed %v, want near 100ms deadline (well below 1s RetryInfo delay)", elapsed)
+		}
+	})
+
 	t.Run("non-retryable errors and success return once", func(t *testing.T) {
 		for _, wantErr := range []error{
 			nil,
