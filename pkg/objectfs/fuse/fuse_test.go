@@ -1978,7 +1978,7 @@ func TestObjectFS_StatFs_RPCFailure(t *testing.T) {
 		ObjectFSControllerClient: client,
 		err:                      status.Error(codes.Unavailable, "controller unavailable"),
 	}
-	errFS := NewObjectFS(errClient, volumeID, pb.WriteMode_FSYNC, cache)
+	errFS := NewObjectFSWithTimeout(errClient, volumeID, pb.WriteMode_FSYNC, cache, 50*time.Millisecond)
 	var out2 fuse.StatfsOut
 	if st := errFS.StatFs(nil, &fuse.InHeader{}, &out2); st != fuse.EIO {
 		t.Fatalf("expected EIO on gRPC error, got %v", st)
@@ -3019,7 +3019,7 @@ func (c *recordingClient) WriteFile(ctx context.Context, in *pb.WriteFileRequest
 	defer c.mu.Unlock()
 	c.callOrder = append(c.callOrder, "WriteFile")
 	if c.failWrite {
-		return nil, status.Errorf(codes.Unavailable, "injected write failure")
+		return nil, status.Errorf(codes.Internal, "injected write failure")
 	}
 	c.writeReqs = append(c.writeReqs, proto.Clone(in).(*pb.WriteFileRequest))
 	return c.ObjectFSControllerClient.WriteFile(ctx, in, opts...)
@@ -3032,10 +3032,10 @@ func (c *recordingClient) TruncateFile(ctx context.Context, in *pb.TruncateFileR
 	c.truncateReqs = append(c.truncateReqs, proto.Clone(in).(*pb.TruncateFileRequest))
 	if c.failTruncateCount > 0 {
 		c.failTruncateCount--
-		return nil, status.Errorf(codes.Unavailable, "injected truncate failure")
+		return nil, status.Errorf(codes.Internal, "injected truncate failure")
 	}
 	if c.failTruncate {
-		return nil, status.Errorf(codes.Unavailable, "injected truncate failure")
+		return nil, status.Errorf(codes.Internal, "injected truncate failure")
 	}
 	return c.ObjectFSControllerClient.TruncateFile(ctx, in, opts...)
 }
@@ -3605,7 +3605,7 @@ func (c *faultReadFileClient) ReadFile(ctx context.Context, in *pb.ReadFileReque
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.failRPC {
-		return nil, status.Errorf(codes.Unavailable, "injected ReadFile RPC error")
+		return nil, status.Errorf(codes.Internal, "injected ReadFile RPC error")
 	}
 	if c.respErr != 0 {
 		return &pb.ReadFileResponse{Error: c.respErr}, nil
