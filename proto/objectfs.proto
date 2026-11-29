@@ -463,6 +463,8 @@ message SetXAttrRequest {
     FLAGS_REPLACE = 2;
   }
   Flags flags = 5;
+  // Idempotency key chosen by the caller; a repeat of the same request carries the same key; empty means none.
+  bytes request_id = 6;
 }
 
 message SetXAttrResponse {
@@ -483,6 +485,8 @@ message RemoveXAttrRequest {
   string volume_id = 1;
   uint64 inode = 2;
   string name = 3;
+  // Idempotency key chosen by the caller; a repeat of the same request carries the same key; empty means none.
+  bytes request_id = 4;
 }
 
 message RemoveXAttrResponse {
@@ -728,6 +732,8 @@ message Inode {
   optional uint32 xattr_count = 19;
   // Idempotency key of the most recent unlink or rmdir of an entry in this directory.
   bytes last_removal_request_id = 20;
+  // Idempotency key of the most recent keyed xattr change on this inode.
+  bytes last_xattr_request_id = 21;
 }
 
 message DirEntry {
