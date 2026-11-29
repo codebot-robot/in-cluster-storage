@@ -645,9 +645,12 @@ func (d *objectFSDriver) NodeUnpublishVolume(ctx context.Context, req *csi.NodeU
 		}
 		if client != nil {
 			fsyncCtx, cancel := context.WithTimeout(ctx, d.syncTimeout)
-			resp, err := client.Fsync(fsyncCtx, &pb.FsyncRequest{
+			request := &pb.FsyncRequest{
 				VolumeId: mountInfo.volumeID,
 				Inode:    1,
+			}
+			resp, err := grpcutil.Retry(fsyncCtx, func(ctx context.Context) (*pb.FsyncResponse, error) {
+				return client.Fsync(ctx, request)
 			})
 			cancel()
 			if err != nil {
@@ -699,7 +702,10 @@ func (d *objectFSDriver) NodeGetVolumeStats(ctx context.Context, req *csi.NodeGe
 
 	statsCtx, cancel := context.WithTimeout(ctx, d.rpcTimeout)
 	defer cancel()
-	resp, err := client.GetVolumeStats(statsCtx, &pb.GetVolumeStatsRequest{VolumeId: volumeID})
+	request := &pb.GetVolumeStatsRequest{VolumeId: volumeID}
+	resp, err := grpcutil.Retry(statsCtx, func(ctx context.Context) (*pb.GetVolumeStatsResponse, error) {
+		return client.GetVolumeStats(ctx, request)
+	})
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "GetVolumeStats failed: %v", err)
 	}
