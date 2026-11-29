@@ -40,16 +40,50 @@ import (
 
 type appendNotifyWalServer struct {
 	walpb.WalBufferServer
-	sessionEnded chan struct{}
+	sessionEnded    chan struct{}
+	mu              sync.Mutex
+	blockNextRecord bool
+	recordBlocked   chan struct{}
+}
+
+func (s *appendNotifyWalServer) armNextRecordBlock() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.blockNextRecord = true
+	s.recordBlocked = make(chan struct{})
+	return s.recordBlocked
 }
 
 func (s *appendNotifyWalServer) Append(stream walpb.WalBuffer_AppendServer) error {
-	err := s.WalBufferServer.Append(stream)
+	err := s.WalBufferServer.Append(&blockingAppendStream{WalBuffer_AppendServer: stream, server: s})
 	select {
 	case s.sessionEnded <- struct{}{}:
 	default:
 	}
 	return err
+}
+
+type blockingAppendStream struct {
+	walpb.WalBuffer_AppendServer
+	server *appendNotifyWalServer
+}
+
+func (s *blockingAppendStream) Recv() (*walpb.AppendRequest, error) {
+	request, err := s.WalBuffer_AppendServer.Recv()
+	if err != nil || request.GetRecord() == nil {
+		return request, err
+	}
+	s.server.mu.Lock()
+	shouldBlock := s.server.blockNextRecord
+	blocked := s.server.recordBlocked
+	s.server.blockNextRecord = false
+	s.server.mu.Unlock()
+	if shouldBlock {
+		close(blocked)
+		<-s.Context().Done()
+		return nil, s.Context().Err()
+	}
+	return request, nil
 }
 
 type writerLockReloadFixture struct {
@@ -58,6 +92,7 @@ type writerLockReloadFixture struct {
 	backend       ObjectStorageBackend
 	clock         *buffertest.FakeClock
 	bufferTest    *buffertest.BufferTest
+	walServerA    *appendNotifyWalServer
 	sessionEnded  chan struct{}
 	connectionMu  sync.Mutex
 	connectionCut bool
@@ -77,12 +112,13 @@ func newWriterLockReloadFixture(t *testing.T) *writerLockReloadFixture {
 	)
 
 	sessionEnded := make(chan struct{}, 8)
-	listenerA := bufconn.Listen(4 * 1024 * 1024)
-	grpcServerA := grpc.NewServer()
-	walpb.RegisterWalBufferServer(grpcServerA, &appendNotifyWalServer{
+	walServerA := &appendNotifyWalServer{
 		WalBufferServer: bufferTest.Server,
 		sessionEnded:    sessionEnded,
-	})
+	}
+	listenerA := bufconn.Listen(4 * 1024 * 1024)
+	grpcServerA := grpc.NewServer()
+	walpb.RegisterWalBufferServer(grpcServerA, walServerA)
 	serveDone := make(chan struct{})
 	go func() {
 		defer close(serveDone)
@@ -104,6 +140,7 @@ func newWriterLockReloadFixture(t *testing.T) *writerLockReloadFixture {
 		backend:      backend,
 		clock:        clock,
 		bufferTest:   bufferTest,
+		walServerA:   walServerA,
 		sessionEnded: sessionEnded,
 	}
 	fixture.dialOptionsA = []grpc.DialOption{
