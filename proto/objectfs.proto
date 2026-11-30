@@ -329,10 +329,17 @@ message FsyncRequest {
   int64 staging_epoch = 4;
 
   enum SyncTrigger {
-    // UNSPECIFIED is what an explicit, blocking fsync carries.
+    // The sender did not specify why the sync was requested.
     SYNC_TRIGGER_UNSPECIFIED = 0;
     SYNC_TRIGGER_PERIODIC = 1;
     SYNC_TRIGGER_CLOSE = 2;
+    // An explicit sync requested by a client (application fsync, fdatasync,
+    // directory fsync, or exclusive-local checkpoint replay).
+    SYNC_TRIGGER_CLIENT_REQUEST = 3;
+    // An internal sync forced by the node daemon before proceeding with
+    // another operation (truncate, fallocate, cache-budget flush, staging-full
+    // drain, or unmount).
+    SYNC_TRIGGER_BEFORE_OPERATION = 4;
   }
   SyncTrigger trigger = 5;
 }
