@@ -316,6 +316,21 @@ func TestFUSERetry_FsyncSucceedsAfterUnavailable(t *testing.T) {
 	}
 }
 
+func TestFUSERetry_FsyncDirSucceedsAfterUnavailable(t *testing.T) {
+	client, wrapper := startRetryFaultController(t)
+	objectFS := NewObjectFS(client, "vol-retry-fsyncdir", pb.WriteMode_FSYNC, NewNodeCache(1024*1024))
+
+	wrapper.setFailFirst("Fsync", 1)
+	if fuseStatus := objectFS.FsyncDir(nil, &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID}}); fuseStatus != fuse.OK {
+		t.Fatalf("FsyncDir failed after transient Unavailable: %v", fuseStatus)
+	}
+
+	attempts, applied := wrapper.counts("Fsync")
+	if attempts != 2 || applied != 1 {
+		t.Fatalf("FsyncDir attempts=%d applied=%d, want 2 and 1", attempts, applied)
+	}
+}
+
 func TestFUSERetry_DeadlineReturnsEIOOnPersistentUnavailable(t *testing.T) {
 	client, wrapper := startRetryFaultController(t)
 	volumeID := "vol-retry-deadline"
