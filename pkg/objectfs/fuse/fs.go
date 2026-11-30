@@ -2658,6 +2658,38 @@ func (fs *ObjectFS) Fsync(cancel <-chan struct{}, input *fuse.FsyncIn) fuse.Stat
 	return fuse.OK
 }
 
+// FsyncDir enforces a whole-volume metadata durability barrier by issuing a
+// blocking Fsync RPC for the directory inode. On the controller, blocking Fsync
+// also syncs any staged file data before waiting for the volume's latest commit
+// to reach its durability level, so FsyncDir can be as slow as a file fsync and
+// therefore uses the fsync deadline.
+//
+// FsyncDir intentionally does not advance NodeCache known positions on the
+// directory inode: the RPC does not refresh local dentries, so recording the
+// volume's stream position here could suppress watch invalidations for remote
+// directory mutations.
+func (fs *ObjectFS) FsyncDir(cancel <-chan struct{}, input *fuse.FsyncIn) fuse.Status {
+	ctx, cancelFunc := fs.makeSyncContext(cancel)
+	defer cancelFunc()
+
+	request := &pb.FsyncRequest{
+		VolumeId: fs.volumeID,
+		Inode:    input.NodeId,
+		Blocking: true,
+		Trigger:  pb.FsyncRequest_SYNC_TRIGGER_UNSPECIFIED,
+	}
+	response, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
+		return fs.client.Fsync(ctx, request)
+	})
+	if err != nil {
+		return fs.grpcErrorToStatus(ctx, "FsyncDir", err)
+	}
+	if response.GetError() != 0 {
+		return fuse.Status(response.GetError())
+	}
+	return fuse.OK
+}
+
 func (fs *ObjectFS) Release(cancel <-chan struct{}, input *fuse.ReleaseIn) {
 	fh := input.Fh
 	fs.prefetchMu.Lock()
