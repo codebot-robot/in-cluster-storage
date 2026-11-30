@@ -1223,6 +1223,7 @@ func ReplayOperations(ctx context.Context, client pb.ObjectFSControllerClient, v
 			VolumeId: volumeID,
 			Inode:    ino,
 			Blocking: true,
+			Trigger:  pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST,
 		}
 		fsyncResp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
 			return client.Fsync(ctx, fsyncRequest)

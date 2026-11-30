@@ -2449,7 +2449,7 @@ func TestFUSEConcurrentOperationsRace(t *testing.T) {
 				return
 			default:
 				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-				_ = rawFS.syncAndFsync(ctx, fileID, true, pb.FsyncRequest_SYNC_TRIGGER_UNSPECIFIED)
+				_ = rawFS.syncAndFsync(ctx, fileID, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST)
 				cancel()
 				runtime.Gosched()
 			}
@@ -2561,7 +2561,7 @@ func TestFUSEConcurrentOperationsRace(t *testing.T) {
 	// Final flush to ensure all acknowledged writes are flushed
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	if err := rawFS.syncAndFsync(ctx, fileID, true, pb.FsyncRequest_SYNC_TRIGGER_UNSPECIFIED); err != nil {
+	if err := rawFS.syncAndFsync(ctx, fileID, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST); err != nil {
 		t.Fatalf("Final syncAndFsync failed: %v", err)
 	}
 
@@ -3066,7 +3066,7 @@ func TestSyncFileToServiceCoalescesContiguousChunks(t *testing.T) {
 	cache.WriteAt(fileID, 0, data, time.Now())
 
 	ctx := t.Context()
-	if err := fs.syncAndFsync(ctx, fileID, true, pb.FsyncRequest_SYNC_TRIGGER_UNSPECIFIED); err != nil {
+	if err := fs.syncAndFsync(ctx, fileID, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST); err != nil {
 		t.Fatalf("syncAndFsync failed: %v", err)
 	}
 
@@ -3119,7 +3119,7 @@ func TestSyncFileToServiceNonContiguousRuns(t *testing.T) {
 	cache.WriteAt(fileID, 7*cs, d78, time.Now())
 
 	ctx := t.Context()
-	if err := fs.syncAndFsync(ctx, fileID, true, pb.FsyncRequest_SYNC_TRIGGER_UNSPECIFIED); err != nil {
+	if err := fs.syncAndFsync(ctx, fileID, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST); err != nil {
 		t.Fatalf("syncAndFsync failed: %v", err)
 	}
 
@@ -3175,7 +3175,7 @@ func TestSyncFileToServiceSplitsAt32ChunksAnd2MiB(t *testing.T) {
 	cache.WriteAt(fileID, 0, data, time.Now())
 
 	ctx := t.Context()
-	if err := fs.syncAndFsync(ctx, fileID, true, pb.FsyncRequest_SYNC_TRIGGER_UNSPECIFIED); err != nil {
+	if err := fs.syncAndFsync(ctx, fileID, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST); err != nil {
 		t.Fatalf("syncAndFsync failed: %v", err)
 	}
 
@@ -3224,7 +3224,7 @@ func TestSyncFileToServicePartialChunkBoundary(t *testing.T) {
 	cache.WriteAt(fileID, cs, make([]byte, cs), time.Now())
 
 	ctx := t.Context()
-	if err := fs.syncAndFsync(ctx, fileID, true, pb.FsyncRequest_SYNC_TRIGGER_UNSPECIFIED); err != nil {
+	if err := fs.syncAndFsync(ctx, fileID, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST); err != nil {
 		t.Fatalf("syncAndFsync failed: %v", err)
 	}
 
@@ -3268,7 +3268,7 @@ func TestSyncFileToServiceRPCFailureLeavesChunksDirty(t *testing.T) {
 	cache.WriteAt(fileID, 0, make([]byte, 2*cs), time.Now())
 
 	ctx := t.Context()
-	err := fs.syncAndFsync(ctx, fileID, true, pb.FsyncRequest_SYNC_TRIGGER_UNSPECIFIED)
+	err := fs.syncAndFsync(ctx, fileID, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST)
 	if err == nil {
 		t.Fatalf("Expected syncAndFsync to fail when WriteFile fails, got nil")
 	}
@@ -3324,7 +3324,7 @@ func TestSyncFileToServiceConcurrentWritePreservesDirtyGeneration(t *testing.T) 
 	}
 
 	ctx := t.Context()
-	if err := fs.syncAndFsync(ctx, fileID, true, pb.FsyncRequest_SYNC_TRIGGER_UNSPECIFIED); err != nil {
+	if err := fs.syncAndFsync(ctx, fileID, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST); err != nil {
 		t.Fatalf("syncAndFsync failed: %v", err)
 	}
 
@@ -3369,7 +3369,7 @@ func TestSyncFileToServiceRetriesFailedTruncateAndClearsSizeGen(t *testing.T) {
 	// Write 100 bytes and sync cleanly
 	initialData := bytes.Repeat([]byte("A"), 100)
 	cache.WriteAt(fileID, 0, initialData, time.Now())
-	if err := fs.syncAndFsync(t.Context(), fileID, true, pb.FsyncRequest_SYNC_TRIGGER_UNSPECIFIED); err != nil {
+	if err := fs.syncAndFsync(t.Context(), fileID, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST); err != nil {
 		t.Fatalf("Initial syncAndFsync failed: %v", err)
 	}
 
@@ -3396,7 +3396,7 @@ func TestSyncFileToServiceRetriesFailedTruncateAndClearsSizeGen(t *testing.T) {
 	}
 
 	// The next syncAndFsync should retry TruncateFile and succeed
-	if err := fs.syncAndFsync(t.Context(), fileID, true, pb.FsyncRequest_SYNC_TRIGGER_UNSPECIFIED); err != nil {
+	if err := fs.syncAndFsync(t.Context(), fileID, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST); err != nil {
 		t.Fatalf("Next syncAndFsync failed: %v", err)
 	}
 
@@ -3480,7 +3480,7 @@ func TestSyncFileToServiceOrderingDirtySizeBeforeChunksAndDropsBeyondEOF(t *test
 	rec.mu.Unlock()
 
 	// Run syncAndFsync
-	if err := fs.syncAndFsync(t.Context(), fileID, true, pb.FsyncRequest_SYNC_TRIGGER_UNSPECIFIED); err != nil {
+	if err := fs.syncAndFsync(t.Context(), fileID, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST); err != nil {
 		t.Fatalf("syncAndFsync failed: %v", err)
 	}
 

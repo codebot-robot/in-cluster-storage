@@ -307,7 +307,7 @@ func TestFsyncDir_SendsRequestAndReturnsControllerStatus(t *testing.T) {
 	}
 
 	lastRequest := recordingClient.getLastRequest()
-	if lastRequest == nil || lastRequest.GetVolumeId() != volumeID || lastRequest.GetInode() != directoryOut.NodeId || !lastRequest.GetBlocking() || lastRequest.GetTrigger() != pb.FsyncRequest_SYNC_TRIGGER_UNSPECIFIED {
+	if lastRequest == nil || lastRequest.GetVolumeId() != volumeID || lastRequest.GetInode() != directoryOut.NodeId || !lastRequest.GetBlocking() || lastRequest.GetTrigger() != pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST {
 		t.Fatalf("unexpected FsyncRequest: %+v", lastRequest)
 	}
 	if fuseStatus := objectFS.FsyncDir(nil, &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: 999999}}); fuseStatus != fuse.ENOENT {
