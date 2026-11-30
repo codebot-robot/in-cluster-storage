@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func findE2ETestFunctions(t *testing.T, dir string) (map[string]*ast.FuncDecl, *token.FileSet) {
@@ -513,6 +514,102 @@ func TestOutageTracker_RecordResult(t *testing.T) {
 			tracker.RecordResult("step", tc.out, tc.err)
 			if tracker.eioDuringOutage != tc.wantEIO || tracker.eioOutsideOutage != 0 {
 				t.Fatalf("got (during=%d, outside=%d), want (during=%d, outside=0)", tracker.eioDuringOutage, tracker.eioOutsideOutage, tc.wantEIO)
+			}
+		})
+	}
+}
+
+func TestIsStepHung(t *testing.T) {
+	base := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	window := func(startSeconds, endSeconds int) outageWindow {
+		return outageWindow{
+			start: base.Add(time.Duration(startSeconds) * time.Second),
+			end:   base.Add(time.Duration(endSeconds) * time.Second),
+		}
+	}
+
+	cases := []struct {
+		name         string
+		windows      []outageWindow
+		openStart    time.Time
+		stepStart    time.Time
+		now          time.Time
+		wantHung     bool
+		wantDowntime time.Duration
+	}{
+		{
+			name:      "no overlapping window at stepDeadline",
+			stepStart: base,
+			now:       base.Add(stepDeadline),
+		},
+		{
+			name:      "no overlapping window past stepDeadline",
+			stepStart: base,
+			now:       base.Add(stepDeadline + time.Millisecond),
+			wantHung:  true,
+		},
+		{
+			name:      "window ended before step started adds nothing",
+			windows:   []outageWindow{window(0, 30)},
+			stepStart: base.Add(32 * time.Second),
+			now:       base.Add(32*time.Second + stepDeadline + time.Millisecond),
+			wantHung:  true,
+		},
+		{
+			name:         "two back-to-back windows allow elapsed during recovery",
+			windows:      []outageWindow{window(1, 31), window(31, 66)},
+			stepStart:    base,
+			now:          base.Add(67 * time.Second),
+			wantDowntime: 65 * time.Second,
+		},
+		{
+			name:         "two back-to-back windows exact boundary",
+			windows:      []outageWindow{window(1, 31), window(31, 66)},
+			stepStart:    base,
+			now:          base.Add(stepDeadline + 65*time.Second),
+			wantDowntime: 65 * time.Second,
+		},
+		{
+			name:         "two back-to-back windows hang past combined budget",
+			windows:      []outageWindow{window(1, 31), window(31, 66)},
+			stepStart:    base,
+			now:          base.Add(stepDeadline + 65*time.Second + time.Millisecond),
+			wantHung:     true,
+			wantDowntime: 65 * time.Second,
+		},
+		{
+			name:         "window started before step is clipped to step start",
+			windows:      []outageWindow{window(0, 30)},
+			stepStart:    base.Add(10 * time.Second),
+			now:          base.Add(10*time.Second + stepDeadline + 20*time.Second + time.Millisecond),
+			wantHung:     true,
+			wantDowntime: 20 * time.Second,
+		},
+		{
+			name:         "open window counts up to now alongside completed window",
+			windows:      []outageWindow{window(5, 35)},
+			openStart:    base.Add(35 * time.Second),
+			stepStart:    base,
+			now:          base.Add(60 * time.Second),
+			wantDowntime: 55 * time.Second,
+		},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			var tracker outageTracker
+			for _, completed := range testCase.windows {
+				tracker.startOutageAt(completed.start)
+				tracker.endOutageAt(completed.end, 5*time.Second)
+			}
+			if !testCase.openStart.IsZero() {
+				tracker.startOutageAt(testCase.openStart)
+			}
+			hung, elapsed, downtime := isStepHung(&tracker, testCase.stepStart, testCase.now, stepDeadline)
+			wantElapsed := testCase.now.Sub(testCase.stepStart)
+			if hung != testCase.wantHung || elapsed != wantElapsed || downtime != testCase.wantDowntime {
+				t.Fatalf("isStepHung() = (hung=%v, elapsed=%v, downtime=%v); want (hung=%v, elapsed=%v, downtime=%v)",
+					hung, elapsed, downtime, testCase.wantHung, wantElapsed, testCase.wantDowntime)
 			}
 		})
 	}
