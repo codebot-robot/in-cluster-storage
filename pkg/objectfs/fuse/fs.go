@@ -94,7 +94,6 @@ type prefetchHandle struct {
 }
 
 type ObjectFS struct {
-	fuse.RawFileSystem
 	client                 pb.ObjectFSControllerClient
 	volumeID               string
 	writeMode              pb.WriteMode
@@ -193,7 +192,6 @@ func NewObjectFSWithTimeouts(client pb.ObjectFSControllerClient, volumeID string
 		syncTimeout = DefaultSyncTimeout
 	}
 	fs := &ObjectFS{
-		RawFileSystem:          fuse.NewDefaultRawFileSystem(),
 		client:                 client,
 		volumeID:               volumeID,
 		writeMode:              writeMode,
