@@ -28,6 +28,7 @@ import (
 
 	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/internal/storeerrors"
 	"github.com/gke-labs/in-cluster-storage/pkg/tempfile"
 )
 
@@ -114,7 +115,7 @@ func (b *Backend) GetObject(ctx context.Context, volumeID, key string, offset, l
 	f, err := os.Open(targetPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return fmt.Errorf("object %s not found in volume %s: %w", key, volumeID, err)
+			return fmt.Errorf("object %s not found in volume %s: %w: %w", key, volumeID, storeerrors.ErrNotFound, err)
 		}
 		return err
 	}

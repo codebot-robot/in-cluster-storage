@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -228,45 +227,195 @@ func TestGetBlob_CorruptStandaloneLooseBlob_FallbackToPack(t *testing.T) {
 	}
 }
 
-func TestRefreshIndexes_CorruptPackfileSkipped(t *testing.T) {
+type faultyReadBackend struct {
+	ObjectStorageBackend
+	listErr error
+	getErr  error
+}
+
+func (b *faultyReadBackend) ListObjects(ctx context.Context, volumeID, prefix string) ([]ObjectEntry, error) {
+	if b.listErr != nil {
+		return nil, b.listErr
+	}
+	return b.ObjectStorageBackend.ListObjects(ctx, volumeID, prefix)
+}
+
+func (b *faultyReadBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) error {
+	if b.getErr != nil {
+		return b.getErr
+	}
+	return b.ObjectStorageBackend.GetObject(ctx, volumeID, key, offset, length, writer)
+}
+
+func TestGetBlob_AbsentReturnsErrNotFound(t *testing.T) {
+	store := NewStore(newTestMemoryBackend(), 1000)
+	missingSHA := fmt.Sprintf("%x", sha256.Sum256([]byte("absent-blob")))
+
+	_, err := store.GetBlob(t.Context(), missingSHA)
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetBlob error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestGetBlob_UnavailableNotReportedAsNotFound(t *testing.T) {
+	missingSHA := fmt.Sprintf("%x", sha256.Sum256([]byte("missing-blob")))
+	// pkg/objectfs/blob cannot import pkg/objectstore (import cycle), so use a
+	// local sentinel to verify that errors.Is unwrapping is preserved.
+	unavailableErr := errors.New("simulated store unavailable")
+
+	t.Run("UnavailableListingDuringRefresh", func(t *testing.T) {
+		backend := &faultyReadBackend{
+			ObjectStorageBackend: newTestMemoryBackend(),
+			listErr:              unavailableErr,
+		}
+		store := NewStore(backend, 1000)
+
+		_, err := store.GetBlob(t.Context(), missingSHA)
+		if !errors.Is(err, unavailableErr) {
+			t.Fatalf("GetBlob error = %v, want error wrapping %v", err, unavailableErr)
+		}
+		if errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetBlob error must not match ErrNotFound: %v", err)
+		}
+	})
+
+	t.Run("UnavailableLooseBlobProbe", func(t *testing.T) {
+		backend := &faultyReadBackend{
+			ObjectStorageBackend: newTestMemoryBackend(),
+			getErr:               unavailableErr,
+		}
+		store := NewStore(backend, 1000)
+
+		_, err := store.GetBlob(t.Context(), missingSHA)
+		if !errors.Is(err, unavailableErr) {
+			t.Fatalf("GetBlob error = %v, want error wrapping %v", err, unavailableErr)
+		}
+		if errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetBlob error must not match ErrNotFound: %v", err)
+		}
+	})
+}
+
+func TestGetBlob_IndexedPackMissingNotReportedAsNotFound(t *testing.T) {
 	ctx := t.Context()
 	backend := newTestMemoryBackend()
 	store := NewStore(backend, 1000)
 
-	// Write a valid packfile with one blob
-	validData := []byte("valid-blob-data")
-	validSHA := fmt.Sprintf("%x", sha256.Sum256(validData))
+	data := []byte("blob-in-deleted-pack")
+	blobSHA := fmt.Sprintf("%x", sha256.Sum256(data))
 	if err := store.PutBlobs(ctx, map[string]ByteStream{
-		validSHA: NewByteStreamFromBytes(validData),
+		blobSHA: NewByteStreamFromBytes(data),
 	}); err != nil {
 		t.Fatalf("PutBlobs failed: %v", err)
 	}
 
-	// Inject a corrupt packfile in backend
-	corruptPackKey := filepath.Join("blobs", "corrupt-pack-1.pack")
-	corruptPackStream := NewByteStreamFromBytes([]byte("corrupt-garbage-not-a-pack"))
-	if _, err := backend.PutObject(ctx, "", corruptPackKey, corruptPackStream); err != nil {
-		t.Fatalf("PutObject corrupt pack failed: %v", err)
+	entries, err := backend.ListObjects(ctx, "", "blobs/")
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("ListObjects = (%v, %v), want 1 pack entry", entries, err)
+	}
+	if err := backend.DeleteObject(ctx, "", entries[0].Key); err != nil {
+		t.Fatalf("DeleteObject pack failed: %v", err)
 	}
 
-	freshStore := NewStore(backend, 1000)
-	// RefreshIndexes must not fail the whole store; it should log a warning and continue
-	if err := freshStore.RefreshIndexes(ctx); err != nil {
-		t.Fatalf("RefreshIndexes failed on corrupt packfile: %v", err)
+	_, err = store.GetBlob(ctx, blobSHA)
+	if err == nil {
+		t.Fatal("GetBlob returned nil error for indexed blob with missing pack")
+	}
+	if errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetBlob reported missing backing pack as ErrNotFound: %v", err)
+	}
+	if !errors.Is(err, ErrObjectNotFound) {
+		t.Fatalf("GetBlob error = %v, want error wrapping ErrObjectNotFound", err)
+	}
+}
+
+func TestRefreshIndexes_UnreadablePackReturnsError(t *testing.T) {
+	cases := []struct {
+		name           string
+		corruptPackKey string
+		corruptFirst   bool
+	}{
+		{name: "CorruptBeforeValid", corruptPackKey: "blobs/-corrupt.pack", corruptFirst: true},
+		{name: "ValidBeforeCorrupt", corruptPackKey: "blobs/z-corrupt.pack", corruptFirst: false},
 	}
 
-	// The valid blob should still be readable
-	stream, err := freshStore.GetBlob(ctx, validSHA)
-	if err != nil {
-		t.Fatalf("GetBlob on valid blob failed: %v", err)
-	}
-	defer stream.Close()
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			ctx := t.Context()
+			backend := newTestMemoryBackend()
+			store := NewStore(backend, 1000)
 
-	got, err := io.ReadAll(stream)
-	if err != nil {
-		t.Fatalf("ReadAll failed: %v", err)
-	}
-	if !bytes.Equal(got, validData) {
-		t.Fatalf("got %q, expected %q", string(got), string(validData))
+			// Write a valid packfile with one blob.
+			validData := []byte("valid-blob-data")
+			validSHA := fmt.Sprintf("%x", sha256.Sum256(validData))
+			if err := store.PutBlobs(ctx, map[string]ByteStream{
+				validSHA: NewByteStreamFromBytes(validData),
+			}); err != nil {
+				t.Fatalf("PutBlobs failed: %v", err)
+			}
+
+			// Inject a corrupt packfile in backend.
+			corruptPackStream := NewByteStreamFromBytes([]byte("corrupt-garbage-not-a-pack"))
+			if _, err := backend.PutObject(ctx, "", testCase.corruptPackKey, corruptPackStream); err != nil {
+				t.Fatalf("PutObject corrupt pack failed: %v", err)
+			}
+
+			entries, err := backend.ListObjects(ctx, "", "blobs/")
+			if err != nil || len(entries) != 2 {
+				t.Fatalf("ListObjects = (%v, %v), want 2 entries", entries, err)
+			}
+			if gotCorruptFirst := entries[0].Key == testCase.corruptPackKey; gotCorruptFirst != testCase.corruptFirst {
+				t.Fatalf("listing order = %v, want corruptFirst=%v", entries, testCase.corruptFirst)
+			}
+
+			// Cold-index GetBlob on a blob in a readable pack must succeed even when another pack is corrupt.
+			coldStore := NewStore(backend, 1000)
+			coldStream, err := coldStore.GetBlob(ctx, validSHA)
+			if err != nil {
+				t.Fatalf("cold GetBlob on valid blob failed: %v", err)
+			}
+			coldGot, err := io.ReadAll(coldStream)
+			if closeErr := coldStream.Close(); closeErr != nil {
+				t.Fatalf("coldStream.Close failed: %v", closeErr)
+			}
+			if err != nil {
+				t.Fatalf("ReadAll cold stream failed: %v", err)
+			}
+			if !bytes.Equal(coldGot, validData) {
+				t.Fatalf("cold GetBlob got %q, expected %q", string(coldGot), string(validData))
+			}
+
+			freshStore := NewStore(backend, 1000)
+			if err := freshStore.RefreshIndexes(ctx); err == nil {
+				t.Fatal("RefreshIndexes returned nil with an unreadable packfile, want error")
+			} else if errors.Is(err, ErrNotFound) {
+				t.Fatalf("RefreshIndexes error must not match ErrNotFound: %v", err)
+			}
+
+			// Valid packs discovered during the same refresh must still be indexed and readable.
+			stream, err := freshStore.GetBlob(ctx, validSHA)
+			if err != nil {
+				t.Fatalf("GetBlob on valid blob failed: %v", err)
+			}
+			defer stream.Close()
+
+			got, err := io.ReadAll(stream)
+			if err != nil {
+				t.Fatalf("ReadAll failed: %v", err)
+			}
+			if !bytes.Equal(got, validData) {
+				t.Fatalf("got %q, expected %q", string(got), string(validData))
+			}
+
+			// Looking up an unindexed blob must surface the unreadable pack error rather than not-found.
+			missingSHA := fmt.Sprintf("%x", sha256.Sum256([]byte("blob-possibly-in-corrupt-pack")))
+			_, err = freshStore.GetBlob(ctx, missingSHA)
+			if err == nil {
+				t.Fatal("GetBlob returned nil error for unindexed blob with unreadable pack")
+			}
+			if errors.Is(err, ErrNotFound) {
+				t.Fatalf("GetBlob reported unreadable pack as ErrNotFound: %v", err)
+			}
+		})
 	}
 }

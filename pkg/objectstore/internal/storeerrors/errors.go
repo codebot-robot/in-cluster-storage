@@ -28,11 +28,13 @@ import (
 	"net/url"
 	"os"
 	"syscall"
+
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 )
 
 var (
 	// ErrNotFound is returned when the requested object does not exist.
-	ErrNotFound = errors.New("object not found")
+	ErrNotFound = blob.ErrObjectNotFound
 	// ErrUnavailable is returned when the store could not be reached or answered
 	// that it is temporarily unable to serve the request, so the same request may
 	// succeed later.

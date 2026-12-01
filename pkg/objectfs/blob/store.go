@@ -35,6 +35,14 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/tempfile"
 )
 
+// ErrNotFound is returned when a requested blob does not exist in the store.
+var ErrNotFound = errors.New("blob not found")
+
+// ErrObjectNotFound is returned by an ObjectStorageBackend when a requested
+// object key does not exist. It is distinct from ErrNotFound so that a missing
+// backing object for an indexed pack or blob is never mistaken for an absent blob.
+var ErrObjectNotFound = errors.New("object not found")
+
 // ObjectEntry represents an object entry returned by ListObjects.
 type ObjectEntry struct {
 	Key          string
@@ -249,10 +257,11 @@ func (s *Store) PutBlobs(ctx context.Context, blobs map[string]ByteStream) error
 func (s *Store) RefreshIndexes(ctx context.Context) error {
 	objects, err := s.backend.ListObjects(ctx, "", "blobs/")
 	if err != nil {
-		scoped.Log(ctx).Info("failed to list blobs during RefreshIndexes", "err", err)
+		scoped.Log(ctx).Error(err, "failed to list blobs during RefreshIndexes")
 		return fmt.Errorf("failed to list blobs: %w", err)
 	}
 
+	var packErrors []error
 	for _, objectEntry := range objects {
 		obj := objectEntry.Key
 		if strings.HasSuffix(obj, ".pack") {
@@ -266,15 +275,29 @@ func (s *Store) RefreshIndexes(ctx context.Context) error {
 
 			// Read at least PackV1HeaderSize (16 bytes) to inspect base header and version
 			var hdrBuf bytes.Buffer
-			if err := s.backend.GetObject(ctx, "", obj, 0, int64(PackV1HeaderSize), &hdrBuf); err != nil || hdrBuf.Len() < PackV1HeaderSize {
-				scoped.Log(ctx).Info("failed reading header for packfile", "path", obj, "err", err)
+			if err := s.backend.GetObject(ctx, "", obj, 0, int64(PackV1HeaderSize), &hdrBuf); err != nil {
+				scoped.Log(ctx).Error(err, "failed reading header for packfile", "path", obj)
+				packErrors = append(packErrors, fmt.Errorf("read header for packfile %s: %w", obj, err))
+				continue
+			}
+			if hdrBuf.Len() < PackV1HeaderSize {
+				shortErr := fmt.Errorf("short header for packfile %s: got %d bytes, want %d", obj, hdrBuf.Len(), PackV1HeaderSize)
+				scoped.Log(ctx).Error(shortErr, "failed reading header for packfile", "path", obj)
+				packErrors = append(packErrors, shortErr)
 				continue
 			}
 
 			rawHdr := hdrBuf.Bytes()
 			baseHdr, err := ParseFileHeader(rawHdr[0:8])
-			if err != nil || baseHdr.FileType != FileTypePack {
-				scoped.Log(ctx).Info("invalid packfile header", "path", obj, "err", err)
+			if err != nil {
+				scoped.Log(ctx).Error(err, "invalid packfile header", "path", obj)
+				packErrors = append(packErrors, fmt.Errorf("invalid header for packfile %s: %w", obj, err))
+				continue
+			}
+			if baseHdr.FileType != FileTypePack {
+				typeErr := fmt.Errorf("invalid file type %d for packfile %s", baseHdr.FileType, obj)
+				scoped.Log(ctx).Error(typeErr, "invalid packfile header", "path", obj)
+				packErrors = append(packErrors, typeErr)
 				continue
 			}
 
@@ -286,19 +309,29 @@ func (s *Store) RefreshIndexes(ctx context.Context) error {
 				slotsCount := int(binary.BigEndian.Uint32(rawHdr[8:12]))
 				totalTableSize = int64(PackV2HeaderSize + slotsCount*int(PackV2SlotSize))
 			} else {
-				scoped.Log(ctx).Info("unsupported packfile version", "version", baseHdr.Version, "path", obj)
+				versionErr := fmt.Errorf("unsupported packfile version %d for %s", baseHdr.Version, obj)
+				scoped.Log(ctx).Error(versionErr, "unsupported packfile version", "version", baseHdr.Version, "path", obj)
+				packErrors = append(packErrors, versionErr)
 				continue
 			}
 
 			var totalBuf bytes.Buffer
-			if err := s.backend.GetObject(ctx, "", obj, 0, totalTableSize, &totalBuf); err != nil || int64(totalBuf.Len()) < totalTableSize {
-				scoped.Log(ctx).Info("failed reading tables for packfile", "path", obj, "err", err)
+			if err := s.backend.GetObject(ctx, "", obj, 0, totalTableSize, &totalBuf); err != nil {
+				scoped.Log(ctx).Error(err, "failed reading tables for packfile", "path", obj)
+				packErrors = append(packErrors, fmt.Errorf("read table for packfile %s: %w", obj, err))
+				continue
+			}
+			if int64(totalBuf.Len()) < totalTableSize {
+				shortErr := fmt.Errorf("short table for packfile %s: got %d bytes, want %d", obj, totalBuf.Len(), totalTableSize)
+				scoped.Log(ctx).Error(shortErr, "failed reading tables for packfile", "path", obj)
+				packErrors = append(packErrors, shortErr)
 				continue
 			}
 
 			packFile, err := DecodePackTable(bytes.NewReader(totalBuf.Bytes()))
 			if err != nil {
-				scoped.Log(ctx).Info("failed to decode table for packfile", "path", obj, "err", err)
+				scoped.Log(ctx).Error(err, "failed to decode table for packfile", "path", obj)
+				packErrors = append(packErrors, fmt.Errorf("decode table for packfile %s: %w", obj, err))
 				continue
 			}
 
@@ -328,7 +361,7 @@ func (s *Store) RefreshIndexes(ctx context.Context) error {
 		}
 	}
 
-	return nil
+	return errors.Join(packErrors...)
 }
 
 // ListBlobsOptions specifies filtering and pagination options for ListBlobs.
@@ -366,6 +399,64 @@ func (s *Store) ListBlobs(ctx context.Context, opts ListBlobsOptions) ([]string,
 	return matching[:opts.Limit], false, nil
 }
 
+// readLocatedBlob reads and verifies a blob whose location is already known.
+func (s *Store) readLocatedBlob(ctx context.Context, sha256Hex string, loc BlobLocation, localPack *IncrementalPack) (ByteStream, error) {
+	if localPack != nil {
+		localPack.RecordRead(s.now())
+		stream, err := localPack.ReadBlob(ctx, loc.Entry)
+		if err != nil {
+			if errors.Is(err, ErrPackClosed) {
+				scoped.Log(ctx).V(2).Info("local pack closed during read of blob, falling back to backend", "pack", loc.PackKey, "blob", sha256Hex, "err", err)
+			} else {
+				scoped.Log(ctx).Info("failed to read blob from local pack, falling back to backend", "blob", sha256Hex, "pack", loc.PackKey, "err", err)
+			}
+		} else {
+			return stream, nil
+		}
+	}
+
+	if loc.IsStandalone {
+		var buf bytes.Buffer
+		if err := s.backend.GetObject(ctx, "", s.blobKey(sha256Hex), 0, 0, &buf); err != nil {
+			return nil, fmt.Errorf("failed to read standalone blob %s: %w", sha256Hex, err)
+		}
+		stream, _, err := DecodeLooseBlob(ctx, &buf)
+		return stream, err
+	}
+
+	// Read range from packfile
+	var buf bytes.Buffer
+	if err := s.backend.GetObject(ctx, "", loc.PackKey, int64(loc.Entry.DataOffset), int64(loc.Entry.StoredLength), &buf); err != nil {
+		return nil, fmt.Errorf("failed to read blob slice from pack %s: %w", loc.PackKey, err)
+	}
+	if loc.PackVersion == VersionV1 {
+		return DecodeBlobFromPayload(ctx, &buf, loc.Entry)
+	}
+	if int64(buf.Len()) != int64(loc.Entry.StoredLength) {
+		return nil, fmt.Errorf("corrupt packfile entry in %s for sha256 %s at offset %d: expected stored length %d, got %d",
+			loc.PackKey, loc.Entry.SHA256Hex(), loc.Entry.DataOffset, loc.Entry.StoredLength, buf.Len())
+	}
+	stream, err := decodePayloadToByteStream(ctx, &buf, loc.Entry.Encoding, int64(loc.Entry.FinalLength))
+	if err != nil {
+		return nil, fmt.Errorf("corrupt packfile entry in %s for sha256 %s at offset %d: %w",
+			loc.PackKey, loc.Entry.SHA256Hex(), loc.Entry.DataOffset, err)
+	}
+	if loc.Entry.SHA256 != [32]byte{} {
+		actualSHA, err := computeStreamSHA256(stream)
+		if err != nil {
+			errutil.CloseAndLog(stream, "decoded stream")
+			return nil, fmt.Errorf("corrupt packfile entry in %s for sha256 %s at offset %d: %w",
+				loc.PackKey, loc.Entry.SHA256Hex(), loc.Entry.DataOffset, err)
+		}
+		if actualSHA != loc.Entry.SHA256 {
+			errutil.CloseAndLog(stream, "decoded stream")
+			return nil, fmt.Errorf("corrupt packfile entry in %s for sha256 %s at offset %d: checksum mismatch: got %x, expected %x",
+				loc.PackKey, loc.Entry.SHA256Hex(), loc.Entry.DataOffset, actualSHA, loc.Entry.SHA256)
+		}
+	}
+	return stream, nil
+}
+
 // GetBlob retrieves a blob as a ByteStream directly.
 func (s *Store) GetBlob(ctx context.Context, sha256Hex string) (ByteStream, error) {
 	s.mu.RLock()
@@ -377,69 +468,22 @@ func (s *Store) GetBlob(ctx context.Context, sha256Hex string) (ByteStream, erro
 	s.mu.RUnlock()
 
 	if found {
-		if localPack != nil {
-			localPack.RecordRead(s.now())
-			stream, err := localPack.ReadBlob(ctx, loc.Entry)
-			if err != nil {
-				if errors.Is(err, ErrPackClosed) {
-					scoped.Log(ctx).V(2).Info("local pack closed during read of blob, falling back to backend", "pack", loc.PackKey, "blob", sha256Hex, "err", err)
-				} else {
-					scoped.Log(ctx).Info("failed to read blob from local pack, falling back to backend", "blob", sha256Hex, "pack", loc.PackKey, "err", err)
-				}
-			} else {
-				return stream, nil
-			}
-		}
-
-		if loc.IsStandalone {
-			var buf bytes.Buffer
-			if err := s.backend.GetObject(ctx, "", s.blobKey(sha256Hex), 0, 0, &buf); err != nil {
-				return nil, err
-			}
-			stream, _, err := DecodeLooseBlob(ctx, &buf)
-			return stream, err
-		}
-
-		// Read range from packfile
-		var buf bytes.Buffer
-		if err := s.backend.GetObject(ctx, "", loc.PackKey, int64(loc.Entry.DataOffset), int64(loc.Entry.StoredLength), &buf); err != nil {
-			return nil, fmt.Errorf("failed to read blob slice from pack %s: %w", loc.PackKey, err)
-		}
-		if loc.PackVersion == VersionV1 {
-			return DecodeBlobFromPayload(ctx, &buf, loc.Entry)
-		}
-		if int64(buf.Len()) != int64(loc.Entry.StoredLength) {
-			return nil, fmt.Errorf("corrupt packfile entry in %s for sha256 %s at offset %d: expected stored length %d, got %d",
-				loc.PackKey, loc.Entry.SHA256Hex(), loc.Entry.DataOffset, loc.Entry.StoredLength, buf.Len())
-		}
-		stream, err := decodePayloadToByteStream(ctx, &buf, loc.Entry.Encoding, int64(loc.Entry.FinalLength))
-		if err != nil {
-			return nil, fmt.Errorf("corrupt packfile entry in %s for sha256 %s at offset %d: %w",
-				loc.PackKey, loc.Entry.SHA256Hex(), loc.Entry.DataOffset, err)
-		}
-		if loc.Entry.SHA256 != [32]byte{} {
-			actualSHA, err := computeStreamSHA256(stream)
-			if err != nil {
-				errutil.CloseAndLog(stream, "decoded stream")
-				return nil, fmt.Errorf("corrupt packfile entry in %s for sha256 %s at offset %d: %w",
-					loc.PackKey, loc.Entry.SHA256Hex(), loc.Entry.DataOffset, err)
-			}
-			if actualSHA != loc.Entry.SHA256 {
-				errutil.CloseAndLog(stream, "decoded stream")
-				return nil, fmt.Errorf("corrupt packfile entry in %s for sha256 %s at offset %d: checksum mismatch: got %x, expected %x",
-					loc.PackKey, loc.Entry.SHA256Hex(), loc.Entry.DataOffset, actualSHA, loc.Entry.SHA256)
-			}
-		}
-		return stream, nil
+		return s.readLocatedBlob(ctx, sha256Hex, loc, localPack)
 	}
 
 	// 1. Try standalone loose blob directly
 	standaloneKey := s.blobKey(sha256Hex)
 	var looseBuf bytes.Buffer
-	if err := s.backend.GetObject(ctx, "", standaloneKey, 0, 0, &looseBuf); err == nil && looseBuf.Len() >= SingleBlobHeaderSize {
+	var looseDecodeErr error
+	if err := s.backend.GetObject(ctx, "", standaloneKey, 0, 0, &looseBuf); err != nil {
+		if !errors.Is(err, ErrObjectNotFound) {
+			return nil, fmt.Errorf("failed to probe loose blob %s: %w", sha256Hex, err)
+		}
+	} else {
 		stream, _, err := DecodeLooseBlob(ctx, &looseBuf)
 		if err != nil {
-			scoped.Log(ctx).Info("failed to decode standalone loose blob", "path", standaloneKey, "err", err)
+			scoped.Log(ctx).Error(err, "failed to decode standalone loose blob", "path", standaloneKey)
+			looseDecodeErr = fmt.Errorf("failed to decode standalone loose blob %s: %w", sha256Hex, err)
 		} else {
 			s.mu.Lock()
 			s.shaToLocation[sha256Hex] = BlobLocation{IsStandalone: true}
@@ -450,46 +494,28 @@ func (s *Store) GetBlob(ctx context.Context, sha256Hex string) (ByteStream, erro
 
 	// 2. Try refreshing pack indexes
 	// TODO: cache miss rate limiting to avoid refreshing on every unknown blob
-	if err := s.RefreshIndexes(ctx); err != nil {
-		scoped.Log(ctx).Info("RefreshIndexes failed during blob fetch", "blob", sha256Hex, "err", err)
-	}
+	refreshErr := s.RefreshIndexes(ctx)
 
 	s.mu.RLock()
 	loc, found = s.shaToLocation[sha256Hex]
+	if found && loc.PackKey != "" {
+		localPack = s.localPacks[loc.PackKey]
+	}
 	s.mu.RUnlock()
 
 	if found {
-		var buf bytes.Buffer
-		if err := s.backend.GetObject(ctx, "", loc.PackKey, int64(loc.Entry.DataOffset), int64(loc.Entry.StoredLength), &buf); err != nil {
-			return nil, fmt.Errorf("failed to read blob from pack %s: %w", loc.PackKey, err)
+		if loc.IsStandalone && looseDecodeErr != nil {
+			return nil, looseDecodeErr
 		}
-		if loc.PackVersion == VersionV1 {
-			return DecodeBlobFromPayload(ctx, &buf, loc.Entry)
-		}
-		if int64(buf.Len()) != int64(loc.Entry.StoredLength) {
-			return nil, fmt.Errorf("corrupt packfile entry in %s for sha256 %s at offset %d: expected stored length %d, got %d",
-				loc.PackKey, loc.Entry.SHA256Hex(), loc.Entry.DataOffset, loc.Entry.StoredLength, buf.Len())
-		}
-		stream, err := decodePayloadToByteStream(ctx, &buf, loc.Entry.Encoding, int64(loc.Entry.FinalLength))
-		if err != nil {
-			return nil, fmt.Errorf("corrupt packfile entry in %s for sha256 %s at offset %d: %w",
-				loc.PackKey, loc.Entry.SHA256Hex(), loc.Entry.DataOffset, err)
-		}
-		if loc.Entry.SHA256 != [32]byte{} {
-			actualSHA, err := computeStreamSHA256(stream)
-			if err != nil {
-				errutil.CloseAndLog(stream, "decoded stream")
-				return nil, fmt.Errorf("corrupt packfile entry in %s for sha256 %s at offset %d: %w",
-					loc.PackKey, loc.Entry.SHA256Hex(), loc.Entry.DataOffset, err)
-			}
-			if actualSHA != loc.Entry.SHA256 {
-				errutil.CloseAndLog(stream, "decoded stream")
-				return nil, fmt.Errorf("corrupt packfile entry in %s for sha256 %s at offset %d: checksum mismatch: got %x, expected %x",
-					loc.PackKey, loc.Entry.SHA256Hex(), loc.Entry.DataOffset, actualSHA, loc.Entry.SHA256)
-			}
-		}
-		return stream, nil
+		return s.readLocatedBlob(ctx, sha256Hex, loc, localPack)
 	}
 
-	return nil, fmt.Errorf("blob %s not found", sha256Hex)
+	if refreshErr != nil {
+		return nil, fmt.Errorf("failed to refresh blob indexes for %s: %w", sha256Hex, refreshErr)
+	}
+	if looseDecodeErr != nil {
+		return nil, looseDecodeErr
+	}
+
+	return nil, fmt.Errorf("blob %s: %w", sha256Hex, ErrNotFound)
 }

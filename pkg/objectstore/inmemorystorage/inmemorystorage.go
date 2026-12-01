@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/internal/storeerrors"
 )
 
 type memoryObject struct {
@@ -87,7 +88,7 @@ func (backend *Backend) GetObject(ctx context.Context, volumeID, key string, off
 	storageKey := backend.storageKey(volumeID, key)
 	obj, ok := backend.objects[storageKey]
 	if !ok {
-		return fmt.Errorf("object %s not found in volume %s", key, volumeID)
+		return fmt.Errorf("object %s not found in volume %s: %w", key, volumeID, storeerrors.ErrNotFound)
 	}
 
 	total := int64(len(obj.data))
