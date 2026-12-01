@@ -90,6 +90,10 @@ E2E test scripts format output via `gotestsum`, pinned via Go's `tool` directive
 
 `dev/ci/presubmits/ap-test-race` is the race gate that runs unit and integration tests with the Go race detector enabled (`-race -count=1 -short`). Packages are added to it as they become race-clean (currently `pkg/sds/...`, `pkg/wal/...`, `pkg/objectfs/fuse/...`, `pkg/objectfs/blob/...`, and `pkg/objectfs/controller/...`). Always run `ap-test-race` locally (e.g., `GOTOOLCHAIN=auto ./dev/ci/presubmits/ap-test-race`) before pushing changes to those packages.
 
+### Repository-Local Linters (`ap-lint-local`)
+
+`dev/ci/presubmits/ap-lint-local` runs repository-local Go analyzers built from `dev/linters/` against every Go module in the repository for Linux (a temporary presubmit until `ap lint` discovers `dev/linters/` itself). `dev/linters/` is its own Go module so `golang.org/x/tools` stays out of the root module; each analyzer lives in `dev/linters/<name>/` exporting `var Analyzer *analysis.Analyzer` with `analysistest` fixtures in `testdata/`, and `dev/linters/main.go` registers them with `unitchecker.Main`. Run it via `./dev/ci/presubmits/ap-lint-local`, or by hand with `go -C dev/linters build -o /tmp/linters . && GOOS=linux go vet -vettool=/tmp/linters ./...`.
+
 ---
 
 ## 3. Troubleshooting & Diagnostics
