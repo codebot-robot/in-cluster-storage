@@ -743,10 +743,32 @@ func (s *Server) getOrCreateStreamLocked(streamID uuid.UUID, uploadedTo uint64) 
 	return state
 }
 
-func (s *Server) getOrCreateStream(ctx context.Context, streamID uuid.UUID) *streamState {
+// objectStoreUnavailableResendDelay is the delay advertised to a caller whose
+// stream could not be listed because the object store is unavailable.
+const objectStoreUnavailableResendDelay = 1 * time.Second
+
+// streamListingStatus converts a failure to load a stream's sealed files into
+// a gRPC status. An unavailable object store asks the caller to send the call
+// again; the stream is not treated as empty. Details stay in the log.
+func streamListingStatus(ctx context.Context, streamID uuid.UUID, err error) error {
+	scoped.Log(ctx).Error(err, "failed to load sealed files for stream", "stream", streamID)
+	if errors.Is(err, objectstore.ErrUnavailable) {
+		return grpcutil.ResendStatus("object store unavailable", objectStoreUnavailableResendDelay)
+	}
+	return status.Error(codes.Internal, "failed to load stream state")
+}
+
+// getOrCreateStream finds or creates the stream state for streamID, loading
+// the stream's sealed files first. It fails if the stream has never been
+// listed in this process and the listing fails.
+func (s *Server) getOrCreateStream(ctx context.Context, streamID uuid.UUID) (*streamState, error) {
 	var uploadedTo uint64
 	if s.streamStore != nil {
-		uploadedTo = s.streamStore.EnsureDiscovered(ctx, streamID)
+		var err error
+		uploadedTo, err = s.streamStore.EnsureDiscovered(ctx, streamID)
+		if err != nil {
+			return nil, streamListingStatus(ctx, streamID, err)
+		}
 	}
 
 	s.mu.Lock()
@@ -757,7 +779,7 @@ func (s *Server) getOrCreateStream(ctx context.Context, streamID uuid.UUID) *str
 	state.raiseWatermarksLocked(uploadedTo)
 	state.mu.Unlock()
 
-	return state
+	return state, nil
 }
 
 // attachSession attaches an Append session to its stream state after acquiring
@@ -778,7 +800,11 @@ func (s *Server) getOrCreateStream(ctx context.Context, streamID uuid.UUID) *str
 func (s *Server) attachSession(ctx context.Context, streamID uuid.UUID, sessionEpoch uint64, clientID string) (retState *streamState, retWitnessSeq uint64, retS3Seq uint64, retResumed bool, retErr error) {
 	var uploadedTo uint64
 	if s.streamStore != nil {
-		uploadedTo = s.streamStore.EnsureDiscovered(ctx, streamID)
+		var err error
+		uploadedTo, err = s.streamStore.EnsureDiscovered(ctx, streamID)
+		if err != nil {
+			return nil, 0, 0, false, streamListingStatus(ctx, streamID, err)
+		}
 	}
 
 	s.mu.Lock()
@@ -1858,7 +1884,9 @@ func (s *Server) SealStreams(ctx context.Context) error {
 
 // SealStream seals and uploads a specific stream with records.
 func (s *Server) SealStream(ctx context.Context, streamID uuid.UUID) error {
-	_ = s.getOrCreateStream(ctx, streamID)
+	if _, err := s.getOrCreateStream(ctx, streamID); err != nil {
+		return err
+	}
 	_, err := s.streamStore.SealStream(ctx, streamID)
 	s.checkAggregatedSegmentGC(ctx)
 	return err
@@ -1870,7 +1898,9 @@ func (s *Server) TrimStreamHistory(ctx context.Context, streamID uuid.UUID, trim
 }
 
 func (s *Server) tailPerStream(ctx context.Context, streamID uuid.UUID, req *pb.TailRequest, stream pb.WalBuffer_TailServer) error {
-	_ = s.getOrCreateStream(ctx, streamID)
+	if _, err := s.getOrCreateStream(ctx, streamID); err != nil {
+		return err
+	}
 	fromSeq := req.FromStreamSeq
 	fromPos := req.FromPosition
 	firstSent := false
@@ -1920,7 +1950,10 @@ func (s *Server) tailPerStream(ctx context.Context, streamID uuid.UUID, req *pb.
 		}
 
 		// 1. Stream records from sealed files
-		sealedList := w.getSealedMetas(ctx, s.backend)
+		sealedList, err := w.getSealedMetas(ctx, s.streamStore)
+		if err != nil {
+			return streamListingStatus(ctx, streamID, err)
+		}
 		for _, sm := range sealedList {
 			if sm.ToSeq <= fromSeq {
 				continue

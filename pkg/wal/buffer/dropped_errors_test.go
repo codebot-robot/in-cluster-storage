@@ -100,7 +100,7 @@ func TestStreamWriter_RecoverStream_ReadDirError(t *testing.T) {
 	store := NewStreamStore(dataDir, backend, time.Hour, DefaultStreamSealBytes)
 	defer func() { _ = store.Close(ctx) }()
 	w := store.getOrCreateStream(streamID)
-	err := w.recoverStream(ctx, backend, nil)
+	err := w.recoverStream(ctx, store, nil)
 	if err == nil {
 		t.Fatalf("expected error from recoverStream when ReadDir fails, got nil")
 	}
@@ -130,7 +130,7 @@ func TestStreamWriter_RecoverStream_ScanOpenSegmentFailure(t *testing.T) {
 	defer func() { _ = store.Close(ctx) }()
 	w := store.getOrCreateStream(streamID)
 
-	err := w.recoverStream(ctx, backend, nil)
+	err := w.recoverStream(ctx, store, nil)
 	if err == nil {
 		t.Fatalf("expected error from recoverStream when open segment cannot be scanned, got nil")
 	}

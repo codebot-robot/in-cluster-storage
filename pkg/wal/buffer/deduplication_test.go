@@ -115,7 +115,7 @@ func TestAppend_DuplicateSplitAcrossBatches(t *testing.T) {
 	streamID := uuid.New()
 	appendDirectRecord(t, server, streamID, 1, []byte("record-1"))
 
-	streamState := server.getOrCreateStream(ctx, streamID)
+	streamState := mustGetOrCreateStream(t, ctx, server, streamID)
 	streamState.mu.Lock()
 	streamState.inFlight++
 	streamState.mu.Unlock()

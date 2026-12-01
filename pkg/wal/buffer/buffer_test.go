@@ -81,9 +81,19 @@ func startTestServerWithBatchDelay(t *testing.T, backend objectstore.Backend, da
 	return server, listener.Addr().String(), cleanup
 }
 
+// mustGetOrCreateStream gets or creates the stream state and fails the test on error.
+func mustGetOrCreateStream(t *testing.T, ctx context.Context, server *Server, streamID uuid.UUID) *streamState {
+	t.Helper()
+	state, err := server.getOrCreateStream(ctx, streamID)
+	if err != nil {
+		t.Fatalf("getOrCreateStream(%s) failed: %v", streamID, err)
+	}
+	return state
+}
+
 func appendDirectRecord(t *testing.T, server *Server, streamID uuid.UUID, streamSeq uint64, payload []byte) {
 	ctx := t.Context()
-	st := server.getOrCreateStream(ctx, streamID)
+	st := mustGetOrCreateStream(t, ctx, server, streamID)
 	st.mu.Lock()
 	st.inFlight++
 	st.mu.Unlock()
@@ -598,7 +608,7 @@ func TestTailMemoryBounded(t *testing.T) {
 	defer srv.Close()
 
 	streamID := uuid.New()
-	st := srv.getOrCreateStream(ctx, streamID)
+	st := mustGetOrCreateStream(t, ctx, srv, streamID)
 
 	const recordCount = 2000
 	errCh := make(chan error, 1)
