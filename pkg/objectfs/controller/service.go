@@ -1591,36 +1591,47 @@ func (s *Server) GetBlob(req *pb.GetBlobRequest, stream pb.ObjectFSController_Ge
 		return status.Error(codes.InvalidArgument, "limit cannot be negative")
 	}
 
-	bStream, err := s.blobStore.GetBlob(stream.Context(), sha)
+	ctx := stream.Context()
+	blobStream, err := s.blobStore.GetBlob(ctx, sha)
 	if err != nil {
-		return status.Errorf(codes.NotFound, "failed to get blob: %v", err)
+		if errors.Is(err, blob.ErrNotFound) {
+			return status.Errorf(codes.NotFound, "blob %s not found", sha)
+		}
+		if errors.Is(err, objectstore.ErrUnavailable) {
+			return grpcutil.ResendStatus("object store unavailable", time.Second)
+		}
+		scoped.Log(ctx).Error(err, "failed to get blob", "sha256", sha)
+		return status.Errorf(codes.Internal, "failed to get blob %s", sha)
 	}
-	defer errutil.CloseAndLog(bStream, "blob stream")
+	defer errutil.CloseAndLog(blobStream, "blob stream")
 
 	if offset > 0 {
-		if _, err := bStream.Seek(offset, io.SeekStart); err != nil {
-			return status.Errorf(codes.Internal, "failed seeking to offset %d: %v", offset, err)
+		if _, err := blobStream.Seek(offset, io.SeekStart); err != nil {
+			scoped.Log(ctx).Error(err, "failed seeking blob", "sha256", sha, "offset", offset)
+			return status.Errorf(codes.Internal, "failed seeking blob %s", sha)
 		}
 	}
 
-	var r io.Reader = bStream
+	var reader io.Reader = blobStream
 	if limit > 0 {
-		r = io.LimitReader(bStream, limit)
+		reader = io.LimitReader(blobStream, limit)
 	}
 
-	buf := make([]byte, 64*1024)
+	buffer := make([]byte, 64*1024)
 	for {
-		n, rErr := r.Read(buf)
-		if n > 0 {
-			if err := stream.Send(&pb.GetBlobResponse{Data: buf[:n]}); err != nil {
-				return status.Errorf(codes.Internal, "failed to send blob chunk: %v", err)
+		bytesRead, readErr := reader.Read(buffer)
+		if bytesRead > 0 {
+			if err := stream.Send(&pb.GetBlobResponse{Data: buffer[:bytesRead]}); err != nil {
+				scoped.Log(ctx).Error(err, "failed to send blob chunk", "sha256", sha)
+				return status.Errorf(codes.Internal, "failed to send blob %s", sha)
 			}
 		}
-		if rErr == io.EOF {
+		if readErr == io.EOF {
 			break
 		}
-		if rErr != nil {
-			return status.Errorf(codes.Internal, "failed reading blob: %v", rErr)
+		if readErr != nil {
+			scoped.Log(ctx).Error(readErr, "failed reading blob", "sha256", sha)
+			return status.Errorf(codes.Internal, "failed reading blob %s", sha)
 		}
 	}
 
