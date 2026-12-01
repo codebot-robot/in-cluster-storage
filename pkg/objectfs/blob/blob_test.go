@@ -88,7 +88,7 @@ func (backend *testMemoryBackend) GetObject(ctx context.Context, volumeID, key s
 	storageKey := backend.storageKey(volumeID, key)
 	obj, ok := backend.objects[storageKey]
 	if !ok {
-		return fmt.Errorf("object %s not found in volume %s", key, volumeID)
+		return fmt.Errorf("object %s not found in volume %s: %w", key, volumeID, ErrObjectNotFound)
 	}
 
 	total := int64(len(obj.data))
