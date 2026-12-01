@@ -2036,3 +2036,161 @@ func TestWaitPermanentWhileFlushInFlight(t *testing.T) {
 		t.Fatalf("expected permanent watermark >= %d, got %d", seq2, permanent)
 	}
 }
+
+func TestStreamState_ClosedIsTerminal(t *testing.T) {
+	stream := &streamImpl{state: stateConnecting{}}
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+
+	if previous := stream.setStateLocked(stateVerifying{}); previous != (stateConnecting{}) {
+		t.Fatalf("expected previous state stateConnecting, got %T", previous)
+	}
+	closedState := stateClosed{degraded: &DegradedError{Cause: errors.New("truncate failed")}}
+	if previous := stream.setStateLocked(closedState); previous != (stateVerifying{}) {
+		t.Fatalf("expected previous state stateVerifying, got %T", previous)
+	}
+
+	for _, next := range []streamState{
+		stateConnecting{},
+		stateVerifying{},
+		stateReady{},
+		stateDegraded{err: &DegradedError{Cause: errors.New("other")}, truncateSeq: 1},
+		stateClosed{},
+	} {
+		if previous := stream.setStateLocked(next); previous != closedState {
+			t.Fatalf("setStateLocked(%T): expected previous state %+v, got %+v", next, closedState, previous)
+		}
+		if stream.state != closedState {
+			t.Fatalf("setStateLocked(%T): expected state to stay %+v, got %+v", next, closedState, stream.state)
+		}
+	}
+}
+
+func TestClose_PreservesDegradedError(t *testing.T) {
+	cancelCtx, cancelFunc := context.WithCancel(t.Context())
+	degradedErr := &DegradedError{Cause: errors.New("truncate failed"), At: time.Now()}
+	replicationDone := make(chan struct{})
+	close(replicationDone)
+	stream := &streamImpl{
+		state:               stateDegraded{err: degradedErr, truncateSeq: 2},
+		closing:             make(chan struct{}),
+		replicationDone:     replicationDone,
+		initialHelloAckDone: make(chan struct{}),
+		cancelCtx:           cancelCtx,
+		cancelFunc:          cancelFunc,
+	}
+
+	if err := stream.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if got := stream.Degraded(); got != degradedErr {
+		t.Fatalf("Degraded after Close = %v, want %v", got, degradedErr)
+	}
+	if _, err := stream.Append(t.Context(), []byte("x")); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Append after Close = %v, want ErrClosed", err)
+	}
+}
+
+func TestAppendWaitsWhileVerifying(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	handle := startBufferServer(t, inmemorystorage.New(), t.TempDir())
+	streamID := uuid.New()
+
+	seedStream, err := Open(ctx, t.TempDir(), streamID, handle.addr, WithoutFsync())
+	if err != nil {
+		t.Fatalf("Open seedStream failed: %v", err)
+	}
+	appendAndWaitWitness(t, seedStream, "auth-record-1")
+	if err := seedStream.Close(); err != nil {
+		t.Fatalf("seedStream.Close failed: %v", err)
+	}
+
+	clientDir := t.TempDir()
+	writeLocalSegmentRecords(t, clientDir, streamID, 2, "divergent-record")
+	realStore, recovered, err := wal.NewClientSegmentStore(clientDir, fmt.Sprintf("stream-%s", streamID.String()), 100)
+	if err != nil {
+		t.Fatalf("NewClientSegmentStore failed: %v", err)
+	}
+
+	// Hold the second Append stream open so the stream stays in stateVerifying
+	// after degraded truncate recovery succeeds.
+	var appendCalls atomic.Int32
+	secondHandshakeStarted := make(chan struct{})
+	releaseHandshake := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseHandshake) }) }
+
+	interceptor := func(ctx context.Context, description *grpc.StreamDesc, connection *grpc.ClientConn, method string, streamer grpc.Streamer, callOptions ...grpc.CallOption) (grpc.ClientStream, error) {
+		if method == "/wal.v1alpha1.WalBuffer/Append" && appendCalls.Add(1) == 2 {
+			close(secondHandshakeStarted)
+			select {
+			case <-releaseHandshake:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return streamer(ctx, description, connection, method, callOptions...)
+	}
+
+	stream, err := Open(ctx, clientDir, streamID, handle.addr,
+		WithStore(&faultInjectingStore{SegmentStore: realStore}, recovered),
+		WithDegradedRetryBackoff(10*time.Millisecond, 50*time.Millisecond),
+		WithDialOptions(grpc.WithStreamInterceptor(interceptor)),
+	)
+	if err != nil {
+		t.Fatalf("expected Open to succeed in degraded state, got: %v", err)
+	}
+	defer func() {
+		release()
+		if err := stream.Close(); err != nil {
+			t.Errorf("stream.Close failed: %v", err)
+		}
+	}()
+
+	select {
+	case <-secondHandshakeStarted:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for post-recovery handshake: %v", ctx.Err())
+	}
+
+	type appendResult struct {
+		sequence uint64
+		err      error
+	}
+	appendDone := make(chan appendResult, 1)
+	appendBlocked := make(chan struct{})
+	var doneCalls atomic.Int32
+	appendCtx := &notifyingContext{
+		Context: ctx,
+		onDone: func() {
+			if doneCalls.Add(1) == 2 {
+				close(appendBlocked)
+			}
+		},
+	}
+	go func() {
+		sequence, err := stream.Append(appendCtx, []byte("after-recovery"))
+		appendDone <- appendResult{sequence: sequence, err: err}
+	}()
+
+	select {
+	case result := <-appendDone:
+		t.Fatalf("Append returned while state was verifying (seq=%d, err=%v)", result.sequence, result.err)
+	case <-appendBlocked:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for Append to block while verifying: %v", ctx.Err())
+	}
+
+	release()
+
+	select {
+	case result := <-appendDone:
+		if result.err != nil || result.sequence != 2 {
+			t.Fatalf("Append after handshake: got (seq=%d, err=%v), want (2, nil)", result.sequence, result.err)
+		}
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for Append to complete after handshake: %v", ctx.Err())
+	}
+}

@@ -27,7 +27,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
@@ -236,6 +235,55 @@ type syncWaiter struct {
 	done         chan error
 }
 
+// streamState is the lifecycle state of a stream handle. Guarded by streamImpl.mu.
+// Every state answers the questions callers ask of it so a new state cannot
+// compile until it handles each one.
+type streamState interface {
+	UnusableError() error
+	DegradedError() *DegradedError
+}
+
+// stateConnecting means no HelloAck has been received, so the buffer cannot
+// have granted this handle the writer lock.
+type stateConnecting struct{}
+
+func (stateConnecting) UnusableError() error          { return nil }
+func (stateConnecting) DegradedError() *DegradedError { return nil }
+
+// stateVerifying means a HelloAck has been received (or degraded truncation
+// just succeeded) and the local records are not yet reconciled with the buffer.
+// Append blocks.
+type stateVerifying struct{}
+
+func (stateVerifying) UnusableError() error          { return nil }
+func (stateVerifying) DegradedError() *DegradedError { return nil }
+
+// stateReady means the local records agree with the buffer. It persists across
+// reconnects.
+type stateReady struct{}
+
+func (stateReady) UnusableError() error          { return nil }
+func (stateReady) DegradedError() *DegradedError { return nil }
+
+// stateDegraded means the local truncate failed and every call fails with err
+// until the background truncate retry succeeds.
+type stateDegraded struct {
+	err         *DegradedError
+	truncateSeq uint64
+}
+
+func (s stateDegraded) UnusableError() error          { return s.err }
+func (s stateDegraded) DegradedError() *DegradedError { return s.err }
+
+// stateClosed is terminal: Close has been called. degraded carries the prior
+// degraded error, if any, so Degraded() still reports it after Close.
+type stateClosed struct {
+	degraded *DegradedError
+}
+
+func (stateClosed) UnusableError() error            { return ErrClosed }
+func (s stateClosed) DegradedError() *DegradedError { return s.degraded }
+
 type streamImpl struct {
 	dir      string
 	streamID uuid.UUID
@@ -257,15 +305,14 @@ type streamImpl struct {
 	flushInFlight bool
 	// flushRequestedWhileInFlight tracks whether a flush was requested while a Flush RPC was in flight.
 	flushRequestedWhileInFlight bool
-	degradedTruncateSeq         uint64
-	reconciling                 bool
+	// state is the lifecycle state. Change it only through setStateLocked.
+	state streamState
 	// lastSessionErr records the most recent error from a failed replication session. Guarded by mu.
 	lastSessionErr error
 
 	initialHelloAckDone chan struct{}
 	initialHelloAckOnce sync.Once
 	initialHelloAckErr  error
-	degradedErr         *DegradedError
 
 	// Retained in-memory records queue for network sending & replay
 	retainedMu      sync.RWMutex
@@ -278,12 +325,8 @@ type streamImpl struct {
 	closing chan struct{}
 	// replicationDone is closed when backgroundReplicationLoop returns.
 	replicationDone chan struct{}
-	// helloAckReceived is set once the first HelloAck is received, so Close only waits
-	// for a clean writer-lock release when a lock may have been granted.
-	helloAckReceived atomic.Bool
 	// releaseTimeout is the maximum time Close waits for a clean writer-lock release.
 	releaseTimeout time.Duration
-	closed         atomic.Bool
 	wg             sync.WaitGroup
 
 	replicationLevel Level
@@ -357,6 +400,7 @@ func openStream(ctx context.Context, dir string, streamID uuid.UUID, target stri
 		witnessSeq:          0,
 		s3Seq:               0,
 		retainedBytes:       retainedBytes,
+		state:               stateConnecting{},
 		retainedRecords:     recovered,
 		newRecordSignal:     make(chan struct{}, 1),
 		cancelCtx:           cancelCtx,
@@ -401,7 +445,7 @@ func openStream(ctx context.Context, dir string, streamID uuid.UUID, target stri
 	case <-s.initialHelloAckDone:
 		s.mu.RLock()
 		initErr := s.initialHelloAckErr
-		isDegraded := s.degradedErr != nil
+		_, isDegraded := s.state.(stateDegraded)
 		s.mu.RUnlock()
 		if initErr != nil && !isDegraded {
 			errutil.CloseAndLog(s, "wal stream")
@@ -432,17 +476,12 @@ func openStream(ctx context.Context, dir string, streamID uuid.UUID, target stri
 
 // Append writes locally without per-record fsync, applying backpressure if retained bytes exceed maxRetainedBytes.
 func (s *streamImpl) Append(ctx context.Context, payload []byte) (uint64, error) {
-	if s.closed.Load() {
-		return 0, ErrClosed
-	}
-
 	s.mu.RLock()
-	if s.degradedErr != nil {
-		err := s.degradedErr
-		s.mu.RUnlock()
+	err := s.unusableErrorLocked()
+	s.mu.RUnlock()
+	if err != nil {
 		return 0, err
 	}
-	s.mu.RUnlock()
 
 	select {
 	case <-s.initialHelloAckDone:
@@ -460,13 +499,17 @@ func (s *streamImpl) Append(ctx context.Context, payload []byte) (uint64, error)
 
 	recordSize := int64(wal.ClientHeaderSize + len(payload))
 
-	// Degraded mode / backpressure / divergence-reconciliation check: block if retained bytes exceed maxRetainedBytes or while reconciling handshake
+	// Degraded mode / backpressure / divergence-reconciliation check: block if retained bytes exceed maxRetainedBytes or while the state is verifying
+	needsWaitLocked := func() bool {
+		_, verifying := s.state.(stateVerifying)
+		return (verifying || s.retainedBytes+recordSize > s.opts.maxRetainedBytes) && s.unusableErrorLocked() == nil
+	}
 	s.mu.Lock()
-	for (s.reconciling || s.retainedBytes+recordSize > s.opts.maxRetainedBytes) && !s.closed.Load() && s.degradedErr == nil {
+	for needsWaitLocked() {
 		doneCh := make(chan struct{})
 		go func() {
 			s.mu.Lock()
-			for (s.reconciling || s.retainedBytes+recordSize > s.opts.maxRetainedBytes) && !s.closed.Load() && s.degradedErr == nil {
+			for needsWaitLocked() {
 				s.cond.Wait()
 			}
 			s.mu.Unlock()
@@ -484,13 +527,7 @@ func (s *streamImpl) Append(ctx context.Context, payload []byte) (uint64, error)
 		s.mu.Lock()
 	}
 
-	if s.closed.Load() {
-		s.mu.Unlock()
-		return 0, ErrClosed
-	}
-
-	if s.degradedErr != nil {
-		err := s.degradedErr
+	if err := s.unusableErrorLocked(); err != nil {
 		s.mu.Unlock()
 		return 0, err
 	}
@@ -537,14 +574,9 @@ func (s *streamImpl) waitFor(ctx context.Context, seq uint64, level Level, reque
 	}
 
 	s.mu.Lock()
-	if s.degradedErr != nil {
-		err := s.degradedErr
+	if err := s.unusableErrorLocked(); err != nil {
 		s.mu.Unlock()
 		return err
-	}
-	if s.closed.Load() {
-		s.mu.Unlock()
-		return ErrClosed
 	}
 	if seq > s.localSeq {
 		s.mu.Unlock()
@@ -589,7 +621,7 @@ func (s *streamImpl) waitFor(ctx context.Context, seq uint64, level Level, reque
 // reached witness durability. s.mu must be held by the caller. The Flush RPC
 // runs asynchronously in its own goroutine with no locks held.
 func (s *streamImpl) triggerFlushLocked() {
-	if s.closed.Load() {
+	if _, closed := s.state.(stateClosed); closed {
 		return
 	}
 	if s.flushInFlight {
@@ -654,13 +686,8 @@ func (s *streamImpl) notifyWaitersLocked() {
 // a Flush RPC is triggered on the active buffer once seq reaches Witness durability,
 // rather than relying solely on the periodic flush.
 func (s *streamImpl) Wait(ctx context.Context, seq uint64, level Level, requestFlush bool) error {
-	if s.closed.Load() {
-		return ErrClosed
-	}
-
 	s.mu.RLock()
-	if s.degradedErr != nil {
-		err := s.degradedErr
+	if err := s.unusableErrorLocked(); err != nil {
 		s.mu.RUnlock()
 		return err
 	}
@@ -707,13 +734,8 @@ func (s *streamImpl) Wait(ctx context.Context, seq uint64, level Level, requestF
 
 // Flush asks the service to flush to permanent storage and waits for the permanent ack of everything appended so far.
 func (s *streamImpl) Flush(ctx context.Context) error {
-	if s.closed.Load() {
-		return ErrClosed
-	}
-
 	s.mu.RLock()
-	if s.degradedErr != nil {
-		err := s.degradedErr
+	if err := s.unusableErrorLocked(); err != nil {
 		s.mu.RUnlock()
 		return err
 	}
@@ -769,50 +791,73 @@ func (s *streamImpl) RecoveredRecords() []*wal.ClientRecord {
 func (s *streamImpl) Degraded() *DegradedError {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.degradedErr
+	return s.state.DegradedError()
 }
 
-func (s *streamImpl) setDegradedLocked(ctx context.Context, cause error, truncateSeq uint64) *DegradedError {
-	if s.degradedErr != nil {
-		return s.degradedErr
+// setStateLocked moves the stream to next, wakes Append callers blocked on the
+// state, and returns the previous state. stateClosed is terminal: once closed
+// the state never changes. s.mu must be held for writing.
+func (s *streamImpl) setStateLocked(next streamState) streamState {
+	previous := s.state
+	if _, closed := previous.(stateClosed); closed {
+		return previous
 	}
-	s.degradedErr = &DegradedError{
-		Cause: cause,
-		At:    time.Now(),
-	}
-	s.degradedTruncateSeq = truncateSeq
-	s.reconciling = true
-	scoped.Log(ctx).Error(s.degradedErr, "WAL client stream degraded")
-	for _, w := range s.waiters {
-		w.done <- s.degradedErr
-	}
-	s.waiters = nil
+	s.state = next
 	if s.cond != nil {
 		s.cond.Broadcast()
 	}
-	return s.degradedErr
+	return previous
+}
+
+// unusableErrorLocked returns the error every public call fails with while the
+// stream is closed or degraded, and nil otherwise. s.mu must be held.
+func (s *streamImpl) unusableErrorLocked() error {
+	return s.state.UnusableError()
+}
+
+func (s *streamImpl) setDegradedLocked(ctx context.Context, cause error, truncateSeq uint64) *DegradedError {
+	if existing := s.state.DegradedError(); existing != nil {
+		return existing
+	}
+	degradedErr := &DegradedError{
+		Cause: cause,
+		At:    time.Now(),
+	}
+	scoped.Log(ctx).Error(degradedErr, "WAL client stream degraded")
+	for _, w := range s.waiters {
+		w.done <- degradedErr
+	}
+	s.waiters = nil
+	s.setStateLocked(stateDegraded{
+		err:         degradedErr,
+		truncateSeq: truncateSeq,
+	})
+	return degradedErr
 }
 
 // Close closes the stream, asking the active replication session to end cleanly
 // so the server releases the writer lock, then stopping background tasks and closing local store.
 func (s *streamImpl) Close() error {
-	if s.closed.Swap(true) {
+	s.mu.Lock()
+	previous := s.setStateLocked(stateClosed{degraded: s.state.DegradedError()})
+	if _, closed := previous.(stateClosed); closed {
+		s.mu.Unlock()
 		return nil
 	}
-
 	close(s.closing)
-	s.initialHelloAckOnce.Do(func() {
-		close(s.initialHelloAckDone)
-	})
-	s.mu.Lock()
 	for _, w := range s.waiters {
 		w.done <- ErrClosed
 	}
 	s.waiters = nil
-	s.cond.Broadcast()
 	s.mu.Unlock()
 
-	if s.helloAckReceived.Load() {
+	s.initialHelloAckOnce.Do(func() {
+		close(s.initialHelloAckDone)
+	})
+
+	// Only wait for a clean writer-lock release when a HelloAck was received,
+	// because only then can the buffer have granted the lock.
+	if _, wasConnecting := previous.(stateConnecting); !wasConnecting {
 		releaseTimer := time.NewTimer(s.releaseTimeout)
 		select {
 		case <-s.replicationDone:
@@ -856,18 +901,18 @@ func (s *streamImpl) retryDegradedTruncate(ctx context.Context) bool {
 		}
 
 		s.mu.RLock()
-		if s.degradedErr == nil {
+		degraded, ok := s.state.(stateDegraded)
+		if !ok {
+			_, closed := s.state.(stateClosed)
 			s.mu.RUnlock()
-			return true
+			return !closed
 		}
-		targetSeq := s.degradedTruncateSeq
-		degradedAt := s.degradedErr.At
 		s.mu.RUnlock()
 
 		if s.store != nil {
-			if err := s.store.TruncateAfter(ctx, targetSeq); err != nil {
+			if err := s.store.TruncateAfter(ctx, degraded.truncateSeq); err != nil {
 				scoped.Log(ctx).V(4).Info("WAL client stream retry truncate failed",
-					"targetSeq", targetSeq, "err", err, "backoff", backoff)
+					"targetSeq", degraded.truncateSeq, "err", err, "backoff", backoff)
 				backoff *= 2
 				if backoff > maxBackoff {
 					backoff = maxBackoff
@@ -878,13 +923,16 @@ func (s *streamImpl) retryDegradedTruncate(ctx context.Context) bool {
 
 		// Truncate succeeded: clear degraded state, log once at info, and return to loop to re-enter handshake
 		s.mu.Lock()
-		s.degradedErr = nil
+		if _, closed := s.state.(stateClosed); closed {
+			s.mu.Unlock()
+			return false
+		}
 		s.initialHelloAckErr = nil
-		s.cond.Broadcast()
+		s.setStateLocked(stateVerifying{})
 		s.mu.Unlock()
 
 		scoped.Log(ctx).Info("WAL client stream recovered from degraded state",
-			"duration", time.Since(degradedAt))
+			"duration", time.Since(degraded.err.At))
 		return true
 	}
 }
@@ -907,9 +955,9 @@ func (s *streamImpl) backgroundReplicationLoop() {
 		}
 
 		s.mu.RLock()
-		degErr := s.degradedErr
+		_, isDegraded := s.state.(stateDegraded)
 		s.mu.RUnlock()
-		if degErr != nil {
+		if isDegraded {
 			if !s.retryDegradedTruncate(s.cancelCtx) {
 				return
 			}
@@ -924,20 +972,22 @@ func (s *streamImpl) backgroundReplicationLoop() {
 			s.lastSessionErr = err
 			s.mu.Unlock()
 		}
-		if _, resend := grpcutil.ResendDelay(err); resend && !s.helloAckReceived.Load() {
-			s.initialHelloAckOnce.Do(func() {
-				s.mu.Lock()
-				s.initialHelloAckErr = err
-				s.mu.Unlock()
-				close(s.initialHelloAckDone)
-			})
-			return
+		s.mu.RLock()
+		state := s.state
+		s.mu.RUnlock()
+		if _, isConnecting := state.(stateConnecting); isConnecting {
+			if _, resend := grpcutil.ResendDelay(err); resend {
+				s.initialHelloAckOnce.Do(func() {
+					s.mu.Lock()
+					s.initialHelloAckErr = err
+					s.mu.Unlock()
+					close(s.initialHelloAckDone)
+				})
+				return
+			}
 		}
-		if err != nil && !s.closed.Load() {
-			s.mu.RLock()
-			degErr := s.degradedErr
-			s.mu.RUnlock()
-			if degErr != nil {
+		if _, isClosed := state.(stateClosed); err != nil && !isClosed {
+			if _, isDegraded := state.(stateDegraded); isDegraded {
 				if !s.retryDegradedTruncate(s.cancelCtx) {
 					return
 				}
@@ -1015,7 +1065,11 @@ func (s *streamImpl) runStreamSession() error {
 	if helloAck == nil {
 		return fmt.Errorf("expected HelloAck as first response, got: %+v", resp)
 	}
-	s.helloAckReceived.Store(true)
+	s.mu.Lock()
+	if _, connecting := s.state.(stateConnecting); connecting {
+		s.setStateLocked(stateVerifying{})
+	}
+	s.mu.Unlock()
 
 	if err := s.handleHelloAck(ctx, helloAck); err != nil {
 		s.initialHelloAckOnce.Do(func() {
@@ -1252,11 +1306,6 @@ func (s *streamImpl) handleHelloAck(ctx context.Context, helloAck *pb.HelloAck) 
 
 				scoped.Log(ctx).Info("local records above buffer witness watermark diverged from authoritative buffer history",
 					"witnessWatermark", witnessHead, "discarded", discarded)
-
-				s.reconciling = false
-				if s.cond != nil {
-					s.cond.Broadcast()
-				}
 			}
 		}
 	}
@@ -1273,10 +1322,7 @@ func (s *streamImpl) handleHelloAck(ctx context.Context, helloAck *pb.HelloAck) 
 	}
 
 	s.notifyWaitersLocked()
-	s.reconciling = false
-	if s.cond != nil {
-		s.cond.Broadcast()
-	}
+	s.setStateLocked(stateReady{})
 	s.triggerFlushLocked()
 	s.initialHelloAckOnce.Do(func() {
 		close(s.initialHelloAckDone)

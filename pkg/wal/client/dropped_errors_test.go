@@ -218,6 +218,7 @@ func TestHandleHelloAck_TruncateFailureDegradedErr(t *testing.T) {
 		streamID:            streamID,
 		store:               store,
 		localSeq:            5,
+		state:               stateVerifying{},
 		retainedRecords:     []*wal.ClientRecord{{StreamSeq: 2, Payload: []byte("local-rec-2")}},
 		initialHelloAckDone: make(chan struct{}),
 		cancelCtx:           ctx,
