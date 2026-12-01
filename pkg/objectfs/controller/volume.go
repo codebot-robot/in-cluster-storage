@@ -41,6 +41,7 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/waldurability"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds/memtable"
@@ -7679,14 +7680,21 @@ func (v *Volume) writeSnapshotPointer(ctx context.Context, name string) (string,
 	return snapshotName, sequence, nil
 }
 
-// ListSnapshots returns all snapshot pointers for this volume sorted chronologically / by position.
-func (v *Volume) ListSnapshots(ctx context.Context) ([]*sdsv1.SnapshotPointer, error) {
+// SnapshotEntry pairs a snapshot pointer with whether its backing object
+// was missing from the object store listing.
+type SnapshotEntry struct {
+	Pointer *sdsv1.SnapshotPointer
+	Missing bool
+}
+
+// ListSnapshots returns all snapshot entries for this volume sorted chronologically / by position.
+func (v *Volume) ListSnapshots(ctx context.Context) ([]SnapshotEntry, error) {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
 	return v.listSnapshotsLocked(ctx)
 }
 
-func (v *Volume) listSnapshotsLocked(ctx context.Context) ([]*sdsv1.SnapshotPointer, error) {
+func (v *Volume) listSnapshotsLocked(ctx context.Context) ([]SnapshotEntry, error) {
 	pointersByLoc := make(map[string]*sdsv1.SnapshotPointer)
 	for _, ptr := range v.snapshotPointers {
 		if ptr.GetRestoredFrom() != "" {
@@ -7695,6 +7703,7 @@ func (v *Volume) listSnapshotsLocked(ctx context.Context) ([]*sdsv1.SnapshotPoin
 		pointersByLoc[ptr.GetLocation()] = ptr
 	}
 
+	missingLocations := make(map[string]bool)
 	if v.backend != nil && v.indexFactory != nil {
 		format := v.indexFactory.Format()
 		prefix := fmt.Sprintf("streams/%s/snapshots/%s/", v.streamID.String(), format)
@@ -7706,9 +7715,15 @@ func (v *Volume) listSnapshotsLocked(ctx context.Context) ([]*sdsv1.SnapshotPoin
 		for _, entry := range entries {
 			existingKeys[entry.Key] = true
 		}
-		for location := range pointersByLoc {
+		for location, pointer := range pointersByLoc {
 			if strings.HasPrefix(location, prefix) && !existingKeys[location] {
-				delete(pointersByLoc, location)
+				missingLocations[location] = true
+				scoped.Log(ctx).Error(objectstore.ErrNotFound, "snapshot object missing from backend listing",
+					"volume", v.volumeID,
+					"snapshot", pointer.GetName(),
+					"location", location,
+					"position", pointer.GetPosition(),
+				)
 			}
 		}
 		for _, entry := range entries {
@@ -7737,17 +7752,20 @@ func (v *Volume) listSnapshotsLocked(ctx context.Context) ([]*sdsv1.SnapshotPoin
 		}
 	}
 
-	var res []*sdsv1.SnapshotPointer
-	for _, ptr := range pointersByLoc {
-		res = append(res, ptr)
+	result := make([]SnapshotEntry, 0, len(pointersByLoc))
+	for location, pointer := range pointersByLoc {
+		result = append(result, SnapshotEntry{
+			Pointer: pointer,
+			Missing: missingLocations[location],
+		})
 	}
-	sort.Slice(res, func(i, j int) bool {
-		if res[i].GetPosition() != res[j].GetPosition() {
-			return res[i].GetPosition() < res[j].GetPosition()
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].Pointer.GetPosition() != result[j].Pointer.GetPosition() {
+			return result[i].Pointer.GetPosition() < result[j].Pointer.GetPosition()
 		}
-		return res[i].GetName() < res[j].GetName()
+		return result[i].Pointer.GetName() < result[j].Pointer.GetName()
 	})
-	return res, nil
+	return result, nil
 }
 
 // GetSnapshotInfo returns metadata (position, created_at timestamp) for a snapshot.
@@ -7778,13 +7796,17 @@ func snapshotInfoFromPointer(pointer *sdsv1.SnapshotPointer) *pb.SnapshotInfo {
 }
 
 func (v *Volume) getSnapshotInfoLocked(ctx context.Context, snapshotName string) (*pb.SnapshotInfo, error) {
-	pointers, err := v.listSnapshotsLocked(ctx)
+	entries, err := v.listSnapshotsLocked(ctx)
 	if err != nil {
 		return nil, err
 	}
-	for _, pointer := range pointers {
-		if snapshotMatches(pointer, snapshotName) {
-			return snapshotInfoFromPointer(pointer), nil
+	for _, entry := range entries {
+		if snapshotMatches(entry.Pointer, snapshotName) {
+			info := snapshotInfoFromPointer(entry.Pointer)
+			if info != nil {
+				info.Missing = entry.Missing
+			}
+			return info, nil
 		}
 	}
 	return nil, fmt.Errorf("snapshot %q not found", snapshotName)
@@ -7807,18 +7829,18 @@ func (v *Volume) DeleteSnapshot(ctx context.Context, name string) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
-	pointers, err := v.listSnapshotsLocked(ctx)
+	entries, err := v.listSnapshotsLocked(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to list snapshots: %w", err)
 	}
-	if len(pointers) == 0 {
+	if len(entries) == 0 {
 		return nil
 	}
 
 	var targetPointer *sdsv1.SnapshotPointer
-	for _, pointer := range pointers {
-		if snapshotMatches(pointer, name) {
-			targetPointer = pointer
+	for _, entry := range entries {
+		if snapshotMatches(entry.Pointer, name) {
+			targetPointer = entry.Pointer
 			break
 		}
 	}
@@ -7826,7 +7848,7 @@ func (v *Volume) DeleteSnapshot(ctx context.Context, name string) error {
 		return nil
 	}
 
-	newestPointer := pointers[len(pointers)-1]
+	newestPointer := entries[len(entries)-1].Pointer
 	if targetPointer.GetLocation() == newestPointer.GetLocation() {
 		return ErrNewestSnapshot
 	}
@@ -7906,21 +7928,25 @@ func (v *Volume) writeRestoreRecord(ctx context.Context, snapshotName string) (*
 		return nil, 0, fmt.Errorf("no index factory configured")
 	}
 
-	pointers, err := v.listSnapshotsLocked(ctx)
+	entries, err := v.listSnapshotsLocked(ctx)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to list snapshots: %w", err)
 	}
 
-	var targetPtr *sdsv1.SnapshotPointer
-	for _, p := range pointers {
-		if snapshotMatches(p, snapshotName) {
-			targetPtr = p
+	var targetEntry *SnapshotEntry
+	for i := range entries {
+		if snapshotMatches(entries[i].Pointer, snapshotName) {
+			targetEntry = &entries[i]
 			break
 		}
 	}
-	if targetPtr == nil {
+	if targetEntry == nil {
 		return nil, 0, fmt.Errorf("%w: %q", ErrSnapshotNotFound, snapshotName)
 	}
+	if targetEntry.Missing {
+		return nil, 0, fmt.Errorf("snapshot %q object %q is missing from backend: %w", snapshotName, targetEntry.Pointer.GetLocation(), objectstore.ErrNotFound)
+	}
+	targetPtr := targetEntry.Pointer
 
 	if err := v.flushOverlayLocked(ctx); err != nil {
 		return nil, 0, fmt.Errorf("failed to flush overlay before restore: %w", err)

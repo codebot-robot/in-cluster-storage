@@ -31,7 +31,6 @@ import (
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
-	sdsv1 "github.com/gke-labs/in-cluster-storage/pkg/api/sds/v1"
 	walpb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
@@ -1050,16 +1049,20 @@ func (s *Server) CreateVolumeFromSnapshot(ctx context.Context, newVolumeID, sour
 		return status.Errorf(codes.Internal, "failed to list snapshots for source volume %s: %v", sourceVolumeID, err)
 	}
 
-	var targetPointer *sdsv1.SnapshotPointer
-	for _, pointer := range sourceSnapshots {
-		if snapshotMatches(pointer, snapshotName) {
-			targetPointer = pointer
+	var targetEntry *SnapshotEntry
+	for i := range sourceSnapshots {
+		if snapshotMatches(sourceSnapshots[i].Pointer, snapshotName) {
+			targetEntry = &sourceSnapshots[i]
 			break
 		}
 	}
-	if targetPointer == nil {
+	if targetEntry == nil {
 		return status.Errorf(codes.NotFound, "snapshot %q not found on source volume %s", snapshotName, sourceVolumeID)
 	}
+	if targetEntry.Missing {
+		return status.Errorf(codes.Internal, "snapshot %q object %q is missing on source volume %s", snapshotName, targetEntry.Pointer.GetLocation(), sourceVolumeID)
+	}
+	targetPointer := targetEntry.Pointer
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1752,18 +1755,20 @@ func (s *Server) ListSnapshots(ctx context.Context, req *pb.ListSnapshotsRequest
 			fromSnapshot := req.GetFromSnapshot()
 
 			var snapInfos []*pb.SnapshotInfo
-			for _, ptr := range allSnapshots {
-				name := ptr.GetName()
+			for _, entry := range allSnapshots {
+				pointer := entry.Pointer
+				name := pointer.GetName()
 				if name == "" {
-					name = path.Base(ptr.GetLocation())
+					name = path.Base(pointer.GetLocation())
 				}
-				if fromSnapshot != "" && (name <= fromSnapshot || ptr.GetLocation() <= fromSnapshot) {
+				if fromSnapshot != "" && (name <= fromSnapshot || pointer.GetLocation() <= fromSnapshot) {
 					continue
 				}
 				info := &pb.SnapshotInfo{
 					Name:      name,
-					Position:  ptr.GetPosition(),
-					CreatedAt: ptr.GetCreatedAt(),
+					Position:  pointer.GetPosition(),
+					CreatedAt: pointer.GetCreatedAt(),
+					Missing:   entry.Missing,
 				}
 				if info.CreatedAt == nil {
 					t := parseSnapshotTime(name)

@@ -440,13 +440,13 @@ func TestSyncBarrier_CreateSnapshotWaitsAndSurfacesFailure(t *testing.T) {
 	if _, err := volume.CreateSnapshot(ctx, "snap-fail"); !errors.Is(err, injectedError) {
 		t.Fatalf("expected error wrapping %v, got %v", injectedError, err)
 	}
-	pointers, err := volume.ListSnapshots(ctx)
+	entries, err := volume.ListSnapshots(ctx)
 	if err != nil {
 		t.Fatalf("ListSnapshots failed: %v", err)
 	}
 	var recordedPointer bool
-	for _, pointer := range pointers {
-		if pointer.GetName() == "snap-fail" {
+	for _, entry := range entries {
+		if entry.Pointer.GetName() == "snap-fail" {
 			recordedPointer = true
 			break
 		}

@@ -35,9 +35,11 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/inmemorystorage"
+	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
+	"github.com/go-logr/logr/funcr"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -687,12 +689,12 @@ func TestCreateSnapshot_FailsWhenSyncUploadFails(t *testing.T) {
 	if len(objects) != 0 {
 		t.Fatalf("expected no published snapshot objects while sync failed, got %d", len(objects))
 	}
-	pointers, err := volume.ListSnapshots(ctx)
+	entries, err := volume.ListSnapshots(ctx)
 	if err != nil {
 		t.Fatalf("ListSnapshots failed: %v", err)
 	}
-	if len(pointers) != 0 {
-		t.Fatalf("expected no recorded snapshot pointers while sync failed, got %d", len(pointers))
+	if len(entries) != 0 {
+		t.Fatalf("expected no recorded snapshot pointers while sync failed, got %d", len(entries))
 	}
 	if staged := volume.StagedBytes(); staged <= 0 {
 		t.Fatalf("expected staged bytes to remain > 0 after failed snapshot sync, got %d", staged)
@@ -716,12 +718,12 @@ func TestCreateSnapshot_FailsWhenSyncUploadFails(t *testing.T) {
 	if puts := backend.snapshotPuts.Load(); puts != 1 {
 		t.Fatalf("expected 1 snapshot object upload after recovery, got %d", puts)
 	}
-	pointers, err = volume.ListSnapshots(ctx)
+	entries, err = volume.ListSnapshots(ctx)
 	if err != nil {
 		t.Fatalf("ListSnapshots after recovery failed: %v", err)
 	}
-	if len(pointers) != 1 || pointers[0].GetName() != "snap-after-recovery" {
-		t.Fatalf("expected single snapshot pointer %q after recovery, got %v", "snap-after-recovery", pointers)
+	if len(entries) != 1 || entries[0].Pointer.GetName() != "snap-after-recovery" || entries[0].Missing {
+		t.Fatalf("expected single healthy snapshot pointer %q after recovery, got %v", "snap-after-recovery", entries)
 	}
 
 	clonedVolumeID := "test-vol-create-snapshot-sync-clone"
@@ -742,5 +744,82 @@ func TestCreateSnapshot_FailsWhenSyncUploadFails(t *testing.T) {
 	}
 	if !bytes.Equal(gotContent, wantContent) {
 		t.Fatalf("cloned snapshot content mismatch: got %d bytes, want %d bytes", len(gotContent), len(wantContent))
+	}
+}
+
+func TestListSnapshots_ReportsMissingSnapshotObject(t *testing.T) {
+	ctx := t.Context()
+	backend := inmemorystorage.New()
+	server := NewTestServer(t, backend)
+
+	volumeID := "test-vol-missing-snapshot-object"
+	volume, err := server.GetVolume(volumeID)
+	if err != nil {
+		t.Fatalf("server.GetVolume failed: %v", err)
+	}
+
+	if _, err := testCreateFile(ctx, server, volumeID, "/first.txt", 0644, []byte("first"), 0, 0); err != nil {
+		t.Fatalf("testCreateFile first failed: %v", err)
+	}
+	if _, err := server.CreateSnapshot(ctx, &pb.CreateSnapshotRequest{
+		VolumeId: volumeID,
+		Name:     "snap-missing",
+	}); err != nil {
+		t.Fatalf("CreateSnapshot snap-missing failed: %v", err)
+	}
+
+	if _, err := testCreateFile(ctx, server, volumeID, "/second.txt", 0644, []byte("second"), 0, 0); err != nil {
+		t.Fatalf("testCreateFile second failed: %v", err)
+	}
+	if _, err := server.CreateSnapshot(ctx, &pb.CreateSnapshotRequest{
+		VolumeId: volumeID,
+		Name:     "snap-healthy",
+	}); err != nil {
+		t.Fatalf("CreateSnapshot snap-healthy failed: %v", err)
+	}
+
+	snapshotPrefix := fmt.Sprintf("streams/%s/snapshots/", volume.StreamID().String())
+	objects, err := backend.ListObjects(ctx, "", snapshotPrefix)
+	if err != nil {
+		t.Fatalf("ListObjects(%q) failed: %v", snapshotPrefix, err)
+	}
+	if len(objects) != 2 {
+		t.Fatalf("expected 2 snapshot objects in backend, got %d", len(objects))
+	}
+	missingLocation := objects[0].Key
+	if err := backend.DeleteObject(ctx, "", missingLocation); err != nil {
+		t.Fatalf("DeleteObject(%q) failed: %v", missingLocation, err)
+	}
+
+	var loggedLines []string
+	logger := funcr.New(func(prefix, args string) {
+		loggedLines = append(loggedLines, prefix+" "+args)
+	}, funcr.Options{})
+	logContext := scoped.WithLog(ctx, logger)
+
+	response, err := server.ListSnapshots(logContext, &pb.ListSnapshotsRequest{VolumeId: volumeID})
+	if err != nil {
+		t.Fatalf("Server.ListSnapshots failed: %v", err)
+	}
+	snapshots := response.GetSnapshots()
+	if len(snapshots) != 2 {
+		t.Fatalf("expected 2 snapshots (1 missing, 1 healthy), got %d: %v", len(snapshots), snapshots)
+	}
+	if snapshots[0].GetName() != "snap-missing" || !snapshots[0].GetMissing() {
+		t.Fatalf("expected first snapshot to be snap-missing with Missing=true, got %+v", snapshots[0])
+	}
+	if snapshots[1].GetName() != "snap-healthy" || snapshots[1].GetMissing() {
+		t.Fatalf("expected second snapshot to be snap-healthy with Missing=false, got %+v", snapshots[1])
+	}
+
+	var loggedMissing bool
+	for _, line := range loggedLines {
+		if strings.Contains(line, missingLocation) && strings.Contains(line, "snap-missing") {
+			loggedMissing = true
+			break
+		}
+	}
+	if !loggedMissing {
+		t.Fatalf("expected missing snapshot %q (%s) to be logged, got logs: %v", "snap-missing", missingLocation, loggedLines)
 	}
 }

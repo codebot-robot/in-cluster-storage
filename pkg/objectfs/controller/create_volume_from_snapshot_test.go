@@ -71,12 +71,12 @@ func TestCreateVolumeFromSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetVolume on volume B failed: %v", err)
 	}
-	pointers, err := volumeBInstance.ListSnapshots(ctx)
+	entries, err := volumeBInstance.ListSnapshots(ctx)
 	if err != nil {
 		t.Fatalf("ListSnapshots on volume B failed: %v", err)
 	}
-	if len(pointers) != 1 || pointers[0].GetClonedFrom() != volumeA+"/"+snapshotName || pointers[0].GetRestoredFrom() != "" {
-		t.Fatalf("expected cloned_from %q and empty restored_from, got %+v", volumeA+"/"+snapshotName, pointers)
+	if len(entries) != 1 || entries[0].Pointer.GetClonedFrom() != volumeA+"/"+snapshotName || entries[0].Pointer.GetRestoredFrom() != "" {
+		t.Fatalf("expected cloned_from %q and empty restored_from, got %+v", volumeA+"/"+snapshotName, entries)
 	}
 
 	if _, err := testCreateFile(ctx, server1, volumeB, "/b_only.txt", 0644, []byte("b private data"), 0, 0); err != nil {
