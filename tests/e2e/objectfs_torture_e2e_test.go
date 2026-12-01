@@ -31,30 +31,96 @@ import (
 	"time"
 )
 
+const stepDeadline = 60 * time.Second
+
+type outageWindow struct {
+	start time.Time
+	end   time.Time
+}
+
 type outageTracker struct {
 	mu                sync.RWMutex
 	inOutage          bool
 	outageStart       time.Time
 	outageEnd         time.Time
 	recoveryWindowEnd time.Time
+	completedWindows  []outageWindow
 	eioDuringOutage   int
 	eioOutsideOutage  int
 	unexpectedErrors  []string
 }
 
 func (ot *outageTracker) StartOutage() {
+	ot.startOutageAt(time.Now())
+}
+
+func (ot *outageTracker) startOutageAt(now time.Time) {
 	ot.mu.Lock()
 	defer ot.mu.Unlock()
 	ot.inOutage = true
-	ot.outageStart = time.Now()
+	ot.outageStart = now
 }
 
 func (ot *outageTracker) EndOutage(recoveryBound time.Duration) {
+	ot.endOutageAt(time.Now(), recoveryBound)
+}
+
+func (ot *outageTracker) endOutageAt(now time.Time, recoveryBound time.Duration) {
 	ot.mu.Lock()
 	defer ot.mu.Unlock()
+	if ot.inOutage {
+		ot.completedWindows = append(ot.completedWindows, outageWindow{
+			start: ot.outageStart,
+			end:   now,
+		})
+	}
 	ot.inOutage = false
-	ot.outageEnd = time.Now()
-	ot.recoveryWindowEnd = ot.outageEnd.Add(recoveryBound)
+	ot.outageEnd = now
+	ot.recoveryWindowEnd = now.Add(recoveryBound)
+}
+
+// DowntimeSince returns the total injected downtime between since and now,
+// counting both completed outage windows and any currently open outage window
+// clipped to [since, now].
+func (ot *outageTracker) DowntimeSince(since, now time.Time) time.Duration {
+	if ot == nil || !now.After(since) {
+		return 0
+	}
+	ot.mu.RLock()
+	defer ot.mu.RUnlock()
+
+	var total time.Duration
+	for _, window := range ot.completedWindows {
+		total += overlapDuration(window.start, window.end, since, now)
+	}
+	if ot.inOutage {
+		total += overlapDuration(ot.outageStart, now, since, now)
+	}
+	return total
+}
+
+func overlapDuration(windowStart, windowEnd, rangeStart, rangeEnd time.Time) time.Duration {
+	start := windowStart
+	if start.Before(rangeStart) {
+		start = rangeStart
+	}
+	end := windowEnd
+	if end.After(rangeEnd) {
+		end = rangeEnd
+	}
+	if !end.After(start) {
+		return 0
+	}
+	return end.Sub(start)
+}
+
+// isStepHung reports whether a workload step started at stepStart has run for
+// more than baseDeadline plus any injected downtime that overlapped
+// [stepStart, now].
+func isStepHung(tracker *outageTracker, stepStart, now time.Time, baseDeadline time.Duration) (hung bool, elapsed, allowedDowntime time.Duration) {
+	elapsed = now.Sub(stepStart)
+	allowedDowntime = tracker.DowntimeSince(stepStart, now)
+	return elapsed > baseDeadline+allowedDowntime, elapsed, allowedDowntime
 }
 
 func (ot *outageTracker) IsInOutageWindow() bool {
@@ -95,18 +161,57 @@ func (ot *outageTracker) RecordResult(stepName, out string, err error) {
 	}
 }
 
-func runInPodWithDeadline(ctx context.Context, h *Harness, pod, stepName string, timeout time.Duration, cmd ...string) (string, error) {
-	stepCtx, cancel := context.WithTimeout(ctx, timeout)
+func runInPodWithDeadline(ctx context.Context, h *Harness, pod, stepName string, timeout time.Duration, tracker *outageTracker, cmd ...string) (string, error) {
+	stepStart := time.Now()
+	stepCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	done := make(chan struct{})
+	watcherDone := make(chan struct{})
+	var hung bool
+	var hungElapsed time.Duration
+	var hungDowntime time.Duration
+
+	go func() {
+		defer close(watcherDone)
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+				if ctx.Err() != nil {
+					return
+				}
+				now := time.Now()
+				hungNow, elapsed, downtime := isStepHung(tracker, stepStart, now, timeout)
+				remaining := timeout + downtime - elapsed
+				if hungNow || remaining <= 0 {
+					hung = true
+					hungElapsed = elapsed
+					hungDowntime = downtime
+					cancel()
+					return
+				}
+				timer.Reset(remaining)
+			}
+		}
+	}()
+
 	args := append([]string{"exec", pod, "-n", "default", "--"}, cmd...)
-	c := exec.CommandContext(stepCtx, "kubectl", args...)
-	out, err := c.CombinedOutput()
-	outStr := string(out)
-	if stepCtx.Err() == context.DeadlineExceeded {
-		return outStr, fmt.Errorf("HANG_DETECTED: step %q timed out after %v", stepName, timeout)
+	command := exec.CommandContext(stepCtx, "kubectl", args...)
+	output, err := command.CombinedOutput()
+	close(done)
+	<-watcherDone
+
+	outputString := string(output)
+	if err != nil && hung && ctx.Err() == nil {
+		return outputString, fmt.Errorf("HANG_DETECTED: step %q timed out after %v (deadline %v + %v injected downtime)", stepName, hungElapsed.Round(time.Millisecond), timeout, hungDowntime.Round(time.Millisecond))
 	}
-	return outStr, err
+	return outputString, err
 }
 
 func getPodUID(podName, namespace string) string {
@@ -135,19 +240,60 @@ func waitForNewPodReady(t *testing.T, h *Harness, podName, namespace, oldUID str
 	return fmt.Errorf("timed out waiting %v for pod %s to be replaced and ready (old UID: %s)", timeout, podName, oldUID)
 }
 
-func waitForObjectStoreUploadCatchUp(ctx context.Context, t *testing.T, h *Harness, podName string, timeout time.Duration) error {
+// waitForFsyncRecovery writes and fsyncs a small probe file (> 4 KiB inline
+// threshold) until it succeeds, confirming the controller, stream server, and
+// object store have recovered before another disruption may start.
+func waitForFsyncRecovery(ctx context.Context, t *testing.T, h *Harness, podName string, timeout time.Duration) (time.Duration, error) {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
+	start := time.Now()
+	deadline := start.Add(timeout)
+	var lastError error
+	var lastOutput string
 	for time.Now().Before(deadline) {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return time.Since(start), ctx.Err()
 		}
-		if _, err := runInPodWithDeadline(ctx, h, podName, "post_outage_sync", 30*time.Second, "sync", "/data"); err == nil {
-			return nil
+		attemptTimeout := 30 * time.Second
+		if remaining := time.Until(deadline); remaining < attemptTimeout {
+			attemptTimeout = remaining
 		}
-		time.Sleep(500 * time.Millisecond)
+		output, err := runInPodWithDeadline(
+			ctx, h, podName, "recovery_fsync_probe", attemptTimeout, nil,
+			"dd", "if=/dev/urandom", "of=/data/.recovery_probe", "bs=4k", "count=2", "conv=fsync", "status=none",
+		)
+		if err == nil {
+			return time.Since(start), nil
+		}
+		lastError = err
+		lastOutput = strings.TrimSpace(output)
+		select {
+		case <-ctx.Done():
+			return time.Since(start), ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
 	}
-	return fmt.Errorf("timed out after %v waiting for uploads to catch up", timeout)
+	return time.Since(start), fmt.Errorf("timed out after %v waiting for fsync recovery (last error: %v, output: %s)", timeout, lastError, lastOutput)
+}
+
+func saveControllerLog(t *testing.T, h *Harness, reason string, sequence int) string {
+	t.Helper()
+	logs := h.getContainerLogs("objectfs-controller-0", "objectfs-controller", "default", false)
+	artifactsDirectory := os.Getenv("ARTIFACTS")
+	if artifactsDirectory == "" {
+		artifactsDirectory = filepath.Join(h.GetGitRoot(), ".artifacts")
+	}
+	logDirectory := filepath.Join(artifactsDirectory, "torture-controller-logs")
+	if err := os.MkdirAll(logDirectory, 0755); err != nil {
+		t.Logf("Warning: failed to create controller log directory %s: %v", logDirectory, err)
+		return ""
+	}
+	logPath := filepath.Join(logDirectory, fmt.Sprintf("controller-%02d-%s-%s.log", sequence, time.Now().Format("150405"), reason))
+	if err := os.WriteFile(logPath, []byte(logs+"\n"), 0644); err != nil {
+		t.Logf("Warning: failed to write controller log %s: %v", logPath, err)
+		return ""
+	}
+	t.Logf("[%s] Saved objectfs-controller-0 log (%d bytes) to %s", time.Now().Format("15:04:05"), len(logs), logPath)
+	return logPath
 }
 
 func dumpAllDiagnosticLogs(t *testing.T, h *Harness, pod1, pod2 string) {
@@ -569,9 +715,19 @@ func TestObjectFSTortureE2E(t *testing.T) {
 	pod1Name := "torture-worker-node1"
 	pod2Name := "torture-worker-node2"
 
+	var savedControllerLogs []string
+	saveController := func(reason string) {
+		if path := saveControllerLog(t, h, reason, len(savedControllerLogs)+1); path != "" {
+			savedControllerLogs = append(savedControllerLogs, path)
+		}
+	}
+
 	t.Cleanup(func() {
 		if t.Failed() {
 			dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
+			if len(savedControllerLogs) > 0 {
+				t.Logf("Saved pre-disruption controller logs: %s", strings.Join(savedControllerLogs, ", "))
+			}
 		}
 	})
 
@@ -664,8 +820,6 @@ spec:
 
 	tracker := &outageTracker{}
 
-	const stepDeadline = 60 * time.Second
-
 	// Watchdog goroutine (Invariant 1: Nothing hangs)
 	watchdogDone := make(chan struct{})
 	defer close(watchdogDone)
@@ -715,7 +869,7 @@ spec:
 			fi.fileName, fi.logFile, fi.pidFile, fi.fileName, fi.fileName,
 			fi.seed, fi.fileName, fi.logFile, fi.pidFile,
 		)
-		_, err := runInPodWithDeadline(testCtx, h, fi.pod, fmt.Sprintf("start_fsx_%s_%d", fi.pod, fi.instance), stepDeadline, "/bin/sh", "-c", startCmd)
+		_, err := runInPodWithDeadline(testCtx, h, fi.pod, fmt.Sprintf("start_fsx_%s_%d", fi.pod, fi.instance), stepDeadline, nil, "/bin/sh", "-c", startCmd)
 		if err != nil {
 			t.Fatalf("Failed to launch fsx instance %d on %s: %v", fi.instance, fi.pod, err)
 		}
@@ -771,7 +925,7 @@ fi
 sync /data/churn
 `, step, step, step, step, step, step, step, step, step-3)
 
-			out, err := runInPodWithDeadline(testCtx, h, pod1Name, stepName, stepDeadline, "/bin/sh", "-c", churnCmd)
+			out, err := runInPodWithDeadline(testCtx, h, pod1Name, stepName, stepDeadline, tracker, "/bin/sh", "-c", churnCmd)
 			tracker.RecordResult(stepName, out, err)
 			if err != nil {
 				if strings.Contains(err.Error(), "HANG_DETECTED") {
@@ -784,7 +938,7 @@ sync /data/churn
 			}
 
 			// Record tree state only after sync completes successfully for fsynced files
-			listOut, listErr := runInPodWithDeadline(testCtx, h, pod1Name, "churn_stat_"+stepName, stepDeadline, "/bin/sh", "-c", "cd /data/churn && for f in $(find . -type f | sort); do echo \"$(sha256sum \"$f\" | awk '{print $1}') $f\"; done")
+			listOut, listErr := runInPodWithDeadline(testCtx, h, pod1Name, "churn_stat_"+stepName, stepDeadline, tracker, "/bin/sh", "-c", "cd /data/churn && for f in $(find . -type f | sort); do echo \"$(sha256sum \"$f\" | awk '{print $1}') $f\"; done")
 			if listErr == nil {
 				entries := make(map[string]string)
 				for _, line := range strings.Split(strings.TrimSpace(listOut), "\n") {
@@ -838,7 +992,7 @@ dd if=/dev/urandom of=%s bs=4k count=4 conv=fsync status=none
 sha256sum %s | awk '{print $1}'
 `, fullPath, fullPath)
 
-			out, err := runInPodWithDeadline(testCtx, h, pod1Name, stepName, stepDeadline, "/bin/sh", "-c", writeCmd)
+			out, err := runInPodWithDeadline(testCtx, h, pod1Name, stepName, stepDeadline, tracker, "/bin/sh", "-c", writeCmd)
 			tracker.RecordResult(stepName, out, err)
 			if err != nil {
 				if strings.Contains(err.Error(), "HANG_DETECTED") {
@@ -889,7 +1043,7 @@ sha256sum %s | awk '{print $1}'
 			for _, entry := range toCheck {
 				stepName := fmt.Sprintf("reader_check_%s", entry.path)
 				readCmd := fmt.Sprintf("dd if=/data/%s of=/tmp/reader.bin bs=4k status=none && sha256sum /tmp/reader.bin | awk '{print $1}'", entry.path)
-				out, err := runInPodWithDeadline(testCtx, h, pod2Name, stepName, stepDeadline, "/bin/sh", "-c", readCmd)
+				out, err := runInPodWithDeadline(testCtx, h, pod2Name, stepName, stepDeadline, tracker, "/bin/sh", "-c", readCmd)
 				tracker.RecordResult(stepName, out, err)
 				if err != nil {
 					if strings.Contains(err.Error(), "HANG_DETECTED") {
@@ -929,7 +1083,7 @@ h2=$(sha256sum %s) && h2=${h2%% *}
 echo "$h1 $h2"
 `, checkDir, f1Path, f2Path)
 
-				out, err := runInPodWithDeadline(testCtx, h, pod2Name, stepName, stepDeadline, "/bin/sh", "-c", verifyCmd)
+				out, err := runInPodWithDeadline(testCtx, h, pod2Name, stepName, stepDeadline, tracker, "/bin/sh", "-c", verifyCmd)
 				tracker.RecordResult(stepName, out, err)
 				if err == nil {
 					fields := strings.Fields(strings.TrimSpace(out))
@@ -966,12 +1120,10 @@ echo "$h1 $h2"
 	streamCount := countDistinctControllerReplicationStreams(h)
 
 	const (
-		// Keep the object store outage well under stepDeadline (60s): when
-		// fsync pauses and retries during an object store outage instead of
-		// failing immediately, a writer step that starts at the onset of the
-		// outage can be paused for the full outage duration. 30s leaves
-		// headroom under stepDeadline with either behaviour so Invariant 1
-		// does not report a false hang.
+		// 30s is long enough to outlast short transient retries and exercise
+		// sustained object store unavailability across concurrent workloads,
+		// while leaving ample healthy runtime within the torture duration
+		// (the hang detector adds overlapping outage time to stepDeadline).
 		objectStoreOutageDuration = 30 * time.Second
 		objectStoreOutageInterval = 240 * time.Second
 	)
@@ -1001,16 +1153,28 @@ disruptionLoop:
 				break disruptionLoop
 			}
 
+			// Disruption 5: Mid-run snapshot
+			if !snapshotDone && now.After(snapshotTriggerTime) {
+				snapshotDone = true
+				t.Logf("[%s] DISRUPTION: Creating mid-run snapshot via objectfsctl", now.Format("15:04:05"))
+				snapOut, snapErr := h.RunInPod("objectfs-admin-pod", "default", "objectfsctl", "--server", "objectfs-controller:50051", "snapshots", "create", volumeID)
+				if snapErr != nil {
+					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
+					t.Fatalf("Failed to create mid-run snapshot: %v (out: %s)", snapErr, snapOut)
+				}
+				t.Logf("[%s] Mid-run snapshot created: %s", time.Now().Format("15:04:05"), strings.TrimSpace(snapOut))
+			}
+
 			// Disruption 4: Object store outage (fakes3 503).
-			// Checked before the higher-frequency controller/wal-buffer kills so 60s pushbacks
-			// after other disruptions cannot starve this rarer disruption.
+			// Checked before the higher-frequency controller/wal-buffer kills so they
+			// cannot starve this rarer disruption.
 			// Counts as an outage window for Invariant 4 because Fsync synchronously uploads
 			// sealed packs to object storage and returns EIO while the store is unavailable.
 			if now.After(nextObjectStoreOutage) && time.Until(runDeadline) > objectStoreOutageDuration+30*time.Second {
 				t.Logf("[%s] DISRUPTION: Starting %v object store outage via fakes3 (starting outage window)", time.Now().Format("15:04:05"), objectStoreOutageDuration)
 				tracker.StartOutage()
 				outageURL := fmt.Sprintf("http://fakes3.default.svc:9000/_fakes3/outage?duration=%s", objectStoreOutageDuration)
-				out, err := runInPodWithDeadline(testCtx, h, pod1Name, "start_fakes3_outage", 30*time.Second, "wget", "-q", "-O", "-", "--post-data=", outageURL)
+				out, err := runInPodWithDeadline(testCtx, h, pod1Name, "start_fakes3_outage", 30*time.Second, nil, "wget", "-q", "-O", "-", "--post-data=", outageURL)
 				if err != nil {
 					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
 					t.Fatalf("Failed to start fakes3 outage: %v (out: %s)", err, strings.TrimSpace(out))
@@ -1024,32 +1188,65 @@ disruptionLoop:
 					break disruptionLoop
 				case <-outageTimer.C:
 				}
-				t.Logf("[%s] DISRUPTION: Object store outage ended; waiting for uploads to catch up", time.Now().Format("15:04:05"))
+				t.Logf("[%s] DISRUPTION: Object store outage ended; waiting for fsync recovery probe", time.Now().Format("15:04:05"))
 
-				if err := waitForObjectStoreUploadCatchUp(testCtx, t, h, pod1Name, 2*time.Minute); err != nil {
+				recoveryDuration, err := waitForFsyncRecovery(testCtx, t, h, pod1Name, 2*time.Minute)
+				if err != nil {
 					if testCtx.Err() != nil {
 						break disruptionLoop
 					}
 					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-					t.Fatalf("Uploads failed to catch up after object store outage: %v", err)
+					t.Fatalf("Fsync recovery probe failed after object store outage: %v", err)
 				}
 				tracker.EndOutage(5 * time.Second)
-				t.Logf("[%s] DISRUPTION: Object store outage recovery and upload catch-up complete (5s recovery window bounded)", time.Now().Format("15:04:05"))
+				t.Logf("[%s] DISRUPTION: Object store outage recovered in %v (fsync probe succeeded; 5s recovery window bounded)", time.Now().Format("15:04:05"), recoveryDuration.Round(time.Millisecond))
 
 				nextObjectStoreOutage = time.Now().Add(objectStoreOutageInterval)
-				if time.Until(nextControllerKill) < 60*time.Second {
-					nextControllerKill = time.Now().Add(60 * time.Second)
+				continue
+			}
+
+			// Disruption 3: Outage (scale controller to 0 for >30s metadata timeout once per run).
+			// Checked before controller/wal-buffer kills so they cannot starve it.
+			if !outageDone && now.After(outageTriggerTime) {
+				outageDone = true
+				saveController("before-scale-to-zero")
+				t.Logf("[%s] DISRUPTION: Scaling objectfs-controller to 0 (starting outage window)", time.Now().Format("15:04:05"))
+				tracker.StartOutage()
+				h.RunCommand("kubectl", "scale", "statefulset", "objectfs-controller", "-n", "default", "--replicas=0")
+				// Sleep 35s (> 30s metadata timeout)
+				scaleOutageTimer := time.NewTimer(35 * time.Second)
+				select {
+				case <-testCtx.Done():
+					scaleOutageTimer.Stop()
+					break disruptionLoop
+				case <-scaleOutageTimer.C:
 				}
-				if time.Until(nextWalBufferKill) < 60*time.Second {
-					nextWalBufferKill = time.Now().Add(60 * time.Second)
+				t.Logf("[%s] DISRUPTION: Scaling objectfs-controller back to 1", time.Now().Format("15:04:05"))
+				recoveryStart := time.Now()
+				h.RunCommand("kubectl", "scale", "statefulset", "objectfs-controller", "-n", "default", "--replicas=1")
+				if err := h.WaitForStatefulSet("objectfs-controller", "default", 2*time.Minute); err != nil {
+					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
+					t.Fatalf("ObjectFS Controller failed to recover from scale to 0: %v", err)
 				}
+				probeDuration, err := waitForFsyncRecovery(testCtx, t, h, pod1Name, 2*time.Minute)
+				if err != nil {
+					if testCtx.Err() != nil {
+						break disruptionLoop
+					}
+					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
+					t.Fatalf("Fsync recovery probe failed after controller scale to 0: %v", err)
+				}
+				tracker.EndOutage(5 * time.Second)
+				t.Logf("[%s] DISRUPTION: Controller scale-to-0 outage recovered in %v (fsync probe %v; 5s recovery window bounded)", time.Now().Format("15:04:05"), time.Since(recoveryStart).Round(time.Millisecond), probeDuration.Round(time.Millisecond))
 				continue
 			}
 
 			// Disruption 1: Force-kill objectfs-controller-0 (~90s)
 			if now.After(nextControllerKill) {
-				t.Logf("[%s] DISRUPTION: Force-killing objectfs-controller-0", now.Format("15:04:05"))
+				saveController("before-kill")
+				t.Logf("[%s] DISRUPTION: Force-killing objectfs-controller-0", time.Now().Format("15:04:05"))
 				oldUID := getPodUID("objectfs-controller-0", "default")
+				recoveryStart := time.Now()
 				h.RunCommand("kubectl", "delete", "pod", "objectfs-controller-0", "-n", "default", "--force", "--grace-period=0")
 				if err := waitForNewPodReady(t, h, "objectfs-controller-0", "default", oldUID, 2*time.Minute); err != nil {
 					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
@@ -1059,14 +1256,16 @@ disruptionLoop:
 					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
 					t.Fatalf("ObjectFS Controller failed to recover after kill: %v", err)
 				}
-				t.Logf("[%s] DISRUPTION: objectfs-controller-0 recovered", time.Now().Format("15:04:05"))
+				probeDuration, err := waitForFsyncRecovery(testCtx, t, h, pod1Name, 2*time.Minute)
+				if err != nil {
+					if testCtx.Err() != nil {
+						break disruptionLoop
+					}
+					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
+					t.Fatalf("Fsync recovery probe failed after controller kill: %v", err)
+				}
+				t.Logf("[%s] DISRUPTION: objectfs-controller-0 recovered in %v (fsync probe %v)", time.Now().Format("15:04:05"), time.Since(recoveryStart).Round(time.Millisecond), probeDuration.Round(time.Millisecond))
 				nextControllerKill = time.Now().Add(90 * time.Second)
-				if time.Until(nextWalBufferKill) < 60*time.Second {
-					nextWalBufferKill = time.Now().Add(60 * time.Second)
-				}
-				if time.Until(nextObjectStoreOutage) < 60*time.Second {
-					nextObjectStoreOutage = time.Now().Add(60 * time.Second)
-				}
 				continue
 			}
 
@@ -1076,6 +1275,7 @@ disruptionLoop:
 				sessionsBeforeKill := countControllerReplicationSessions(h)
 				streamCount = countDistinctControllerReplicationStreams(h)
 				oldWalUID := getPodUID("wal-buffer-0", "default")
+				recoveryStart := time.Now()
 				h.RunCommand("kubectl", "delete", "pod", "wal-buffer-0", "-n", "default", "--force", "--grace-period=0")
 				if err := waitForNewPodReady(t, h, "wal-buffer-0", "default", oldWalUID, 2*time.Minute); err != nil {
 					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
@@ -1086,55 +1286,17 @@ disruptionLoop:
 					t.Fatalf("WAL Buffer failed to recover after kill: %v", err)
 				}
 				waitForControllerReplicationSessionIncrease(t, h, sessionsBeforeKill, streamCount, 2*time.Minute)
-				t.Logf("[%s] DISRUPTION: wal-buffer-0 recovered", time.Now().Format("15:04:05"))
+				probeDuration, err := waitForFsyncRecovery(testCtx, t, h, pod1Name, 2*time.Minute)
+				if err != nil {
+					if testCtx.Err() != nil {
+						break disruptionLoop
+					}
+					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
+					t.Fatalf("Fsync recovery probe failed after wal-buffer kill: %v", err)
+				}
+				t.Logf("[%s] DISRUPTION: wal-buffer-0 recovered in %v (fsync probe %v)", time.Now().Format("15:04:05"), time.Since(recoveryStart).Round(time.Millisecond), probeDuration.Round(time.Millisecond))
 				nextWalBufferKill = time.Now().Add(120 * time.Second)
-				if time.Until(nextControllerKill) < 60*time.Second {
-					nextControllerKill = time.Now().Add(60 * time.Second)
-				}
-				if time.Until(nextObjectStoreOutage) < 60*time.Second {
-					nextObjectStoreOutage = time.Now().Add(60 * time.Second)
-				}
 				continue
-			}
-
-			// Disruption 3: Outage (scale controller to 0 for >30s metadata timeout once per run)
-			if !outageDone && now.After(outageTriggerTime) {
-				outageDone = true
-				t.Logf("[%s] DISRUPTION: Scaling objectfs-controller to 0 (starting outage window)", now.Format("15:04:05"))
-				tracker.StartOutage()
-				h.RunCommand("kubectl", "scale", "statefulset", "objectfs-controller", "-n", "default", "--replicas=0")
-				// Sleep 35s (> 30s metadata timeout)
-				time.Sleep(35 * time.Second)
-				t.Logf("[%s] DISRUPTION: Scaling objectfs-controller back to 1", time.Now().Format("15:04:05"))
-				h.RunCommand("kubectl", "scale", "statefulset", "objectfs-controller", "-n", "default", "--replicas=1")
-				if err := h.WaitForStatefulSet("objectfs-controller", "default", 2*time.Minute); err != nil {
-					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-					t.Fatalf("ObjectFS Controller failed to recover from scale to 0: %v", err)
-				}
-				tracker.EndOutage(5 * time.Second)
-				t.Logf("[%s] DISRUPTION: Outage recovery complete (5s recovery window bounded)", time.Now().Format("15:04:05"))
-				if time.Until(nextControllerKill) < 60*time.Second {
-					nextControllerKill = time.Now().Add(60 * time.Second)
-				}
-				if time.Until(nextWalBufferKill) < 60*time.Second {
-					nextWalBufferKill = time.Now().Add(60 * time.Second)
-				}
-				if time.Until(nextObjectStoreOutage) < 60*time.Second {
-					nextObjectStoreOutage = time.Now().Add(60 * time.Second)
-				}
-				continue
-			}
-
-			// Disruption 5: Mid-run snapshot
-			if !snapshotDone && now.After(snapshotTriggerTime) {
-				snapshotDone = true
-				t.Logf("[%s] DISRUPTION: Creating mid-run snapshot via objectfsctl", now.Format("15:04:05"))
-				snapOut, snapErr := h.RunInPod("objectfs-admin-pod", "default", "objectfsctl", "--server", "objectfs-controller:50051", "snapshots", "create", volumeID)
-				if snapErr != nil {
-					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-					t.Fatalf("Failed to create mid-run snapshot: %v (out: %s)", snapErr, snapOut)
-				}
-				t.Logf("[%s] Mid-run snapshot created: %s", time.Now().Format("15:04:05"), strings.TrimSpace(snapOut))
 			}
 		}
 	}
@@ -1181,11 +1343,11 @@ disruptionLoop:
 
 	// Run explicit sync on both pods to ensure all written dirty buffers and metadata are committed
 	t.Logf("Flushing and syncing filesystems on both worker nodes...")
-	if out, err := runInPodWithDeadline(testCtx, h, pod1Name, "final_sync_pod1", stepDeadline, "sync", "/data"); err != nil {
+	if out, err := runInPodWithDeadline(testCtx, h, pod1Name, "final_sync_pod1", stepDeadline, nil, "sync", "/data"); err != nil {
 		dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
 		t.Fatalf("Invariant 1 violated: final sync on %s failed: %v (out: %s)", pod1Name, err, out)
 	}
-	if out, err := runInPodWithDeadline(testCtx, h, pod2Name, "final_sync_pod2", stepDeadline, "sync", "/data"); err != nil {
+	if out, err := runInPodWithDeadline(testCtx, h, pod2Name, "final_sync_pod2", stepDeadline, nil, "sync", "/data"); err != nil {
 		dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
 		t.Fatalf("Invariant 1 violated: final sync on %s failed: %v (out: %s)", pod2Name, err, out)
 	}
@@ -1271,7 +1433,7 @@ spec:
 	durabilityChecked := 0
 	for relPath, expectedHash := range manifestCopy {
 		checkCmd := fmt.Sprintf("dd if=/data/%s of=/tmp/durability.bin bs=4k status=none && sha256sum /tmp/durability.bin | awk '{print $1}'", relPath)
-		out, err := runInPodWithDeadline(testCtx, h, verifierPodName, "durability_verify_"+relPath, stepDeadline, "/bin/sh", "-c", checkCmd)
+		out, err := runInPodWithDeadline(testCtx, h, verifierPodName, "durability_verify_"+relPath, stepDeadline, nil, "/bin/sh", "-c", checkCmd)
 		if err != nil {
 			dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
 			t.Fatalf("Invariant 3 violated: failed to read %s on verifier pod: %v", relPath, err)
@@ -1296,9 +1458,9 @@ spec:
 	}
 
 	treeHashCmd := "/bin/sh -c 'find /data -type f | sort | xargs sha256sum | sha256sum | awk \"{print \\$1}\"'"
-	hashPod1, err1 := runInPodWithDeadline(testCtx, h, pod1Name, "tree_hash_pod1", stepDeadline, "/bin/sh", "-c", treeHashCmd)
-	hashPod2, err2 := runInPodWithDeadline(testCtx, h, pod2Name, "tree_hash_pod2", stepDeadline, "/bin/sh", "-c", treeHashCmd)
-	hashVerifier, err3 := runInPodWithDeadline(testCtx, h, verifierPodName, "tree_hash_verifier", stepDeadline, "/bin/sh", "-c", treeHashCmd)
+	hashPod1, err1 := runInPodWithDeadline(testCtx, h, pod1Name, "tree_hash_pod1", stepDeadline, nil, "/bin/sh", "-c", treeHashCmd)
+	hashPod2, err2 := runInPodWithDeadline(testCtx, h, pod2Name, "tree_hash_pod2", stepDeadline, nil, "/bin/sh", "-c", treeHashCmd)
+	hashVerifier, err3 := runInPodWithDeadline(testCtx, h, verifierPodName, "tree_hash_verifier", stepDeadline, nil, "/bin/sh", "-c", treeHashCmd)
 
 	if err1 != nil || err2 != nil || err3 != nil {
 		dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
