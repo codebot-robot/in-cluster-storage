@@ -648,6 +648,7 @@ func (d *objectFSDriver) NodeUnpublishVolume(ctx context.Context, req *csi.NodeU
 			request := &pb.FsyncRequest{
 				VolumeId: mountInfo.volumeID,
 				Inode:    1,
+				Trigger:  pb.FsyncRequest_SYNC_TRIGGER_BEFORE_OPERATION,
 			}
 			resp, err := grpcutil.Retry(fsyncCtx, func(ctx context.Context) (*pb.FsyncResponse, error) {
 				return client.Fsync(ctx, request)

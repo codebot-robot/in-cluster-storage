@@ -893,7 +893,7 @@ func (fs *ObjectFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *
 			defer unlock()
 
 			syncCtx, syncCancel := fs.makeSyncContext(cancel)
-			if err := fs.syncAndFsyncLocked(syncCtx, input.NodeId, true, pb.FsyncRequest_SYNC_TRIGGER_UNSPECIFIED); err != nil {
+			if err := fs.syncAndFsyncLocked(syncCtx, input.NodeId, true, pb.FsyncRequest_SYNC_TRIGGER_BEFORE_OPERATION); err != nil {
 				syncCancel()
 				return fs.grpcErrorToStatus(syncCtx, "Truncate:Sync", err)
 			}
@@ -1043,7 +1043,7 @@ func (fs *ObjectFS) Fallocate(cancel <-chan struct{}, input *fuse.FallocateIn) f
 			defer unlock()
 
 			syncCtx, syncCancel := fs.makeSyncContext(cancel)
-			if err := fs.syncAndFsyncLocked(syncCtx, input.NodeId, true, pb.FsyncRequest_SYNC_TRIGGER_UNSPECIFIED); err != nil {
+			if err := fs.syncAndFsyncLocked(syncCtx, input.NodeId, true, pb.FsyncRequest_SYNC_TRIGGER_BEFORE_OPERATION); err != nil {
 				syncCancel()
 				return fs.grpcErrorToStatus(syncCtx, "PunchHole:Sync", err)
 			}
@@ -1092,7 +1092,7 @@ func (fs *ObjectFS) Fallocate(cancel <-chan struct{}, input *fuse.FallocateIn) f
 			defer unlock()
 
 			syncCtx, syncCancel := fs.makeSyncContext(cancel)
-			if err := fs.syncAndFsyncLocked(syncCtx, input.NodeId, true, pb.FsyncRequest_SYNC_TRIGGER_UNSPECIFIED); err != nil {
+			if err := fs.syncAndFsyncLocked(syncCtx, input.NodeId, true, pb.FsyncRequest_SYNC_TRIGGER_BEFORE_OPERATION); err != nil {
 				syncCancel()
 				return fs.grpcErrorToStatus(syncCtx, "Fallocate:Sync", err)
 			}
@@ -2119,7 +2119,7 @@ func (fs *ObjectFS) Write(cancel <-chan struct{}, input *fuse.WriteIn, data []by
 
 	if fs.cache.WouldDirtyOverflow(int64(len(data))) {
 		syncCtx, cancelFunc := fs.makeSyncContext(cancel)
-		if err := fs.syncVolumeBlocking(syncCtx); err != nil {
+		if err := fs.syncVolumeBlocking(syncCtx, pb.FsyncRequest_SYNC_TRIGGER_BEFORE_OPERATION); err != nil {
 			cancelFunc()
 			return 0, fs.grpcErrorToStatus(syncCtx, "Write.Sync", err)
 		}
@@ -2264,6 +2264,7 @@ func (fs *ObjectFS) pushDirtyChunksToStaging(ctx context.Context, inode uint64) 
 					Inode:        inode,
 					Blocking:     true,
 					StagingEpoch: lastEpoch,
+					Trigger:      pb.FsyncRequest_SYNC_TRIGGER_BEFORE_OPERATION,
 				}
 				fResp, fErr := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
 					return fs.client.Fsync(ctx, fsyncRequest)
@@ -2334,7 +2335,7 @@ type uncleanedItem struct {
 	gens  map[int]Generation
 }
 
-func (fs *ObjectFS) syncVolumeBlocking(ctx context.Context) error {
+func (fs *ObjectFS) syncVolumeBlocking(ctx context.Context, trigger pb.FsyncRequest_SyncTrigger) error {
 	entries := fs.cache.GetDirtyEntries()
 	if len(entries) == 0 {
 		return nil
@@ -2371,6 +2372,7 @@ func (fs *ObjectFS) syncVolumeBlocking(ctx context.Context) error {
 		Inode:        1,
 		Blocking:     true,
 		StagingEpoch: lastEpoch,
+		Trigger:      trigger,
 	}
 	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
 		return fs.client.Fsync(ctx, request)
@@ -2380,7 +2382,7 @@ func (fs *ObjectFS) syncVolumeBlocking(ctx context.Context) error {
 		return err
 	}
 	if resp.GetError() == int32(syscall.ESTALE) || (resp.GetStagingEpoch() != 0 && lastEpoch != 0 && resp.GetStagingEpoch() != lastEpoch) {
-		return fs.syncVolumeBlocking(ctx)
+		return fs.syncVolumeBlocking(ctx, trigger)
 	}
 	if resp.GetError() != 0 {
 		return syscall.Errno(resp.GetError())
@@ -2652,7 +2654,7 @@ func (fs *ObjectFS) Fsync(cancel <-chan struct{}, input *fuse.FsyncIn) fuse.Stat
 	ctx, cancelFunc := fs.makeSyncContext(cancel)
 	defer cancelFunc()
 
-	if err := fs.syncAndFsync(ctx, input.NodeId, true, pb.FsyncRequest_SYNC_TRIGGER_UNSPECIFIED); err != nil {
+	if err := fs.syncAndFsync(ctx, input.NodeId, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST); err != nil {
 		return fs.grpcErrorToStatus(ctx, "Fsync", err)
 	}
 	return fuse.OK
@@ -2676,7 +2678,7 @@ func (fs *ObjectFS) FsyncDir(cancel <-chan struct{}, input *fuse.FsyncIn) fuse.S
 		VolumeId: fs.volumeID,
 		Inode:    input.NodeId,
 		Blocking: true,
-		Trigger:  pb.FsyncRequest_SYNC_TRIGGER_UNSPECIFIED,
+		Trigger:  pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST,
 	}
 	response, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
 		return fs.client.Fsync(ctx, request)

@@ -363,10 +363,17 @@ func (WatchEventType) EnumDescriptor() ([]byte, []int) {
 type FsyncRequest_SyncTrigger int32
 
 const (
-	// UNSPECIFIED is what an explicit, blocking fsync carries.
+	// The sender did not specify why the sync was requested.
 	FsyncRequest_SYNC_TRIGGER_UNSPECIFIED FsyncRequest_SyncTrigger = 0
 	FsyncRequest_SYNC_TRIGGER_PERIODIC    FsyncRequest_SyncTrigger = 1
 	FsyncRequest_SYNC_TRIGGER_CLOSE       FsyncRequest_SyncTrigger = 2
+	// An explicit sync requested by a client (application fsync, fdatasync,
+	// directory fsync, or exclusive-local checkpoint replay).
+	FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST FsyncRequest_SyncTrigger = 3
+	// An internal sync forced by the node daemon before proceeding with
+	// another operation (truncate, fallocate, cache-budget flush, staging-full
+	// drain, or unmount).
+	FsyncRequest_SYNC_TRIGGER_BEFORE_OPERATION FsyncRequest_SyncTrigger = 4
 )
 
 // Enum value maps for FsyncRequest_SyncTrigger.
@@ -375,11 +382,15 @@ var (
 		0: "SYNC_TRIGGER_UNSPECIFIED",
 		1: "SYNC_TRIGGER_PERIODIC",
 		2: "SYNC_TRIGGER_CLOSE",
+		3: "SYNC_TRIGGER_CLIENT_REQUEST",
+		4: "SYNC_TRIGGER_BEFORE_OPERATION",
 	}
 	FsyncRequest_SyncTrigger_value = map[string]int32{
-		"SYNC_TRIGGER_UNSPECIFIED": 0,
-		"SYNC_TRIGGER_PERIODIC":    1,
-		"SYNC_TRIGGER_CLOSE":       2,
+		"SYNC_TRIGGER_UNSPECIFIED":      0,
+		"SYNC_TRIGGER_PERIODIC":         1,
+		"SYNC_TRIGGER_CLOSE":            2,
+		"SYNC_TRIGGER_CLIENT_REQUEST":   3,
+		"SYNC_TRIGGER_BEFORE_OPERATION": 4,
 	}
 )
 
@@ -6624,17 +6635,19 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x0eRenameResponse\x120\n" +
 	"\x04attr\x18\x01 \x01(\v2\x1c.objectfs.v1alpha1.EntryAttrR\x04attr\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\x05R\x05error\x12'\n" +
-	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\"\xa9\x02\n" +
+	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\"\xee\x02\n" +
 	"\fFsyncRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x14\n" +
 	"\x05inode\x18\x02 \x01(\x04R\x05inode\x12\x1a\n" +
 	"\bblocking\x18\x03 \x01(\bR\bblocking\x12#\n" +
 	"\rstaging_epoch\x18\x04 \x01(\x03R\fstagingEpoch\x12E\n" +
-	"\atrigger\x18\x05 \x01(\x0e2+.objectfs.v1alpha1.FsyncRequest.SyncTriggerR\atrigger\"^\n" +
+	"\atrigger\x18\x05 \x01(\x0e2+.objectfs.v1alpha1.FsyncRequest.SyncTriggerR\atrigger\"\xa2\x01\n" +
 	"\vSyncTrigger\x12\x1c\n" +
 	"\x18SYNC_TRIGGER_UNSPECIFIED\x10\x00\x12\x19\n" +
 	"\x15SYNC_TRIGGER_PERIODIC\x10\x01\x12\x16\n" +
-	"\x12SYNC_TRIGGER_CLOSE\x10\x02\"\x8d\x01\n" +
+	"\x12SYNC_TRIGGER_CLOSE\x10\x02\x12\x1f\n" +
+	"\x1bSYNC_TRIGGER_CLIENT_REQUEST\x10\x03\x12!\n" +
+	"\x1dSYNC_TRIGGER_BEFORE_OPERATION\x10\x04\"\x8d\x01\n" +
 	"\rFsyncResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\x05R\x05error\x12#\n" +
