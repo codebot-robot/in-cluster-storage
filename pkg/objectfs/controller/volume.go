@@ -7621,7 +7621,7 @@ func (v *Volume) CreateSnapshot(ctx context.Context, name string) (string, error
 // Takes snapshotMu and v.mu.
 func (v *Volume) writeSnapshotPointer(ctx context.Context, name string) (string, uint64, error) {
 	if err := v.Fsync(ctx, v.rootInodeID); err != nil {
-		klog.Warningf("ObjectFS volume %s Fsync before CreateSnapshot: %v", v.volumeID, err)
+		return "", 0, fmt.Errorf("failed to sync volume before snapshot: %w", err)
 	}
 
 	v.snapshotMu.Lock()
