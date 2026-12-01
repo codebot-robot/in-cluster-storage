@@ -581,6 +581,9 @@ message SnapshotInfo {
   google.protobuf.Timestamp created_at = 2;
   int64 size = 3;
   uint64 position = 4;
+  // missing is true when a snapshot pointer exists in volume metadata
+  // but its backing object was not found in the object store listing.
+  bool missing = 5;
 }
 
 message ListSnapshotsRequest {

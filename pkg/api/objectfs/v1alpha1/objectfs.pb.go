@@ -4493,11 +4493,14 @@ func (*DeleteVolumeResponse) Descriptor() ([]byte, []int) {
 }
 
 type SnapshotInfo struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
-	CreatedAt     *timestamppb.Timestamp `protobuf:"bytes,2,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
-	Size          int64                  `protobuf:"varint,3,opt,name=size,proto3" json:"size,omitempty"`
-	Position      uint64                 `protobuf:"varint,4,opt,name=position,proto3" json:"position,omitempty"`
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Name      string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	CreatedAt *timestamppb.Timestamp `protobuf:"bytes,2,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	Size      int64                  `protobuf:"varint,3,opt,name=size,proto3" json:"size,omitempty"`
+	Position  uint64                 `protobuf:"varint,4,opt,name=position,proto3" json:"position,omitempty"`
+	// missing is true when a snapshot pointer exists in volume metadata
+	// but its backing object was not found in the object store listing.
+	Missing       bool `protobuf:"varint,5,opt,name=missing,proto3" json:"missing,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4558,6 +4561,13 @@ func (x *SnapshotInfo) GetPosition() uint64 {
 		return x.Position
 	}
 	return 0
+}
+
+func (x *SnapshotInfo) GetMissing() bool {
+	if x != nil {
+		return x.Missing
+	}
+	return false
 }
 
 type ListSnapshotsRequest struct {
@@ -6802,13 +6812,14 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\vend_of_data\x18\x02 \x01(\bR\tendOfData\"2\n" +
 	"\x13DeleteVolumeRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\"\x16\n" +
-	"\x14DeleteVolumeResponse\"\x8d\x01\n" +
+	"\x14DeleteVolumeResponse\"\xa7\x01\n" +
 	"\fSnapshotInfo\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x129\n" +
 	"\n" +
 	"created_at\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x12\x12\n" +
 	"\x04size\x18\x03 \x01(\x03R\x04size\x12\x1a\n" +
-	"\bposition\x18\x04 \x01(\x04R\bposition\"\xdc\x01\n" +
+	"\bposition\x18\x04 \x01(\x04R\bposition\x12\x18\n" +
+	"\amissing\x18\x05 \x01(\bR\amissing\"\xdc\x01\n" +
 	"\x14ListSnapshotsRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x127\n" +
 	"\tfrom_time\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\bfromTime\x123\n" +
