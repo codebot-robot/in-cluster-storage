@@ -1,0 +1,45 @@
+#!/bin/bash
+
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Temporary presubmit running repository-local analyzers from dev/linters/.
+# Delete this script once `ap lint` discovers and runs dev/linters/ itself
+# (tracked in gke-labs/gke-labs-infra#942).
+
+set -o errexit
+set -o nounset
+set -o pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "${REPO_ROOT}"
+
+tmpdir="$(mktemp -d)"
+trap 'rm -rf "${tmpdir}"' EXIT
+
+vettool="${tmpdir}/linters"
+(cd "${REPO_ROOT}/dev/linters" && go build -o "${vettool}" .)
+
+while IFS= read -r gomod; do
+  module_dir="$(dirname "${gomod}")"
+  if [[ "${module_dir}" == "./dev/linters" ]]; then
+    continue
+  fi
+  packages="$(cd "${module_dir}" && GOOS=linux go list ./...)"
+  if [[ -z "${packages}" ]]; then
+    continue
+  fi
+  echo "Running dev/linters in ${module_dir}"
+  (cd "${module_dir}" && GOOS=linux go vet -vettool="${vettool}" ./...)
+done < <(find . -name go.mod -not -path '*/testdata/*' -not -path '*/.git/*' | sort)
