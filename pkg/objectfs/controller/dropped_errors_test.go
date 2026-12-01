@@ -38,6 +38,8 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/sds"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -610,5 +612,135 @@ func TestVolumeLoad_SnapshotErrors(t *testing.T) {
 				t.Fatalf("expected rebuildIndex error wrapping ErrUnavailable, got: %v", err)
 			}
 		})
+	}
+}
+
+type snapshotSyncFaultBackend struct {
+	objectstore.Backend
+	failPackPut  atomic.Bool
+	snapshotPuts atomic.Int32
+}
+
+func (b *snapshotSyncFaultBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (string, error) {
+	if strings.Contains(key, "/snapshots/") {
+		b.snapshotPuts.Add(1)
+	}
+	if b.failPackPut.Load() && !strings.HasPrefix(key, "streams/") {
+		return "", fmt.Errorf("injected pack upload failure: %w", objectstore.ErrUnavailable)
+	}
+	return b.Backend.PutObject(ctx, volumeID, key, stream)
+}
+
+func TestCreateSnapshot_FailsWhenSyncUploadFails(t *testing.T) {
+	ctx := t.Context()
+	backend := &snapshotSyncFaultBackend{Backend: inmemorystorage.New()}
+	server := NewTestServer(t, backend, WithServerSyncCoalesceWindow(10*time.Minute))
+
+	volumeID := "test-vol-create-snapshot-sync-fail"
+	volume, err := server.GetVolume(volumeID)
+	if err != nil {
+		t.Fatalf("server.GetVolume failed: %v", err)
+	}
+
+	fileAttributes, err := volume.CreateFile(ctx, &pb.CreateFileRequest{
+		ParentInode: 1,
+		Name:        "staged.bin",
+		Mode:        0644,
+	})
+	if err != nil {
+		t.Fatalf("CreateFile failed: %v", err)
+	}
+	inodeID := fileAttributes.GetInode().GetIno()
+
+	wantContent := bytes.Repeat([]byte("staged-snapshot-data"), 512)
+	if _, _, _, _, err := volume.WriteFileWithEpoch(ctx, inodeID, 0, wantContent, pb.WriteMode_LAZY); err != nil {
+		t.Fatalf("WriteFileWithEpoch failed: %v", err)
+	}
+	if staged := volume.StagedBytes(); staged <= 0 {
+		t.Fatalf("expected staged bytes > 0 before snapshot, got %d", staged)
+	}
+
+	backend.failPackPut.Store(true)
+	t.Cleanup(func() {
+		backend.failPackPut.Store(false)
+	})
+
+	if _, err := volume.CreateSnapshot(ctx, "snap-outage-vol"); !errors.Is(err, objectstore.ErrUnavailable) {
+		t.Fatalf("expected Volume.CreateSnapshot error wrapping ErrUnavailable during upload outage, got: %v", err)
+	}
+
+	if _, err := server.CreateSnapshot(ctx, &pb.CreateSnapshotRequest{
+		VolumeId: volumeID,
+		Name:     "snap-outage-rpc",
+	}); status.Code(err) != codes.Internal {
+		t.Fatalf("expected Server.CreateSnapshot status %v during upload outage, got %v (err=%v)", codes.Internal, status.Code(err), err)
+	}
+
+	if puts := backend.snapshotPuts.Load(); puts != 0 {
+		t.Fatalf("expected 0 snapshot object uploads while sync failed, got %d", puts)
+	}
+	snapshotPrefix := fmt.Sprintf("streams/%s/snapshots/", volume.StreamID().String())
+	objects, err := backend.ListObjects(ctx, "", snapshotPrefix)
+	if err != nil {
+		t.Fatalf("ListObjects(%q) failed: %v", snapshotPrefix, err)
+	}
+	if len(objects) != 0 {
+		t.Fatalf("expected no published snapshot objects while sync failed, got %d", len(objects))
+	}
+	pointers, err := volume.ListSnapshots(ctx)
+	if err != nil {
+		t.Fatalf("ListSnapshots failed: %v", err)
+	}
+	if len(pointers) != 0 {
+		t.Fatalf("expected no recorded snapshot pointers while sync failed, got %d", len(pointers))
+	}
+	if staged := volume.StagedBytes(); staged <= 0 {
+		t.Fatalf("expected staged bytes to remain > 0 after failed snapshot sync, got %d", staged)
+	}
+
+	backend.failPackPut.Store(false)
+
+	snapshotResponse, err := server.CreateSnapshot(ctx, &pb.CreateSnapshotRequest{
+		VolumeId: volumeID,
+		Name:     "snap-after-recovery",
+	})
+	if err != nil {
+		t.Fatalf("Server.CreateSnapshot after recovery failed: %v", err)
+	}
+	if snapshotResponse.GetSnapshotName() != "snap-after-recovery" {
+		t.Fatalf("snapshot name = %q, want %q", snapshotResponse.GetSnapshotName(), "snap-after-recovery")
+	}
+	if staged := volume.StagedBytes(); staged != 0 {
+		t.Fatalf("expected 0 staged bytes after recovered snapshot, got %d", staged)
+	}
+	if puts := backend.snapshotPuts.Load(); puts != 1 {
+		t.Fatalf("expected 1 snapshot object upload after recovery, got %d", puts)
+	}
+	pointers, err = volume.ListSnapshots(ctx)
+	if err != nil {
+		t.Fatalf("ListSnapshots after recovery failed: %v", err)
+	}
+	if len(pointers) != 1 || pointers[0].GetName() != "snap-after-recovery" {
+		t.Fatalf("expected single snapshot pointer %q after recovery, got %v", "snap-after-recovery", pointers)
+	}
+
+	clonedVolumeID := "test-vol-create-snapshot-sync-clone"
+	if err := server.CreateVolumeFromSnapshot(ctx, clonedVolumeID, volumeID, "snap-after-recovery"); err != nil {
+		t.Fatalf("CreateVolumeFromSnapshot failed: %v", err)
+	}
+	clonedVolume, err := server.GetVolume(clonedVolumeID)
+	if err != nil {
+		t.Fatalf("server.GetVolume(%q) failed: %v", clonedVolumeID, err)
+	}
+	clonedAttributes, err := clonedVolume.Lookup(ctx, 1, "staged.bin")
+	if err != nil {
+		t.Fatalf("clonedVolume.Lookup failed: %v", err)
+	}
+	gotContent, _, _, err := clonedVolume.ReadFile(ctx, clonedAttributes.GetInode().GetIno(), 0, int64(len(wantContent)))
+	if err != nil {
+		t.Fatalf("clonedVolume.ReadFile failed: %v", err)
+	}
+	if !bytes.Equal(gotContent, wantContent) {
+		t.Fatalf("cloned snapshot content mismatch: got %d bytes, want %d bytes", len(gotContent), len(wantContent))
 	}
 }
