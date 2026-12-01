@@ -1155,12 +1155,10 @@ func (s *streamImpl) runStreamSession() error {
 		close(s.initialHelloAckDone)
 	})
 
-	// The stream ID is kept in the message string because tests/e2e matches it verbatim.
 	if s.target != "" {
-		scoped.Log(ctx).Info(fmt.Sprintf("WAL client stream %s: replication session established", s.streamID),
-			"target", s.target)
+		scoped.Log(ctx).Info("WAL client stream replication session established", "target", s.target)
 	} else {
-		scoped.Log(ctx).Info(fmt.Sprintf("WAL client stream %s: replication session established", s.streamID))
+		scoped.Log(ctx).Info("WAL client stream replication session established")
 	}
 
 	// 3. Concurrently receive Acks while replaying and sending newly appended records.
