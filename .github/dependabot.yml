@@ -23,6 +23,7 @@ updates:
       - "/"
       - "/cas"
       - "/certsigner"
+      - "/dev/linters"
       - "/fakes3"
       - "/tools"
     schedule:
