@@ -31,7 +31,7 @@ import (
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/gke-labs/in-cluster-storage/cas/pkg/cas"
-	pb "github.com/gke-labs/in-cluster-storage/pkg/api/v1alpha1"
+	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"k8s.io/klog/v2"
@@ -41,7 +41,7 @@ var (
 	endpoint          = flag.String("endpoint", "unix:///tmp/csi.sock", "CSI endpoint")
 	nodeID            = flag.String("nodeid", "", "node id")
 	storagePath       = flag.String("storage-path", "/var/cache/cas", "Base path for storage")
-	controllerAddress = flag.String("controller-address", "agentfs-controller:50051", "AgentFS Controller address")
+	controllerAddress = flag.String("controller-address", "objectfs-controller:50051", "ObjectFS Controller address")
 )
 
 func main() {
@@ -109,7 +109,7 @@ func parseEndpoint(endpoint string) (string, string, error) {
 type controllerDownloader struct {
 	controllerAddress string
 	conn              *grpc.ClientConn
-	client            pb.AgentFSControllerClient
+	client            pb.ObjectFSControllerClient
 	mu                sync.Mutex
 	wrapWriter        func(io.WriteCloser) io.WriteCloser
 }
@@ -125,12 +125,12 @@ func (d *controllerDownloader) DownloadBlob(ctx context.Context, sha string, des
 			}
 			d.conn = conn
 		}
-		d.client = pb.NewAgentFSControllerClient(d.conn)
+		d.client = pb.NewObjectFSControllerClient(d.conn)
 	}
 	client := d.client
 	d.mu.Unlock()
 
-	stream, err := client.DownloadBlob(ctx, &pb.DownloadBlobRequest{Sha256: sha})
+	stream, err := client.GetBlob(ctx, &pb.GetBlobRequest{Sha256: sha})
 	if err != nil {
 		return err
 	}
@@ -171,7 +171,7 @@ func (d *controllerDownloader) DownloadBlob(ctx context.Context, sha string, des
 			closeErr := writerCloser.Close()
 			return errors.Join(fmt.Errorf("error receiving chunk: %w", err), closeErr)
 		}
-		if _, err := writerCloser.Write(resp.Content); err != nil {
+		if _, err := writerCloser.Write(resp.Data); err != nil {
 			closeErr := writerCloser.Close()
 			return errors.Join(fmt.Errorf("error writing to temporary file: %w", err), closeErr)
 		}

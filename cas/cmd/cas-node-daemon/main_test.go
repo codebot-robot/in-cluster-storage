@@ -25,7 +25,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	pb "github.com/gke-labs/in-cluster-storage/pkg/api/v1alpha1"
+	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"google.golang.org/grpc"
 )
 
@@ -35,8 +35,7 @@ type failCloseWriter struct {
 }
 
 func (w *failCloseWriter) Close() error {
-	_ = w.WriteCloser.Close()
-	return w.closeErr
+	return errors.Join(w.closeErr, w.WriteCloser.Close())
 }
 
 type mockDownloadStream struct {
@@ -45,7 +44,7 @@ type mockDownloadStream struct {
 	offset int
 }
 
-func (s *mockDownloadStream) Recv() (*pb.DownloadBlobResponse, error) {
+func (s *mockDownloadStream) Recv() (*pb.GetBlobResponse, error) {
 	if s.offset >= len(s.data) {
 		return nil, io.EOF
 	}
@@ -55,15 +54,15 @@ func (s *mockDownloadStream) Recv() (*pb.DownloadBlobResponse, error) {
 	}
 	chunk := s.data[s.offset:end]
 	s.offset = end
-	return &pb.DownloadBlobResponse{Content: chunk}, nil
+	return &pb.GetBlobResponse{Data: chunk}, nil
 }
 
-type mockAgentFSClient struct {
-	pb.AgentFSControllerClient
+type mockObjectFSClient struct {
+	pb.ObjectFSControllerClient
 	data []byte
 }
 
-func (m *mockAgentFSClient) DownloadBlob(ctx context.Context, in *pb.DownloadBlobRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[pb.DownloadBlobResponse], error) {
+func (m *mockObjectFSClient) GetBlob(ctx context.Context, in *pb.GetBlobRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[pb.GetBlobResponse], error) {
 	return &mockDownloadStream{data: m.data}, nil
 }
 
@@ -79,7 +78,7 @@ func TestControllerDownloaderDownloadBlobCloseError(t *testing.T) {
 
 	injectedErr := errors.New("simulated close/flush failure on cas writer")
 	downloader := &controllerDownloader{
-		client: &mockAgentFSClient{data: data},
+		client: &mockObjectFSClient{data: data},
 		wrapWriter: func(wc io.WriteCloser) io.WriteCloser {
 			return &failCloseWriter{WriteCloser: wc, closeErr: injectedErr}
 		},
@@ -110,7 +109,7 @@ func TestControllerDownloaderDownloadBlobCloseError(t *testing.T) {
 
 	// Verify retry without failing Close succeeds
 	downloader.wrapWriter = nil
-	downloader.client = &mockAgentFSClient{data: data}
+	downloader.client = &mockObjectFSClient{data: data}
 	if err := downloader.DownloadBlob(t.Context(), "test-sha", destPath); err != nil {
 		t.Fatalf("expected subsequent DownloadBlob to succeed, got: %v", err)
 	}

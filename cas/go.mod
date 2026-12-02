@@ -4,7 +4,7 @@ go 1.27.4
 
 require (
 	github.com/container-storage-interface/spec v1.14.0
-	github.com/gke-labs/in-cluster-storage v0.0.0-20260617200836-1da165f2a812
+	github.com/gke-labs/in-cluster-storage v0.0.0-20261201233436-9cfa36bb6e4f
 	golang.org/x/sys v0.50.0
 	google.golang.org/grpc v1.85.0
 	k8s.io/klog/v2 v2.140.0
@@ -12,8 +12,8 @@ require (
 
 require (
 	github.com/go-logr/logr v1.4.4 // indirect
-	golang.org/x/net v0.60.0 // indirect
-	golang.org/x/text v0.42.0 // indirect
-	google.golang.org/genproto/googleapis/rpc v0.0.0-20260817212433-ac3dfec99bb1 // indirect
+	golang.org/x/net v0.62.0 // indirect
+	golang.org/x/text v0.43.0 // indirect
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20261110000943-09e21b237f2c // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 )
