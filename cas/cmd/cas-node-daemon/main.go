@@ -32,6 +32,7 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/gke-labs/in-cluster-storage/cas/pkg/cas"
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/tempfile"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"k8s.io/klog/v2"
@@ -141,21 +142,11 @@ func (d *controllerDownloader) DownloadBlob(ctx context.Context, sha string, des
 		return fmt.Errorf("failed to create destination directory: %v", err)
 	}
 
-	tempFile, err := os.CreateTemp(destDir, "blob-*")
+	tempFile, err := tempfile.Create(destDir, "blob-*")
 	if err != nil {
-		return fmt.Errorf("failed to create temporary file: %v", err)
+		return fmt.Errorf("failed to create temporary file: %w", err)
 	}
-	tempPath := tempFile.Name()
-
-	// Ensure cleanup of temp file if function exits with error
-	success := false
-	defer func() {
-		if !success {
-			if err := os.Remove(tempPath); err != nil && !os.IsNotExist(err) {
-				klog.Warningf("Failed to remove temporary file %s: %v", tempPath, err)
-			}
-		}
-	}()
+	defer tempFile.CloseAndLog(ctx)
 
 	var writerCloser io.WriteCloser = tempFile
 	if d.wrapWriter != nil {
@@ -177,17 +168,21 @@ func (d *controllerDownloader) DownloadBlob(ctx context.Context, sha string, des
 		}
 	}
 
+	// Atomically rename to destination path before closing TempFile so Close preserves it.
+	if err := tempFile.RenameTo(destPath); err != nil {
+		closeErr := writerCloser.Close()
+		return errors.Join(fmt.Errorf("failed to rename temporary file to destination path: %w", err), closeErr)
+	}
+
 	// Be careful to check for errors when calling close, which is a common mistake
 	if err := writerCloser.Close(); err != nil {
-		return fmt.Errorf("failed to close temporary file: %w", err)
+		removeErr := os.Remove(destPath)
+		if errors.Is(removeErr, os.ErrNotExist) {
+			removeErr = nil
+		}
+		return errors.Join(fmt.Errorf("failed to close temporary file: %w", err), removeErr)
 	}
 
-	// Atomically rename to destination path
-	if err := os.Rename(tempPath, destPath); err != nil {
-		return fmt.Errorf("failed to rename temporary file to destination path: %v", err)
-	}
-
-	success = true
 	return nil
 }
 
