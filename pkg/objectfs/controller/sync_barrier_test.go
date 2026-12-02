@@ -37,6 +37,7 @@ type recordingStream struct {
 	flushError       atomic.Pointer[error]
 	lastWaitLevel    atomic.Value
 	waitError        atomic.Pointer[error]
+	waitErrorAfter   atomic.Uint64
 
 	contextMutex    sync.Mutex
 	lastWaitContext context.Context
@@ -54,7 +55,7 @@ func (s *recordingStream) Wait(ctx context.Context, sequence uint64, level walcl
 	s.contextMutex.Lock()
 	s.lastWaitContext = ctx
 	s.contextMutex.Unlock()
-	if errorPointer := s.waitError.Load(); errorPointer != nil && *errorPointer != nil {
+	if errorPointer := s.waitError.Load(); errorPointer != nil && *errorPointer != nil && sequence > s.waitErrorAfter.Load() {
 		return *errorPointer
 	}
 	return nil
@@ -69,6 +70,12 @@ func (s *recordingStream) waitContext() context.Context {
 
 // setWaitError configures an injected error returned by subsequent Wait calls.
 func (s *recordingStream) setWaitError(err error) {
+	s.setWaitErrorAfter(0, err)
+}
+
+// setWaitErrorAfter configures an injected error returned by Wait calls for sequences > afterSequence.
+func (s *recordingStream) setWaitErrorAfter(afterSequence uint64, err error) {
+	s.waitErrorAfter.Store(afterSequence)
 	if err == nil {
 		s.waitError.Store(nil)
 		return
@@ -436,7 +443,7 @@ func TestSyncBarrier_CreateSnapshotWaitsAndSurfacesFailure(t *testing.T) {
 
 	// Verify that wait failure surfaces to the caller, and that the pointer was recorded in memory.
 	injectedError := errors.New("injected snapshot wait failure")
-	stream.setWaitError(injectedError)
+	stream.setWaitErrorAfter(uint64(stream.appendCount.Load()), injectedError)
 	if _, err := volume.CreateSnapshot(ctx, "snap-fail"); !errors.Is(err, injectedError) {
 		t.Fatalf("expected error wrapping %v, got %v", injectedError, err)
 	}
@@ -453,6 +460,35 @@ func TestSyncBarrier_CreateSnapshotWaitsAndSurfacesFailure(t *testing.T) {
 	}
 	if !recordedPointer {
 		t.Fatal("expected snap-fail pointer to be recorded in memory despite wait failure")
+	}
+}
+
+func TestSyncBarrier_DeleteSnapshotWaitsAndSurfacesFailure(t *testing.T) {
+	ctx := t.Context()
+	stream := &recordingStream{}
+	server, volume := newBarrierTestVolume(t, stream, "test-sync-barrier-delete-snapshot")
+	defer func() { _ = server.Close() }()
+
+	if _, err := volume.CreateSnapshot(ctx, "snap-1"); err != nil {
+		t.Fatalf("CreateSnapshot snap-1 failed: %v", err)
+	}
+	if _, err := volume.CreateSnapshot(ctx, "snap-2"); err != nil {
+		t.Fatalf("CreateSnapshot snap-2 failed: %v", err)
+	}
+	if _, err := volume.CreateSnapshot(ctx, "snap-3"); err != nil {
+		t.Fatalf("CreateSnapshot snap-3 failed: %v", err)
+	}
+
+	stream.waitCount.Store(0)
+	if err := volume.DeleteSnapshot(ctx, "snap-1"); err != nil {
+		t.Fatalf("DeleteSnapshot snap-1 failed: %v", err)
+	}
+	assertWait(t, stream, uint64(stream.appendCount.Load()), ctx)
+
+	injectedError := errors.New("injected delete snapshot wait failure")
+	stream.setWaitError(injectedError)
+	if err := volume.DeleteSnapshot(ctx, "snap-2"); !errors.Is(err, injectedError) {
+		t.Fatalf("expected error wrapping %v, got %v", injectedError, err)
 	}
 }
 

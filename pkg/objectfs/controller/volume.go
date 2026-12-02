@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"os"
 	"path"
 	"path/filepath"
@@ -1787,6 +1788,7 @@ var metadataStreamTypes = []metadataStreamType{
 	{message: &pb.VolumeStats{}, keyFields: []int32{1}},
 	{message: &pb.XAttr{}, keyFields: []int32{1, 2}},
 	{message: &pb.VolumeInfo{}, keyFields: []int32{1}},
+	{message: &sdsv1.SnapshotPointer{}, keyFields: []int32{3}},
 }
 
 func registerMetadataTypes(writer *sds.Writer) error {
@@ -2616,11 +2618,12 @@ func cleanPath(p string) string {
 }
 
 var (
-	pkInode      = sds.NewPrimaryKey(1)
-	pkDirEntry   = sds.NewPrimaryKey(1, 2)
-	pkFileChunk  = sds.NewPrimaryKey(1, 2)
-	pkXAttr      = sds.NewPrimaryKey(1, 2)
-	pkVolumeInfo = sds.NewPrimaryKey(1)
+	pkInode           = sds.NewPrimaryKey(1)
+	pkDirEntry        = sds.NewPrimaryKey(1, 2)
+	pkFileChunk       = sds.NewPrimaryKey(1, 2)
+	pkXAttr           = sds.NewPrimaryKey(1, 2)
+	pkVolumeInfo      = sds.NewPrimaryKey(1)
+	pkSnapshotPointer = sds.NewPrimaryKey(3)
 )
 
 // VolumeStats contains aggregated operational and cache metrics for a Volume.
@@ -6830,7 +6833,7 @@ func (v *Volume) initLiveStatsLocked() {
 	v.liveStats = &pb.VolumeStats{Name: VolumeStatsRowName}
 }
 
-func (v *Volume) rebuildRestoreSnapshot(ctx context.Context, oldIdx sds.LocalIndex, ptr *sdsv1.SnapshotPointer, seq uint64, highestReplayedIno uint64) (sds.LocalIndex, error) {
+func (v *Volume) rebuildRestoreSnapshot(ctx context.Context, oldIdx sds.LocalIndex, ptr *sdsv1.SnapshotPointer, seq uint64, highestReplayedIno uint64, preservedSnapshots []*sdsv1.SnapshotPointer) (sds.LocalIndex, error) {
 	if oldIdx != nil {
 		statsPK := sds.NewKeyFromBytes([]byte(VolumeStatsRowName))
 		if msg, ok, sErr := oldIdx.Get(ctx, VolumeStatsTypeName, statsPK); sErr == nil && ok && msg != nil {
@@ -6901,6 +6904,12 @@ func (v *Volume) rebuildRestoreSnapshot(ctx context.Context, oldIdx sds.LocalInd
 		}
 		return nil, err
 	}
+	if err := replaceIndexSnapshotRows(ctx, restoredIdx, seq, preservedSnapshots); err != nil {
+		if closeErr := restoredIdx.Close(); closeErr != nil {
+			return nil, fmt.Errorf("failed to preserve snapshot rows (%v) and close failed: %w", err, closeErr)
+		}
+		return nil, err
+	}
 	return restoredIdx, nil
 }
 
@@ -6909,15 +6918,24 @@ func (v *Volume) applyRestoreRecordLocked(ctx context.Context, ptr *sdsv1.Snapsh
 	if highestReplayedIno != nil {
 		curHigh = *highestReplayedIno
 	}
-	var oldIdx sds.LocalIndex
+	var preservedSnapshots []*sdsv1.SnapshotPointer
 	if v.metadataView != nil {
-		oldIdx = v.metadataView.Index()
+		if statsMessage := v.metadataView.Stats(); statsMessage != nil {
+			if volumeStats, ok := statsMessage.(*pb.VolumeStats); ok && volumeStats != nil && volumeStats.GetMaxIno() > curHigh {
+				curHigh = volumeStats.GetMaxIno()
+			}
+		}
+		var err error
+		preservedSnapshots, err = scanSnapshotRows(ctx, v.metadataView)
+		if err != nil {
+			return fmt.Errorf("failed to scan snapshot rows during replay restore: %w", err)
+		}
 		if err := v.metadataView.Close(); err != nil {
 			return fmt.Errorf("failed to close metadata view during replay restore: %w", err)
 		}
 		v.metadataView = nil
 	}
-	restoredIdx, err := v.rebuildRestoreSnapshot(ctx, oldIdx, ptr, seq, curHigh)
+	restoredIdx, err := v.rebuildRestoreSnapshot(ctx, nil /* view already closed */, ptr, seq, curHigh, preservedSnapshots)
 	if err != nil {
 		return err
 	}
@@ -7028,9 +7046,12 @@ func (v *Volume) rebuildIndex(ctx context.Context) (sds.LocalIndex, uint64, erro
 	seenSeqs := make(map[uint64]bool)
 	expectedSeq := snapPos + 1
 
-	applyChanges := func(changes []sds.Change) error {
+	applyChanges := func(commitSequence uint64, changes []sds.Change) error {
 		if len(changes) == 0 {
 			return nil
+		}
+		for i := range changes {
+			changes[i].Seq = commitSequence
 		}
 		if err := rebuiltIdx.ApplyBatch(ctx, changes); err != nil {
 			return fmt.Errorf("failed to apply replayed changes: %w", err)
@@ -7074,7 +7095,12 @@ func (v *Volume) rebuildIndex(ctx context.Context) (sds.LocalIndex, uint64, erro
 			rec, decErr := dec.Decode(payload)
 			if decErr == nil && rec.TypeID == record.TypeIDSnapshotPointer {
 				if ptr, ok := rec.Message.(*sdsv1.SnapshotPointer); ok && ptr != nil && ptr.GetRestoredFrom() != "" {
-					newIdx, err := v.rebuildRestoreSnapshot(ctx, rebuiltIdx, ptr, seq, highestReplayedIno)
+					preservedSnapshots, err := scanSnapshotRows(ctx, rebuiltIdx)
+					if err != nil {
+						errutil.CloseAndLog(rebuiltIdx, "rebuilt index")
+						return nil, 0, fmt.Errorf("failed to scan snapshot rows during rebuild: %w", err)
+					}
+					newIdx, err := v.rebuildRestoreSnapshot(ctx, rebuiltIdx, ptr, seq, highestReplayedIno, preservedSnapshots)
 					if err != nil {
 						return nil, 0, err
 					}
@@ -7092,7 +7118,7 @@ func (v *Volume) rebuildIndex(ctx context.Context) (sds.LocalIndex, uint64, erro
 				errutil.CloseAndLog(rebuiltIdx, "rebuilt index")
 				return nil, 0, fmt.Errorf("failed to feed stream record at seq %d during rebuild: %w", seq, err)
 			}
-			if err := applyChanges(changes); err != nil {
+			if err := applyChanges(seq, changes); err != nil {
 				errutil.CloseAndLog(rebuiltIdx, "rebuilt index")
 				return nil, 0, err
 			}
@@ -7121,7 +7147,12 @@ func (v *Volume) rebuildIndex(ctx context.Context) (sds.LocalIndex, uint64, erro
 		r, decErr := dec.Decode(rec.Payload)
 		if decErr == nil && r.TypeID == record.TypeIDSnapshotPointer {
 			if ptr, ok := r.Message.(*sdsv1.SnapshotPointer); ok && ptr != nil && ptr.GetRestoredFrom() != "" {
-				newIdx, err := v.rebuildRestoreSnapshot(ctx, rebuiltIdx, ptr, rec.StreamSeq, highestReplayedIno)
+				preservedSnapshots, err := scanSnapshotRows(ctx, rebuiltIdx)
+				if err != nil {
+					errutil.CloseAndLog(rebuiltIdx, "rebuilt index")
+					return nil, 0, fmt.Errorf("failed to scan snapshot rows during rebuild: %w", err)
+				}
+				newIdx, err := v.rebuildRestoreSnapshot(ctx, rebuiltIdx, ptr, rec.StreamSeq, highestReplayedIno, preservedSnapshots)
 				if err != nil {
 					return nil, 0, err
 				}
@@ -7136,7 +7167,7 @@ func (v *Volume) rebuildIndex(ctx context.Context) (sds.LocalIndex, uint64, erro
 			errutil.CloseAndLog(rebuiltIdx, "rebuilt index")
 			return nil, 0, fmt.Errorf("failed to feed local record at seq %d during rebuild: %w", rec.StreamSeq, err)
 		}
-		if err := applyChanges(changes); err != nil {
+		if err := applyChanges(rec.StreamSeq, changes); err != nil {
 			errutil.CloseAndLog(rebuiltIdx, "rebuilt index")
 			return nil, 0, err
 		}
@@ -7347,9 +7378,12 @@ func (v *Volume) loadFromBackendMetadataLocked(ctx context.Context) error {
 	seenSeqs := make(map[uint64]bool)
 	expectedSeq := snapPos + 1
 
-	applyChangeList := func(changes []sds.Change) error {
+	applyChangeList := func(commitSequence uint64, changes []sds.Change) error {
 		if len(changes) == 0 {
 			return nil
+		}
+		for i := range changes {
+			changes[i].Seq = commitSequence
 		}
 		if err := v.metadataView.ApplyChangesSync(ctx, changes); err != nil {
 			return fmt.Errorf("failed to apply recovered SDS changes: %w", err)
@@ -7372,6 +7406,11 @@ func (v *Volume) loadFromBackendMetadataLocked(ctx context.Context) error {
 						v.configured.metadataDurability = volumeInfo.GetMetadataDurability()
 					}
 					v.recomputeEffectiveLocked()
+				}
+			}
+			if ch.TypeName == SnapshotPointerTypeName && ch.Op == sds.OpDelete {
+				if pointer, ok := ch.Row.(*sdsv1.SnapshotPointer); ok && pointer != nil && pointer.GetLocation() != "" {
+					v.removeSnapshotPointerLocked(pointer.GetLocation())
 				}
 			}
 		}
@@ -7428,7 +7467,7 @@ func (v *Volume) loadFromBackendMetadataLocked(ctx context.Context) error {
 			if err != nil {
 				return fmt.Errorf("failed to feed authoritative record at seq %d: %w", seq, err)
 			}
-			if err := applyChangeList(changes); err != nil {
+			if err := applyChangeList(seq, changes); err != nil {
 				return err
 			}
 			if seq >= targetHead {
@@ -7476,7 +7515,7 @@ func (v *Volume) loadFromBackendMetadataLocked(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("failed to feed local recovered record at seq %d: %w", rec.StreamSeq, err)
 		}
-		if err := applyChangeList(changes); err != nil {
+		if err := applyChangeList(rec.StreamSeq, changes); err != nil {
 			return err
 		}
 	}
@@ -7555,6 +7594,9 @@ func (v *Volume) loadFromBackendMetadataLocked(ctx context.Context) error {
 	if err := v.initNextInodeFromStatsLocked(ctx, highestReplayedIno); err != nil {
 		return fmt.Errorf("failed to initialize next inode from stats: %w", err)
 	}
+	if err := v.backfillSnapshotRowsLocked(ctx); err != nil {
+		return fmt.Errorf("failed to backfill snapshot metadata rows during volume load: %w", err)
+	}
 	v.assertStatsMatchLocked("after loadFromBackendMetadataLocked")
 	return nil
 }
@@ -7617,6 +7659,198 @@ func (v *Volume) CreateSnapshot(ctx context.Context, name string) (string, error
 	return snapshotName, nil
 }
 
+type rowScanner interface {
+	Scan(ctx context.Context, typeName string, keyPrefix []byte) iter.Seq2[proto.Message, error]
+}
+
+// scanSnapshotRows returns cloned non-restore snapshot metadata rows from scanner.
+// Callers must synchronize access to scanner (for example, hold v.mu when scanning v.metadataView).
+func scanSnapshotRows(ctx context.Context, scanner rowScanner) ([]*sdsv1.SnapshotPointer, error) {
+	if scanner == nil {
+		return nil, nil
+	}
+	var rows []*sdsv1.SnapshotPointer
+	for message, err := range scanner.Scan(ctx, SnapshotPointerTypeName, nil) {
+		if err != nil {
+			if errors.Is(err, sqlite.ErrTypeNotRegistered) || errors.Is(err, table.ErrTypeNotRegistered) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		if pointer, ok := message.(*sdsv1.SnapshotPointer); ok && pointer != nil && pointer.GetLocation() != "" && pointer.GetRestoredFrom() == "" {
+			rows = append(rows, proto.Clone(pointer).(*sdsv1.SnapshotPointer))
+		}
+	}
+	return rows, nil
+}
+
+// replaceIndexSnapshotRows replaces all persisted snapshot metadata rows in index with snapshots
+// at sequence in a single ApplyBatch call. Passing nil or an empty slice clears all rows.
+// Callers must synchronize access to index.
+func replaceIndexSnapshotRows(ctx context.Context, index sds.LocalIndex, sequence uint64, snapshots []*sdsv1.SnapshotPointer) error {
+	if index == nil {
+		return fmt.Errorf("cannot replace snapshot rows: index is nil")
+	}
+	typeDefinition, _, registered := index.Registry().LookupByName(SnapshotPointerTypeName)
+	if !registered {
+		return fmt.Errorf("cannot replace snapshot rows: type %s is not registered", SnapshotPointerTypeName)
+	}
+	existingRows, err := scanSnapshotRows(ctx, index)
+	if err != nil {
+		return fmt.Errorf("failed to scan snapshot rows in index: %w", err)
+	}
+	changes := make([]sds.Change, 0, len(existingRows)+len(snapshots))
+	for _, existing := range existingRows {
+		keyBytes, _, err := sds.SplitKeyAndNonKey(&sdsv1.SnapshotPointer{Location: existing.GetLocation()}, typeDefinition.GetKeyFields())
+		if err != nil {
+			return fmt.Errorf("failed to split snapshot key for delete: %w", err)
+		}
+		changes = append(changes, sds.Change{
+			Seq:      sequence,
+			TypeName: SnapshotPointerTypeName,
+			TypeID:   typeDefinition.GetId(),
+			Op:       sds.OpDelete,
+			Key:      sds.NewKeyFromBytes(keyBytes),
+			RawKey:   keyBytes,
+		})
+	}
+	for _, pointer := range snapshots {
+		if pointer == nil || pointer.GetLocation() == "" {
+			continue
+		}
+		keyBytes, valueBytes, err := sds.SplitKeyAndNonKey(pointer, typeDefinition.GetKeyFields())
+		if err != nil {
+			return fmt.Errorf("failed to split snapshot row: %w", err)
+		}
+		changes = append(changes, sds.Change{
+			Seq:      sequence,
+			TypeName: SnapshotPointerTypeName,
+			TypeID:   typeDefinition.GetId(),
+			Op:       sds.OpCreate,
+			Key:      sds.NewKeyFromBytes(keyBytes),
+			RawKey:   keyBytes,
+			RawVal:   valueBytes,
+			Row:      proto.Clone(pointer),
+		})
+	}
+	if len(changes) == 0 {
+		return nil
+	}
+	return index.ApplyBatch(ctx, changes)
+}
+
+// upsertSnapshotRowLocked writes or updates the metadata row for pointer through the standard
+// metadata transaction path. Caller must hold v.mu (write lock).
+func (v *Volume) upsertSnapshotRowLocked(ctx context.Context, pointer *sdsv1.SnapshotPointer) (uint64, error) {
+	if v.metadataStream == nil || v.metadataView == nil {
+		return 0, fmt.Errorf("cannot write snapshot row: metadata stream or view is nil")
+	}
+	if pointer == nil || pointer.GetLocation() == "" {
+		return 0, fmt.Errorf("cannot write snapshot row: snapshot location is empty")
+	}
+	key, err := pkSnapshotPointer.Extract(pointer)
+	if err != nil {
+		return 0, fmt.Errorf("failed to extract snapshot row key: %w", err)
+	}
+	beforeMessage, exists, err := v.metadataView.Get(ctx, SnapshotPointerTypeName, key)
+	if err != nil {
+		return 0, fmt.Errorf("failed to get snapshot row: %w", err)
+	}
+	tx := v.beginTxLocked("upsertSnapshotRow")
+	v.recordReadLocked(tx, SnapshotPointerTypeName, key, beforeMessage)
+	row := proto.Clone(pointer).(*sdsv1.SnapshotPointer)
+	if exists {
+		if _, err := tx.Update(ctx, row); err != nil {
+			return 0, fmt.Errorf("failed to update snapshot row: %w", err)
+		}
+	} else {
+		if _, err := tx.Insert(ctx, row); err != nil {
+			return 0, fmt.Errorf("failed to insert snapshot row: %w", err)
+		}
+	}
+	return v.commitTxLocked(ctx, tx)
+}
+
+// deleteSnapshotRowLocked deletes the metadata row for location through the standard metadata
+// transaction path if a row exists. Caller must hold v.mu (write lock).
+func (v *Volume) deleteSnapshotRowLocked(ctx context.Context, location string) (uint64, error) {
+	if v.metadataStream == nil || v.metadataView == nil {
+		return 0, fmt.Errorf("cannot delete snapshot row: metadata stream or view is nil")
+	}
+	if location == "" {
+		return 0, fmt.Errorf("cannot delete snapshot row: snapshot location is empty")
+	}
+	keyMessage := &sdsv1.SnapshotPointer{Location: location}
+	key, err := pkSnapshotPointer.Extract(keyMessage)
+	if err != nil {
+		return 0, fmt.Errorf("failed to extract snapshot row key: %w", err)
+	}
+	beforeMessage, exists, err := v.metadataView.Get(ctx, SnapshotPointerTypeName, key)
+	if err != nil {
+		return 0, fmt.Errorf("failed to get snapshot row: %w", err)
+	}
+	if !exists {
+		return 0, nil
+	}
+	tx := v.beginTxLocked("deleteSnapshotRow")
+	v.recordReadLocked(tx, SnapshotPointerTypeName, key, beforeMessage)
+	if _, err := tx.Delete(ctx, keyMessage); err != nil {
+		return 0, fmt.Errorf("failed to delete snapshot row: %w", err)
+	}
+	return v.commitTxLocked(ctx, tx)
+}
+
+// isNamedOrClonedPointer reports whether pointer carries a user-assigned snapshot name or clone origin
+// beyond its default object basename.
+func isNamedOrClonedPointer(pointer *sdsv1.SnapshotPointer) bool {
+	if pointer == nil || pointer.GetLocation() == "" || pointer.GetRestoredFrom() != "" {
+		return false
+	}
+	if pointer.GetClonedFrom() != "" {
+		return true
+	}
+	return pointer.GetName() != "" && pointer.GetName() != path.Base(pointer.GetLocation())
+}
+
+// backfillSnapshotRowsLocked persists metadata rows for any named or cloned in-memory snapshot
+// pointers that do not yet have a row in v.metadataView (for example after upgrading from a
+// pre-change stream or recovering from a crash between writing a pointer and its row).
+// Caller must hold v.mu (write lock).
+func (v *Volume) backfillSnapshotRowsLocked(ctx context.Context) error {
+	if len(v.snapshotPointers) == 0 || v.metadataStream == nil || v.metadataView == nil {
+		return nil
+	}
+	existingRows, err := scanSnapshotRows(ctx, v.metadataView)
+	if err != nil {
+		return fmt.Errorf("failed to scan snapshot rows for backfill: %w", err)
+	}
+	present := make(map[string]bool, len(existingRows))
+	for _, row := range existingRows {
+		present[row.GetLocation()] = true
+	}
+	var lastSequence uint64
+	for _, pointer := range v.snapshotPointers {
+		if !isNamedOrClonedPointer(pointer) || present[pointer.GetLocation()] {
+			continue
+		}
+		present[pointer.GetLocation()] = true
+		sequence, err := v.upsertSnapshotRowLocked(ctx, pointer)
+		if err != nil {
+			return err
+		}
+		lastSequence = sequence
+	}
+	if lastSequence == 0 {
+		return nil
+	}
+	if waitFn := v.makeWaitFn(lastSequence, v.effective.walDurability); waitFn != nil {
+		if err := waitFn(ctx); err != nil {
+			return fmt.Errorf("failed to wait for backfilled snapshot rows: %w", err)
+		}
+	}
+	return v.flushOverlayLocked(ctx)
+}
+
 // writeSnapshotPointer publishes a snapshot to backend and records its pointer under locks.
 // Takes snapshotMu and v.mu.
 func (v *Volume) writeSnapshotPointer(ctx context.Context, name string) (string, uint64, error) {
@@ -7673,6 +7907,13 @@ func (v *Volume) writeSnapshotPointer(ctx context.Context, name string) (string,
 			return "", 0, fmt.Errorf("failed to append snapshot pointer: %w", err)
 		}
 		sequence = appendedSequence
+		rowSequence, err := v.upsertSnapshotRowLocked(ctx, ptr)
+		if err != nil {
+			return "", 0, err
+		}
+		if rowSequence > sequence {
+			sequence = rowSequence
+		}
 	}
 	v.snapshotPointers = append(v.snapshotPointers, ptr)
 
@@ -7693,6 +7934,15 @@ func (v *Volume) listSnapshotsLocked(ctx context.Context) ([]*sdsv1.SnapshotPoin
 			continue
 		}
 		pointersByLoc[ptr.GetLocation()] = ptr
+	}
+	if v.metadataView != nil {
+		storedSnapshots, err := scanSnapshotRows(ctx, v.metadataView)
+		if err != nil {
+			return nil, fmt.Errorf("failed to scan snapshot metadata rows: %w", err)
+		}
+		for _, pointer := range storedSnapshots {
+			pointersByLoc[pointer.GetLocation()] = pointer
+		}
 	}
 
 	if v.backend != nil && v.indexFactory != nil {
@@ -7793,7 +8043,7 @@ func (v *Volume) getSnapshotInfoLocked(ctx context.Context, snapshotName string)
 // ErrSnapshotNotFound indicates that the requested snapshot was not found.
 var ErrSnapshotNotFound = errors.New("snapshot not found")
 
-// DeleteSnapshot removes the named snapshot pointer and its backend snapshot object.
+// DeleteSnapshot removes the named snapshot pointer, its metadata row, and its backend snapshot object.
 // Rules enforced:
 // - Never delete the newest snapshot (recovery needs it).
 // - Never delete a snapshot the live stream still depends on (the one the current replay starts from).
@@ -7801,18 +8051,38 @@ var ErrSnapshotNotFound = errors.New("snapshot not found")
 // A failed delete leaves the snapshot listed and the call is safe to repeat.
 // Blobs are not touched: they are content-addressed and global, and global GC reclaims them later.
 func (v *Volume) DeleteSnapshot(ctx context.Context, name string) error {
+	deleteSequence, err := v.deleteSnapshotObjectAndRow(ctx, name)
+	if err != nil {
+		return err
+	}
+	if deleteSequence > 0 {
+		if err := v.waitForSequence(ctx, deleteSequence); err != nil {
+			return fmt.Errorf("failed to wait for snapshot deletion durability: %w", err)
+		}
+	}
+	return nil
+}
+
+// deleteSnapshotObjectAndRow deletes the named snapshot's backend object and metadata row,
+// or removes any orphaned metadata rows matching name whose backend objects are already gone.
+// Acquires v.snapshotMu and v.mu.
+func (v *Volume) deleteSnapshotObjectAndRow(ctx context.Context, name string) (uint64, error) {
 	v.snapshotMu.Lock()
 	defer v.snapshotMu.Unlock()
 
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
+	if v.metadataStream == nil {
+		return 0, fmt.Errorf("cannot delete snapshot %q: metadata stream is nil", name)
+	}
+	if v.metadataView == nil {
+		return 0, fmt.Errorf("cannot delete snapshot %q: metadata view is nil", name)
+	}
+
 	pointers, err := v.listSnapshotsLocked(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to list snapshots: %w", err)
-	}
-	if len(pointers) == 0 {
-		return nil
+		return 0, fmt.Errorf("failed to list snapshots: %w", err)
 	}
 
 	var targetPointer *sdsv1.SnapshotPointer
@@ -7823,35 +8093,70 @@ func (v *Volume) DeleteSnapshot(ctx context.Context, name string) error {
 		}
 	}
 	if targetPointer == nil {
-		return nil
+		return v.deleteOrphanedSnapshotRowsLocked(ctx, name)
 	}
 
 	newestPointer := pointers[len(pointers)-1]
 	if targetPointer.GetLocation() == newestPointer.GetLocation() {
-		return ErrNewestSnapshot
+		return 0, ErrNewestSnapshot
 	}
 
 	if (v.replayStartPos > 0 && targetPointer.GetPosition() == v.replayStartPos) ||
 		(v.replaySnapshotLocation != "" && targetPointer.GetLocation() == v.replaySnapshotLocation) {
-		return ErrSnapshotInUse
+		return 0, ErrSnapshotInUse
 	}
 
 	if v.backend != nil && targetPointer.GetLocation() != "" {
 		if err := v.backend.DeleteObject(ctx, "", targetPointer.GetLocation()); err != nil {
-			return fmt.Errorf("failed to delete snapshot object %s: %w", targetPointer.GetLocation(), err)
+			return 0, fmt.Errorf("failed to delete snapshot object %s: %w", targetPointer.GetLocation(), err)
 		}
 	}
 
+	v.removeSnapshotPointerLocked(targetPointer.GetLocation())
+
+	deleteSequence, err := v.deleteSnapshotRowLocked(ctx, targetPointer.GetLocation())
+	if err != nil {
+		return 0, err
+	}
+	return deleteSequence, nil
+}
+
+// removeSnapshotPointerLocked removes any in-memory snapshot pointers matching location.
+// Caller must hold v.mu (write lock).
+func (v *Volume) removeSnapshotPointerLocked(location string) {
 	var remainingPointers []*sdsv1.SnapshotPointer
 	for _, pointer := range v.snapshotPointers {
-		if pointer.GetLocation() == targetPointer.GetLocation() {
+		if pointer.GetLocation() == location {
 			continue
 		}
 		remainingPointers = append(remainingPointers, pointer)
 	}
 	v.snapshotPointers = remainingPointers
+}
 
-	return nil
+// deleteOrphanedSnapshotRowsLocked deletes any persisted metadata rows matching name when no live
+// backend snapshot object matched (for example after a partial delete or out-of-band object removal).
+// Caller must hold v.mu (write lock).
+func (v *Volume) deleteOrphanedSnapshotRowsLocked(ctx context.Context, name string) (uint64, error) {
+	storedRows, err := scanSnapshotRows(ctx, v.metadataView)
+	if err != nil {
+		return 0, fmt.Errorf("failed to scan snapshot metadata rows: %w", err)
+	}
+	var lastSequence uint64
+	for _, row := range storedRows {
+		if !snapshotMatches(row, name) {
+			continue
+		}
+		v.removeSnapshotPointerLocked(row.GetLocation())
+		sequence, err := v.deleteSnapshotRowLocked(ctx, row.GetLocation())
+		if err != nil {
+			return 0, err
+		}
+		if sequence > lastSequence {
+			lastSequence = sequence
+		}
+	}
+	return lastSequence, nil
 }
 
 // ErrVolumeAlreadyExists indicates that the volume already has durable state.
@@ -7961,16 +8266,20 @@ func (v *Volume) writeRestoreRecord(ctx context.Context, snapshotName string) (*
 		}
 	}
 
-	var oldIdx sds.LocalIndex
+	var preservedSnapshots []*sdsv1.SnapshotPointer
 	if v.metadataView != nil {
-		oldIdx = v.metadataView.Index()
+		var err error
+		preservedSnapshots, err = scanSnapshotRows(ctx, v.metadataView)
+		if err != nil {
+			return nil, 0, fmt.Errorf("failed to scan snapshot rows before restore: %w", err)
+		}
 		if err := v.metadataView.Close(); err != nil {
 			return nil, 0, fmt.Errorf("failed to close metadata view: %w", err)
 		}
 		v.metadataView = nil
 	}
 
-	restoredIdx, err := v.rebuildRestoreSnapshot(ctx, oldIdx, restorePtr, restoreSeq, preRestoreMaxIno)
+	restoredIdx, err := v.rebuildRestoreSnapshot(ctx, nil /* view already closed */, restorePtr, restoreSeq, preRestoreMaxIno, preservedSnapshots)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to restore snapshot %q: %w", snapshotName, err)
 	}
@@ -8093,6 +8402,13 @@ func (v *Volume) InitFromSnapshot(ctx context.Context, sourceVolumeID, snapshotN
 		return err
 	}
 
+	if err := replaceIndexSnapshotRows(ctx, restoredIndex, 0, nil); err != nil {
+		if closeErr := restoredIndex.Close(); closeErr != nil {
+			return fmt.Errorf("failed to clear source snapshot rows (%v) and close failed: %w", err, closeErr)
+		}
+		return err
+	}
+
 	if err := v.initMetadataViewLocked(ctx, restoredIndex); err != nil {
 		return fmt.Errorf("failed to init metadata view from restored snapshot: %w", err)
 	}
@@ -8127,6 +8443,9 @@ func (v *Volume) InitFromSnapshot(ctx context.Context, sourceVolumeID, snapshotN
 	if v.metadataStream != nil {
 		if _, err := v.metadataStream.AppendSnapshotPointer(ctx, pointer); err != nil {
 			return fmt.Errorf("failed to append initial snapshot pointer: %w", err)
+		}
+		if _, err := v.upsertSnapshotRowLocked(ctx, pointer); err != nil {
+			return err
 		}
 	}
 

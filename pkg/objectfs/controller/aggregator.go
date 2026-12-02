@@ -23,11 +23,12 @@ import (
 )
 
 const (
-	InodeTypeName       = "objectfs.v1alpha1.Inode"
-	FileChunkTypeName   = "objectfs.v1alpha1.FileChunk"
-	VolumeStatsTypeName = "objectfs.v1alpha1.VolumeStats"
-	VolumeInfoTypeName  = "objectfs.v1alpha1.VolumeInfo"
-	VolumeStatsRowName  = "volume"
+	InodeTypeName           = "objectfs.v1alpha1.Inode"
+	FileChunkTypeName       = "objectfs.v1alpha1.FileChunk"
+	VolumeStatsTypeName     = "objectfs.v1alpha1.VolumeStats"
+	VolumeInfoTypeName      = "objectfs.v1alpha1.VolumeInfo"
+	SnapshotPointerTypeName = "sds.v1.SnapshotPointer"
+	VolumeStatsRowName      = "volume"
 )
 
 func inodeType(in *pb.Inode) string {
@@ -155,7 +156,7 @@ func UpdateVolumeStats(stats, before, after proto.Message) error {
 
 	default:
 		typeName := string(target.ProtoReflect().Descriptor().FullName())
-		if typeName == VolumeStatsTypeName || typeName == VolumeInfoTypeName {
+		if typeName == VolumeStatsTypeName || typeName == VolumeInfoTypeName || typeName == SnapshotPointerTypeName {
 			return nil
 		}
 		return fmt.Errorf("unexpected message type for stats update: %T (%s)", target, typeName)
