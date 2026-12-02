@@ -18,10 +18,12 @@ package buffer
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -243,4 +245,129 @@ func TestArchivingToFilesystemStorage(t *testing.T) {
 			t.Errorf("expected payload data-%d, got %s", i, string(resp.GetRecord().Payload))
 		}
 	}
+}
+
+// TestTail_ShortRemoteSealedObjectFails verifies that Tail from the start of a
+// stream fails with the expected error when a remote sealed object is zero
+// bytes, header-only, or truncated before its named end sequence, while a
+// legitimate sparse sealed object whose endpoints match its name (1, 2, 5 in
+// from1-to5) still delivers all its records.
+func TestTail_ShortRemoteSealedObjectFails(t *testing.T) {
+	cases := []struct {
+		name           string
+		corrupt        func(records []*wal.LogRecord) []byte
+		wantErrorParts []string
+	}{
+		{
+			name: "zero bytes",
+			corrupt: func([]*wal.LogRecord) []byte {
+				return nil
+			},
+			wantErrorParts: []string{"failed to read segment header", "EOF"},
+		},
+		{
+			name: "header only",
+			corrupt: func([]*wal.LogRecord) []byte {
+				return wal.DefaultSegmentHeader().Encode()
+			},
+			wantErrorParts: []string{"yielded no records for range 1..3"},
+		},
+		{
+			name: "fewer records than named",
+			corrupt: func(records []*wal.LogRecord) []byte {
+				var encoded bytes.Buffer
+				encoded.Write(wal.DefaultSegmentHeader().Encode())
+				for _, record := range records[:len(records)-1] {
+					encoded.Write(record.Encode())
+				}
+				return encoded.Bytes()
+			},
+			wantErrorParts: []string{"yielded sequence range 1..2, expected 1..3"},
+		},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			ctx := t.Context()
+			backend := inmemorystorage.New()
+			streamID := uuid.New()
+			seedRemoteSealedStream(t, ctx, backend, streamID, 3)
+
+			objectKey := wal.FormatStreamObjectKey(streamID, 1, 3)
+			records, err := ReadSegmentFromBackend(ctx, backend, objectKey)
+			if err != nil {
+				t.Fatalf("ReadSegmentFromBackend(%s) failed: %v", objectKey, err)
+			}
+
+			replacement := blob.NewByteStreamFromBytes(testCase.corrupt(records))
+			t.Cleanup(func() {
+				if closeError := replacement.Close(); closeError != nil {
+					t.Errorf("replacement.Close failed: %v", closeError)
+				}
+			})
+			if _, err := backend.PutObject(ctx, "", objectKey, replacement); err != nil {
+				t.Fatalf("PutObject(%s) failed: %v", objectKey, err)
+			}
+
+			_, address, client := dialTestServer(t, backend, t.TempDir())
+			appendSequences(t, ctx, address, streamID, 3, 3, 4)
+
+			tailStream, err := client.Tail(ctx, &pb.TailRequest{StreamId: streamID[:]})
+			if err != nil {
+				t.Fatalf("Tail setup failed: %v", err)
+			}
+			tailMessage, err := tailStream.Recv()
+			if err == nil {
+				t.Fatalf("expected Tail to fail on short remote sealed object, got record seq %d",
+					tailMessage.GetRecord().GetStreamSeq())
+			}
+			for _, wantPart := range testCase.wantErrorParts {
+				if !strings.Contains(err.Error(), wantPart) {
+					t.Fatalf("Tail error = %q, want substring %q", err.Error(), wantPart)
+				}
+			}
+		})
+	}
+
+	t.Run("sparse sealed object succeeds", func(t *testing.T) {
+		ctx := t.Context()
+		backend := inmemorystorage.New()
+		streamID := uuid.New()
+
+		seedServer, err := NewServer(ctx, ServerConfig{
+			Backend:       backend,
+			DataDir:       t.TempDir(),
+			FlushInterval: 10 * time.Second,
+			BatchMaxDelay: 2 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewServer (seed) failed: %v", err)
+		}
+		for _, sequence := range []uint64{1, 2, 5} {
+			appendDirectRecord(t, seedServer, streamID, sequence, fmt.Appendf(nil, "record-%d", sequence))
+		}
+		if _, err := seedServer.Flush(ctx, &pb.FlushRequest{}); err != nil {
+			t.Fatalf("Flush failed: %v", err)
+		}
+		if err := seedServer.SealStream(ctx, streamID); err != nil {
+			t.Fatalf("SealStream failed: %v", err)
+		}
+		if err := seedServer.Close(); err != nil {
+			t.Fatalf("seedServer.Close failed: %v", err)
+		}
+
+		sparseKey := wal.FormatStreamObjectKey(streamID, 1, 5)
+		if _, err := ReadSegmentFromBackend(ctx, backend, sparseKey); err != nil {
+			t.Fatalf("ReadSegmentFromBackend(%s) failed: %v", sparseKey, err)
+		}
+
+		_, _, client := dialTestServer(t, backend, t.TempDir())
+		tailCtx, cancelTail := context.WithCancel(ctx)
+		t.Cleanup(cancelTail)
+		tailStream, err := client.Tail(tailCtx, &pb.TailRequest{StreamId: streamID[:]})
+		if err != nil {
+			t.Fatalf("Tail setup failed: %v", err)
+		}
+		assertTailSequences(t, tailStream, 1, 2, 5)
+	})
 }

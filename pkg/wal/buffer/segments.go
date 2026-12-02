@@ -86,6 +86,10 @@ func ListSegmentsFromBackend(ctx context.Context, backend objectstore.Backend) (
 }
 
 // ReadSegmentFromBackend reads and decodes all LogRecords from a segment path in object storage.
+// It fails if the segment header cannot be read (including io.EOF on a zero-byte object, which
+// also fails server start-up for zero-byte aggregated segments). For sealed per-stream objects
+// (paths outside SegmentsPrefix), it also fails unless the object contains at least one record
+// whose first and last StreamSeq values match the inclusive [from, to] range encoded in its name.
 func ReadSegmentFromBackend(ctx context.Context, backend objectstore.Backend, segPath string, opts ...wal.ScanOption) ([]*wal.LogRecord, error) {
 	var buf bytes.Buffer
 	if err := backend.GetObject(ctx, "", segPath, 0, 0, &buf); err != nil {
@@ -99,19 +103,50 @@ func ReadSegmentFromBackend(ctx context.Context, backend objectstore.Backend, se
 
 	var records []*wal.LogRecord
 	r := bytes.NewReader(buf.Bytes())
-	if _, _, err := wal.ReadSegmentHeader(r, opt.AcceptUnversioned); err != nil && !errors.Is(err, io.EOF) {
+	if _, _, err := wal.ReadSegmentHeader(r, opt.AcceptUnversioned); err != nil {
 		return nil, fmt.Errorf("failed to read segment header in %s: %w", segPath, err)
 	}
 
 	for {
 		rec, err := wal.DecodeLogRecord(r)
 		if err != nil {
-			if err == io.EOF {
+			if errors.Is(err, io.EOF) {
 				break
 			}
 			return nil, fmt.Errorf("failed to decode record in segment %s: %w", segPath, err)
 		}
 		records = append(records, rec)
 	}
+	if !strings.HasPrefix(segPath, SegmentsPrefix) {
+		if err := validateSealedStreamRecords(segPath, records); err != nil {
+			return nil, err
+		}
+	}
 	return records, nil
+}
+
+// validateSealedStreamRecords checks that a sealed per-stream object yielded at
+// least one record and that its first and last StreamSeq match the [from, to]
+// range encoded in its name.
+func validateSealedStreamRecords(segmentPath string, records []*wal.LogRecord) error {
+	firstSequence, lastSequence, sealed, err := wal.ParseStreamPath(segmentPath)
+	if err != nil {
+		return fmt.Errorf("failed to parse stream segment path %s: %w", segmentPath, err)
+	}
+	if !sealed {
+		return fmt.Errorf("segment %s is not a sealed stream object", segmentPath)
+	}
+	if lastSequence < firstSequence {
+		return fmt.Errorf("invalid range %d..%d in segment %s", firstSequence, lastSequence, segmentPath)
+	}
+	if len(records) == 0 {
+		return fmt.Errorf("sealed stream segment %s yielded no records for range %d..%d", segmentPath, firstSequence, lastSequence)
+	}
+	actualFirst := records[0].StreamSeq
+	actualLast := records[len(records)-1].StreamSeq
+	if actualFirst != firstSequence || actualLast != lastSequence {
+		return fmt.Errorf("sealed stream segment %s yielded sequence range %d..%d, expected %d..%d",
+			segmentPath, actualFirst, actualLast, firstSequence, lastSequence)
+	}
+	return nil
 }
