@@ -25,6 +25,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -432,6 +433,134 @@ func TestCrashRecoveryAndSplitResumption(t *testing.T) {
 	// 6. Idempotent upload test: sealing or uploading the same file again must succeed
 	if err := srv2.SealStream(ctx, streamID); err != nil {
 		t.Fatalf("second seal should be idempotent / no-op: %v", err)
+	}
+}
+
+// TestBufferRestart_CatchUpDeduplicatesRecords verifies that start-up catch-up
+// writes each sequence at most once into per-stream files when the same records
+// exist in both a flushed aggregated segment and the local log.
+func TestBufferRestart_CatchUpDeduplicatesRecords(t *testing.T) {
+	ctx := t.Context()
+	backend := inmemorystorage.New()
+	dataDir := t.TempDir()
+	streamID := uuid.New()
+
+	server1, err := NewServer(ctx, ServerConfig{
+		Backend:       backend,
+		DataDir:       dataDir,
+		FlushInterval: 10 * time.Second,
+		BatchMaxDelay: 1 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("failed to create server 1: %v", err)
+	}
+
+	for sequence := uint64(1); sequence <= 5; sequence++ {
+		appendDirectRecord(t, server1, streamID, sequence, fmt.Appendf(nil, "record-%d", sequence))
+	}
+	if _, err := server1.Flush(ctx, &pb.FlushRequest{}); err != nil {
+		t.Fatalf("Flush failed: %v", err)
+	}
+	if err := server1.Close(); err != nil {
+		t.Fatalf("server 1 close failed: %v", err)
+	}
+
+	// Simulate an un-fsynced open per-stream file lost before restart while the
+	// same records remain in both the flushed aggregated segment and local log.
+	openPath := filepath.Join(dataDir, "streams", streamID.String(), wal.FormatStreamFileName(1, 0, false))
+	if err := os.Remove(openPath); err != nil {
+		t.Fatalf("failed to remove open stream file %s: %v", openPath, err)
+	}
+
+	server2, err := NewServer(ctx, ServerConfig{
+		Backend:       backend,
+		DataDir:       dataDir,
+		FlushInterval: 10 * time.Second,
+		BatchMaxDelay: 1 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("failed to restart server: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := server2.Close(); closeErr != nil {
+			t.Errorf("server 2 close failed: %v", closeErr)
+		}
+	})
+
+	extractSequences := func(records []*wal.LogRecord) []uint64 {
+		sequences := make([]uint64, 0, len(records))
+		for _, record := range records {
+			sequences = append(sequences, record.StreamSeq)
+		}
+		return sequences
+	}
+
+	wantSequences := []uint64{1, 2, 3, 4, 5}
+	openRecords, _, err := ReadRecordsFromOffset(openPath, 0)
+	if err != nil {
+		t.Fatalf("ReadRecordsFromOffset failed: %v", err)
+	}
+	if openSequences := extractSequences(openRecords); !slices.Equal(openSequences, wantSequences) {
+		t.Fatalf("open stream file sequences = %v, want %v", openSequences, wantSequences)
+	}
+
+	if err := server2.SealStream(ctx, streamID); err != nil {
+		t.Fatalf("SealStream failed after restart: %v", err)
+	}
+
+	objectKey := wal.FormatStreamObjectKey(streamID, 1, 5)
+	sealedRecords, err := ReadSegmentFromBackend(ctx, backend, objectKey)
+	if err != nil {
+		t.Fatalf("ReadSegmentFromBackend(%s) failed: %v", objectKey, err)
+	}
+	if sealedSequences := extractSequences(sealedRecords); !slices.Equal(sealedSequences, wantSequences) {
+		t.Fatalf("sealed object sequences = %v, want %v", sealedSequences, wantSequences)
+	}
+}
+
+// TestStreamStoreRecover_CatchUpOrderAndFirstWins verifies that catch-up sorts
+// out-of-order inputs by StreamSeq and keeps the first occurrence of each sequence.
+func TestStreamStoreRecover_CatchUpOrderAndFirstWins(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	streamID := uuid.New()
+
+	store := NewStreamStore(dataDir, inmemorystorage.New(), time.Hour, DefaultStreamSealBytes)
+	t.Cleanup(func() {
+		if err := store.Close(ctx); err != nil {
+			t.Errorf("StreamStore.Close failed: %v", err)
+		}
+	})
+
+	records := []*wal.LogRecord{
+		{Position: 1, StreamID: streamID, StreamSeq: 3, Payload: []byte("first-3")},
+		{Position: 2, StreamID: streamID, StreamSeq: 1, Payload: []byte("first-1")},
+		{Position: 3, StreamID: streamID, StreamSeq: 2, Payload: []byte("first-2")},
+		{Position: 4, StreamID: streamID, StreamSeq: 1, Payload: []byte("second-1")},
+		{Position: 5, StreamID: streamID, StreamSeq: 3, Payload: []byte("second-3")},
+	}
+	if err := store.Recover(ctx, records); err != nil {
+		t.Fatalf("Recover failed: %v", err)
+	}
+
+	openPath := filepath.Join(dataDir, "streams", streamID.String(), wal.FormatStreamFileName(1, 0, false))
+	recovered, _, err := ReadRecordsFromOffset(openPath, 0)
+	if err != nil {
+		t.Fatalf("ReadRecordsFromOffset failed: %v", err)
+	}
+	var gotSequences []uint64
+	var gotPayloads []string
+	for _, record := range recovered {
+		gotSequences = append(gotSequences, record.StreamSeq)
+		gotPayloads = append(gotPayloads, string(record.Payload))
+	}
+	wantSequences := []uint64{1, 2, 3}
+	if !slices.Equal(gotSequences, wantSequences) {
+		t.Fatalf("recovered sequences = %v, want %v", gotSequences, wantSequences)
+	}
+	wantPayloads := []string{"first-1", "first-2", "first-3"}
+	if !slices.Equal(gotPayloads, wantPayloads) {
+		t.Fatalf("recovered payloads = %v, want %v", gotPayloads, wantPayloads)
 	}
 }
 
