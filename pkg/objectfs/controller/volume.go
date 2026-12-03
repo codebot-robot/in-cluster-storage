@@ -779,7 +779,7 @@ func NewVolume(volumeID string, backend ObjectStorageBackend, broadcaster *Event
 	}
 	v.stagingDir = filepath.Join(v.localStorageDir, "staging")
 	v.stagingMu.Lock()
-	if err := v.resetStagingDirLocked(); err != nil {
+	if err := v.resetStagingDirLocked(context.Background()); err != nil {
 		v.stagingMu.Unlock()
 		return nil, err
 	}
@@ -800,13 +800,13 @@ func NewVolume(volumeID string, backend ObjectStorageBackend, broadcaster *Event
 	return v, nil
 }
 
-func (v *Volume) deletePackLocked(packID uint64) {
+func (v *Volume) deletePackLocked(ctx context.Context, packID uint64) {
 	info, ok := v.packs[packID]
 	if !ok {
 		return
 	}
 	if info.state == packUploaded && info.pack != nil && v.server != nil {
-		v.server.subLocalPackCacheBytes(info.pack.ByteSize())
+		v.server.subLocalPackCacheBytes(ctx, info.pack.ByteSize())
 	}
 	if info.pack != nil {
 		errutil.CloseAndLog(info.pack, "uploaded pack")
@@ -2446,7 +2446,7 @@ func (v *Volume) Close() error {
 	for inodeID := range v.stagedChunks {
 		v.dropStagedChunksLocked(inodeID)
 	}
-	if removeErr := v.removeStagingDirLocked(); removeErr != nil {
+	if removeErr := v.removeStagingDirLocked(context.Background()); removeErr != nil {
 		klog.Warningf("failed removing staging directory: %v", removeErr)
 	}
 	v.syncCond.Broadcast()
@@ -4823,13 +4823,13 @@ func (v *Volume) readStagedChunkBytes(ctx context.Context, reference stagedChunk
 	return v.readStagedChunkBytesLocked(ctx, reference)
 }
 
-func (v *Volume) removeStagingDirLocked() error {
+func (v *Volume) removeStagingDirLocked(ctx context.Context) error {
 	if v.activePack != nil {
 		errutil.CloseAndLog(v.activePack, "active scratch pack")
 		v.activePack = nil
 	}
 	for packID := range v.packs {
-		v.deletePackLocked(packID)
+		v.deletePackLocked(ctx, packID)
 	}
 	v.packs = make(map[uint64]*packInfo)
 	if removeErr := os.RemoveAll(v.stagingDir); removeErr != nil && !os.IsNotExist(removeErr) {
@@ -4838,7 +4838,7 @@ func (v *Volume) removeStagingDirLocked() error {
 	return nil
 }
 
-func (v *Volume) resetStagingDirLocked() error {
+func (v *Volume) resetStagingDirLocked(ctx context.Context) error {
 	if v.cancelUpload != nil {
 		v.cancelUpload()
 	}
@@ -4847,7 +4847,7 @@ func (v *Volume) resetStagingDirLocked() error {
 	v.stagingMu.Lock()
 
 	v.uploadContext, v.cancelUpload = context.WithCancel(context.Background())
-	if err := v.removeStagingDirLocked(); err != nil {
+	if err := v.removeStagingDirLocked(ctx); err != nil {
 		return err
 	}
 	if mkdirErr := os.MkdirAll(v.stagingDir, 0755); mkdirErr != nil {
@@ -7883,7 +7883,7 @@ func (v *Volume) RestoreSnapshot(ctx context.Context, snapshotName string) (*pb.
 func (v *Volume) writeRestoreRecord(ctx context.Context, snapshotName string) (*pb.SnapshotInfo, uint64, error) {
 	v.stagingMu.Lock()
 	v.waitForSyncIdleLocked()
-	if err := v.resetStagingDirLocked(); err != nil {
+	if err := v.resetStagingDirLocked(ctx); err != nil {
 		v.stagingMu.Unlock()
 		return nil, 0, err
 	}
@@ -8023,7 +8023,7 @@ func (v *Volume) writeRestoreRecord(ctx context.Context, snapshotName string) (*
 func (v *Volume) InitFromSnapshot(ctx context.Context, sourceVolumeID, snapshotName, snapshotLocation string) error {
 	v.stagingMu.Lock()
 	v.waitForSyncIdleLocked()
-	if err := v.resetStagingDirLocked(); err != nil {
+	if err := v.resetStagingDirLocked(ctx); err != nil {
 		v.stagingMu.Unlock()
 		return err
 	}

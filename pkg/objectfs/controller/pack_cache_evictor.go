@@ -21,7 +21,7 @@ import (
 	"sort"
 	"time"
 
-	"github.com/gke-labs/in-cluster-storage/pkg/metrics"
+	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 )
 
 // packCacheEvictor coordinates background eviction of uploaded packs in the local cache across volumes.
@@ -29,8 +29,6 @@ type packCacheEvictor struct {
 	Runnable
 	// wake signals the evictorLoop goroutine to evaluate local pack cache targets. Requires no lock.
 	wake chan struct{}
-	// passesCompleted counts evaluation passes completed by the evictor loop.
-	passesCompleted *metrics.Counter
 }
 
 // wakeEvictor sends a non-blocking signal to wake the evictor loop.
@@ -129,7 +127,7 @@ func (s *Server) collectEvictablePackCandidates(ctx context.Context) []evictable
 // over target and the pack remains uploaded without live references, and deletes the pack if so.
 // Returns whether the pack was evicted and whether the target is reached (signaling the pass can stop).
 // Requires no locks held upon entry.
-func (s *Server) evictCandidatePack(candidate evictablePackCandidate) (evicted bool, targetReached bool) {
+func (s *Server) evictCandidatePack(ctx context.Context, candidate evictablePackCandidate) (evicted bool, targetReached bool) {
 	candidate.volume.stagingMu.Lock()
 	defer candidate.volume.stagingMu.Unlock()
 
@@ -147,7 +145,7 @@ func (s *Server) evictCandidatePack(candidate evictablePackCandidate) (evicted b
 		return false, false
 	}
 
-	candidate.volume.deletePackLocked(candidate.packID)
+	candidate.volume.deletePackLocked(ctx, candidate.packID)
 
 	s.diskLimits.mu.Lock()
 	target = s.diskLimits.packCacheTargetBytes
@@ -166,7 +164,7 @@ func (s *Server) evictCandidatePack(candidate evictablePackCandidate) (evicted b
 // nothing is evictable.
 // Requires no locks held upon entry.
 func (s *Server) runPackCacheEvictionPass(ctx context.Context) {
-	defer s.evictor.passesCompleted.Inc()
+	defer scoped.Count(ctx, metricPackCacheEvictorPasses, 1)
 
 	candidates := s.collectEvictablePackCandidates(ctx)
 	if len(candidates) == 0 {
@@ -178,7 +176,7 @@ func (s *Server) runPackCacheEvictionPass(ctx context.Context) {
 			return
 		}
 
-		_, targetReached := s.evictCandidatePack(candidate)
+		_, targetReached := s.evictCandidatePack(ctx, candidate)
 		if targetReached {
 			return
 		}

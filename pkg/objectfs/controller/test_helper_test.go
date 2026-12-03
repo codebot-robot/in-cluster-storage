@@ -21,11 +21,16 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/metric/noop"
 )
 
 // NewTestServer constructs a Server configured for testing with an in-process WAL buffer over bufconn,
@@ -141,7 +146,7 @@ func (v *Volume) evictAllUploadedPacksForTest() {
 		v.stagingMu.Lock()
 		for packID, packInfo := range v.packs {
 			if packInfo.state == packUploaded && packInfo.liveReferences <= 0 {
-				v.deletePackLocked(packID)
+				v.deletePackLocked(context.Background(), packID)
 			}
 		}
 		v.stagingMu.Unlock()
@@ -179,9 +184,89 @@ func (v *Volume) evictAllUploadedPacksForTest() {
 		if candidate == nil {
 			break
 		}
-		evicted, _ := server.evictCandidatePack(*candidate)
+		evicted, _ := server.evictCandidatePack(context.Background(), *candidate)
 		if !evicted {
 			break
+		}
+	}
+}
+
+// metricCounterWatcher is a test-only OpenTelemetry MeterProvider that tracks Int64Counter totals
+// and notifies waiters via a broadcast channel on every Add without polling.
+type metricCounterWatcher struct {
+	noop.MeterProvider
+	mu      sync.Mutex
+	counts  map[string]int64
+	changed chan struct{}
+}
+
+type metricCounterWatcherMeter struct {
+	noop.Meter
+	watcher *metricCounterWatcher
+}
+
+type metricCounterWatcherInt64Counter struct {
+	noop.Int64Counter
+	watcher *metricCounterWatcher
+	name    string
+}
+
+// watchMetricCounters installs a metricCounterWatcher as the global MeterProvider and restores the
+// previous provider on cleanup (call before NewTestServer so servers stop first). Must not be used
+// from parallel tests; OTel's default provider delegates once to the first set provider, so after
+// the first test restoring it keeps forwarding to that watcher until another provider is installed.
+func watchMetricCounters(t *testing.T) *metricCounterWatcher {
+	t.Helper()
+	watcher := &metricCounterWatcher{
+		counts:  make(map[string]int64),
+		changed: make(chan struct{}),
+	}
+	previousProvider := otel.GetMeterProvider()
+	otel.SetMeterProvider(watcher)
+	t.Cleanup(func() {
+		otel.SetMeterProvider(previousProvider)
+	})
+	return watcher
+}
+
+func (w *metricCounterWatcher) Meter(name string, options ...metric.MeterOption) metric.Meter {
+	return metricCounterWatcherMeter{watcher: w}
+}
+
+func (m metricCounterWatcherMeter) Int64Counter(name string, options ...metric.Int64CounterOption) (metric.Int64Counter, error) {
+	return metricCounterWatcherInt64Counter{watcher: m.watcher, name: name}, nil
+}
+
+func (c metricCounterWatcherInt64Counter) Add(ctx context.Context, increment int64, options ...metric.AddOption) {
+	c.watcher.mu.Lock()
+	c.watcher.counts[c.name] += increment
+	close(c.watcher.changed)
+	c.watcher.changed = make(chan struct{})
+	c.watcher.mu.Unlock()
+}
+
+func (w *metricCounterWatcher) count(name string) int64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.counts[name]
+}
+
+func (w *metricCounterWatcher) waitForCount(t *testing.T, name string, target int64) {
+	t.Helper()
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for {
+		w.mu.Lock()
+		current := w.counts[name]
+		changed := w.changed
+		w.mu.Unlock()
+		if current >= target {
+			return
+		}
+		select {
+		case <-changed:
+		case <-timer.C:
+			t.Fatalf("timed out waiting for metric %s >= %d (current: %d)", name, target, current)
 		}
 	}
 }
