@@ -227,15 +227,15 @@ func TestWriterLock_InFlightRefusedUntilCommitted(t *testing.T) {
 	}
 
 	// Commit the in-flight item.
-	server.commitItems(ctx, []incomingItem{{streamID: streamID, streamSeq: 42, epoch: 1, payload: []byte("rec")}})
+	server.commitItems(ctx, []incomingItem{{streamID: streamID, streamSeq: 1, epoch: 1, payload: []byte("rec")}})
 
-	// Client-2 connects again: granted, and watermark equals stream's watermark (42).
+	// Client-2 connects again: granted, and watermark equals stream's watermark (1).
 	client2State, witnessSeq, _, resumed, err := server.attachSession(ctx, streamID, 1, "client-2")
 	if err != nil || resumed {
 		t.Fatalf("attach client-2 after commit: err=%v, resumed=%v", err, resumed)
 	}
-	if witnessSeq != 42 {
-		t.Fatalf("expected witness watermark 42, got %d", witnessSeq)
+	if witnessSeq != 1 {
+		t.Fatalf("expected witness watermark 1, got %d", witnessSeq)
 	}
 	server.detachSession(ctx, streamID, client2State, "client-2", false)
 }
