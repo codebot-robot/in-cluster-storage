@@ -622,7 +622,7 @@ type snapshotSyncFaultBackend struct {
 }
 
 func (b *snapshotSyncFaultBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (string, error) {
-	if strings.Contains(key, "/snapshots/") {
+	if strings.HasPrefix(key, "streams/") && strings.Contains(key, "/snapshots/") {
 		b.snapshotPuts.Add(1)
 	}
 	if b.failPackPut.Load() && !strings.HasPrefix(key, "streams/") {

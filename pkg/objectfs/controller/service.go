@@ -31,7 +31,6 @@ import (
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
-	sdsv1 "github.com/gke-labs/in-cluster-storage/pkg/api/sds/v1"
 	walpb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
@@ -1041,20 +1040,15 @@ func (s *Server) CreateVolumeFromSnapshot(ctx context.Context, newVolumeID, sour
 		return volInitError(err)
 	}
 
-	sourceSnapshots, err := sourceVolume.ListSnapshots(ctx)
+	targetPointer, err := sourceVolume.LookupSnapshot(ctx, snapshotName)
 	if err != nil {
-		return status.Errorf(codes.Internal, "failed to list snapshots for source volume %s: %v", sourceVolumeID, err)
-	}
-
-	var targetPointer *sdsv1.SnapshotPointer
-	for _, pointer := range sourceSnapshots {
-		if snapshotMatches(pointer, snapshotName) {
-			targetPointer = pointer
-			break
+		if errors.Is(err, ErrSnapshotNotFound) {
+			return status.Errorf(codes.NotFound, "snapshot %q not found on source volume %s", snapshotName, sourceVolumeID)
 		}
-	}
-	if targetPointer == nil {
-		return status.Errorf(codes.NotFound, "snapshot %q not found on source volume %s", snapshotName, sourceVolumeID)
+		if errors.Is(err, ErrSnapshotObjectMissing) {
+			return status.Errorf(codes.FailedPrecondition, "%v", err)
+		}
+		return status.Errorf(codes.Internal, "failed to look up snapshot %q on source volume %s: %v", snapshotName, sourceVolumeID, err)
 	}
 
 	s.mu.Lock()
@@ -1136,6 +1130,9 @@ func (s *Server) RestoreSnapshot(ctx context.Context, req *pb.RestoreSnapshotReq
 			if err != nil {
 				if errors.Is(err, ErrSnapshotNotFound) {
 					return nil, status.Errorf(codes.NotFound, "snapshot %q not found", req.GetSnapshotName())
+				}
+				if errors.Is(err, ErrSnapshotObjectMissing) {
+					return nil, status.Errorf(codes.FailedPrecondition, "%v", err)
 				}
 				return nil, status.Errorf(codes.Internal, "failed to restore snapshot: %v", err)
 			}
@@ -1809,6 +1806,12 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *pb.CreateSnapshotReque
 		func(volume *Volume) (*pb.CreateSnapshotResponse, error) {
 			snapName, err := volume.CreateSnapshot(ctx, req.GetName())
 			if err != nil {
+				if errors.Is(err, ErrInvalidSnapshotName) {
+					return nil, status.Errorf(codes.InvalidArgument, "%v", err)
+				}
+				if errors.Is(err, ErrSnapshotAlreadyExists) {
+					return nil, status.Errorf(codes.AlreadyExists, "%v", err)
+				}
 				return nil, status.Errorf(codes.Internal, "failed to create snapshot: %v", err)
 			}
 
