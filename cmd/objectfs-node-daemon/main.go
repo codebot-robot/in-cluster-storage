@@ -37,6 +37,7 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/volumemode"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/writemode"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
+	"github.com/gke-labs/in-cluster-storage/pkg/scoped/otlp"
 	gofuse "github.com/hanwen/go-fuse/v2/fuse"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
@@ -92,6 +93,11 @@ func main() {
 	listener, err := net.Listen(proto, addr)
 	if err != nil {
 		klog.Fatalf("failed to listen: %v", err)
+	}
+
+	if _, err := otlp.Setup(ctx, "objectfs-node-daemon"); err != nil {
+		scoped.Log(ctx).Error(err, "failed to initialize telemetry")
+		os.Exit(1)
 	}
 
 	server := grpc.NewServer(

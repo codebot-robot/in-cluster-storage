@@ -29,6 +29,7 @@ import (
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
+	"github.com/gke-labs/in-cluster-storage/pkg/scoped/otlp"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer"
 	"google.golang.org/grpc"
 	"k8s.io/klog/v2"
@@ -62,6 +63,17 @@ func main() {
 	}
 
 	ctx := scoped.WithLog(context.Background(), klog.Background())
+	shutdownTelemetry, err := otlp.Setup(ctx, "wal-buffer")
+	if err != nil {
+		scoped.Log(ctx).Error(err, "failed to initialize telemetry")
+		os.Exit(1)
+	}
+	defer func() {
+		if shutdownErr := shutdownTelemetry(context.Background()); shutdownErr != nil {
+			scoped.Log(ctx).Error(shutdownErr, "failed to shut down telemetry")
+		}
+	}()
+
 	backend, err := objectstore.Open(ctx, *backendType)
 	if err != nil {
 		klog.Fatalf("failed to initialize backend %q: %v", *backendType, err)
