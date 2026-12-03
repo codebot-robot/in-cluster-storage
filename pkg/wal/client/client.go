@@ -275,6 +275,17 @@ type stateDegraded struct {
 func (s stateDegraded) UnusableError() error          { return s.err }
 func (s stateDegraded) DegradedError() *DegradedError { return s.err }
 
+// stateRefused means the stream server terminated the Append session with a
+// refusal that re-sending cannot recover from (such as a sequence gap or a
+// fenced writer epoch). The replication loop has stopped; every call fails
+// with err until Close transitions the handle to stateClosed.
+type stateRefused struct {
+	err error
+}
+
+func (s stateRefused) UnusableError() error        { return s.err }
+func (stateRefused) DegradedError() *DegradedError { return nil }
+
 // stateClosed is terminal: Close has been called. degraded carries the prior
 // degraded error, if any, so Degraded() still reports it after Close.
 type stateClosed struct {
@@ -283,6 +294,28 @@ type stateClosed struct {
 
 func (stateClosed) UnusableError() error            { return ErrClosed }
 func (s stateClosed) DegradedError() *DegradedError { return s.degraded }
+
+// isTerminalRefusal reports whether err is a stream server refusal on Append
+// that re-sending on a new session with the same handle cannot recover from.
+//
+// Included today:
+//   - codes.InvalidArgument: sequence gap, zero stream_seq, or invalid Hello framing.
+//   - codes.FailedPrecondition: writer fenced by a higher accepted epoch.
+//
+// Excluded: codes.Unavailable (including grpcutil.ResendStatus "send it again"
+// refusals and server shutdown), codes.Internal (server-side failures that a
+// restarted or replacement buffer can recover from), cancellations, and transport errors.
+func isTerminalRefusal(err error) bool {
+	if err == nil {
+		return false
+	}
+	switch status.Code(err) {
+	case codes.InvalidArgument, codes.FailedPrecondition:
+		return true
+	default:
+		return false
+	}
+}
 
 type streamImpl struct {
 	dir      string
@@ -621,7 +654,7 @@ func (s *streamImpl) waitFor(ctx context.Context, seq uint64, level Level, reque
 // reached witness durability. s.mu must be held by the caller. The Flush RPC
 // runs asynchronously in its own goroutine with no locks held.
 func (s *streamImpl) triggerFlushLocked() {
-	if _, closed := s.state.(stateClosed); closed {
+	if s.unusableErrorLocked() != nil {
 		return
 	}
 	if s.flushInFlight {
@@ -796,11 +829,17 @@ func (s *streamImpl) Degraded() *DegradedError {
 
 // setStateLocked moves the stream to next, wakes Append callers blocked on the
 // state, and returns the previous state. stateClosed is terminal: once closed
-// the state never changes. s.mu must be held for writing.
+// the state never changes. stateRefused can only transition to stateClosed.
+// s.mu must be held for writing.
 func (s *streamImpl) setStateLocked(next streamState) streamState {
 	previous := s.state
 	if _, closed := previous.(stateClosed); closed {
 		return previous
+	}
+	if _, refused := previous.(stateRefused); refused {
+		if _, closing := next.(stateClosed); !closing {
+			return previous
+		}
 	}
 	s.state = next
 	if s.cond != nil {
@@ -810,7 +849,7 @@ func (s *streamImpl) setStateLocked(next streamState) streamState {
 }
 
 // unusableErrorLocked returns the error every public call fails with while the
-// stream is closed or degraded, and nil otherwise. s.mu must be held.
+// stream is closed, degraded, or refused, and nil otherwise. s.mu must be held.
 func (s *streamImpl) unusableErrorLocked() error {
 	return s.state.UnusableError()
 }
@@ -833,6 +872,23 @@ func (s *streamImpl) setDegradedLocked(ctx context.Context, cause error, truncat
 		truncateSeq: truncateSeq,
 	})
 	return degradedErr
+}
+
+func (s *streamImpl) setRefusedLocked(ctx context.Context, cause error) error {
+	if _, closed := s.state.(stateClosed); closed {
+		return nil
+	}
+	if existing, refused := s.state.(stateRefused); refused {
+		return existing.err
+	}
+	refusedErr := fmt.Errorf("WAL stream refused by server: %w", cause)
+	scoped.Log(ctx).Error(refusedErr, "WAL client stream refused by server; stopping replication")
+	for _, w := range s.waiters {
+		w.done <- refusedErr
+	}
+	s.waiters = nil
+	s.setStateLocked(stateRefused{err: refusedErr})
+	return refusedErr
 }
 
 // Close closes the stream, asking the active replication session to end cleanly
@@ -996,6 +1052,21 @@ func (s *streamImpl) backgroundReplicationLoop() {
 				continue
 			}
 
+			if isTerminalRefusal(err) {
+				s.mu.Lock()
+				refusedErr := s.setRefusedLocked(s.cancelCtx, err)
+				s.mu.Unlock()
+				if refusedErr != nil {
+					s.initialHelloAckOnce.Do(func() {
+						s.mu.Lock()
+						s.initialHelloAckErr = refusedErr
+						s.mu.Unlock()
+						close(s.initialHelloAckDone)
+					})
+				}
+				return
+			}
+
 			if firstFailure || backoff >= maxBackoff {
 				scoped.Log(s.cancelCtx).Info("WAL client stream replication session failed",
 					"err", err, "backoff", backoff)
@@ -1053,6 +1124,11 @@ func (s *streamImpl) runStreamSession() error {
 		},
 	})
 	if err != nil {
+		if errors.Is(err, io.EOF) {
+			if _, recvErr := stream.Recv(); recvErr != nil {
+				return fmt.Errorf("failed to receive HelloAck: %w", recvErr)
+			}
+		}
 		return fmt.Errorf("failed to send Hello: %w", err)
 	}
 
@@ -1154,18 +1230,40 @@ func (s *streamImpl) runStreamSession() error {
 		scoped.Log(ctx).Info("WAL client stream no unacknowledged records to replay")
 	}
 
+	sendRecord := func(rec *wal.ClientRecord, action string) error {
+		err := stream.Send(&pb.AppendRequest{
+			Msg: &pb.AppendRequest_Record{
+				Record: rec.ToAppendProto(),
+			},
+		})
+		if err == nil {
+			return nil
+		}
+		// gRPC returns io.EOF from SendMsg when the server terminated the stream;
+		// the server's status error arrives on RecvMsg (recvErrCh).
+		if errors.Is(err, io.EOF) {
+			select {
+			case recvErr := <-recvErrCh:
+				if recvErr != nil {
+					return recvErr
+				}
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return fmt.Errorf("failed to %s record %d: %w", action, rec.StreamSeq, err)
+	}
+
 	for _, rec := range recordsToReplay {
 		select {
 		case <-s.closing:
 			return closeCleanly()
+		case err := <-recvErrCh:
+			return err
 		default:
 		}
-		if err := stream.Send(&pb.AppendRequest{
-			Msg: &pb.AppendRequest_Record{
-				Record: rec.ToAppendProto(),
-			},
-		}); err != nil {
-			return fmt.Errorf("failed to replay record %d: %w", rec.StreamSeq, err)
+		if err := sendRecord(rec, "replay"); err != nil {
+			return err
 		}
 	}
 
@@ -1186,6 +1284,16 @@ func (s *streamImpl) runStreamSession() error {
 			return err
 		case <-s.newRecordSignal:
 			for {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-s.closing:
+					return closeCleanly()
+				case err := <-recvErrCh:
+					return err
+				default:
+				}
+
 				s.retainedMu.RLock()
 				var nextRec *wal.ClientRecord
 				for _, r := range s.retainedRecords {
@@ -1200,12 +1308,8 @@ func (s *streamImpl) runStreamSession() error {
 					break
 				}
 
-				if err := stream.Send(&pb.AppendRequest{
-					Msg: &pb.AppendRequest_Record{
-						Record: nextRec.ToAppendProto(),
-					},
-				}); err != nil {
-					return fmt.Errorf("failed to send record %d: %w", nextRec.StreamSeq, err)
+				if err := sendRecord(nextRec, "send"); err != nil {
+					return err
 				}
 				nextSeqToSend = nextRec.StreamSeq + 1
 			}
