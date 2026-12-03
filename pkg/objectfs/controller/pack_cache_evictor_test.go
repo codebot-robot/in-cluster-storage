@@ -416,24 +416,6 @@ func TestPackCacheEviction_RealWriteFsync_EndsAtOrUnderTarget(t *testing.T) {
 	}
 }
 
-// evictorPassCount returns the number of evaluation passes completed by the evictor loop (testing only).
-func (s *Server) evictorPassCount() int64 {
-	return s.evictor.passesCompleted.Value()
-}
-
-// waitForEvictorPass waits until the evictor loop has completed at least targetPass passes.
-// Requires no locks held.
-func waitForEvictorPass(t *testing.T, server *Server, targetPass int64) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for server.evictorPassCount() < targetPass {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for evictor pass %d (current: %d)", targetPass, server.evictorPassCount())
-		}
-		time.Sleep(time.Millisecond)
-	}
-}
-
 // waitForLocalPackCacheTarget waits until the local pack cache bytes fall at or below targetBytes.
 // Requires no locks held.
 func waitForLocalPackCacheTarget(t *testing.T, server *Server, targetBytes int64) {
@@ -454,6 +436,7 @@ func waitForLocalPackCacheTarget(t *testing.T, server *Server, targetBytes int64
 func TestPackCacheEviction_TwoVolumes_RealWriteFsync(t *testing.T) {
 	// Each pack with DefaultPackSlots is ~82 KiB. Setting a target of 180 KiB (~2.2 packs' worth).
 	targetBytes := int64(180 * 1024)
+	watcher := watchMetricCounters(t)
 	server := NewTestServer(t, NewMemoryBackend(), WithServerLocalPackCacheTargetBytes(targetBytes))
 
 	volume1, err := server.getOrCreateVolume("test-evict-real-two-vol-1")
@@ -510,7 +493,7 @@ func TestPackCacheEviction_TwoVolumes_RealWriteFsync(t *testing.T) {
 	}
 
 	// Wait on the eviction counter and ensure total pack cache bytes end at or under target.
-	waitForEvictorPass(t, server, 1)
+	watcher.waitForCount(t, metricPackCacheEvictorPasses, 1)
 	waitForLocalPackCacheTarget(t, server, targetBytes)
 
 	if current := server.Stats().LocalPackCacheBytes; current > targetBytes {
@@ -587,7 +570,7 @@ func TestPackCacheEviction_RecheckBeforeDelete_PackGainsLiveReferenceOrDeleted(t
 		volume.packs[1].liveReferences = 1
 		volume.stagingMu.Unlock()
 
-		evicted, _ := server.evictCandidatePack(candidate)
+		evicted, _ := server.evictCandidatePack(t.Context(), candidate)
 		if evicted {
 			t.Fatal("expected pack that gained live reference before deletion not to be evicted")
 		}
@@ -631,10 +614,10 @@ func TestPackCacheEviction_RecheckBeforeDelete_PackGainsLiveReferenceOrDeleted(t
 
 		// Simulate the pack being deleted by volume-level eviction before evictCandidatePack is called.
 		volume.stagingMu.Lock()
-		volume.deletePackLocked(1)
+		volume.deletePackLocked(t.Context(), 1)
 		volume.stagingMu.Unlock()
 
-		evicted, _ := server.evictCandidatePack(candidate)
+		evicted, _ := server.evictCandidatePack(t.Context(), candidate)
 		if evicted {
 			t.Fatal("expected already-deleted pack not to be reported as evicted")
 		}

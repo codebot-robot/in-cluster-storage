@@ -17,9 +17,14 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"os"
 	"strings"
 	"testing"
+
+	"go.opentelemetry.io/otel"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
 // uploadedPackBytesOnDisk returns the sum of file sizes for all .pack files in the given volume's staging directory.
@@ -147,5 +152,46 @@ func TestControllerPackCacheTargetStats(t *testing.T) {
 
 	if target := server.Stats().LocalPackCacheTargetBytes; target != 1024*1024 {
 		t.Fatalf("expected LocalPackCacheTargetBytes = 1048576, got %d", target)
+	}
+}
+
+func TestControllerPackCacheUnderflowMetric(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	meterProvider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	previousProvider := otel.GetMeterProvider()
+	otel.SetMeterProvider(meterProvider)
+	t.Cleanup(func() {
+		otel.SetMeterProvider(previousProvider)
+		if err := meterProvider.Shutdown(context.WithoutCancel(t.Context())); err != nil {
+			t.Errorf("failed to shut down meter provider: %v", err)
+		}
+	})
+
+	server := NewTestServer(t, NewMemoryBackend())
+	server.subLocalPackCacheBytes(t.Context(), 128)
+	if got := server.Stats().LocalPackCacheBytes; got != 0 {
+		t.Fatalf("expected LocalPackCacheBytes clamped to 0, got %d", got)
+	}
+
+	var resourceMetrics metricdata.ResourceMetrics
+	if err := reader.Collect(t.Context(), &resourceMetrics); err != nil {
+		t.Fatalf("failed to collect metrics: %v", err)
+	}
+	var count int64
+	for _, scopeMetrics := range resourceMetrics.ScopeMetrics {
+		for _, item := range scopeMetrics.Metrics {
+			if item.Name != metricPackCacheUnderflows {
+				continue
+			}
+			for _, dataPoint := range item.Data.(metricdata.Sum[int64]).DataPoints {
+				if dataPoint.Attributes.Len() != 0 {
+					t.Fatalf("unexpected attributes on %s: %v", metricPackCacheUnderflows, dataPoint.Attributes)
+				}
+				count += dataPoint.Value
+			}
+		}
+	}
+	if count != 1 {
+		t.Fatalf("expected %s count = 1, got %d", metricPackCacheUnderflows, count)
 	}
 }

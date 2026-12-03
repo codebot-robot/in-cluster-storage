@@ -2199,7 +2199,7 @@ func TestPackObjectKeysDistinctAcrossRestart(t *testing.T) {
 
 	// Reset staging directory to simulate restart with nextPackID reset to 0
 	volume.stagingMu.Lock()
-	if err := volume.removeStagingDirLocked(); err != nil {
+	if err := volume.removeStagingDirLocked(ctx); err != nil {
 		volume.stagingMu.Unlock()
 		t.Fatalf("removeStagingDirLocked failed: %v", err)
 	}

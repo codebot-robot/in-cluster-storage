@@ -35,7 +35,6 @@ import (
 	walpb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
-	"github.com/gke-labs/in-cluster-storage/pkg/metrics"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/waldurability"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
@@ -221,8 +220,6 @@ type serverDiskLimits struct {
 	packCacheBytes int64
 	// packCacheTargetBytes configures the controller-wide target byte size for uploaded pack bytes kept in the local cache across all volumes (0 disables). Guarded by mu.
 	packCacheTargetBytes int64
-	// packCacheUnderflows tracks occurrences of packCacheBytes falling below zero, which indicates an accounting bug since the total is clamped to zero afterwards. Guarded by mu.
-	packCacheUnderflows *metrics.Counter
 	// spaceAvailable coordinates writers waiting for unuploaded staged bytes to fall below maxStagingBytes.
 	spaceAvailable *sync.Cond
 	// lastCeilingLog records the last time the ceiling log line was emitted for rate limiting. Guarded by mu.
@@ -236,11 +233,14 @@ type stagingDrain struct {
 	wake chan struct{}
 	// loopDone is closed when drainLoop exits. Requires no lock.
 	loopDone chan struct{}
-	// passesCompleted counts evaluation passes completed by the drain loop.
-	passesCompleted *metrics.Counter
-	// volumeResultsHandled counts volume drain results handled by the drain loop.
-	volumeResultsHandled *metrics.Counter
 }
+
+const (
+	metricPackCacheUnderflows       = "objectfs.controller.pack_cache.underflows"
+	metricStagingDrainPasses        = "objectfs.controller.staging_drain.passes"
+	metricStagingDrainVolumeResults = "objectfs.controller.staging_drain.volume_results"
+	metricPackCacheEvictorPasses    = "objectfs.controller.pack_cache_evictor.passes"
+)
 
 // wakeDrain sends a non-blocking signal to wake the drain loop.
 // Safe to call with any or no locks held.
@@ -606,18 +606,14 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) *Server {
 		diskLimits: serverDiskLimits{
 			maxStagingBytes:      DefaultMaxLocalStagingBytes,
 			packCacheTargetBytes: DefaultLocalPackCacheTargetBytes,
-			packCacheUnderflows:  metrics.NewCounter("pack_cache_underflow_total"),
 		},
 		restoring: make(map[string]bool),
 		drain: stagingDrain{
-			wake:                 make(chan struct{}, 1),
-			loopDone:             make(chan struct{}),
-			passesCompleted:      metrics.NewCounter("staging_drain_passes_completed"),
-			volumeResultsHandled: metrics.NewCounter("staging_drain_volume_results_handled"),
+			wake:     make(chan struct{}, 1),
+			loopDone: make(chan struct{}),
 		},
 		evictor: packCacheEvictor{
-			wake:            make(chan struct{}, 1),
-			passesCompleted: metrics.NewCounter("pack_cache_evictor_passes_completed"),
+			wake: make(chan struct{}, 1),
 		},
 	}
 	s.diskLimits.spaceAvailable = sync.NewCond(&s.diskLimits.mu)
@@ -2251,14 +2247,17 @@ func (s *Server) addLocalPackCacheBytes(delta int64) {
 // subLocalPackCacheBytes subtracts delta from the controller-wide total of uploaded pack bytes kept in the local cache across all volumes.
 // Always called with the volume's stagingMu held; requires no Server lock held. Acquires diskLimits.mu.
 // Lock order: Server.mu, then Volume.stagingMu, then serverDiskLimits.mu.
-func (s *Server) subLocalPackCacheBytes(delta int64) {
+func (s *Server) subLocalPackCacheBytes(ctx context.Context, delta int64) {
 	s.diskLimits.mu.Lock()
 	s.diskLimits.packCacheBytes -= delta
-	if s.diskLimits.packCacheBytes < 0 {
+	underflow := s.diskLimits.packCacheBytes < 0
+	if underflow {
 		s.diskLimits.packCacheBytes = 0
-		s.diskLimits.packCacheUnderflows.Inc()
 	}
 	s.diskLimits.mu.Unlock()
+	if underflow {
+		scoped.Count(ctx, metricPackCacheUnderflows, 1)
+	}
 }
 
 // addStagedDiskBytes adds delta to the controller-wide staged byte count and wakes
@@ -2465,7 +2464,6 @@ func (s *Server) drainLoop(ctx context.Context) {
 	drainDone := make(chan volumeDrainResult, 16)
 
 	handleDrainResult := func(result volumeDrainResult) {
-		s.drain.volumeResultsHandled.Inc()
 		delete(activeDrainSyncs, result.volumeID)
 		if result.err != nil {
 			if draining {
@@ -2473,6 +2471,7 @@ func (s *Server) drainLoop(ctx context.Context) {
 			}
 			scoped.Log(ctx).Error(result.err, "drain sync failed", "volume", result.volumeID)
 		}
+		scoped.Count(ctx, metricStagingDrainVolumeResults, 1)
 	}
 
 	for {
@@ -2501,7 +2500,7 @@ func (s *Server) drainLoop(ctx context.Context) {
 		if maxStagingBytes <= 0 {
 			draining = false
 			clear(skippedThisEpisode)
-			s.drain.passesCompleted.Inc()
+			scoped.Count(ctx, metricStagingDrainPasses, 1)
 			continue
 		}
 
@@ -2511,7 +2510,7 @@ func (s *Server) drainLoop(ctx context.Context) {
 		if stagedBytes <= lowWaterBytes {
 			draining = false
 			clear(skippedThisEpisode)
-			s.drain.passesCompleted.Inc()
+			scoped.Count(ctx, metricStagingDrainPasses, 1)
 			continue
 		}
 
@@ -2523,7 +2522,7 @@ func (s *Server) drainLoop(ctx context.Context) {
 		}
 
 		if !draining {
-			s.drain.passesCompleted.Inc()
+			scoped.Count(ctx, metricStagingDrainPasses, 1)
 			continue
 		}
 
@@ -2595,6 +2594,6 @@ func (s *Server) drainLoop(ctx context.Context) {
 			}
 		}
 
-		s.drain.passesCompleted.Inc()
+		scoped.Count(ctx, metricStagingDrainPasses, 1)
 	}
 }
