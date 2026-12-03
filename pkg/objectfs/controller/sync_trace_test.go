@@ -72,6 +72,8 @@ func TestVolumeSyncTracing(t *testing.T) {
 		t.Fatalf("WriteFileWithEpoch failed: %v", err)
 	}
 
+	exporter.Reset()
+
 	trigger := pb.FsyncRequest_SYNC_TRIGGER_CLOSE
 	if _, _, err := volume.FsyncWithEpoch(ctx, inodeID, true, 0, trigger); err != nil {
 		t.Fatalf("FsyncWithEpoch failed: %v", err)

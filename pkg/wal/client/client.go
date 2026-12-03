@@ -35,10 +35,20 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal"
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+)
+
+const (
+	spanHelloAttempt    = "wal.client.hello"
+	metricHelloAttempts = "wal.client.hello.attempts"
+	attributeStream     = "wal.stream"
+	attributeOutcome    = "wal.hello.outcome"
+	outcomeOK           = "ok"
 )
 
 // Level represents the durability level of an appended record.
@@ -1038,32 +1048,9 @@ func (s *streamImpl) runStreamSession() error {
 		return errors.New("gRPC client is nil")
 	}
 
-	stream, err := client.Append(ctx)
+	stream, helloAck, err := s.connectAndHello(ctx, client)
 	if err != nil {
-		return fmt.Errorf("failed to call WalBuffer.Append: %w", err)
-	}
-
-	// 1. Send Hello
-	err = stream.Send(&pb.AppendRequest{
-		Msg: &pb.AppendRequest_Hello{
-			Hello: &pb.Hello{
-				StreamId: s.streamID[:],
-				ClientId: []byte(s.clientID),
-			},
-		},
-	})
-	if err != nil {
-		return fmt.Errorf("failed to send Hello: %w", err)
-	}
-
-	// 2. Receive HelloAck
-	resp, err := stream.Recv()
-	if err != nil {
-		return fmt.Errorf("failed to receive HelloAck: %w", err)
-	}
-	helloAck := resp.GetHelloAck()
-	if helloAck == nil {
-		return fmt.Errorf("expected HelloAck as first response, got: %+v", resp)
+		return err
 	}
 	s.mu.Lock()
 	if _, connecting := s.state.(stateConnecting); connecting {
@@ -1211,6 +1198,64 @@ func (s *streamImpl) runStreamSession() error {
 			}
 		}
 	}
+}
+
+func helloOutcome(err error) string {
+	if err == nil {
+		return outcomeOK
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return codes.DeadlineExceeded.String()
+	}
+	if errors.Is(err, context.Canceled) {
+		return codes.Canceled.String()
+	}
+	return status.Code(err).String()
+}
+
+func (s *streamImpl) connectAndHello(ctx context.Context, client pb.WalBufferClient) (stream pb.WalBuffer_AppendClient, helloAck *pb.HelloAck, err error) {
+	helloCtx, helloSpan := scoped.StartSpan(ctx, spanHelloAttempt)
+	helloSpan.SetAttributes(attribute.String(attributeStream, s.streamID.String()))
+	defer func() {
+		outcome := helloOutcome(err)
+		outcomeAttribute := attribute.String(attributeOutcome, outcome)
+		helloSpan.SetAttributes(outcomeAttribute)
+		if err != nil {
+			helloSpan.RecordError(err)
+			helloSpan.SetStatus(otelcodes.Error, outcome)
+		}
+		helloSpan.End()
+		scoped.Count(helloCtx, metricHelloAttempts, 1, outcomeAttribute)
+	}()
+
+	stream, err = client.Append(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to call WalBuffer.Append: %w", err)
+	}
+
+	// 1. Send Hello
+	err = stream.Send(&pb.AppendRequest{
+		Msg: &pb.AppendRequest_Hello{
+			Hello: &pb.Hello{
+				StreamId: s.streamID[:],
+				ClientId: []byte(s.clientID),
+			},
+		},
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to send Hello: %w", err)
+	}
+
+	// 2. Receive HelloAck
+	resp, err := stream.Recv()
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to receive HelloAck: %w", err)
+	}
+	helloAck = resp.GetHelloAck()
+	if helloAck == nil {
+		return nil, nil, fmt.Errorf("expected HelloAck as first response, got: %+v", resp)
+	}
+	return stream, helloAck, nil
 }
 
 func (s *streamImpl) handleHelloAck(ctx context.Context, helloAck *pb.HelloAck) error {
