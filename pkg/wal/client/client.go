@@ -82,6 +82,105 @@ var processClientID = uuid.New().String()
 // half-close and end cleanly with the WAL buffer before cancelling it.
 const releaseTimeout = 2 * time.Second
 
+// helloWaitLogInterval is the interval at which an unchanged first-Hello
+// failure reason is re-logged while waiting for the first HelloAck.
+const helloWaitLogInterval = 5 * time.Second
+
+// helloWaitKey identifies a stream client's ongoing initial-Hello wait across
+// Open calls by stream and client identity.
+type helloWaitKey struct {
+	streamID uuid.UUID
+	clientID string
+}
+
+// helloWaitEntry holds the wait start time and last-logged state for one
+// stream whose first Hello has not yet succeeded. Guarded by helloWaitTracker.mu.
+type helloWaitEntry struct {
+	started       time.Time
+	lastReasonKey string
+	lastLoggedAt  time.Time
+}
+
+// helloWaitTracker tracks ongoing first-Hello waits across all stream clients
+// in the process. Open fails immediately on a server refusal and discards its
+// streamImpl, so a caller that re-sends constructs a new streamImpl and looks
+// up the earlier wait start here. Entries are inserted on the first initial-Hello
+// failure and removed only when a Hello succeeds in recordSuccess; a stream
+// whose first Hello never succeeds keeps its entry for the life of the process
+// (bounded by the number of distinct streams opened).
+type helloWaitTracker struct {
+	mu      sync.Mutex
+	entries map[helloWaitKey]*helloWaitEntry
+}
+
+// helloWaits is the process-wide first-Hello wait tracker shared by all Open calls.
+var helloWaits = &helloWaitTracker{
+	entries: make(map[helloWaitKey]*helloWaitEntry),
+}
+
+// recordFailure records a first-Hello failure for key and logs on the first
+// occurrence, when reasonKey changes, or after helloWaitLogInterval. Acquires
+// t.mu and releases it before logging. Called by backgroundReplicationLoop on
+// initial-Hello session errors and by openStream (via recordHelloTimeout) on
+// local Hello timeouts.
+func (t *helloWaitTracker) recordFailure(ctx context.Context, key helloWaitKey, attemptStarted, now time.Time, reason, reasonKey string) {
+	t.mu.Lock()
+	entry, exists := t.entries[key]
+	shouldLog := false
+	if !exists {
+		entry = &helloWaitEntry{started: attemptStarted, lastReasonKey: reasonKey, lastLoggedAt: now}
+		t.entries[key] = entry
+		shouldLog = true
+	} else if reasonKey != entry.lastReasonKey || now.Sub(entry.lastLoggedAt) >= helloWaitLogInterval {
+		entry.lastReasonKey = reasonKey
+		entry.lastLoggedAt = now
+		shouldLog = true
+	}
+	waited := max(now.Sub(entry.started), 0)
+	t.mu.Unlock()
+
+	if shouldLog {
+		scoped.Log(ctx).Info("WAL client stream waiting for initial HelloAck",
+			"reason", reason, "waited", waited)
+	}
+}
+
+// recordSuccess clears any ongoing wait entry for key and logs one summary line
+// with the total waited duration if the stream had waited through at least one
+// prior failure. Acquires t.mu and releases it before logging. Called by
+// runStreamSession when leaving stateConnecting on the first HelloAck.
+func (t *helloWaitTracker) recordSuccess(ctx context.Context, key helloWaitKey, now time.Time) {
+	t.mu.Lock()
+	entry, exists := t.entries[key]
+	if exists {
+		delete(t.entries, key)
+	}
+	t.mu.Unlock()
+
+	if exists {
+		scoped.Log(ctx).Info("WAL client stream initial Hello succeeded after wait",
+			"waited", max(now.Sub(entry.started), 0))
+	}
+}
+
+// helloFailureReason returns the logged reason (the server's gRPC status
+// message verbatim, or err.Error() for non-gRPC errors) and the comparison key
+// (the gRPC status code) used to decide whether the failure reason changed.
+func helloFailureReason(err error) (reason, key string) {
+	var grpcStatus interface{ GRPCStatus() *status.Status }
+	if errors.As(err, &grpcStatus) {
+		if statusObject := grpcStatus.GRPCStatus(); statusObject != nil {
+			code := statusObject.Code().String()
+			message := statusObject.Message()
+			if message == "" {
+				message = code
+			}
+			return message, code
+		}
+	}
+	return err.Error(), "error"
+}
+
 // DegradedError indicates that the WAL stream encountered an unrecoverable local store failure
 // (such as segment truncation error) and cannot safely accept or wait for further writes.
 type DegradedError struct {
@@ -428,8 +527,9 @@ func openStream(ctx context.Context, dir string, streamID uuid.UUID, target stri
 	}
 
 	// Start background replication loop
+	openStarted := time.Now()
 	s.wg.Add(1)
-	go s.backgroundReplicationLoop()
+	go s.backgroundReplicationLoop(openStarted)
 
 	helloTimeout := 5 * time.Second
 	if deadline, ok := ctx.Deadline(); ok {
@@ -456,6 +556,7 @@ func openStream(ctx context.Context, dir string, streamID uuid.UUID, target stri
 		s.mu.RLock()
 		lastErr := s.lastSessionErr
 		s.mu.RUnlock()
+		s.recordHelloTimeout(openStarted, lastErr)
 		if lastErr != nil {
 			return nil, fmt.Errorf("timeout waiting for initial HelloAck from WAL buffer target %s: %w", target, lastErr)
 		}
@@ -465,6 +566,9 @@ func openStream(ctx context.Context, dir string, streamID uuid.UUID, target stri
 		s.mu.RLock()
 		lastErr := s.lastSessionErr
 		s.mu.RUnlock()
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			s.recordHelloTimeout(openStarted, lastErr)
+		}
 		if lastErr != nil {
 			return nil, fmt.Errorf("failed to receive initial HelloAck from WAL buffer: %w: %w", ctx.Err(), lastErr)
 		}
@@ -472,6 +576,18 @@ func openStream(ctx context.Context, dir string, streamID uuid.UUID, target stri
 	}
 
 	return s, nil
+}
+
+func (s *streamImpl) helloWaitKey() helloWaitKey {
+	return helloWaitKey{streamID: s.streamID, clientID: s.clientID}
+}
+
+func (s *streamImpl) recordHelloTimeout(openStarted time.Time, lastErr error) {
+	reason, reasonKey := "timed out", "timed out"
+	if lastErr != nil {
+		reason, reasonKey = helloFailureReason(lastErr)
+	}
+	helloWaits.recordFailure(s.cancelCtx, s.helloWaitKey(), openStarted, time.Now(), reason, reasonKey)
 }
 
 // Append writes locally without per-record fsync, applying backpressure if retained bytes exceed maxRetainedBytes.
@@ -937,7 +1053,7 @@ func (s *streamImpl) retryDegradedTruncate(ctx context.Context) bool {
 	}
 }
 
-func (s *streamImpl) backgroundReplicationLoop() {
+func (s *streamImpl) backgroundReplicationLoop(openStarted time.Time) {
 	defer close(s.replicationDone)
 	defer s.wg.Done()
 
@@ -976,6 +1092,10 @@ func (s *streamImpl) backgroundReplicationLoop() {
 		state := s.state
 		s.mu.RUnlock()
 		if _, isConnecting := state.(stateConnecting); isConnecting {
+			if err != nil && !errors.Is(err, context.Canceled) && status.Code(err) != codes.Canceled {
+				reason, reasonKey := helloFailureReason(err)
+				helloWaits.recordFailure(s.cancelCtx, s.helloWaitKey(), openStarted, time.Now(), reason, reasonKey)
+			}
 			if _, resend := grpcutil.ResendDelay(err); resend {
 				s.initialHelloAckOnce.Do(func() {
 					s.mu.Lock()
@@ -996,13 +1116,15 @@ func (s *streamImpl) backgroundReplicationLoop() {
 				continue
 			}
 
-			if firstFailure || backoff >= maxBackoff {
-				scoped.Log(s.cancelCtx).Info("WAL client stream replication session failed",
-					"err", err, "backoff", backoff)
-				firstFailure = false
-			} else {
-				scoped.Log(s.cancelCtx).V(4).Info("WAL client replication session ended",
-					"err", err, "backoff", backoff)
+			if _, isConnecting := state.(stateConnecting); !isConnecting {
+				if firstFailure || backoff >= maxBackoff {
+					scoped.Log(s.cancelCtx).Info("WAL client stream replication session failed",
+						"err", err, "backoff", backoff)
+					firstFailure = false
+				} else {
+					scoped.Log(s.cancelCtx).V(4).Info("WAL client replication session ended",
+						"err", err, "backoff", backoff)
+				}
 			}
 
 			select {
@@ -1066,10 +1188,14 @@ func (s *streamImpl) runStreamSession() error {
 		return fmt.Errorf("expected HelloAck as first response, got: %+v", resp)
 	}
 	s.mu.Lock()
-	if _, connecting := s.state.(stateConnecting); connecting {
+	_, wasConnecting := s.state.(stateConnecting)
+	if wasConnecting {
 		s.setStateLocked(stateVerifying{})
 	}
 	s.mu.Unlock()
+	if wasConnecting {
+		helloWaits.recordSuccess(ctx, s.helloWaitKey(), time.Now())
+	}
 
 	if err := s.handleHelloAck(ctx, helloAck); err != nil {
 		s.initialHelloAckOnce.Do(func() {

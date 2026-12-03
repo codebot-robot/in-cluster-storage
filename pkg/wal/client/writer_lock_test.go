@@ -28,7 +28,10 @@ import (
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
+	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
+	"github.com/go-logr/logr/funcr"
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -111,7 +114,7 @@ func serveAppendFunc(t *testing.T, appendFunc func(pb.WalBuffer_AppendServer) er
 func startRecordingBuffer(t *testing.T) *recordingBuffer {
 	t.Helper()
 	clock := buffertest.NewFakeClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
-	bufferTest, _ := buffertest.Start(t.Context(), t, buffertest.WithWriterLockGrace(15*time.Second), buffertest.WithClock(clock))
+	bufferTest, _ := buffertest.Start(t.Context(), t, buffertest.WithWriterLockGrace(buffer.DefaultWriterLockGrace), buffertest.WithClock(clock))
 	recorder := &recordingBuffer{
 		clock:        clock,
 		sessionEnded: make(chan struct{}, 8),
@@ -197,9 +200,8 @@ func TestWriterLock_TwoClientsReleaseOnCloseAndRefusalFailsAtOnce(t *testing.T) 
 	appendAndWaitWitness(t, streamB, "from-client-B")
 }
 
-func TestWriterLock_CutConnectionIsNotRelease(t *testing.T) {
-	recorder := startRecordingBuffer(t)
-
+func openAndCutClientA(t *testing.T, recorder *recordingBuffer, streamID uuid.UUID) {
+	t.Helper()
 	var mu sync.Mutex
 	var connectionCut bool
 	var connectionsA []net.Conn
@@ -219,7 +221,6 @@ func TestWriterLock_CutConnectionIsNotRelease(t *testing.T) {
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 	}
 
-	streamID := uuid.New()
 	streamA := openTestStream(t, streamID, dialOptionsA, WithClientID("client-A"))
 	appendAndWaitWitness(t, streamA, "before-cut")
 
@@ -230,6 +231,12 @@ func TestWriterLock_CutConnectionIsNotRelease(t *testing.T) {
 	}
 	mu.Unlock()
 	<-recorder.sessionEnded
+}
+
+func TestWriterLock_CutConnectionIsNotRelease(t *testing.T) {
+	recorder := startRecordingBuffer(t)
+	streamID := uuid.New()
+	openAndCutClientA(t, recorder, streamID)
 
 	_, err := Open(t.Context(), t.TempDir(), streamID, "passthrough://bufnet",
 		WithDialOptions(recorder.dialOptions...), WithClientID("client-B"), WithoutFsync())
@@ -335,5 +342,86 @@ func TestClose_StopsReconnectBackoff(t *testing.T) {
 	}
 	if got := attempts.Load(); got != 4 {
 		t.Fatalf("expected no reconnect attempt after Close (want 4), got %d", got)
+	}
+}
+
+func TestWriterLock_FirstHelloRefusalLogsReasonAndWait(t *testing.T) {
+	recorder := startRecordingBuffer(t)
+	streamID := uuid.New()
+	openAndCutClientA(t, recorder, streamID)
+
+	var logMu sync.Mutex
+	var lines []string
+	logger := funcr.New(func(_, args string) {
+		logMu.Lock()
+		lines = append(lines, args)
+		logMu.Unlock()
+	}, funcr.Options{})
+	ctx := scoped.WithLog(t.Context(), logger)
+	clientBDirectory := t.TempDir()
+
+	const step = 500 * time.Millisecond
+	var refusedAttempts int
+	var streamB Stream
+	for {
+		var err error
+		streamB, err = Open(ctx, clientBDirectory, streamID, "passthrough://bufnet",
+			WithDialOptions(recorder.dialOptions...), WithClientID("client-B"), WithoutFsync())
+		if err == nil {
+			break
+		}
+		if _, resend := grpcutil.ResendDelay(err); !resend {
+			t.Fatalf("unexpected non-resend error on attempt %d: %v", refusedAttempts+1, err)
+		}
+		refusedAttempts++
+		if refusedAttempts > int(buffer.DefaultWriterLockGrace/step)+1 {
+			t.Fatalf("client B still refused after advancing past default grace: %v", err)
+		}
+		recorder.clock.Advance(step)
+	}
+	t.Cleanup(func() {
+		if err := streamB.Close(); err != nil {
+			t.Errorf("streamB.Close failed: %v", err)
+		}
+	})
+
+	if refusedAttempts < 10 {
+		t.Fatalf("expected many refused attempts during grace, got %d", refusedAttempts)
+	}
+
+	logMu.Lock()
+	captured := append([]string(nil), lines...)
+	logMu.Unlock()
+
+	var waitingLines, succeededLines int
+	var sawReason, sawWaitingDuration, sawTotalDuration bool
+	for _, line := range captured {
+		if strings.Contains(line, `"msg"="WAL client stream waiting for initial HelloAck"`) {
+			waitingLines++
+			if strings.Contains(line, `"reason"="stream writer lock is reserved for its previous holder for `) {
+				sawReason = true
+			}
+			if strings.Contains(line, `"waited"="`) {
+				sawWaitingDuration = true
+			}
+		}
+		if strings.Contains(line, `"msg"="WAL client stream initial Hello succeeded after wait"`) {
+			succeededLines++
+			if strings.Contains(line, `"waited"="`) && !strings.Contains(line, `"waited"="0s"`) {
+				sawTotalDuration = true
+			}
+		}
+	}
+	if !sawReason || !sawWaitingDuration || !sawTotalDuration {
+		t.Fatalf("expected server reason and waited durations in logs (reason=%v waitingDuration=%v totalDuration=%v), got:\n%s",
+			sawReason, sawWaitingDuration, sawTotalDuration, strings.Join(captured, "\n"))
+	}
+	if waitingLines == 0 || succeededLines != 1 {
+		t.Fatalf("expected >=1 waiting line and 1 succeeded-after-wait line, got waiting=%d succeeded=%d:\n%s",
+			waitingLines, succeededLines, strings.Join(captured, "\n"))
+	}
+	if waitingLines+succeededLines >= refusedAttempts/5 {
+		t.Fatalf("expected far fewer wait log lines than attempts: lines=%d attempts=%d",
+			waitingLines+succeededLines, refusedAttempts)
 	}
 }
