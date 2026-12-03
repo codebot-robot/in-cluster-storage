@@ -1398,14 +1398,17 @@ func (p *batchPlan) isRejected(sessionError *atomic.Pointer[error]) bool {
 }
 
 // planBatchLocked builds the per-stream batch planning state and constructs contiguous,
-// deduplicated log records. It must be called with s.mu held. planBatchLocked assigns log
-// positions (it advances s.lastPosition) and creates the stream state in s.streams if missing.
+// deduplicated log records. It must be called with s.mu held. planBatchLocked assigns
+// tentative log positions starting after s.lastPosition without advancing s.lastPosition
+// (applyBatchLocked commits s.lastPosition on success) and creates the stream state in
+// s.streams if missing.
 // Records at or below accepted are dropped as duplicates; a record above accepted+1 is refused
 // along with any subsequent records from that session.
 func (s *Server) planBatchLocked(items []incomingItem) *batchPlan {
 	plan := &batchPlan{
 		streams: make(map[string]*batchStream),
 	}
+	nextPosition := s.lastPosition
 
 	for _, item := range items {
 		streamID := item.streamID.String()
@@ -1453,9 +1456,9 @@ func (s *Server) planBatchLocked(items []incomingItem) *batchPlan {
 		}
 		stream.lastSeq = item.streamSeq
 
-		s.lastPosition++
+		nextPosition++
 		record := &wal.LogRecord{
-			Position:  s.lastPosition,
+			Position:  nextPosition,
 			StreamID:  item.streamID,
 			StreamSeq: item.streamSeq,
 			Payload:   item.payload,
@@ -1467,14 +1470,19 @@ func (s *Server) planBatchLocked(items []incomingItem) *batchPlan {
 	return plan
 }
 
-// applyBatchLocked updates the per-stream state after writing records or upon a write failure.
-// It must be called with s.mu held. On error, applyBatchLocked sets commitErr on each stream in the plan.
-// On success, it publishes any per-session gap rejections before broadcasting, advances witnessSeq to
-// lastSeq if records were written, and sets ackNeeded if a stream had only duplicate records. For both
-// error and success, it decrements inFlight by count, broadcasts on the stream condition variable, and
-// logs accepted records on success.
+// applyBatchLocked updates s.lastPosition and per-stream state after writing records or upon
+// a write failure. It must be called with s.mu held. On error, applyBatchLocked leaves
+// s.lastPosition unchanged and sets commitErr on each stream in the plan. On success, it
+// advances s.lastPosition to the last appended record's position, publishes any per-session
+// gap rejections before broadcasting, advances witnessSeq to lastSeq if records were written,
+// and sets ackNeeded if a stream had only duplicate records. For both error and success, it
+// decrements inFlight by count, broadcasts on the stream condition variable, and logs accepted
+// records on success.
 func (s *Server) applyBatchLocked(ctx context.Context, plan *batchPlan, err error) {
 	if err == nil {
+		if len(plan.records) > 0 {
+			s.lastPosition = plan.records[len(plan.records)-1].Position
+		}
 		for _, rejection := range plan.rejections {
 			if rejection.sessionError != nil {
 				rejection.sessionError.CompareAndSwap(nil, &rejection.err)

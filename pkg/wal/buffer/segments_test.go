@@ -24,17 +24,21 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/filesystemstorage"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/inmemorystorage"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal"
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 func TestListSegmentsFromBackend(t *testing.T) {
@@ -366,5 +370,182 @@ func TestTail_ShortRemoteSealedObjectFails(t *testing.T) {
 			t.Fatalf("Tail setup failed: %v", err)
 		}
 		assertTailSequences(t, tailStream, 1, 2, 5)
+	})
+}
+
+func assertSegmentPositions(t *testing.T, ctx context.Context, backend objectstore.Backend, segmentPath string, wantFirst, wantLast uint64) {
+	t.Helper()
+	firstPosition, lastPosition, err := wal.ParseSegmentPath(segmentPath)
+	if err != nil {
+		t.Fatalf("ParseSegmentPath(%s) failed: %v", segmentPath, err)
+	}
+	records, err := ReadSegmentFromBackend(ctx, backend, segmentPath)
+	if err != nil {
+		t.Fatalf("ReadSegmentFromBackend(%s) failed: %v", segmentPath, err)
+	}
+	expectedCount := lastPosition - firstPosition + 1
+	if uint64(len(records)) != expectedCount {
+		t.Fatalf("segment %s covers %d positions (%d..%d) but holds %d records",
+			segmentPath, expectedCount, firstPosition, lastPosition, len(records))
+	}
+	if firstPosition != wantFirst || lastPosition != wantLast {
+		t.Fatalf("segment %s range = %d..%d, want %d..%d", segmentPath, firstPosition, lastPosition, wantFirst, wantLast)
+	}
+	for i, record := range records {
+		wantPosition := wantFirst + uint64(i)
+		if record.Position != wantPosition {
+			t.Fatalf("segment %s record[%d].Position = %d, want %d", segmentPath, i, record.Position, wantPosition)
+		}
+	}
+}
+
+func blockLocalSegmentRotation(t *testing.T, server *Server, dataDir string, position uint64) string {
+	t.Helper()
+	if err := server.localStore.Close(); err != nil {
+		t.Fatalf("localStore.Close failed: %v", err)
+	}
+	blockingPath := filepath.Join(dataDir, fmt.Sprintf("log-%019d.wal", position))
+	if err := os.Mkdir(blockingPath, 0o755); err != nil {
+		t.Fatalf("os.Mkdir(%s) failed: %v", blockingPath, err)
+	}
+	return blockingPath
+}
+
+func TestLocalAppendFailure_DoesNotConsumePosition(t *testing.T) {
+	t.Run("failure between two commits leaves no hole", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		backend := inmemorystorage.New()
+		dataDir := t.TempDir()
+		serverOne, addressOne, cleanupOne := startTestServer(t, backend, dataDir)
+		stopOne := sync.OnceFunc(cleanupOne)
+		defer stopOne()
+
+		streamA := uuid.New()
+		sessionA, _ := openClientSession(ctx, t, addressOne, streamA, "")
+		if ack, err := sessionA.appendRecord(1, []byte("record-a1")); err != nil || ack == nil || ack.WitnessAckedStreamSeq != 1 {
+			t.Fatalf("append streamA seq 1 failed: ack=%v, err=%v", ack, err)
+		}
+
+		// Force a transient local log rotation failure on position 2.
+		blockingPath := blockLocalSegmentRotation(t, serverOne, dataDir, 2)
+
+		streamB := uuid.New()
+		sessionB, _ := openClientSession(ctx, t, addressOne, streamB, "")
+		_, writeError := sessionB.appendRecord(1, []byte("record-b1"))
+		sessionB.close(t)
+		if status.Code(writeError) != codes.Internal {
+			t.Fatalf("expected codes.Internal on failed local append, got %v: %v", status.Code(writeError), writeError)
+		}
+		if serverOne.LastPosition() != 1 {
+			t.Errorf("expected LastPosition 1 after failed local append, got %d", serverOne.LastPosition())
+		}
+
+		// Clear the transient failure and commit a second good record.
+		if err := os.Remove(blockingPath); err != nil {
+			t.Fatalf("os.Remove(%s) failed: %v", blockingPath, err)
+		}
+		ack, err := sessionA.appendRecord(2, []byte("record-a2"))
+		sessionA.close(t)
+		if err != nil || ack == nil || ack.WitnessAckedStreamSeq != 2 {
+			t.Fatalf("append streamA seq 2 failed: ack=%v, err=%v", ack, err)
+		}
+
+		flushResponse, err := serverOne.Flush(ctx, &pb.FlushRequest{})
+		if err != nil {
+			t.Fatalf("Flush failed: %v", err)
+		}
+		if flushResponse.LastPosition != 2 {
+			t.Errorf("expected Flush LastPosition 2, got %d", flushResponse.LastPosition)
+		}
+		segments, _, err := ListSegmentsFromBackend(ctx, backend)
+		if err != nil || len(segments) != 1 {
+			t.Fatalf("ListSegmentsFromBackend = %v, %v; want 1 segment", segments, err)
+		}
+		assertSegmentPositions(t, ctx, backend, segments[0], 1, 2)
+
+		// Restart on the same backend and dataDir and verify subsequent numbering continues at 3.
+		stopOne()
+		serverTwo, addressTwo, cleanupTwo := startTestServer(t, backend, dataDir)
+		defer cleanupTwo()
+
+		if serverTwo.LastPosition() != 2 {
+			t.Fatalf("expected restarted LastPosition 2, got %d", serverTwo.LastPosition())
+		}
+		recoveredB, helloAck := openClientSession(ctx, t, addressTwo, streamB, "")
+		defer recoveredB.close(t)
+		if helloAck.WitnessAckedStreamSeq != 0 {
+			t.Fatalf("expected streamB witnessSeq 0 after restart, got %d", helloAck.WitnessAckedStreamSeq)
+		}
+		if ack, err := recoveredB.appendRecord(1, []byte("record-b1-retry")); err != nil || ack == nil || ack.WitnessAckedStreamSeq != 1 {
+			t.Fatalf("append streamB seq 1 after restart failed: ack=%v, err=%v", ack, err)
+		}
+		if _, err := serverTwo.Flush(ctx, &pb.FlushRequest{}); err != nil {
+			t.Fatalf("Flush after restart failed: %v", err)
+		}
+		segmentsAfterRestart, _, err := ListSegmentsFromBackend(ctx, backend)
+		if err != nil || len(segmentsAfterRestart) != 2 {
+			t.Fatalf("ListSegmentsFromBackend after restart = %v, %v; want 2 segments", segmentsAfterRestart, err)
+		}
+		assertSegmentPositions(t, ctx, backend, segmentsAfterRestart[1], 3, 3)
+	})
+
+	t.Run("restart immediately after failure numbers from last committed position", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		backend := inmemorystorage.New()
+		dataDir := t.TempDir()
+		serverOne, addressOne, cleanupOne := startTestServer(t, backend, dataDir)
+		stopOne := sync.OnceFunc(cleanupOne)
+		defer stopOne()
+
+		streamA := uuid.New()
+		sessionA, _ := openClientSession(ctx, t, addressOne, streamA, "")
+		ack, err := sessionA.appendRecord(1, []byte("record-a1"))
+		sessionA.close(t)
+		if err != nil || ack == nil || ack.WitnessAckedStreamSeq != 1 {
+			t.Fatalf("append streamA seq 1 failed: ack=%v, err=%v", ack, err)
+		}
+
+		blockingPath := blockLocalSegmentRotation(t, serverOne, dataDir, 2)
+
+		streamB := uuid.New()
+		sessionB, _ := openClientSession(ctx, t, addressOne, streamB, "")
+		_, writeError := sessionB.appendRecord(1, []byte("record-b1"))
+		sessionB.close(t)
+		if status.Code(writeError) != codes.Internal {
+			t.Fatalf("expected codes.Internal on failed local append, got %v: %v", status.Code(writeError), writeError)
+		}
+
+		stopOne()
+		if err := os.Remove(blockingPath); err != nil {
+			t.Fatalf("os.Remove(%s) failed: %v", blockingPath, err)
+		}
+
+		serverTwo, addressTwo, cleanupTwo := startTestServer(t, backend, dataDir)
+		defer cleanupTwo()
+
+		if serverTwo.LastPosition() != 1 {
+			t.Fatalf("expected restarted LastPosition 1, got %d", serverTwo.LastPosition())
+		}
+		recoveredB, helloAck := openClientSession(ctx, t, addressTwo, streamB, "")
+		defer recoveredB.close(t)
+		if helloAck.WitnessAckedStreamSeq != 0 {
+			t.Fatalf("expected streamB witnessSeq 0 after restart, got %d", helloAck.WitnessAckedStreamSeq)
+		}
+		if ack, err := recoveredB.appendRecord(1, []byte("record-b1-retry")); err != nil || ack == nil || ack.WitnessAckedStreamSeq != 1 {
+			t.Fatalf("append streamB seq 1 after restart failed: ack=%v, err=%v", ack, err)
+		}
+		if _, err := serverTwo.Flush(ctx, &pb.FlushRequest{}); err != nil {
+			t.Fatalf("Flush after restart failed: %v", err)
+		}
+		segments, _, err := ListSegmentsFromBackend(ctx, backend)
+		if err != nil || len(segments) != 2 {
+			t.Fatalf("ListSegmentsFromBackend = %v, %v; want 2 segments", segments, err)
+		}
+		assertSegmentPositions(t, ctx, backend, segments[0], 1, 1)
+		assertSegmentPositions(t, ctx, backend, segments[1], 2, 2)
 	})
 }
