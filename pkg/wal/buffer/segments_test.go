@@ -334,31 +334,28 @@ func TestTail_ShortRemoteSealedObjectFails(t *testing.T) {
 		backend := inmemorystorage.New()
 		streamID := uuid.New()
 
-		seedServer, err := NewServer(ctx, ServerConfig{
-			Backend:       backend,
-			DataDir:       t.TempDir(),
-			FlushInterval: 10 * time.Second,
-			BatchMaxDelay: 2 * time.Millisecond,
-		})
-		if err != nil {
-			t.Fatalf("NewServer (seed) failed: %v", err)
-		}
-		for _, sequence := range []uint64{1, 2, 5} {
-			appendDirectRecord(t, seedServer, streamID, sequence, fmt.Appendf(nil, "record-%d", sequence))
-		}
-		if _, err := seedServer.Flush(ctx, &pb.FlushRequest{}); err != nil {
-			t.Fatalf("Flush failed: %v", err)
-		}
-		if err := seedServer.SealStream(ctx, streamID); err != nil {
-			t.Fatalf("SealStream failed: %v", err)
-		}
-		if err := seedServer.Close(); err != nil {
-			t.Fatalf("seedServer.Close failed: %v", err)
+		var encoded bytes.Buffer
+		encoded.Write(wal.DefaultSegmentHeader().Encode())
+		for index, sequence := range []uint64{1, 2, 5} {
+			record := &wal.LogRecord{
+				Position:  uint64(index + 1),
+				StreamID:  streamID,
+				StreamSeq: sequence,
+				Payload:   fmt.Appendf(nil, "record-%d", sequence),
+			}
+			record.CRC32C = record.ComputeCRC32C()
+			encoded.Write(record.Encode())
 		}
 
 		sparseKey := wal.FormatStreamObjectKey(streamID, 1, 5)
-		if _, err := ReadSegmentFromBackend(ctx, backend, sparseKey); err != nil {
-			t.Fatalf("ReadSegmentFromBackend(%s) failed: %v", sparseKey, err)
+		sparseStream := blob.NewByteStreamFromBytes(encoded.Bytes())
+		t.Cleanup(func() {
+			if closeError := sparseStream.Close(); closeError != nil {
+				t.Errorf("sparseStream.Close failed: %v", closeError)
+			}
+		})
+		if _, err := backend.PutObject(ctx, "", sparseKey, sparseStream); err != nil {
+			t.Fatalf("PutObject(%s) failed: %v", sparseKey, err)
 		}
 
 		_, _, client := dialTestServer(t, backend, t.TempDir())

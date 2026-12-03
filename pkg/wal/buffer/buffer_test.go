@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -92,25 +93,31 @@ func mustGetOrCreateStream(t *testing.T, ctx context.Context, server *Server, st
 }
 
 func appendDirectRecord(t *testing.T, server *Server, streamID uuid.UUID, streamSeq uint64, payload []byte) {
+	t.Helper()
 	ctx := t.Context()
 	st := mustGetOrCreateStream(t, ctx, server, streamID)
 	st.mu.Lock()
 	st.inFlight++
 	st.mu.Unlock()
 
+	var sessionError atomic.Pointer[error]
 	server.incomingChan <- incomingItem{
-		streamID:  streamID,
-		streamSeq: streamSeq,
-		payload:   payload,
+		streamID:     streamID,
+		streamSeq:    streamSeq,
+		payload:      payload,
+		sessionError: &sessionError,
 	}
 
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	for st.witnessSeq < streamSeq && st.commitErr == nil {
+	for st.witnessSeq < streamSeq && st.commitErr == nil && sessionError.Load() == nil {
 		st.cond.Wait()
 	}
 	if st.commitErr != nil {
 		t.Fatalf("commit failed for stream %s at %d: %v", streamID, streamSeq, st.commitErr)
+	}
+	if rejectedError := sessionError.Load(); rejectedError != nil {
+		t.Fatalf("append refused for stream %s at %d: %v", streamID, streamSeq, *rejectedError)
 	}
 }
 

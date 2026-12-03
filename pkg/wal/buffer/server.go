@@ -88,6 +88,8 @@ type incomingItem struct {
 	payload   []byte
 	// epoch is the writer epoch presented by the session that submitted this item.
 	epoch uint64
+	// sessionError, when non-nil, receives the first protocol error refusing an item from that session.
+	sessionError *atomic.Pointer[error]
 }
 
 type streamState struct {
@@ -1079,13 +1081,14 @@ func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
 	defer cancel()
 
 	// Forward watermark acks (witness and S3) to outCh
+	var sessionError atomic.Pointer[error]
 	forwarderErrChan := make(chan error, 1)
 	go func() {
 		lastAckedWitness := witnessSeq
 		lastAckedS3 := s3Seq
 		for {
 			st.mu.Lock()
-			for st.witnessSeq <= lastAckedWitness && st.s3Seq <= lastAckedS3 && !st.ackNeeded && st.commitErr == nil && sessionEpoch >= st.epoch {
+			for st.witnessSeq <= lastAckedWitness && st.s3Seq <= lastAckedS3 && !st.ackNeeded && st.commitErr == nil && sessionEpoch >= st.epoch && sessionError.Load() == nil {
 				select {
 				case <-ctx.Done():
 					st.mu.Unlock()
@@ -1115,6 +1118,15 @@ func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
 				st.mu.Unlock()
 				select {
 				case forwarderErrChan <- status.Errorf(codes.Internal, "commit failed: %v", commitErr):
+				default:
+				}
+				return
+			}
+
+			if rejectedError := sessionError.Load(); rejectedError != nil {
+				st.mu.Unlock()
+				select {
+				case forwarderErrChan <- *rejectedError:
 				default:
 				}
 				return
@@ -1195,7 +1207,7 @@ func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
 		if result.err != nil {
 			if errors.Is(result.err, io.EOF) {
 				st.mu.Lock()
-				for st.inFlight > 0 && st.commitErr == nil {
+				for st.inFlight > 0 && st.commitErr == nil && sessionError.Load() == nil {
 					select {
 					case <-ctx.Done():
 						st.mu.Unlock()
@@ -1215,6 +1227,10 @@ func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
 					st.mu.Unlock()
 					return status.Errorf(codes.Internal, "commit failed: %v", commitErr)
 				}
+				if rejectedError := sessionError.Load(); rejectedError != nil {
+					st.mu.Unlock()
+					return *rejectedError
+				}
 				st.mu.Unlock()
 				released = true
 				return nil
@@ -1225,6 +1241,9 @@ func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
 		pbRec := result.request.GetRecord()
 		if pbRec == nil {
 			continue
+		}
+		if pbRec.StreamSeq == 0 {
+			return status.Errorf(codes.InvalidArgument, "stream_seq must be at least 1")
 		}
 
 		st.mu.Lock()
@@ -1272,10 +1291,11 @@ func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
 
 		select {
 		case s.incomingChan <- incomingItem{
-			streamID:  streamID,
-			streamSeq: pbRec.StreamSeq,
-			payload:   pbRec.Payload,
-			epoch:     sessionEpoch,
+			streamID:     streamID,
+			streamSeq:    pbRec.StreamSeq,
+			payload:      pbRec.Payload,
+			epoch:        sessionEpoch,
+			sessionError: &sessionError,
 		}:
 		case <-ctx.Done():
 			decInFlight()
@@ -1331,9 +1351,20 @@ func (s *Server) groupCommitLoop(ctx context.Context) {
 	}
 }
 
+func sequenceGapStatus(streamID uuid.UUID, expectedSequence, actualSequence uint64) error {
+	return status.Errorf(codes.InvalidArgument, "stream %s sequence gap: expected %d, got %d", streamID, expectedSequence, actualSequence)
+}
+
+// batchRejection records a protocol error for a session whose record left a sequence gap.
+type batchRejection struct {
+	streamID     uuid.UUID
+	sessionError *atomic.Pointer[error]
+	err          error
+}
+
 // batchStream tracks per-stream planning and progress within a single commit batch.
 type batchStream struct {
-	// count is the total number of items submitted for this stream in the batch (including duplicates).
+	// count is the total number of items submitted for this stream in the batch (including duplicates and refused gaps).
 	count int
 	// firstSeq is the stream sequence of the first record accepted in this batch.
 	firstSeq uint64
@@ -1343,19 +1374,34 @@ type batchStream struct {
 	accepted uint64
 	// written indicates whether any record of this stream was accepted in this batch.
 	written bool
+	// hadDuplicate indicates whether any duplicate record (at or below accepted) was dropped for this stream in this batch.
+	hadDuplicate bool
 }
 
 // batchPlan holds the per-stream planning state and the log records to be written for a commit batch.
 type batchPlan struct {
 	// streams maps stream ID strings to their per-stream batch planning state.
 	streams map[string]*batchStream
-	// records contains the deduplicated log records to append to storage.
+	// records contains the contiguous, deduplicated log records to append to storage.
 	records []*wal.LogRecord
+	// rejections records protocol errors for sessions that left a sequence gap.
+	rejections []batchRejection
 }
 
-// planBatchLocked builds the per-stream batch planning state and constructs deduplicated log records.
-// It must be called with s.mu held. planBatchLocked assigns log positions (it advances s.lastPosition)
-// and creates the stream state in s.streams if it is missing.
+func (p *batchPlan) isRejected(sessionError *atomic.Pointer[error]) bool {
+	for _, rejection := range p.rejections {
+		if rejection.sessionError == sessionError {
+			return true
+		}
+	}
+	return false
+}
+
+// planBatchLocked builds the per-stream batch planning state and constructs contiguous,
+// deduplicated log records. It must be called with s.mu held. planBatchLocked assigns log
+// positions (it advances s.lastPosition) and creates the stream state in s.streams if missing.
+// Records at or below accepted are dropped as duplicates; a record above accepted+1 is refused
+// along with any subsequent records from that session.
 func (s *Server) planBatchLocked(items []incomingItem) *batchPlan {
 	plan := &batchPlan{
 		streams: make(map[string]*batchStream),
@@ -1381,24 +1427,41 @@ func (s *Server) planBatchLocked(items []incomingItem) *batchPlan {
 		}
 		stream.count++
 
-		if item.streamSeq > stream.accepted {
-			stream.accepted = item.streamSeq
-			if !stream.written {
-				stream.firstSeq = item.streamSeq
-				stream.written = true
-			}
-			stream.lastSeq = item.streamSeq
-
-			s.lastPosition++
-			record := &wal.LogRecord{
-				Position:  s.lastPosition,
-				StreamID:  item.streamID,
-				StreamSeq: item.streamSeq,
-				Payload:   item.payload,
-			}
-			record.CRC32C = record.ComputeCRC32C()
-			plan.records = append(plan.records, record)
+		if item.sessionError != nil && (item.sessionError.Load() != nil || plan.isRejected(item.sessionError)) {
+			continue
 		}
+
+		if item.streamSeq <= stream.accepted {
+			stream.hadDuplicate = true
+			continue
+		}
+
+		expectedSequence := stream.accepted + 1
+		if item.streamSeq != expectedSequence {
+			plan.rejections = append(plan.rejections, batchRejection{
+				streamID:     item.streamID,
+				sessionError: item.sessionError,
+				err:          sequenceGapStatus(item.streamID, expectedSequence, item.streamSeq),
+			})
+			continue
+		}
+
+		stream.accepted = item.streamSeq
+		if !stream.written {
+			stream.firstSeq = item.streamSeq
+			stream.written = true
+		}
+		stream.lastSeq = item.streamSeq
+
+		s.lastPosition++
+		record := &wal.LogRecord{
+			Position:  s.lastPosition,
+			StreamID:  item.streamID,
+			StreamSeq: item.streamSeq,
+			Payload:   item.payload,
+		}
+		record.CRC32C = record.ComputeCRC32C()
+		plan.records = append(plan.records, record)
 	}
 
 	return plan
@@ -1406,10 +1469,21 @@ func (s *Server) planBatchLocked(items []incomingItem) *batchPlan {
 
 // applyBatchLocked updates the per-stream state after writing records or upon a write failure.
 // It must be called with s.mu held. On error, applyBatchLocked sets commitErr on each stream in the plan.
-// On success, it advances witnessSeq to lastSeq if records were written, and sets ackNeeded if a stream
-// had only skipped records. For both error and success, it decrements inFlight by count,
-// broadcasts on the stream condition variable, and logs accepted records on success.
-func (s *Server) applyBatchLocked(plan *batchPlan, err error) {
+// On success, it publishes any per-session gap rejections before broadcasting, advances witnessSeq to
+// lastSeq if records were written, and sets ackNeeded if a stream had only duplicate records. For both
+// error and success, it decrements inFlight by count, broadcasts on the stream condition variable, and
+// logs accepted records on success.
+func (s *Server) applyBatchLocked(ctx context.Context, plan *batchPlan, err error) {
+	if err == nil {
+		for _, rejection := range plan.rejections {
+			if rejection.sessionError != nil {
+				rejection.sessionError.CompareAndSwap(nil, &rejection.err)
+			}
+			scoped.Log(ctx).Info("WAL buffer: refused out-of-sequence record",
+				"stream", rejection.streamID.String(), "err", rejection.err)
+		}
+	}
+
 	for streamID, stream := range plan.streams {
 		streamState := s.streams[streamID]
 		streamState.mu.Lock()
@@ -1421,7 +1495,7 @@ func (s *Server) applyBatchLocked(plan *batchPlan, err error) {
 			if stream.written && stream.lastSeq > streamState.witnessSeq {
 				streamState.witnessSeq = stream.lastSeq
 			}
-			if !stream.written {
+			if !stream.written && stream.hadDuplicate {
 				streamState.ackNeeded = true
 			}
 		}
@@ -1500,15 +1574,15 @@ func (s *Server) commitItems(ctx context.Context, items []incomingItem) {
 	}
 	items = validItems
 
-	// De-duplicate replayed in-flight records: accept a record only if its
-	// sequence is above the highest one accepted so far in this commit
-	// (starting at the stream's witness watermark).
+	// De-duplicate replayed in-flight records and require contiguous sequences:
+	// accept a record only if its sequence is accepted+1 (starting at the
+	// stream's witness watermark).
 	plan := s.planBatchLocked(items)
 
 	// 1. Write batch to local log segment store and fsync
 	if err := s.localStore.AppendBatch(plan.records); err != nil {
 		klog.Errorf("Failed writing batch to local log segment store: %v", err)
-		s.applyBatchLocked(plan, err)
+		s.applyBatchLocked(ctx, plan, err)
 		return
 	}
 
@@ -1533,7 +1607,7 @@ func (s *Server) commitItems(ctx context.Context, items []incomingItem) {
 	s.tailMu.Unlock()
 
 	// 3. Update stream witness watermarks, decrement inFlight, and broadcast
-	s.applyBatchLocked(plan, nil)
+	s.applyBatchLocked(ctx, plan, nil)
 
 	if triggerFlush {
 		s.backgroundFlushWg.Add(1)
