@@ -31,7 +31,8 @@ import (
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/gke-labs/in-cluster-storage/cas/pkg/cas"
-	pb "github.com/gke-labs/in-cluster-storage/pkg/api/v1alpha1"
+	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/tempfile"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"k8s.io/klog/v2"
@@ -41,7 +42,7 @@ var (
 	endpoint          = flag.String("endpoint", "unix:///tmp/csi.sock", "CSI endpoint")
 	nodeID            = flag.String("nodeid", "", "node id")
 	storagePath       = flag.String("storage-path", "/var/cache/cas", "Base path for storage")
-	controllerAddress = flag.String("controller-address", "agentfs-controller:50051", "AgentFS Controller address")
+	controllerAddress = flag.String("controller-address", "objectfs-controller:50051", "ObjectFS Controller address")
 )
 
 func main() {
@@ -109,7 +110,7 @@ func parseEndpoint(endpoint string) (string, string, error) {
 type controllerDownloader struct {
 	controllerAddress string
 	conn              *grpc.ClientConn
-	client            pb.AgentFSControllerClient
+	client            pb.ObjectFSControllerClient
 	mu                sync.Mutex
 	wrapWriter        func(io.WriteCloser) io.WriteCloser
 }
@@ -125,12 +126,12 @@ func (d *controllerDownloader) DownloadBlob(ctx context.Context, sha string, des
 			}
 			d.conn = conn
 		}
-		d.client = pb.NewAgentFSControllerClient(d.conn)
+		d.client = pb.NewObjectFSControllerClient(d.conn)
 	}
 	client := d.client
 	d.mu.Unlock()
 
-	stream, err := client.DownloadBlob(ctx, &pb.DownloadBlobRequest{Sha256: sha})
+	stream, err := client.GetBlob(ctx, &pb.GetBlobRequest{Sha256: sha})
 	if err != nil {
 		return err
 	}
@@ -141,21 +142,11 @@ func (d *controllerDownloader) DownloadBlob(ctx context.Context, sha string, des
 		return fmt.Errorf("failed to create destination directory: %v", err)
 	}
 
-	tempFile, err := os.CreateTemp(destDir, "blob-*")
+	tempFile, err := tempfile.Create(destDir, "blob-*")
 	if err != nil {
-		return fmt.Errorf("failed to create temporary file: %v", err)
+		return fmt.Errorf("failed to create temporary file: %w", err)
 	}
-	tempPath := tempFile.Name()
-
-	// Ensure cleanup of temp file if function exits with error
-	success := false
-	defer func() {
-		if !success {
-			if err := os.Remove(tempPath); err != nil && !os.IsNotExist(err) {
-				klog.Warningf("Failed to remove temporary file %s: %v", tempPath, err)
-			}
-		}
-	}()
+	defer tempFile.CloseAndLog(ctx)
 
 	var writerCloser io.WriteCloser = tempFile
 	if d.wrapWriter != nil {
@@ -171,23 +162,27 @@ func (d *controllerDownloader) DownloadBlob(ctx context.Context, sha string, des
 			closeErr := writerCloser.Close()
 			return errors.Join(fmt.Errorf("error receiving chunk: %w", err), closeErr)
 		}
-		if _, err := writerCloser.Write(resp.Content); err != nil {
+		if _, err := writerCloser.Write(resp.Data); err != nil {
 			closeErr := writerCloser.Close()
 			return errors.Join(fmt.Errorf("error writing to temporary file: %w", err), closeErr)
 		}
 	}
 
+	// Atomically rename to destination path before closing TempFile so Close preserves it.
+	if err := tempFile.RenameTo(destPath); err != nil {
+		closeErr := writerCloser.Close()
+		return errors.Join(fmt.Errorf("failed to rename temporary file to destination path: %w", err), closeErr)
+	}
+
 	// Be careful to check for errors when calling close, which is a common mistake
 	if err := writerCloser.Close(); err != nil {
-		return fmt.Errorf("failed to close temporary file: %w", err)
+		removeErr := os.Remove(destPath)
+		if errors.Is(removeErr, os.ErrNotExist) {
+			removeErr = nil
+		}
+		return errors.Join(fmt.Errorf("failed to close temporary file: %w", err), removeErr)
 	}
 
-	// Atomically rename to destination path
-	if err := os.Rename(tempPath, destPath); err != nil {
-		return fmt.Errorf("failed to rename temporary file to destination path: %v", err)
-	}
-
-	success = true
 	return nil
 }
 
