@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -275,25 +276,34 @@ func waitForFsyncRecovery(ctx context.Context, t *testing.T, h *Harness, podName
 	return time.Since(start), fmt.Errorf("timed out after %v waiting for fsync recovery (last error: %v, output: %s)", timeout, lastError, lastOutput)
 }
 
-func saveControllerLog(t *testing.T, h *Harness, reason string, sequence int) string {
-	t.Helper()
-	logs := h.getContainerLogs("objectfs-controller-0", "objectfs-controller", "default", false)
+func tortureLogDirectory(repositoryRoot string) string {
 	artifactsDirectory := os.Getenv("ARTIFACTS")
 	if artifactsDirectory == "" {
-		artifactsDirectory = filepath.Join(h.GetGitRoot(), ".artifacts")
+		artifactsDirectory = filepath.Join(repositoryRoot, ".artifacts")
 	}
-	logDirectory := filepath.Join(artifactsDirectory, "torture-controller-logs")
+	return filepath.Join(artifactsDirectory, "torture-controller-logs")
+}
+
+func writeTortureLog(t *testing.T, repositoryRoot, podName, filePrefix, reason string, sequence int, logs string) string {
+	t.Helper()
+	logDirectory := tortureLogDirectory(repositoryRoot)
 	if err := os.MkdirAll(logDirectory, 0755); err != nil {
-		t.Logf("Warning: failed to create controller log directory %s: %v", logDirectory, err)
+		t.Logf("Warning: failed to create torture log directory %s: %v", logDirectory, err)
 		return ""
 	}
-	logPath := filepath.Join(logDirectory, fmt.Sprintf("controller-%02d-%s-%s.log", sequence, time.Now().Format("150405"), reason))
+	logPath := filepath.Join(logDirectory, fmt.Sprintf("%s-%02d-%s-%s.log", filePrefix, sequence, time.Now().Format("150405"), reason))
 	if err := os.WriteFile(logPath, []byte(logs+"\n"), 0644); err != nil {
-		t.Logf("Warning: failed to write controller log %s: %v", logPath, err)
+		t.Logf("Warning: failed to write %s log %s: %v", podName, logPath, err)
 		return ""
 	}
-	t.Logf("[%s] Saved objectfs-controller-0 log (%d bytes) to %s", time.Now().Format("15:04:05"), len(logs), logPath)
+	t.Logf("[%s] Saved %s log (%d bytes) to %s", time.Now().Format("15:04:05"), podName, len(logs), logPath)
 	return logPath
+}
+
+func saveContainerLog(t *testing.T, h *Harness, podName, containerName, filePrefix, reason string, sequence int) string {
+	t.Helper()
+	logs := h.getContainerLogs(podName, containerName, "default", false)
+	return writeTortureLog(t, h.GetGitRoot(), podName, filePrefix, reason, sequence, logs)
 }
 
 func dumpAllDiagnosticLogs(t *testing.T, h *Harness, pod1, pod2 string) {
@@ -717,16 +727,43 @@ func TestObjectFSTortureE2E(t *testing.T) {
 
 	var savedControllerLogs []string
 	saveController := func(reason string) {
-		if path := saveControllerLog(t, h, reason, len(savedControllerLogs)+1); path != "" {
+		if path := saveContainerLog(t, h, "objectfs-controller-0", "objectfs-controller", "controller", reason, len(savedControllerLogs)+1); path != "" {
 			savedControllerLogs = append(savedControllerLogs, path)
 		}
 	}
 
+	var savedStreamServerLogs []string
+	saveStreamServer := func(reason string) {
+		if path := saveContainerLog(t, h, "wal-buffer-0", "wal-buffer", "wal-buffer", reason, len(savedStreamServerLogs)+1); path != "" {
+			savedStreamServerLogs = append(savedStreamServerLogs, path)
+		}
+	}
+
+	saveNodeDaemons := func(reason string) []string {
+		daemonPods := h.getPodNames("app=objectfs-node-daemon", "default")
+		slices.Sort(daemonPods)
+		var saved []string
+		for index, pod := range daemonPods {
+			podSuffix := strings.TrimPrefix(pod, "objectfs-node-daemon-")
+			if path := saveContainerLog(t, h, pod, "objectfs-node-daemon", "node-daemon", fmt.Sprintf("%s-%s", reason, podSuffix), index+1); path != "" {
+				saved = append(saved, path)
+			}
+		}
+		return saved
+	}
+
 	t.Cleanup(func() {
+		saveController("end")
+		saveStreamServer("end")
+		savedNodeDaemonLogs := saveNodeDaemons("end")
 		if t.Failed() {
 			dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-			if len(savedControllerLogs) > 0 {
-				t.Logf("Saved pre-disruption controller logs: %s", strings.Join(savedControllerLogs, ", "))
+			savedLogs := make([]string, 0, len(savedControllerLogs)+len(savedStreamServerLogs)+len(savedNodeDaemonLogs))
+			savedLogs = append(savedLogs, savedControllerLogs...)
+			savedLogs = append(savedLogs, savedStreamServerLogs...)
+			savedLogs = append(savedLogs, savedNodeDaemonLogs...)
+			if len(savedLogs) > 0 {
+				t.Logf("Saved torture logs: %s", strings.Join(savedLogs, ", "))
 			}
 		}
 	})
@@ -1271,7 +1308,8 @@ disruptionLoop:
 
 			// Disruption 2: Force-kill wal-buffer-0 (~120s, offset)
 			if now.After(nextWalBufferKill) {
-				t.Logf("[%s] DISRUPTION: Force-killing wal-buffer-0", now.Format("15:04:05"))
+				saveStreamServer("before-kill")
+				t.Logf("[%s] DISRUPTION: Force-killing wal-buffer-0", time.Now().Format("15:04:05"))
 				sessionsBeforeKill := countControllerReplicationSessions(h)
 				streamCount = countDistinctControllerReplicationStreams(h)
 				oldWalUID := getPodUID("wal-buffer-0", "default")

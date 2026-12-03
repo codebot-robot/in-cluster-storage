@@ -614,3 +614,53 @@ func TestIsStepHung(t *testing.T) {
 		})
 	}
 }
+
+func TestWriteTortureLog(t *testing.T) {
+	t.Run("uses ARTIFACTS directory", func(t *testing.T) {
+		artifactsDirectory := t.TempDir()
+		t.Setenv("ARTIFACTS", artifactsDirectory)
+
+		controllerPath := writeTortureLog(t, "/unused", "objectfs-controller-0", "controller", "before-kill", 1, "controller line")
+		streamServerPath := writeTortureLog(t, "/unused", "wal-buffer-0", "wal-buffer", "before-kill", 2, "stream server line")
+		nodeDaemonPath := writeTortureLog(t, "/unused", "objectfs-node-daemon-abc12", "node-daemon", "end-abc12", 1, "node daemon line")
+
+		expectedDirectory := filepath.Join(artifactsDirectory, "torture-controller-logs")
+		cases := []struct {
+			path       string
+			wantPrefix string
+			wantSuffix string
+			wantBody   string
+		}{
+			{controllerPath, "controller-01-", "-before-kill.log", "controller line\n"},
+			{streamServerPath, "wal-buffer-02-", "-before-kill.log", "stream server line\n"},
+			{nodeDaemonPath, "node-daemon-01-", "-end-abc12.log", "node daemon line\n"},
+		}
+		for _, testCase := range cases {
+			if filepath.Dir(testCase.path) != expectedDirectory {
+				t.Fatalf("log dir = %q; want %q", filepath.Dir(testCase.path), expectedDirectory)
+			}
+			baseName := filepath.Base(testCase.path)
+			if !strings.HasPrefix(baseName, testCase.wantPrefix) || !strings.HasSuffix(baseName, testCase.wantSuffix) {
+				t.Fatalf("log filename = %q; want prefix %q and suffix %q", baseName, testCase.wantPrefix, testCase.wantSuffix)
+			}
+			data, err := os.ReadFile(testCase.path)
+			if err != nil {
+				t.Fatalf("reading saved log %s: %v", testCase.path, err)
+			}
+			if string(data) != testCase.wantBody {
+				t.Fatalf("log content = %q; want %q", string(data), testCase.wantBody)
+			}
+		}
+	})
+
+	t.Run("falls back to repository .artifacts when ARTIFACTS is unset", func(t *testing.T) {
+		repositoryRoot := t.TempDir()
+		t.Setenv("ARTIFACTS", "")
+
+		savedPath := writeTortureLog(t, repositoryRoot, "wal-buffer-0", "wal-buffer", "end", 1, "final wal-buffer log")
+		expectedDirectory := filepath.Join(repositoryRoot, ".artifacts", "torture-controller-logs")
+		if filepath.Dir(savedPath) != expectedDirectory {
+			t.Fatalf("log dir = %q; want %q", filepath.Dir(savedPath), expectedDirectory)
+		}
+	})
+}
