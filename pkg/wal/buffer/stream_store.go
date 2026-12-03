@@ -440,12 +440,24 @@ func (w *streamWriter) recoverStream(ctx context.Context, store *StreamStore, ag
 		klog.Warningf("Failed to upload pending sealed files during recovery for stream %s: %v", w.streamID, err)
 	}
 
-	// 4. Catch up missing records from aggregated log
-	for _, rec := range aggRecords {
-		if rec.StreamID == w.streamID && rec.StreamSeq > w.lastSeq {
-			w.pending = append(w.pending, rec)
+	// 4. Catch up missing records from aggregated log, keeping the first
+	// occurrence of each sequence in ascending StreamSeq order.
+	var missingRecords []*wal.LogRecord
+	seen := make(map[uint64]struct{})
+	for _, record := range aggRecords {
+		if record.StreamID != w.streamID || record.StreamSeq <= w.lastSeq {
+			continue
 		}
+		if _, exists := seen[record.StreamSeq]; exists {
+			continue
+		}
+		seen[record.StreamSeq] = struct{}{}
+		missingRecords = append(missingRecords, record)
 	}
+	sort.Slice(missingRecords, func(i, j int) bool {
+		return missingRecords[i].StreamSeq < missingRecords[j].StreamSeq
+	})
+	w.pending = append(w.pending, missingRecords...)
 	return w.flushPendingLocked()
 }
 

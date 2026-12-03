@@ -491,9 +491,9 @@ func NewServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 			sid, lHead, fHead, watermark)
 	}
 
-	// StreamStore recovery includes all discovered records (backend + local).
-	// If a position exists in both backend and local segments with differing content
-	// (not currently detected), the local record appended last wins during stream store recovery.
+	// StreamStore recovery receives backend segments first, then the local log.
+	// When the same stream sequence appears more than once, the first occurrence
+	// wins during stream store recovery.
 	allDiscoveredRecords = append(allDiscoveredRecords, localRecords...)
 	if err := streamStore.Recover(ctx, allDiscoveredRecords); err != nil {
 		klog.Warningf("Error during stream store recovery: %v", err)
