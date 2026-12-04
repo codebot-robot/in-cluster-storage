@@ -23,6 +23,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // setLocalPackCacheTargetBytesForTest sets packCacheTargetBytes under diskLimits.mu without exposing a production setter.
@@ -251,6 +253,7 @@ func TestPackCacheEviction_LiveReferencesAndNotUploadedNeverEvicted(t *testing.T
 
 // TestPackCacheEviction_TargetZeroEvictsNothing verifies that a target of 0 disables background eviction.
 func TestPackCacheEviction_TargetZeroEvictsNothing(t *testing.T) {
+	spans := watchSpans(t)
 	clock := &testClock{now: time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)}
 	server := NewTestServer(t, newRecordingBackend(NewMemoryBackend()), WithServerClock(clock))
 
@@ -268,6 +271,9 @@ func TestPackCacheEviction_TargetZeroEvictsNothing(t *testing.T) {
 	setLocalPackCacheTargetBytesForTest(server, 0)
 
 	server.runPackCacheEvictionPass(t.Context())
+	if recorded := spans.spansNamed(spanPackCacheEvictorPass); len(recorded) != 0 {
+		t.Fatalf("expected 0 %s spans for idle pass, got %d", spanPackCacheEvictorPass, len(recorded))
+	}
 
 	volume.stagingMu.Lock()
 	_, pack1Exists := volume.packs[1]
@@ -436,7 +442,7 @@ func waitForLocalPackCacheTarget(t *testing.T, server *Server, targetBytes int64
 func TestPackCacheEviction_TwoVolumes_RealWriteFsync(t *testing.T) {
 	// Each pack with DefaultPackSlots is ~82 KiB. Setting a target of 180 KiB (~2.2 packs' worth).
 	targetBytes := int64(180 * 1024)
-	watcher := watchMetricCounters(t)
+	spans := watchSpans(t)
 	server := NewTestServer(t, NewMemoryBackend(), WithServerLocalPackCacheTargetBytes(targetBytes))
 
 	volume1, err := server.getOrCreateVolume("test-evict-real-two-vol-1")
@@ -492,8 +498,14 @@ func TestPackCacheEviction_TwoVolumes_RealWriteFsync(t *testing.T) {
 		t.Fatalf("Fsync volume 2 file 4 failed: %v", err)
 	}
 
-	// Wait on the eviction counter and ensure total pack cache bytes end at or under target.
-	watcher.waitForCount(t, metricPackCacheEvictorPasses, 1)
+	// Wait for an eviction pass span and ensure total pack cache bytes end at or under target.
+	evictionSpans := spans.waitForSpans(t, spanPackCacheEvictorPass, 1)
+	evictionAttributes := attribute.NewSet(evictionSpans[0].Attributes()...)
+	gotPacks, okPacks := evictionAttributes.Value(attributeEvictorPacks)
+	gotBytes, okBytes := evictionAttributes.Value(attributeEvictorBytes)
+	if !okPacks || gotPacks.AsInt64() < 1 || !okBytes || gotBytes.AsInt64() <= 0 {
+		t.Fatalf("expected eviction span packs >= 1 and bytes > 0, got %v", evictionSpans[0].Attributes())
+	}
 	waitForLocalPackCacheTarget(t, server, targetBytes)
 
 	if current := server.Stats().LocalPackCacheBytes; current > targetBytes {
@@ -570,7 +582,7 @@ func TestPackCacheEviction_RecheckBeforeDelete_PackGainsLiveReferenceOrDeleted(t
 		volume.packs[1].liveReferences = 1
 		volume.stagingMu.Unlock()
 
-		evicted, _ := server.evictCandidatePack(t.Context(), candidate)
+		evicted, _, _ := server.evictCandidatePack(t.Context(), candidate)
 		if evicted {
 			t.Fatal("expected pack that gained live reference before deletion not to be evicted")
 		}
@@ -617,7 +629,7 @@ func TestPackCacheEviction_RecheckBeforeDelete_PackGainsLiveReferenceOrDeleted(t
 		volume.deletePackLocked(t.Context(), 1)
 		volume.stagingMu.Unlock()
 
-		evicted, _ := server.evictCandidatePack(t.Context(), candidate)
+		evicted, _, _ := server.evictCandidatePack(t.Context(), candidate)
 		if evicted {
 			t.Fatal("expected already-deleted pack not to be reported as evicted")
 		}

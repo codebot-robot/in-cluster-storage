@@ -41,6 +41,9 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/sds/view"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -235,11 +238,21 @@ type stagingDrain struct {
 }
 
 const (
-	metricPackCacheUnderflows       = "objectfs.controller.pack_cache.underflows"
-	metricStagingDrainPasses        = "objectfs.controller.staging_drain.passes"
-	metricStagingDrainVolumeResults = "objectfs.controller.staging_drain.volume_results"
-	metricPackCacheEvictorPasses    = "objectfs.controller.pack_cache_evictor.passes"
+	spanStagingDrainPass     = "objectfs.controller.staging_drain.pass"
+	spanStagingDrainResult   = "objectfs.controller.staging_drain.result"
+	spanPackCacheEvictorPass = "objectfs.controller.pack_cache_evictor.pass"
+
+	eventPackCacheUnderflow = "objectfs.controller.pack_cache.underflow"
+
+	attributeDrainVolumesConsidered = "objectfs.staging_drain.volumes_considered"
+	attributeDrainSyncsStarted      = "objectfs.staging_drain.syncs_started"
+	attributeEvictorPacks           = "objectfs.pack_cache_evictor.packs"
+	attributeEvictorBytes           = "objectfs.pack_cache_evictor.bytes"
+	attributePackCacheTotalBytes    = "objectfs.pack_cache.total_bytes"
+	attributePackCacheSubtractBytes = "objectfs.pack_cache.subtract_bytes"
 )
+
+var errPackCacheBytesUnderflow = errors.New("local pack cache bytes underflow")
 
 // wakeDrain sends a non-blocking signal to wake the drain loop.
 // Safe to call with any or no locks held.
@@ -2252,6 +2265,7 @@ func (s *Server) addLocalPackCacheBytes(delta int64) {
 // Lock order: Server.mu, then Volume.stagingMu, then serverDiskLimits.mu.
 func (s *Server) subLocalPackCacheBytes(ctx context.Context, delta int64) {
 	s.diskLimits.mu.Lock()
+	previousBytes := s.diskLimits.packCacheBytes
 	s.diskLimits.packCacheBytes -= delta
 	underflow := s.diskLimits.packCacheBytes < 0
 	if underflow {
@@ -2259,7 +2273,16 @@ func (s *Server) subLocalPackCacheBytes(ctx context.Context, delta int64) {
 	}
 	s.diskLimits.mu.Unlock()
 	if underflow {
-		scoped.Count(ctx, metricPackCacheUnderflows, 1)
+		scoped.Log(ctx).Error(errPackCacheBytesUnderflow, "local pack cache bytes went below zero",
+			"total", previousBytes,
+			"delta", delta,
+		)
+		if span := trace.SpanFromContext(ctx); span.IsRecording() {
+			span.AddEvent(eventPackCacheUnderflow, trace.WithAttributes(
+				attribute.Int64(attributePackCacheTotalBytes, previousBytes),
+				attribute.Int64(attributePackCacheSubtractBytes, delta),
+			))
+		}
 	}
 }
 
@@ -2466,18 +2489,41 @@ func (s *Server) drainLoop(ctx context.Context) {
 	activeDrainSyncs := make(map[string]int64)
 	drainDone := make(chan volumeDrainResult, 16)
 
-	handleDrainResult := func(result volumeDrainResult) {
-		delete(activeDrainSyncs, result.volumeID)
-		if result.err != nil {
-			if draining {
-				skippedThisEpisode[result.volumeID] = true
-			}
-			scoped.Log(ctx).Error(result.err, "drain sync failed", "volume", result.volumeID)
-		}
-		scoped.Count(ctx, metricStagingDrainVolumeResults, 1)
-	}
-
 	for {
+		var spanCtx context.Context
+		var span trace.Span
+		var volumesConsidered int64
+		var syncsStarted int64
+
+		ensureSpan := func() {
+			if span == nil {
+				spanCtx, span = scoped.StartSpan(ctx, spanStagingDrainPass)
+			}
+		}
+		endSpan := func() {
+			if span != nil {
+				span.SetAttributes(
+					attribute.Int64(attributeDrainVolumesConsidered, volumesConsidered),
+					attribute.Int64(attributeDrainSyncsStarted, syncsStarted),
+				)
+				span.End()
+			}
+		}
+		handleDrainResult := func(result volumeDrainResult) {
+			ensureSpan()
+			delete(activeDrainSyncs, result.volumeID)
+			ctx, span := scoped.StartSpan(spanCtx, spanStagingDrainResult)
+			span.SetAttributes(attribute.String(attributeVolume, result.volumeID))
+			if result.err != nil {
+				if draining {
+					skippedThisEpisode[result.volumeID] = true
+				}
+				span.SetStatus(otelcodes.Error, result.err.Error())
+				scoped.Log(ctx).Error(result.err, "drain sync failed", "volume", result.volumeID)
+			}
+			span.End()
+		}
+
 		select {
 		case <-ctx.Done():
 			return
@@ -2503,7 +2549,7 @@ func (s *Server) drainLoop(ctx context.Context) {
 		if maxStagingBytes <= 0 {
 			draining = false
 			clear(skippedThisEpisode)
-			scoped.Count(ctx, metricStagingDrainPasses, 1)
+			endSpan()
 			continue
 		}
 
@@ -2513,7 +2559,7 @@ func (s *Server) drainLoop(ctx context.Context) {
 		if stagedBytes <= lowWaterBytes {
 			draining = false
 			clear(skippedThisEpisode)
-			scoped.Count(ctx, metricStagingDrainPasses, 1)
+			endSpan()
 			continue
 		}
 
@@ -2525,7 +2571,7 @@ func (s *Server) drainLoop(ctx context.Context) {
 		}
 
 		if !draining {
-			scoped.Count(ctx, metricStagingDrainPasses, 1)
+			endSpan()
 			continue
 		}
 
@@ -2535,6 +2581,8 @@ func (s *Server) drainLoop(ctx context.Context) {
 			volumes = append(volumes, registeredVolume)
 		}
 		s.mu.RUnlock()
+
+		volumesConsidered = int64(len(volumes))
 
 		var totalInFlight int64
 		for _, activeBytes := range activeDrainSyncs {
@@ -2585,6 +2633,8 @@ func (s *Server) drainLoop(ctx context.Context) {
 			targetVolumeID := targetVolume.volumeID
 			stagedBytesToDrain := targetVolume.triggerDrainSync()
 			if stagedBytesToDrain > 0 {
+				ensureSpan()
+				syncsStarted++
 				activeDrainSyncs[targetVolumeID] = stagedBytesToDrain
 				totalInFlight += stagedBytesToDrain
 				go func(syncVolume *Volume, syncVolumeID string) {
@@ -2597,6 +2647,6 @@ func (s *Server) drainLoop(ctx context.Context) {
 			}
 		}
 
-		scoped.Count(ctx, metricStagingDrainPasses, 1)
+		endSpan()
 	}
 }
