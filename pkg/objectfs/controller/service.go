@@ -2613,8 +2613,7 @@ func (s *Server) drainLoop(ctx context.Context) {
 // and reports the outcome back to drainLoop.
 // Requires no locks held upon entry.
 func (s *Server) runDrainVolumeSync(ctx context.Context, volume *Volume, volumeID string, drainDone chan<- volumeDrainResult) {
-	ctx, span := scoped.StartSpan(ctx, spanStagingDrainSync)
-	span.SetAttributes(attribute.String(attributeVolume, volumeID))
+	ctx, span := scoped.StartSpan(ctx, spanStagingDrainSync, attribute.String(attributeVolume, volumeID))
 	syncErr := volume.runCoalesceSync()
 	if syncErr != nil {
 		span.SetStatus(otelcodes.Error, syncErr.Error())
