@@ -664,3 +664,25 @@ func TestWriteTortureLog(t *testing.T) {
 		}
 	})
 }
+
+func TestInjectTortureOTLPEndpoint(t *testing.T) {
+	objectfsBytes, err := os.ReadFile(filepath.Join("..", "..", "k8s", "objectfs.yaml"))
+	if err != nil {
+		t.Fatalf("reading k8s/objectfs.yaml: %v", err)
+	}
+	walBytes, err := os.ReadFile(filepath.Join("..", "..", "k8s", "wal.yaml"))
+	if err != nil {
+		t.Fatalf("reading k8s/wal.yaml: %v", err)
+	}
+	if strings.Contains(string(objectfsBytes), "OTEL_EXPORTER_OTLP_ENDPOINT") || strings.Contains(string(walBytes), "OTEL_EXPORTER_OTLP_ENDPOINT") {
+		t.Fatalf("default manifests under k8s/ must not set OTEL_EXPORTER_OTLP_ENDPOINT")
+	}
+
+	objectfsManifest, walManifest := injectTortureOTLPEndpoint(string(objectfsBytes), string(walBytes), tortureOTLPEndpoint)
+	if count := strings.Count(objectfsManifest, "OTEL_EXPORTER_OTLP_ENDPOINT"); count != 2 {
+		t.Fatalf("objectfs manifest OTLP env count = %d; want 2 (controller and node-daemon)", count)
+	}
+	if count := strings.Count(walManifest, "OTEL_EXPORTER_OTLP_ENDPOINT"); count != 1 {
+		t.Fatalf("wal manifest OTLP env count = %d; want 1 (wal-buffer)", count)
+	}
+}
