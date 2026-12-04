@@ -28,8 +28,6 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	otelcodes "go.opentelemetry.io/otel/codes"
-	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
-	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/grpc"
@@ -89,29 +87,21 @@ func TestHelloTelemetry_RefusalSuccessAndReconnect(t *testing.T) {
 	tracerProvider := sdktrace.NewTracerProvider(sdktrace.WithSyncer(spanExporter))
 	previousTracerProvider := otel.GetTracerProvider()
 	otel.SetTracerProvider(tracerProvider)
-
-	metricReader := sdkmetric.NewManualReader()
-	meterProvider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(metricReader))
-	previousMeterProvider := otel.GetMeterProvider()
-	otel.SetMeterProvider(meterProvider)
-
 	t.Cleanup(func() {
 		otel.SetTracerProvider(previousTracerProvider)
-		otel.SetMeterProvider(previousMeterProvider)
-		if err := errors.Join(
-			tracerProvider.Shutdown(context.WithoutCancel(t.Context())),
-			meterProvider.Shutdown(context.WithoutCancel(t.Context())),
-		); err != nil {
-			t.Errorf("failed to shut down telemetry providers: %v", err)
+		if err := tracerProvider.Shutdown(context.WithoutCancel(t.Context())); err != nil {
+			t.Errorf("failed to shut down tracer provider: %v", err)
 		}
 	})
 
+	refusalErrors := make([]error, 2)
 	for attempt := 0; attempt < 2; attempt++ {
 		_, err := Open(t.Context(), t.TempDir(), streamID, "passthrough://bufnet",
 			WithDialOptions(recorder.dialOptions...), WithClientID("client-B"), WithoutFsync())
 		if status.Code(err) != codes.Unavailable {
 			t.Fatalf("attempt %d: expected Unavailable during grace period, got code=%v err=%v", attempt+1, status.Code(err), err)
 		}
+		refusalErrors[attempt] = err
 		<-recorder.sessionEnded
 		recorder.clock.Advance(5 * time.Second)
 	}
@@ -123,40 +113,30 @@ func TestHelloTelemetry_RefusalSuccessAndReconnect(t *testing.T) {
 	<-recorder.sessionEnded
 	appendAndWaitWitness(t, streamB, "after-reconnect")
 
+	expectedStatuses := []struct {
+		code        otelcodes.Code
+		description string
+	}{
+		{otelcodes.Error, refusalErrors[0].Error()},
+		{otelcodes.Error, refusalErrors[1].Error()},
+		{otelcodes.Unset, ""},
+		{otelcodes.Unset, ""},
+	}
 	exportedSpans := spanExporter.GetSpans()
-	expectedOutcomes := []string{codes.Unavailable.String(), codes.Unavailable.String(), outcomeOK, outcomeOK}
-	if len(exportedSpans) != len(expectedOutcomes) {
-		t.Fatalf("expected %d spans, got %d", len(expectedOutcomes), len(exportedSpans))
+	if len(exportedSpans) != len(expectedStatuses) {
+		t.Fatalf("expected %d spans, got %d", len(expectedStatuses), len(exportedSpans))
 	}
 	for index, span := range exportedSpans {
 		attributes := attribute.NewSet(span.Attributes...)
 		gotStream, okStream := attributes.Value(attributeStream)
-		gotOutcome, okOutcome := attributes.Value(attributeOutcome)
-		if span.Name != spanHelloAttempt || !okStream || gotStream.AsString() != streamID.String() || !okOutcome || gotOutcome.AsString() != expectedOutcomes[index] || (span.Status.Code == otelcodes.Error) != (expectedOutcomes[index] != outcomeOK) {
-			t.Errorf("span[%d] = name:%q stream:%v outcome:%v status:%v", index, span.Name, gotStream, gotOutcome, span.Status.Code)
+		if span.Name != spanHelloAttempt ||
+			attributes.Len() != 1 ||
+			!okStream || gotStream.AsString() != streamID.String() ||
+			span.Status.Code != expectedStatuses[index].code ||
+			span.Status.Description != expectedStatuses[index].description ||
+			len(span.Events) != 0 {
+			t.Errorf("span[%d] = name:%q attributes:%v status:%v(%q) events:%d",
+				index, span.Name, span.Attributes, span.Status.Code, span.Status.Description, len(span.Events))
 		}
-	}
-
-	var resourceMetrics metricdata.ResourceMetrics
-	if err := metricReader.Collect(t.Context(), &resourceMetrics); err != nil {
-		t.Fatalf("failed to collect metrics: %v", err)
-	}
-	counts := make(map[string]int64)
-	for _, scopeMetrics := range resourceMetrics.ScopeMetrics {
-		for _, item := range scopeMetrics.Metrics {
-			if item.Name != metricHelloAttempts {
-				continue
-			}
-			for _, dataPoint := range item.Data.(metricdata.Sum[int64]).DataPoints {
-				outcome, found := dataPoint.Attributes.Value(attributeOutcome)
-				if !found || dataPoint.Attributes.Len() != 1 {
-					t.Fatalf("unexpected attributes on %s: %v", metricHelloAttempts, dataPoint.Attributes)
-				}
-				counts[outcome.AsString()] = dataPoint.Value
-			}
-		}
-	}
-	if counts[codes.Unavailable.String()] != 2 || counts[outcomeOK] != 2 || len(counts) != 2 {
-		t.Fatalf("unexpected Hello attempt counts: %v", counts)
 	}
 }

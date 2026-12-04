@@ -44,11 +44,8 @@ import (
 )
 
 const (
-	spanHelloAttempt    = "wal.client.hello"
-	metricHelloAttempts = "wal.client.hello.attempts"
-	attributeStream     = "wal.stream"
-	attributeOutcome    = "wal.hello.outcome"
-	outcomeOK           = "ok"
+	spanHelloAttempt = "wal.client.hello"
+	attributeStream  = "wal.stream"
 )
 
 // Level represents the durability level of an appended record.
@@ -1200,32 +1197,14 @@ func (s *streamImpl) runStreamSession() error {
 	}
 }
 
-func helloOutcome(err error) string {
-	if err == nil {
-		return outcomeOK
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return codes.DeadlineExceeded.String()
-	}
-	if errors.Is(err, context.Canceled) {
-		return codes.Canceled.String()
-	}
-	return status.Code(err).String()
-}
-
 func (s *streamImpl) connectAndHello(ctx context.Context, client pb.WalBufferClient) (stream pb.WalBuffer_AppendClient, helloAck *pb.HelloAck, err error) {
-	helloCtx, helloSpan := scoped.StartSpan(ctx, spanHelloAttempt)
-	helloSpan.SetAttributes(attribute.String(attributeStream, s.streamID.String()))
+	ctx, span := scoped.StartSpan(ctx, spanHelloAttempt)
+	span.SetAttributes(attribute.String(attributeStream, s.streamID.String()))
 	defer func() {
-		outcome := helloOutcome(err)
-		outcomeAttribute := attribute.String(attributeOutcome, outcome)
-		helloSpan.SetAttributes(outcomeAttribute)
 		if err != nil {
-			helloSpan.RecordError(err)
-			helloSpan.SetStatus(otelcodes.Error, outcome)
+			span.SetStatus(otelcodes.Error, err.Error())
 		}
-		helloSpan.End()
-		scoped.Count(helloCtx, metricHelloAttempts, 1, outcomeAttribute)
+		span.End()
 	}()
 
 	stream, err = client.Append(ctx)
