@@ -239,7 +239,7 @@ type stagingDrain struct {
 
 const (
 	spanStagingDrainPass     = "objectfs.controller.staging_drain.pass"
-	spanStagingDrainResult   = "objectfs.controller.staging_drain.result"
+	spanStagingDrainSync     = "objectfs.controller.staging_drain.sync"
 	spanPackCacheEvictorPass = "objectfs.controller.pack_cache_evictor.pass"
 
 	eventPackCacheUnderflow = "objectfs.controller.pack_cache.underflow"
@@ -2489,41 +2489,17 @@ func (s *Server) drainLoop(ctx context.Context) {
 	activeDrainSyncs := make(map[string]int64)
 	drainDone := make(chan volumeDrainResult, 16)
 
+	handleDrainResult := func(result volumeDrainResult) {
+		delete(activeDrainSyncs, result.volumeID)
+		if result.err != nil {
+			if draining {
+				skippedThisEpisode[result.volumeID] = true
+			}
+			scoped.Log(ctx).Error(result.err, "drain sync failed", "volume", result.volumeID)
+		}
+	}
+
 	for {
-		var spanCtx context.Context
-		var span trace.Span
-		var volumesConsidered int64
-		var syncsStarted int64
-
-		ensureSpan := func() {
-			if span == nil {
-				spanCtx, span = scoped.StartSpan(ctx, spanStagingDrainPass)
-			}
-		}
-		endSpan := func() {
-			if span != nil {
-				span.SetAttributes(
-					attribute.Int64(attributeDrainVolumesConsidered, volumesConsidered),
-					attribute.Int64(attributeDrainSyncsStarted, syncsStarted),
-				)
-				span.End()
-			}
-		}
-		handleDrainResult := func(result volumeDrainResult) {
-			ensureSpan()
-			delete(activeDrainSyncs, result.volumeID)
-			ctx, span := scoped.StartSpan(spanCtx, spanStagingDrainResult)
-			span.SetAttributes(attribute.String(attributeVolume, result.volumeID))
-			if result.err != nil {
-				if draining {
-					skippedThisEpisode[result.volumeID] = true
-				}
-				span.SetStatus(otelcodes.Error, result.err.Error())
-				scoped.Log(ctx).Error(result.err, "drain sync failed", "volume", result.volumeID)
-			}
-			span.End()
-		}
-
 		select {
 		case <-ctx.Done():
 			return
@@ -2549,7 +2525,6 @@ func (s *Server) drainLoop(ctx context.Context) {
 		if maxStagingBytes <= 0 {
 			draining = false
 			clear(skippedThisEpisode)
-			endSpan()
 			continue
 		}
 
@@ -2559,7 +2534,6 @@ func (s *Server) drainLoop(ctx context.Context) {
 		if stagedBytes <= lowWaterBytes {
 			draining = false
 			clear(skippedThisEpisode)
-			endSpan()
 			continue
 		}
 
@@ -2571,7 +2545,6 @@ func (s *Server) drainLoop(ctx context.Context) {
 		}
 
 		if !draining {
-			endSpan()
 			continue
 		}
 
@@ -2581,8 +2554,6 @@ func (s *Server) drainLoop(ctx context.Context) {
 			volumes = append(volumes, registeredVolume)
 		}
 		s.mu.RUnlock()
-
-		volumesConsidered = int64(len(volumes))
 
 		var totalInFlight int64
 		for _, activeBytes := range activeDrainSyncs {
@@ -2620,6 +2591,12 @@ func (s *Server) drainLoop(ctx context.Context) {
 			return candidates[i].volume.volumeID < candidates[j].volume.volumeID
 		})
 
+		// Start the pass span lazily only if this pass starts at least one drain sync,
+		// so idle wakes, saturated wakes, and result-only passes emit nothing.
+		var passCtx context.Context
+		var passSpan trace.Span
+		var syncsStarted int64
+
 		for _, candidate := range candidates {
 			// Only syncs started by the drain count toward stagingDrainMaxConcurrentSyncs; syncs started
 			// by a volume's own timer, an fsync, a close or a writer at the ceiling do not.
@@ -2633,20 +2610,34 @@ func (s *Server) drainLoop(ctx context.Context) {
 			targetVolumeID := targetVolume.volumeID
 			stagedBytesToDrain := targetVolume.triggerDrainSync()
 			if stagedBytesToDrain > 0 {
-				ensureSpan()
+				if passSpan == nil {
+					passCtx, passSpan = scoped.StartSpan(ctx, spanStagingDrainPass)
+				}
 				syncsStarted++
 				activeDrainSyncs[targetVolumeID] = stagedBytesToDrain
 				totalInFlight += stagedBytesToDrain
-				go func(syncVolume *Volume, syncVolumeID string) {
+				go func(syncCtx context.Context, syncVolume *Volume, syncVolumeID string) {
+					_, syncSpan := scoped.StartSpan(syncCtx, spanStagingDrainSync)
+					defer syncSpan.End()
+					syncSpan.SetAttributes(attribute.String(attributeVolume, syncVolumeID))
 					syncErr := syncVolume.runCoalesceSync()
+					if syncErr != nil {
+						syncSpan.SetStatus(otelcodes.Error, syncErr.Error())
+					}
 					select {
 					case drainDone <- volumeDrainResult{volumeID: syncVolumeID, err: syncErr}:
-					case <-ctx.Done():
+					case <-syncCtx.Done():
 					}
-				}(targetVolume, targetVolumeID)
+				}(passCtx, targetVolume, targetVolumeID)
 			}
 		}
 
-		endSpan()
+		if passSpan != nil {
+			passSpan.SetAttributes(
+				attribute.Int64(attributeDrainVolumesConsidered, int64(len(volumes))),
+				attribute.Int64(attributeDrainSyncsStarted, syncsStarted),
+			)
+			passSpan.End()
+		}
 	}
 }

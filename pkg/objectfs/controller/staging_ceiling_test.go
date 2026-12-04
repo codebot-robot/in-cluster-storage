@@ -892,22 +892,27 @@ func TestStagingDrain_FailedSyncAfterEpisodeEndsDoesNotStaleSkip(t *testing.T) {
 	// Stage 1500 KiB so total is strictly between low-water (4096 KiB) and high-water (6144 KiB).
 	// With draining ended, the failed sync must not be recorded in skippedThisEpisode.
 	setupTestVolume(ctx, t, server, "test-stale-vol-between", 1500*1024, nil)
-	resultsBefore := len(spans.spansNamed(spanStagingDrainResult))
+	passSpans := spans.waitForSpans(t, spanStagingDrainPass, 1)
+	syncsBefore := len(spans.spansNamed(spanStagingDrainSync))
 	close(gateRelease)
 
-	// Wait for the drain loop to handle the failed sync result outside draining
-	// before staging the trigger volume that starts Episode 2.
-	resultSpans := spans.waitForSpans(t, spanStagingDrainResult, resultsBefore+1)
-	failedResult := resultSpans[resultsBefore]
-	resultAttributes := attribute.NewSet(failedResult.Attributes()...)
-	gotVolume, okVolume := resultAttributes.Value(attributeVolume)
-	if !failedResult.Parent().IsValid() || !okVolume || gotVolume.AsString() != volumeHighID ||
-		failedResult.Status().Code != otelcodes.Error ||
-		!strings.Contains(failedResult.Status().Description, "injected backend upload error") ||
-		len(failedResult.Events()) != 0 {
-		t.Fatalf("unexpected failed drain result span: parentValid=%v attributes=%v status=%v(%q) events=%d",
-			failedResult.Parent().IsValid(), failedResult.Attributes(),
-			failedResult.Status().Code, failedResult.Status().Description, len(failedResult.Events()))
+	// Wait for the drain-started sync span to end, then cycle the drain loop so
+	// handleDrainResult processes the failed sync result outside draining before Episode 2.
+	syncSpans := spans.waitForSpans(t, spanStagingDrainSync, syncsBefore+1)
+	failedSync := syncSpans[syncsBefore]
+	syncAttributes := attribute.NewSet(failedSync.Attributes()...)
+	gotVolume, okVolume := syncAttributes.Value(attributeVolume)
+	if failedSync.Parent().SpanID() != passSpans[0].SpanContext().SpanID() || !okVolume || gotVolume.AsString() != volumeHighID ||
+		failedSync.Status().Code != otelcodes.Error ||
+		!strings.Contains(failedSync.Status().Description, "injected backend upload error") ||
+		len(failedSync.Events()) != 0 {
+		t.Fatalf("unexpected failed drain sync span: parent=%s wantParent=%s attributes=%v status=%v(%q) events=%d",
+			failedSync.Parent().SpanID(), passSpans[0].SpanContext().SpanID(), failedSync.Attributes(),
+			failedSync.Status().Code, failedSync.Status().Description, len(failedSync.Events()))
+	}
+	wakeAndAwaitPass(t, server)
+	if passCount := len(spans.spansNamed(spanStagingDrainPass)); passCount != len(passSpans) {
+		t.Fatalf("expected result-only pass to emit no %s span: got %d, want %d", spanStagingDrainPass, passCount, len(passSpans))
 	}
 
 	// Step 4: Total rises above the high-water mark:
