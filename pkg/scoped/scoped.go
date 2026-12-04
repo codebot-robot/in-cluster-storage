@@ -34,9 +34,6 @@ const instrumentationScope = "github.com/gke-labs/in-cluster-storage"
 // StartSpan starts a span from the package tracer using the global provider.
 // Callers must end the returned span.
 func StartSpan(ctx context.Context, name string, attributes ...attribute.KeyValue) (context.Context, trace.Span) {
-	if len(attributes) == 0 {
-		return otel.Tracer(instrumentationScope).Start(ctx, name)
-	}
 	return otel.Tracer(instrumentationScope).Start(ctx, name, trace.WithAttributes(attributes...))
 }
 
