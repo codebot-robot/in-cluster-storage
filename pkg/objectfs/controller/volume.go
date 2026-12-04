@@ -1638,13 +1638,13 @@ func (v *Volume) executeSyncLocked(ctx context.Context, trigger pb.FsyncRequest_
 		return 0, fmt.Errorf("volume %s cannot start sync with trigger %v: sync with trigger %v is already in flight", v.volumeID, trigger, v.currentSync.trigger)
 	}
 	syncStartTime := time.Now()
-	syncCtx, syncSpan := scoped.StartSpan(ctx, spanVolumeSync)
-	defer syncSpan.End()
-
-	syncSpan.SetAttributes(
+	syncCtx, syncSpan := scoped.StartSpan(
+		ctx,
+		spanVolumeSync,
 		attribute.String(attributeVolume, v.volumeID),
 		attribute.String(attributeSyncTrigger, trigger.String()),
 	)
+	defer syncSpan.End()
 
 	if err := v.sealActivePackLocked(syncCtx); err != nil {
 		snapSeq := v.stagingSeq

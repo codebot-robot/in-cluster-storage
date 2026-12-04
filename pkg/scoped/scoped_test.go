@@ -117,8 +117,7 @@ func TestStartSpanWithProvider(t *testing.T) {
 	sink := newTestSink()
 	ctx := WithLog(t.Context(), logr.New(sink))
 
-	ctx, span := StartSpan(ctx, "test_operation")
-	span.SetAttributes(attribute.String("test.key", "test.value"))
+	ctx, span := StartSpan(ctx, "test_operation", attribute.String("test.key", "test.value"))
 
 	logger := Log(ctx)
 	retrievedSink, ok := logger.GetSink().(*testSink)

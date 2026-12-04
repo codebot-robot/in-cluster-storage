@@ -1198,8 +1198,7 @@ func (s *streamImpl) runStreamSession() error {
 }
 
 func (s *streamImpl) connectAndHello(ctx context.Context, client pb.WalBufferClient) (stream pb.WalBuffer_AppendClient, helloAck *pb.HelloAck, err error) {
-	ctx, span := scoped.StartSpan(ctx, spanHelloAttempt)
-	span.SetAttributes(attribute.String(attributeStream, s.streamID.String()))
+	ctx, span := scoped.StartSpan(ctx, spanHelloAttempt, attribute.String(attributeStream, s.streamID.String()))
 	defer func() {
 		if err != nil {
 			span.SetStatus(otelcodes.Error, err.Error())
