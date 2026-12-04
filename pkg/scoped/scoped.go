@@ -19,6 +19,7 @@ package scoped
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -69,6 +70,48 @@ func Log(ctx context.Context) logr.Logger {
 		)
 	}
 	return logger
+}
+
+// Error logs err with message and keysAndValues via Log(ctx), and when ctx carries a
+// recording span attaches an event named message with the error and key/value pairs as
+// attributes. When ctx has no recording span it only logs. Primitive attribute types
+// (string, bool, int, int64, float64) keep their native OpenTelemetry attribute type;
+// all other values are formatted as strings with fmt.Sprint.
+func Error(ctx context.Context, err error, message string, keysAndValues ...any) {
+	Log(ctx).WithCallDepth(1).Error(err, message, keysAndValues...)
+	span := trace.SpanFromContext(ctx)
+	if !span.IsRecording() {
+		return
+	}
+	attributes := make([]attribute.KeyValue, 0, len(keysAndValues)/2+1)
+	if err != nil {
+		attributes = append(attributes, attribute.String("error", err.Error()))
+	}
+	for index := 0; index+1 < len(keysAndValues); index += 2 {
+		key, ok := keysAndValues[index].(string)
+		if !ok {
+			key = fmt.Sprint(keysAndValues[index])
+		}
+		attributes = append(attributes, toAttribute(key, keysAndValues[index+1]))
+	}
+	span.AddEvent(message, trace.WithAttributes(attributes...))
+}
+
+func toAttribute(key string, value any) attribute.KeyValue {
+	switch typed := value.(type) {
+	case string:
+		return attribute.String(key, typed)
+	case bool:
+		return attribute.Bool(key, typed)
+	case int:
+		return attribute.Int(key, typed)
+	case int64:
+		return attribute.Int64(key, typed)
+	case float64:
+		return attribute.Float64(key, typed)
+	default:
+		return attribute.String(key, fmt.Sprint(value))
+	}
 }
 
 // WithLog returns a new context with the given logger attached.

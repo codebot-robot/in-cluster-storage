@@ -18,11 +18,14 @@ package scoped
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -229,5 +232,62 @@ func TestCountAndRecordDurationWithProvider(t *testing.T) {
 	}
 	if histogramData.DataPoints[0].Count != 1 || histogramData.DataPoints[0].Sum != 0.25 {
 		t.Fatalf("expected count=1 sum=0.25s, got count=%d sum=%v", histogramData.DataPoints[0].Count, histogramData.DataPoints[0].Sum)
+	}
+}
+
+func TestError(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	tracerProvider := trace.NewTracerProvider(trace.WithSyncer(exporter))
+	previousProvider := otel.GetTracerProvider()
+	otel.SetTracerProvider(tracerProvider)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previousProvider)
+		if err := tracerProvider.Shutdown(context.WithoutCancel(t.Context())); err != nil {
+			t.Errorf("failed to shut down tracer provider: %v", err)
+		}
+	})
+
+	var logged []string
+	logger := funcr.New(func(_, args string) {
+		logged = append(logged, args)
+	}, funcr.Options{})
+	ctx := WithLog(t.Context(), logger)
+	sampleError := errors.New("disk underflow")
+
+	Error(ctx, sampleError, "something broke", "total", int64(32))
+	if len(logged) != 1 || !strings.Contains(logged[0], "something broke") ||
+		!strings.Contains(logged[0], sampleError.Error()) || !strings.Contains(logged[0], `"total"=32`) {
+		t.Fatalf("unexpected log without span: %v", logged)
+	}
+	if spans := exporter.GetSpans(); len(spans) != 0 {
+		t.Fatalf("expected 0 spans without active span, got %d", len(spans))
+	}
+
+	spanCtx, span := StartSpan(ctx, "test_error")
+	Error(spanCtx, sampleError, "something broke", "total", int64(16), "retry", true, "delay", 5*time.Second)
+	span.End()
+
+	if len(logged) != 2 || !strings.Contains(logged[1], "something broke") ||
+		!strings.Contains(logged[1], sampleError.Error()) || !strings.Contains(logged[1], `"total"=16`) {
+		t.Fatalf("unexpected log with span: %v", logged)
+	}
+	spans := exporter.GetSpans()
+	if len(spans) != 1 || len(spans[0].Events) != 1 {
+		t.Fatalf("expected 1 span with 1 event, got %+v", spans)
+	}
+	event := spans[0].Events[0]
+	if event.Name != "something broke" {
+		t.Fatalf("expected event name %q, got %q", "something broke", event.Name)
+	}
+	eventAttributes := attribute.NewSet(event.Attributes...)
+	gotError, okError := eventAttributes.Value("error")
+	gotTotal, okTotal := eventAttributes.Value("total")
+	gotRetry, okRetry := eventAttributes.Value("retry")
+	gotDelay, okDelay := eventAttributes.Value("delay")
+	if !okError || gotError.AsString() != sampleError.Error() ||
+		!okTotal || gotTotal.AsInt64() != 16 ||
+		!okRetry || !gotRetry.AsBool() ||
+		!okDelay || gotDelay.AsString() != "5s" {
+		t.Fatalf("unexpected event attributes: %v", event.Attributes)
 	}
 }
