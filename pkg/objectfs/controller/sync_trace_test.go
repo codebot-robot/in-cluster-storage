@@ -72,31 +72,44 @@ func TestVolumeSyncTracing(t *testing.T) {
 		t.Fatalf("WriteFileWithEpoch failed: %v", err)
 	}
 
-	exporter.Reset()
-
 	trigger := pb.FsyncRequest_SYNC_TRIGGER_CLOSE
 	if _, _, err := volume.FsyncWithEpoch(ctx, inodeID, true, 0, trigger); err != nil {
 		t.Fatalf("FsyncWithEpoch failed: %v", err)
 	}
 
 	exportedSpans := exporter.GetSpans()
-	if len(exportedSpans) != 5 {
-		t.Fatalf("expected 5 exported spans (1 parent + 4 children), got %d: %+v", len(exportedSpans), exportedSpans)
-	}
 
 	var parentSpan *tracetest.SpanStub
-	childSpans := make(map[string]tracetest.SpanStub)
 	for index := range exportedSpans {
-		span := exportedSpans[index]
-		if span.Name == spanVolumeSync {
-			parentSpan = &exportedSpans[index]
-		} else {
+		if exportedSpans[index].Name != spanVolumeSync {
+			continue
+		}
+		if parentSpan != nil {
+			t.Fatalf("expected 1 %s span, found multiple: %+v", spanVolumeSync, exportedSpans)
+		}
+		parentSpan = &exportedSpans[index]
+	}
+
+	if parentSpan == nil {
+		t.Fatalf("expected parent span %s not found in %+v", spanVolumeSync, exportedSpans)
+	}
+
+	syncTraceID := parentSpan.SpanContext.TraceID()
+	parentSpanID := parentSpan.SpanContext.SpanID()
+	var syncSpans []tracetest.SpanStub
+	childSpans := make(map[string]tracetest.SpanStub)
+	for _, span := range exportedSpans {
+		if span.SpanContext.TraceID() != syncTraceID {
+			continue
+		}
+		syncSpans = append(syncSpans, span)
+		if span.SpanContext.SpanID() != parentSpanID {
 			childSpans[span.Name] = span
 		}
 	}
 
-	if parentSpan == nil {
-		t.Fatalf("expected parent span %s not found", spanVolumeSync)
+	if len(syncSpans) != 5 {
+		t.Fatalf("expected 5 spans in sync trace (1 parent + 4 children), got %d: %+v", len(syncSpans), syncSpans)
 	}
 
 	expectedChildren := []string{
@@ -106,7 +119,6 @@ func TestVolumeSyncTracing(t *testing.T) {
 		spanVolumeSyncCommitWait,
 	}
 
-	parentSpanID := parentSpan.SpanContext.SpanID()
 	for _, expectedName := range expectedChildren {
 		childSpan, ok := childSpans[expectedName]
 		if !ok {
