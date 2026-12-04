@@ -39,6 +39,7 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/waldurability"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
+	"github.com/gke-labs/in-cluster-storage/pkg/scoped/otlp"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds/projection/sqlite"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds/projection/table"
@@ -273,6 +274,16 @@ func run(options Options) error {
 	}
 
 	ctx := scoped.WithLog(context.Background(), klog.Background())
+	shutdownTelemetry, err := otlp.Setup(ctx, "objectfs-controller")
+	if err != nil {
+		return fmt.Errorf("failed to initialize telemetry: %w", err)
+	}
+	defer func() {
+		if shutdownErr := shutdownTelemetry(context.Background()); shutdownErr != nil {
+			scoped.Log(ctx).Error(shutdownErr, "failed to shut down telemetry")
+		}
+	}()
+
 	backend, err := objectstore.Open(ctx, options.Backend)
 	if err != nil {
 		return fmt.Errorf("failed to initialize backend %q: %w", options.Backend, err)
