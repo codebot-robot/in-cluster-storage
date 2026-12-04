@@ -31,9 +31,10 @@ import (
 )
 
 var (
-	sharedSingleNodeClusterOnce sync.Once
-	sharedSingleNodeErr         error
-	sharedSingleNodeCreated     bool
+	sharedSingleNodeClusterOnce  sync.Once
+	sharedSingleNodeErr          error
+	sharedSingleNodeCreated      bool
+	sharedSingleNodeOTelDeployed bool
 )
 
 const sharedSingleNodeClusterName = "objectfs-shared-single"
@@ -56,6 +57,16 @@ func requireE2EGroup(t *testing.T, group string) {
 
 func TestMain(m *testing.M) {
 	code := m.Run()
+
+	logf := func(format string, args ...any) {
+		fmt.Printf(format+"\n", args...)
+	}
+	if sharedSingleNodeCreated && sharedSingleNodeOTelDeployed {
+		saveOTelArtifacts(logf, sharedSingleNodeClusterName)
+	}
+	if sharedMultiNodeCreated && sharedMultiNodeOTelDeployed {
+		saveOTelArtifacts(logf, sharedMultiNodeClusterName)
+	}
 
 	if os.Getenv("OBJECTFS_E2E_KEEP_CLUSTERS") == "" {
 		if sharedSingleNodeCreated {
@@ -176,6 +187,8 @@ spec:
               value: "us-east-1"
             - name: OBJECT_STORAGE_BACKEND`
 		walManifest = strings.ReplaceAll(walManifest, "env:\n            - name: OBJECT_STORAGE_BACKEND", awsEnvWAL)
+
+		objectfsManifest, walManifest, sharedSingleNodeOTelDeployed = enableClusterOTel(t.Logf, sharedSingleNodeClusterName, objectfsManifest, walManifest)
 
 		initH.ApDeploy(t, map[string]string{
 			"fakes3":     fakes3Manifest,
@@ -1047,11 +1060,12 @@ spec:
 }
 
 var (
-	sharedMultiNodeClusterOnce sync.Once
-	sharedMultiNodeErr         error
-	sharedMultiNodeCreated     bool
-	sharedMultiNode1           string
-	sharedMultiNode2           string
+	sharedMultiNodeClusterOnce  sync.Once
+	sharedMultiNodeErr          error
+	sharedMultiNodeCreated      bool
+	sharedMultiNodeOTelDeployed bool
+	sharedMultiNode1            string
+	sharedMultiNode2            string
 )
 
 const sharedMultiNodeClusterName = "objectfs-shared-multinode"
@@ -1216,6 +1230,8 @@ spec:
               value: "us-east-1"
             - name: OBJECT_STORAGE_BACKEND`
 		walManifest = strings.ReplaceAll(walManifest, "env:\n            - name: OBJECT_STORAGE_BACKEND", awsEnvWAL)
+
+		objectfsManifest, walManifest, sharedMultiNodeOTelDeployed = enableClusterOTel(t.Logf, sharedMultiNodeClusterName, objectfsManifest, walManifest)
 
 		initH.ApDeploy(t, map[string]string{
 			"fakes3":     fakes3Manifest,
