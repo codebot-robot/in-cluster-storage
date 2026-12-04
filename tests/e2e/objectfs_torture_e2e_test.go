@@ -624,6 +624,9 @@ spec:
               value: "us-east-1"
             - name: OBJECT_STORAGE_BACKEND`
 	walManifest = strings.ReplaceAll(walManifest, "env:\n            - name: OBJECT_STORAGE_BACKEND", awsEnvWAL)
+	if deployTortureOTelNodeAgent(t, clusterName) {
+		objectfsManifest, walManifest = injectTortureOTLPEndpoint(objectfsManifest, walManifest, tortureOTLPEndpoint)
+	}
 
 	t.Logf("Deploying ObjectFS (on %s) and WAL Buffer with --debug-mutation-check and mounts --debug", node1)
 	h.ApDeploy(t, map[string]string{
@@ -756,6 +759,7 @@ func TestObjectFSTortureE2E(t *testing.T) {
 		saveController("end")
 		saveStreamServer("end")
 		savedNodeDaemonLogs := saveNodeDaemons("end")
+		saveTortureOTelArtifacts(t, h)
 		if t.Failed() {
 			dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
 			savedLogs := make([]string, 0, len(savedControllerLogs)+len(savedStreamServerLogs)+len(savedNodeDaemonLogs))
