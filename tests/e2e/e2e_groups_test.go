@@ -665,7 +665,7 @@ func TestWriteTortureLog(t *testing.T) {
 	})
 }
 
-func TestInjectTortureOTLPEndpoint(t *testing.T) {
+func TestInjectOTelEnvironment(t *testing.T) {
 	objectfsBytes, err := os.ReadFile(filepath.Join("..", "..", "k8s", "objectfs.yaml"))
 	if err != nil {
 		t.Fatalf("reading k8s/objectfs.yaml: %v", err)
@@ -674,15 +674,53 @@ func TestInjectTortureOTLPEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reading k8s/wal.yaml: %v", err)
 	}
-	if strings.Contains(string(objectfsBytes), "OTEL_EXPORTER_OTLP_ENDPOINT") || strings.Contains(string(walBytes), "OTEL_EXPORTER_OTLP_ENDPOINT") {
-		t.Fatalf("default manifests under k8s/ must not set OTEL_EXPORTER_OTLP_ENDPOINT")
+	for _, variable := range []string{"OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_METRIC_EXPORT_INTERVAL"} {
+		if strings.Contains(string(objectfsBytes), variable) || strings.Contains(string(walBytes), variable) {
+			t.Fatalf("default manifests under k8s/ must not set %s", variable)
+		}
 	}
 
-	objectfsManifest, walManifest := injectTortureOTLPEndpoint(string(objectfsBytes), string(walBytes), tortureOTLPEndpoint)
-	if count := strings.Count(objectfsManifest, "OTEL_EXPORTER_OTLP_ENDPOINT"); count != 2 {
-		t.Fatalf("objectfs manifest OTLP env count = %d; want 2 (controller and node-daemon)", count)
+	objectfsManifest, walManifest := injectOTelEnvironment(string(objectfsBytes), string(walBytes), otelEndpoint)
+	for _, variable := range []string{"OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_METRIC_EXPORT_INTERVAL"} {
+		if count := strings.Count(objectfsManifest, variable); count != 2 {
+			t.Fatalf("objectfs manifest %s count = %d; want 2 (controller and node-daemon)", variable, count)
+		}
+		if count := strings.Count(walManifest, variable); count != 1 {
+			t.Fatalf("wal manifest %s count = %d; want 1 (wal-buffer)", variable, count)
+		}
 	}
-	if count := strings.Count(walManifest, "OTEL_EXPORTER_OTLP_ENDPOINT"); count != 1 {
-		t.Fatalf("wal manifest OTLP env count = %d; want 1 (wal-buffer)", count)
+}
+
+func TestOTelDisabledWhenArtifactsUnset(t *testing.T) {
+	t.Setenv("ARTIFACTS", "")
+	previousRunner := runBoundedCommand
+	t.Cleanup(func() {
+		runBoundedCommand = previousRunner
+	})
+	runBoundedCommand = func(_ time.Duration, _, name string, args ...string) (string, error) {
+		t.Fatalf("unexpected telemetry command executed with ARTIFACTS unset: %s %v", name, args)
+		return "", nil
+	}
+
+	if directory := otelArtifactsDirectory(sharedSingleNodeClusterName); directory != "" {
+		t.Fatalf("otelArtifactsDirectory = %q; want empty when ARTIFACTS is unset", directory)
+	}
+
+	objectfsInput := "            - name: OBJECT_STORAGE_BACKEND\n            - name: NODE_ID\n"
+	walInput := "            - name: OBJECT_STORAGE_BACKEND\n"
+	gotObjectFS, gotWAL, enabled := enableClusterOTel(t.Logf, sharedSingleNodeClusterName, objectfsInput, walInput)
+	if enabled {
+		t.Fatal("enableClusterOTel returned true; want false when ARTIFACTS is unset")
+	}
+	if gotObjectFS != objectfsInput || gotWAL != walInput {
+		t.Fatal("manifests were modified when ARTIFACTS is unset")
+	}
+
+	saveOTelArtifacts(t.Logf, sharedSingleNodeClusterName)
+
+	t.Setenv("ARTIFACTS", "/tmp/test-artifacts")
+	wantDirectory := filepath.Join("/tmp/test-artifacts", "otel-data", sharedSingleNodeClusterName)
+	if gotDirectory := otelArtifactsDirectory(sharedSingleNodeClusterName); gotDirectory != wantDirectory {
+		t.Fatalf("otelArtifactsDirectory = %q; want %q", gotDirectory, wantDirectory)
 	}
 }
