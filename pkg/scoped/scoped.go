@@ -14,18 +14,16 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package scoped provides context-backed logging, tracing, and metric helpers.
+// Package scoped provides context-backed logging and tracing helpers.
 package scoped
 
 import (
 	"context"
 	"fmt"
-	"time"
 
 	"github.com/go-logr/logr"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 	"k8s.io/klog/v2"
 )
@@ -36,26 +34,6 @@ const instrumentationScope = "github.com/gke-labs/in-cluster-storage"
 // Callers must end the returned span.
 func StartSpan(ctx context.Context, name string) (context.Context, trace.Span) {
 	return otel.Tracer(instrumentationScope).Start(ctx, name)
-}
-
-// Count adds delta to the named Int64Counter from the global meter provider.
-func Count(ctx context.Context, name string, delta int64, attributes ...attribute.KeyValue) {
-	counter, err := otel.Meter(instrumentationScope).Int64Counter(name)
-	if err != nil {
-		Log(ctx).Error(err, "failed to create metric counter", "metric", name)
-		return
-	}
-	counter.Add(ctx, delta, metric.WithAttributes(attributes...))
-}
-
-// RecordDuration records duration in seconds on the named Float64Histogram from the global meter provider.
-func RecordDuration(ctx context.Context, name string, duration time.Duration, attributes ...attribute.KeyValue) {
-	histogram, err := otel.Meter(instrumentationScope).Float64Histogram(name, metric.WithUnit("s"))
-	if err != nil {
-		Log(ctx).Error(err, "failed to create metric duration histogram", "metric", name)
-		return
-	}
-	histogram.Record(ctx, duration.Seconds(), metric.WithAttributes(attributes...))
 }
 
 // Log returns the logger attached to the context, or the default klog logger if none is set.
