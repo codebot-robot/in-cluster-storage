@@ -29,7 +29,6 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped/otlp"
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/attribute"
 	colmetricpb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
@@ -128,7 +127,11 @@ func TestSetupExportsSpansAndMetrics(t *testing.T) {
 
 	ctx, span := scoped.StartSpan(t.Context(), "test.span")
 	span.End()
-	scoped.Count(ctx, "test.counter", 3, attribute.String("outcome", "ok"))
+	counter, err := otel.Meter("otlp_test").Int64Counter("test.counter")
+	if err != nil {
+		t.Fatalf("create counter: %v", err)
+	}
+	counter.Add(ctx, 3)
 
 	if err := shutdown(t.Context()); err != nil {
 		t.Fatalf("shutdown failed: %v", err)
@@ -171,7 +174,11 @@ func TestSetupUnreachableEndpoint(t *testing.T) {
 
 	ctx, span := scoped.StartSpan(t.Context(), "test.unreachable")
 	span.End()
-	scoped.Count(ctx, "test.unreachable.count", 1)
+	counter, err := otel.Meter("otlp_test").Int64Counter("test.unreachable.count")
+	if err != nil {
+		t.Fatalf("create counter: %v", err)
+	}
+	counter.Add(ctx, 1)
 
 	const bound = 300 * time.Millisecond
 	shutdownCtx, cancel := context.WithTimeout(t.Context(), bound)

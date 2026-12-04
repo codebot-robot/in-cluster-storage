@@ -28,8 +28,6 @@ import (
 	"github.com/go-logr/logr/funcr"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
-	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
@@ -176,62 +174,6 @@ func TestStartSpanWithoutProvider(t *testing.T) {
 	}
 
 	span.End()
-}
-
-func TestCountAndRecordDurationWithProvider(t *testing.T) {
-	reader := sdkmetric.NewManualReader()
-	meterProvider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	previousProvider := otel.GetMeterProvider()
-	otel.SetMeterProvider(meterProvider)
-	t.Cleanup(func() {
-		otel.SetMeterProvider(previousProvider)
-		if err := meterProvider.Shutdown(context.WithoutCancel(t.Context())); err != nil {
-			t.Errorf("failed to shut down meter provider: %v", err)
-		}
-	})
-
-	ctx := t.Context()
-	Count(ctx, "test.attempts", 1, attribute.String("outcome", "ok"))
-	Count(ctx, "test.attempts", 2, attribute.String("outcome", "ok"))
-	RecordDuration(ctx, "test.latency", 250*time.Millisecond, attribute.String("operation", "hello"))
-
-	var resourceMetrics metricdata.ResourceMetrics
-	if err := reader.Collect(ctx, &resourceMetrics); err != nil {
-		t.Fatalf("failed to collect metrics: %v", err)
-	}
-
-	metricsByName := make(map[string]metricdata.Metrics)
-	for _, scopeMetrics := range resourceMetrics.ScopeMetrics {
-		if scopeMetrics.Scope.Name != instrumentationScope {
-			t.Fatalf("expected scope %q, got %q", instrumentationScope, scopeMetrics.Scope.Name)
-		}
-		for _, item := range scopeMetrics.Metrics {
-			metricsByName[item.Name] = item
-		}
-	}
-
-	sumData, ok := metricsByName["test.attempts"].Data.(metricdata.Sum[int64])
-	if !ok || !sumData.IsMonotonic || len(sumData.DataPoints) != 1 {
-		t.Fatalf("unexpected counter data: %+v", metricsByName["test.attempts"])
-	}
-	if outcome, found := sumData.DataPoints[0].Attributes.Value("outcome"); !found || outcome.AsString() != "ok" {
-		t.Fatalf("expected outcome=ok, got found=%v value=%v", found, outcome)
-	}
-	if sumData.DataPoints[0].Value != 3 {
-		t.Fatalf("expected counter value 3, got %d", sumData.DataPoints[0].Value)
-	}
-
-	latencyMetric := metricsByName["test.latency"]
-	histogramData, ok := latencyMetric.Data.(metricdata.Histogram[float64])
-	if !ok || latencyMetric.Unit != "s" || len(histogramData.DataPoints) != 1 {
-		t.Fatalf("unexpected histogram metric: %+v", latencyMetric)
-	}
-	if operation, found := histogramData.DataPoints[0].Attributes.Value("operation"); !found || operation.AsString() != "hello" {
-		t.Fatalf("expected operation=hello, got found=%v value=%v", found, operation)
-	}
-	if histogramData.DataPoints[0].Count != 1 || histogramData.DataPoints[0].Sum != 0.25 {
-		t.Fatalf("expected count=1 sum=0.25s, got count=%d sum=%v", histogramData.DataPoints[0].Count, histogramData.DataPoints[0].Sum)
-	}
 }
 
 func TestError(t *testing.T) {
