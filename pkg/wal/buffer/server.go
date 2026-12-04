@@ -35,6 +35,8 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal"
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"k8s.io/klog/v2"
@@ -50,6 +52,21 @@ const (
 
 	defaultStartupRetryInitialBackoff = 1 * time.Second
 	defaultStartupRetryMaxBackoff     = 15 * time.Second
+
+	spanFlush             = "wal.buffer.flush"
+	attributeFlushRecords = "wal.flush.records"
+	attributeFlushBytes   = "wal.flush.bytes"
+	attributeFlushTrigger = "wal.flush.trigger"
+)
+
+type flushTrigger string
+
+const (
+	flushTriggerStartup       flushTrigger = "startup"
+	flushTriggerShutdown      flushTrigger = "shutdown"
+	flushTriggerSizeThreshold flushTrigger = "size_threshold"
+	flushTriggerExplicit      flushTrigger = "explicit"
+	flushTriggerPeriodic      flushTrigger = "periodic"
 )
 
 // Clock provides time operations for Server.
@@ -545,7 +562,7 @@ func NewServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 
 	// Flush the local-only tail before serving
 	if len(unflushed) > 0 {
-		if _, err := s.flushInternal(ctx); err != nil {
+		if _, err := s.flushInternal(ctx, flushTriggerStartup); err != nil {
 			klog.Warningf("Failed to flush local-only tail during startup recovery: %v", err)
 		}
 	}
@@ -654,7 +671,7 @@ func (s *Server) Close() error {
 	// Perform a final flush on shutdown
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if _, err := s.flushInternal(ctx); err != nil {
+	if _, err := s.flushInternal(ctx, flushTriggerShutdown); err != nil {
 		klog.Warningf("Error during shutdown flush: %v", err)
 		errs = append(errs, err)
 	}
@@ -1620,7 +1637,7 @@ func (s *Server) commitItems(ctx context.Context, items []incomingItem) {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			if _, err := s.flushInternal(ctx); err != nil {
+			if _, err := s.flushInternal(ctx, flushTriggerSizeThreshold); err != nil {
 				klog.Warningf("background flush triggered by commit failed: %v", err)
 			}
 		}()
@@ -1629,7 +1646,7 @@ func (s *Server) commitItems(ctx context.Context, items []incomingItem) {
 
 // Flush RPC forces an S3 flush and returns once the segment is durable.
 func (s *Server) Flush(ctx context.Context, req *pb.FlushRequest) (*pb.FlushResponse, error) {
-	return s.flushInternal(ctx)
+	return s.flushInternal(ctx, flushTriggerExplicit)
 }
 
 // ActiveLoops returns the number of active background loop goroutines.
@@ -1650,7 +1667,7 @@ func (s *Server) periodicFlushLoop(interval time.Duration) {
 			return
 		case <-ticker.C:
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			if _, err := s.flushInternal(ctx); err != nil {
+			if _, err := s.flushInternal(ctx, flushTriggerPeriodic); err != nil {
 				klog.Warningf("periodic flush failed: %v", err)
 			}
 			cancel()
@@ -1658,7 +1675,7 @@ func (s *Server) periodicFlushLoop(interval time.Duration) {
 	}
 }
 
-func (s *Server) flushInternal(ctx context.Context) (*pb.FlushResponse, error) {
+func (s *Server) flushInternal(ctx context.Context, trigger flushTrigger) (*pb.FlushResponse, error) {
 	s.flushMu.Lock()
 	for {
 		if s.isFlushing {
@@ -1686,7 +1703,7 @@ func (s *Server) flushInternal(ctx context.Context) (*pb.FlushResponse, error) {
 		s.isFlushing = true
 		s.flushMu.Unlock()
 
-		err := s.doFlush(ctx, recordsToFlush)
+		err := s.doFlush(ctx, recordsToFlush, trigger)
 
 		s.flushMu.Lock()
 		s.isFlushing = false
@@ -1723,10 +1740,24 @@ func (s *Server) flushInternal(ctx context.Context) (*pb.FlushResponse, error) {
 	}
 }
 
-func (s *Server) doFlush(ctx context.Context, records []*wal.LogRecord) error {
+func (s *Server) doFlush(ctx context.Context, records []*wal.LogRecord, trigger flushTrigger) (err error) {
 	if len(records) == 0 {
 		return nil
 	}
+
+	ctx, span := scoped.StartSpan(ctx, spanFlush)
+	var flushedBytes int64
+	defer func() {
+		span.SetAttributes(
+			attribute.Int64(attributeFlushRecords, int64(len(records))),
+			attribute.Int64(attributeFlushBytes, flushedBytes),
+			attribute.String(attributeFlushTrigger, string(trigger)),
+		)
+		if err != nil {
+			span.SetStatus(otelcodes.Error, err.Error())
+		}
+		span.End()
+	}()
 
 	firstPos := records[0].Position
 	lastPos := records[len(records)-1].Position
@@ -1744,6 +1775,7 @@ func (s *Server) doFlush(ctx context.Context, records []*wal.LogRecord) error {
 			streamMaxSeq[sid] = rec.StreamSeq
 		}
 	}
+	flushedBytes = int64(segBuf.Len())
 
 	segPath := fmt.Sprintf("%s%012d-%012d.wal", SegmentsPrefix, firstPos, lastPos)
 	segStream := blob.NewByteStreamFromBytes(segBuf.Bytes())
