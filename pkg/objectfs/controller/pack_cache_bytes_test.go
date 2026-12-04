@@ -17,14 +17,13 @@ limitations under the License.
 package controller
 
 import (
-	"context"
 	"os"
 	"strings"
 	"testing"
 
-	"go.opentelemetry.io/otel"
-	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
-	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
+	"github.com/go-logr/logr/funcr"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // uploadedPackBytesOnDisk returns the sum of file sizes for all .pack files in the given volume's staging directory.
@@ -155,43 +154,48 @@ func TestControllerPackCacheTargetStats(t *testing.T) {
 	}
 }
 
-func TestControllerPackCacheUnderflowMetric(t *testing.T) {
-	reader := sdkmetric.NewManualReader()
-	meterProvider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	previousProvider := otel.GetMeterProvider()
-	otel.SetMeterProvider(meterProvider)
-	t.Cleanup(func() {
-		otel.SetMeterProvider(previousProvider)
-		if err := meterProvider.Shutdown(context.WithoutCancel(t.Context())); err != nil {
-			t.Errorf("failed to shut down meter provider: %v", err)
-		}
-	})
-
+func TestControllerPackCacheUnderflowLogAndSpanEvent(t *testing.T) {
+	spans := watchSpans(t)
 	server := NewTestServer(t, NewMemoryBackend())
-	server.subLocalPackCacheBytes(t.Context(), 128)
+
+	var logged []string
+	logger := funcr.New(func(_, args string) {
+		logged = append(logged, args)
+	}, funcr.Options{})
+	logCtx := scoped.WithLog(t.Context(), logger)
+
+	server.addLocalPackCacheBytes(32)
+	server.subLocalPackCacheBytes(logCtx, 128)
 	if got := server.Stats().LocalPackCacheBytes; got != 0 {
 		t.Fatalf("expected LocalPackCacheBytes clamped to 0, got %d", got)
 	}
+	if len(logged) != 1 || !strings.Contains(logged[0], errPackCacheBytesUnderflow.Error()) ||
+		!strings.Contains(logged[0], `"total"=32`) || !strings.Contains(logged[0], `"delta"=128`) {
+		t.Fatalf("expected error log with total=32 and delta=128, got %v", logged)
+	}
 
-	var resourceMetrics metricdata.ResourceMetrics
-	if err := reader.Collect(t.Context(), &resourceMetrics); err != nil {
-		t.Fatalf("failed to collect metrics: %v", err)
+	spanCtx, parentSpan := scoped.StartSpan(logCtx, "test.pack_cache_underflow")
+	server.addLocalPackCacheBytes(16)
+	server.subLocalPackCacheBytes(spanCtx, 64)
+	parentSpan.End()
+
+	if len(logged) != 2 || !strings.Contains(logged[1], errPackCacheBytesUnderflow.Error()) ||
+		!strings.Contains(logged[1], `"total"=16`) || !strings.Contains(logged[1], `"delta"=64`) {
+		t.Fatalf("expected second error log with total=16 and delta=64, got %v", logged)
 	}
-	var count int64
-	for _, scopeMetrics := range resourceMetrics.ScopeMetrics {
-		for _, item := range scopeMetrics.Metrics {
-			if item.Name != metricPackCacheUnderflows {
-				continue
-			}
-			for _, dataPoint := range item.Data.(metricdata.Sum[int64]).DataPoints {
-				if dataPoint.Attributes.Len() != 0 {
-					t.Fatalf("unexpected attributes on %s: %v", metricPackCacheUnderflows, dataPoint.Attributes)
-				}
-				count += dataPoint.Value
-			}
-		}
+
+	recorded := spans.spansNamed("test.pack_cache_underflow")
+	if len(recorded) != 1 {
+		t.Fatalf("expected 1 parent span, got %d", len(recorded))
 	}
-	if count != 1 {
-		t.Fatalf("expected %s count = 1, got %d", metricPackCacheUnderflows, count)
+	events := recorded[0].Events()
+	if len(events) != 1 || events[0].Name != eventPackCacheUnderflow {
+		t.Fatalf("expected 1 %s event, got %+v", eventPackCacheUnderflow, events)
+	}
+	eventAttributes := attribute.NewSet(events[0].Attributes...)
+	gotTotal, okTotal := eventAttributes.Value(attributePackCacheTotalBytes)
+	gotSubtract, okSubtract := eventAttributes.Value(attributePackCacheSubtractBytes)
+	if !okTotal || gotTotal.AsInt64() != 16 || !okSubtract || gotSubtract.AsInt64() != 64 {
+		t.Fatalf("unexpected underflow event attributes: %v", events[0].Attributes)
 	}
 }

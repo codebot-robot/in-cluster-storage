@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // packCacheEvictor coordinates background eviction of uploaded packs in the local cache across volumes.
@@ -125,9 +126,9 @@ func (s *Server) collectEvictablePackCandidates(ctx context.Context) []evictable
 
 // evictCandidatePack acquires the candidate volume's stagingMu, verifies whether the total is still
 // over target and the pack remains uploaded without live references, and deletes the pack if so.
-// Returns whether the pack was evicted and whether the target is reached (signaling the pass can stop).
+// Returns whether the pack was evicted, the evicted byte count, and whether the target is reached (signaling the pass can stop).
 // Requires no locks held upon entry.
-func (s *Server) evictCandidatePack(ctx context.Context, candidate evictablePackCandidate) (evicted bool, targetReached bool) {
+func (s *Server) evictCandidatePack(ctx context.Context, candidate evictablePackCandidate) (evicted bool, evictedBytes int64, targetReached bool) {
 	candidate.volume.stagingMu.Lock()
 	defer candidate.volume.stagingMu.Unlock()
 
@@ -137,12 +138,16 @@ func (s *Server) evictCandidatePack(ctx context.Context, candidate evictablePack
 	s.diskLimits.mu.Unlock()
 
 	if target <= 0 || total <= target {
-		return false, true
+		return false, 0, true
 	}
 
 	packInfo, exists := candidate.volume.packs[candidate.packID]
 	if !exists || packInfo.state != packUploaded || packInfo.liveReferences > 0 {
-		return false, false
+		return false, 0, false
+	}
+
+	if packInfo.pack != nil {
+		evictedBytes = packInfo.pack.ByteSize()
 	}
 
 	candidate.volume.deletePackLocked(ctx, candidate.packID)
@@ -153,9 +158,9 @@ func (s *Server) evictCandidatePack(ctx context.Context, candidate evictablePack
 	s.diskLimits.mu.Unlock()
 
 	if target <= 0 || total <= target {
-		return true, true
+		return true, evictedBytes, true
 	}
-	return true, false
+	return true, evictedBytes, false
 }
 
 // runPackCacheEvictionPass runs a single pass of local pack cache eviction across all volumes.
@@ -164,19 +169,32 @@ func (s *Server) evictCandidatePack(ctx context.Context, candidate evictablePack
 // nothing is evictable.
 // Requires no locks held upon entry.
 func (s *Server) runPackCacheEvictionPass(ctx context.Context) {
-	defer scoped.Count(ctx, metricPackCacheEvictorPasses, 1)
-
 	candidates := s.collectEvictablePackCandidates(ctx)
 	if len(candidates) == 0 {
 		return
 	}
+
+	ctx, span := scoped.StartSpan(ctx, spanPackCacheEvictorPass)
+	var evictedPacks int64
+	var evictedBytes int64
+	defer func() {
+		span.SetAttributes(
+			attribute.Int64(attributeEvictorPacks, evictedPacks),
+			attribute.Int64(attributeEvictorBytes, evictedBytes),
+		)
+		span.End()
+	}()
 
 	for _, candidate := range candidates {
 		if ctx.Err() != nil {
 			return
 		}
 
-		_, targetReached := s.evictCandidatePack(ctx, candidate)
+		evicted, bytesEvicted, targetReached := s.evictCandidatePack(ctx, candidate)
+		if evicted {
+			evictedPacks++
+			evictedBytes += bytesEvicted
+		}
 		if targetReached {
 			return
 		}

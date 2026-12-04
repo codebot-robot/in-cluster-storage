@@ -29,6 +29,8 @@ import (
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -165,13 +167,23 @@ func setupTestVolume(ctx context.Context, t *testing.T, server *Server, volumeID
 	return volume
 }
 
-// wakeAndAwaitPass wakes the drain loop and waits until the subsequent evaluation pass completes.
+// wakeAndAwaitPass wakes the drain loop and waits until a pass starting after this call completes.
 // Requires no locks held.
-func wakeAndAwaitPass(t *testing.T, server *Server, watcher *metricCounterWatcher) {
+func wakeAndAwaitPass(t *testing.T, server *Server) {
 	t.Helper()
-	passBefore := watcher.count(metricStagingDrainPasses)
-	server.drain.wakeDrain()
-	watcher.waitForCount(t, metricStagingDrainPasses, passBefore+1)
+	// server.drain.wake has capacity 1 and drainLoop is its sole receiver.
+	// Send 1 queues or delivers a wake observing all prior writes; send 2 waits until
+	// send 1 is consumed (pass 1 starts) and fills the buffer; send 3 blocks until
+	// pass 1 completes and drainLoop consumes send 2.
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for range 3 {
+		select {
+		case server.drain.wake <- struct{}{}:
+		case <-timer.C:
+			t.Fatal("timed out waiting for drain loop pass")
+		}
+	}
 }
 
 // waitStagedAtOrBelow waits until server disk limits staged bytes drops to or below targetBytes.
@@ -511,7 +523,6 @@ func TestStagingDrain_VolumeGrowingAboveHighWaterTriggersDrain(t *testing.T) {
 	ctx := t.Context()
 	backend := NewMemoryBackend()
 	ceilingBytes := int64(8 * 1024 * 1024)
-	watcher := watchMetricCounters(t)
 	server := NewTestServer(t, backend, WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10*time.Minute))
 
 	// Ceiling: 8 MiB (8192 KiB). High-water (75%): 6144 KiB. Low-water (50%): 4096 KiB.
@@ -522,7 +533,7 @@ func TestStagingDrain_VolumeGrowingAboveHighWaterTriggersDrain(t *testing.T) {
 	}
 
 	// Drain loop woke on crossing 75% and found no eligible candidates.
-	watcher.waitForCount(t, metricStagingDrainPasses, 1)
+	wakeAndAwaitPass(t, server)
 
 	// Step 2: Grow volume 0 by 600 KiB to 1500 KiB (>= 1 MiB minimum).
 	// Total becomes 6300 + 600 = 6900 KiB (~84.2% of ceiling).
@@ -561,7 +572,7 @@ func TestStagingDrain_HighAndLowWaterMarks(t *testing.T) {
 	ctx := t.Context()
 	backend := NewMemoryBackend()
 	ceilingBytes := int64(10 * 1024 * 1024)
-	watcher := watchMetricCounters(t)
+	spans := watchSpans(t)
 	server := NewTestServer(t, backend, WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10*time.Minute))
 
 	// Ceiling: 10 MiB (10240 KiB).
@@ -578,9 +589,12 @@ func TestStagingDrain_HighAndLowWaterMarks(t *testing.T) {
 	setupTestVolume(ctx, t, server, "test-drain-vol-1", 2000*1024, syncSignalHook(&countVolume1, nil))
 
 	// Total held = 8 * 500 KiB + 2000 KiB = 6000 KiB (58.6% of ceiling).
-	wakeAndAwaitPass(t, server, watcher)
+	wakeAndAwaitPass(t, server)
 	if count := countVolume1.Load(); count != 0 {
 		t.Fatalf("sync started while staged total was below high-water mark (75%%): count = %d", count)
+	}
+	if idleSpans := spans.spansNamed(spanStagingDrainSync); len(idleSpans) != 0 {
+		t.Fatalf("expected 0 %s spans below high-water mark, got %d", spanStagingDrainSync, len(idleSpans))
 	}
 
 	// Step 2: Stage Candidate 2 (1500 KiB >= 1 MiB) and Candidate 3 (1500 KiB >= 1 MiB).
@@ -594,6 +608,7 @@ func TestStagingDrain_HighAndLowWaterMarks(t *testing.T) {
 	// A 60% low-water mutant would stop here without starting Candidate 3.
 	// The 50% low-water mark requires starting Candidate 3, dropping total to 4000 KiB <= 5120 KiB.
 	waitStagedAtOrBelow(t, server, 5120*1024)
+	spans.waitForSpans(t, spanStagingDrainSync, 3)
 
 	if count := countVolume1.Load(); count != 1 {
 		t.Fatalf("Volume 1 started %d times, want 1", count)
@@ -613,7 +628,6 @@ func TestStagingDrain_InFlightBytesCoverGap(t *testing.T) {
 	ctx := t.Context()
 	backend := newRecordingBackend(NewMemoryBackend())
 	ceilingBytes := int64(8 * 1024 * 1024)
-	watcher := watchMetricCounters(t)
 	server := NewTestServer(t, backend, WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10*time.Minute))
 
 	gateEntered := make(chan struct{}, 1)
@@ -632,7 +646,7 @@ func TestStagingDrain_InFlightBytesCoverGap(t *testing.T) {
 	// While Candidate 1 is in gate (3000 KiB in flight):
 	// Projected staged = 6500 - 3000 = 3500 KiB <= 4096 KiB (low-water mark).
 	// Candidate 2 must NOT be started.
-	wakeAndAwaitPass(t, server, watcher)
+	wakeAndAwaitPass(t, server)
 	if count := countCandidate2.Load(); count != 0 {
 		t.Fatalf("Candidate 2 was started %d times, want 0 (Candidate 1 in-flight sync covers gap)", count)
 	}
@@ -695,7 +709,6 @@ func TestStagingDrain_FailedSyncAdvancesToNextCandidate(t *testing.T) {
 		recordingBackend: newRecordingBackend(NewMemoryBackend()),
 	}
 	ceilingBytes := int64(8 * 1024 * 1024)
-	watcher := watchMetricCounters(t)
 	server := NewTestServer(t, backend, WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10*time.Minute))
 
 	var highStartCount, midStartCount atomic.Int32
@@ -738,7 +751,7 @@ func TestStagingDrain_FailedSyncAdvancesToNextCandidate(t *testing.T) {
 	// and high-water (6144 KiB). Total: 4012 + 1500 = 5512 KiB.
 	// Assert no drain sync starts (verifies draining flag was cleared at end of Episode 1).
 	setupTestVolume(ctx, t, server, "test-fail-vol-between", 1500*1024, nil)
-	wakeAndAwaitPass(t, server, watcher)
+	wakeAndAwaitPass(t, server)
 
 	if starts := highStartCount.Load(); starts != 1 {
 		t.Fatalf("Volume High started %d times between watermarks after episode ended, want 1", starts)
@@ -773,7 +786,6 @@ func TestStagingDrain_ExternalSyncWakeContinuesDrain(t *testing.T) {
 		gateRelease:      gateRelease,
 	}
 	ceilingBytes := int64(12 * 1024 * 1024)
-	watcher := watchMetricCounters(t)
 	server := NewTestServer(t, backend, WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10*time.Minute))
 
 	volume1ID := "test-ext-vol-1"
@@ -801,7 +813,7 @@ func TestStagingDrain_ExternalSyncWakeContinuesDrain(t *testing.T) {
 	setupTestVolume(ctx, t, server, volume2ID, 3600*1024, syncSignalHook(&volume2StartCount, volume2Started))
 	setupTestVolume(ctx, t, server, "test-ext-vol-base", 2500*1024, nil)
 
-	wakeAndAwaitPass(t, server, watcher)
+	wakeAndAwaitPass(t, server)
 	if count := volume2StartCount.Load(); count != 0 {
 		t.Fatal("Volume 2 started early while Volume 1 in-flight sync covered the low-water gap")
 	}
@@ -852,7 +864,7 @@ func TestStagingDrain_FailedSyncAfterEpisodeEndsDoesNotStaleSkip(t *testing.T) {
 	}
 
 	ceilingBytes := int64(8 * 1024 * 1024)
-	watcher := watchMetricCounters(t)
+	spans := watchSpans(t)
 	server := NewTestServer(t, backend, WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10*time.Minute))
 
 	// Ceiling: 8 MiB (8192 KiB). High-water (75%): 6144 KiB. Low-water (50%): 4096 KiB.
@@ -881,12 +893,23 @@ func TestStagingDrain_FailedSyncAfterEpisodeEndsDoesNotStaleSkip(t *testing.T) {
 	// Stage 1500 KiB so total is strictly between low-water (4096 KiB) and high-water (6144 KiB).
 	// With draining ended, the failed sync must not be recorded in skippedThisEpisode.
 	setupTestVolume(ctx, t, server, "test-stale-vol-between", 1500*1024, nil)
-	resultsBefore := watcher.count(metricStagingDrainVolumeResults)
+	syncsBefore := len(spans.spansNamed(spanStagingDrainSync))
 	close(gateRelease)
 
-	// Wait for the drain loop to handle the failed sync result outside draining
-	// before staging the trigger volume that starts Episode 2.
-	watcher.waitForCount(t, metricStagingDrainVolumeResults, resultsBefore+1)
+	// Wait for the drain-started sync span to end, then cycle the drain loop so
+	// handleDrainResult processes the failed sync result outside draining before Episode 2.
+	syncSpans := spans.waitForSpans(t, spanStagingDrainSync, syncsBefore+1)
+	failedSync := syncSpans[syncsBefore]
+	syncAttributes := attribute.NewSet(failedSync.Attributes()...)
+	gotVolume, okVolume := syncAttributes.Value(attributeVolume)
+	if !okVolume || gotVolume.AsString() != volumeHighID ||
+		failedSync.Status().Code != otelcodes.Error ||
+		!strings.Contains(failedSync.Status().Description, "injected backend upload error") ||
+		len(failedSync.Events()) != 0 {
+		t.Fatalf("unexpected failed drain sync span: attributes=%v status=%v(%q) events=%d",
+			failedSync.Attributes(), failedSync.Status().Code, failedSync.Status().Description, len(failedSync.Events()))
+	}
+	wakeAndAwaitPass(t, server)
 
 	// Step 4: Total rises above the high-water mark:
 	// Stage 1500 KiB on a trigger volume: total becomes 5512 + 1500 = 7012 KiB > 6144 KiB.
@@ -908,7 +931,6 @@ func TestStagingDrain_FailedSyncAfterEpisodeEndsDoesNotStaleSkip(t *testing.T) {
 // Requires no locks held.
 func TestStagingDrain_LoopStopsOnCloseAndShutdown(t *testing.T) {
 	t.Run("Close", func(t *testing.T) {
-		watcher := watchMetricCounters(t)
 		backend := NewMemoryBackend()
 		server := NewServer(backend, WithServerMaxLocalStagingBytes(1024*1024))
 		ctx := t.Context()
@@ -917,7 +939,7 @@ func TestStagingDrain_LoopStopsOnCloseAndShutdown(t *testing.T) {
 		}
 
 		// Verify loop is running by waiting for a pass.
-		wakeAndAwaitPass(t, server, watcher)
+		wakeAndAwaitPass(t, server)
 
 		if err := server.Close(); err != nil {
 			t.Fatalf("server.Close failed: %v", err)
@@ -936,7 +958,6 @@ func TestStagingDrain_LoopStopsOnCloseAndShutdown(t *testing.T) {
 	})
 
 	t.Run("Shutdown", func(t *testing.T) {
-		watcher := watchMetricCounters(t)
 		backend := NewMemoryBackend()
 		server := NewServer(backend, WithServerMaxLocalStagingBytes(1024*1024))
 		ctx := t.Context()
@@ -945,7 +966,7 @@ func TestStagingDrain_LoopStopsOnCloseAndShutdown(t *testing.T) {
 		}
 
 		// Verify loop is running by waiting for a pass.
-		wakeAndAwaitPass(t, server, watcher)
+		wakeAndAwaitPass(t, server)
 
 		if err := server.Shutdown(ctx, 5*time.Second, time.Second); err != nil {
 			t.Fatalf("server.Shutdown failed: %v", err)
@@ -1002,7 +1023,7 @@ func TestStagingDrain_AtMostFourSyncsAtOnce(t *testing.T) {
 	ctx := t.Context()
 	backend := newTokenGateBackend(NewMemoryBackend())
 	ceilingBytes := int64(32 * 1024 * 1024)
-	watcher := watchMetricCounters(t)
+	spans := watchSpans(t)
 	server := NewTestServer(t, backend, WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10*time.Minute))
 
 	// Ceiling: 32 MiB (32768 KiB). High-water (75%): 24576 KiB. Low-water (50%): 16384 KiB.
@@ -1053,7 +1074,7 @@ func TestStagingDrain_AtMostFourSyncsAtOnce(t *testing.T) {
 			t.Fatalf("timed out waiting for candidate %d to enter upload gate", i+1)
 		}
 	}
-	watcher.waitForCount(t, metricStagingDrainPasses, 1)
+	wakeAndAwaitPass(t, server)
 
 	for i := 0; i < 4; i++ {
 		if count := startCounts[i].Load(); count != 1 {
@@ -1080,7 +1101,8 @@ func TestStagingDrain_AtMostFourSyncsAtOnce(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for 5th candidate upload to enter gate after releasing one")
 	}
-	watcher.waitForCount(t, metricStagingDrainPasses, 2)
+	spans.waitForSpans(t, spanStagingDrainSync, 1)
+	wakeAndAwaitPass(t, server)
 
 	if count := startCounts[4].Load(); count != 1 {
 		t.Fatalf("Candidate 5 started %d times after releasing one, want 1", count)
@@ -1132,7 +1154,6 @@ func TestStagingDrain_ExternalSyncsDoNotCountTowardLimit(t *testing.T) {
 	ctx := t.Context()
 	backend := newTokenGateBackend(NewMemoryBackend())
 	ceilingBytes := int64(32 * 1024 * 1024)
-	watcher := watchMetricCounters(t)
 	server := NewTestServer(t, backend, WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10*time.Minute))
 
 	// Ceiling: 32 MiB (32768 KiB). High-water (75%): 24576 KiB. Low-water (50%): 16384 KiB.
@@ -1197,7 +1218,7 @@ func TestStagingDrain_ExternalSyncsDoNotCountTowardLimit(t *testing.T) {
 			t.Fatalf("timed out waiting for drain candidate %d to enter upload gate", i+1)
 		}
 	}
-	watcher.waitForCount(t, metricStagingDrainPasses, 1)
+	wakeAndAwaitPass(t, server)
 
 	// Exactly four drain-started candidates must be running.
 	for i := 0; i < 4; i++ {
