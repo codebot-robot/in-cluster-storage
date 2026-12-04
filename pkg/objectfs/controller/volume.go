@@ -41,6 +41,7 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/waldurability"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds/memtable"
@@ -51,6 +52,7 @@ import (
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"k8s.io/klog/v2"
@@ -61,6 +63,12 @@ var (
 	ErrNewestSnapshot = errors.New("cannot delete newest snapshot")
 	// ErrSnapshotInUse indicates that a snapshot cannot be deleted because the live stream still depends on it.
 	ErrSnapshotInUse = errors.New("cannot delete snapshot: live stream depends on it")
+	// ErrSnapshotAlreadyExists indicates that a snapshot with the requested name already exists on the volume.
+	ErrSnapshotAlreadyExists = errors.New("snapshot already exists")
+	// ErrInvalidSnapshotName indicates that a snapshot name cannot be used as a catalogue key.
+	ErrInvalidSnapshotName = errors.New("invalid snapshot name")
+	// ErrSnapshotObjectMissing indicates that a snapshot exists in the catalogue but its snapshot object is missing.
+	ErrSnapshotObjectMissing = errors.New("snapshot object missing")
 )
 
 const (
@@ -7617,9 +7625,17 @@ func (v *Volume) CreateSnapshot(ctx context.Context, name string) (string, error
 	return snapshotName, nil
 }
 
+func isValidSnapshotName(name string) bool {
+	return isValidVolumeID(name)
+}
+
 // writeSnapshotPointer publishes a snapshot to backend and records its pointer under locks.
 // Takes snapshotMu and v.mu.
 func (v *Volume) writeSnapshotPointer(ctx context.Context, name string) (string, uint64, error) {
+	if name != "" && !isValidSnapshotName(name) {
+		return "", 0, fmt.Errorf("%w: %q (must match [A-Za-z0-9._-] and not be '.' or '..')", ErrInvalidSnapshotName, name)
+	}
+
 	if err := v.Fsync(ctx, v.rootInodeID); err != nil {
 		return "", 0, fmt.Errorf("failed to sync volume before snapshot: %w", err)
 	}
@@ -7637,6 +7653,16 @@ func (v *Volume) writeSnapshotPointer(ctx context.Context, name string) (string,
 	snap, ok := v.metadataView.Index().(sds.Snapshotter)
 	if !ok {
 		return "", 0, fmt.Errorf("volume metadata index does not support snapshots")
+	}
+
+	if name != "" {
+		existing, err := v.getSnapshotCatalogEntryLocked(ctx, name)
+		if err != nil && !errors.Is(err, objectstore.ErrNotFound) {
+			return "", 0, err
+		}
+		if existing != nil {
+			return "", 0, fmt.Errorf("%w: %q", ErrSnapshotAlreadyExists, name)
+		}
 	}
 
 	if err := v.flushOverlayLocked(ctx); err != nil {
@@ -7674,9 +7700,78 @@ func (v *Volume) writeSnapshotPointer(ctx context.Context, name string) (string,
 		}
 		sequence = appendedSequence
 	}
+	if name != "" && snapKey != "" {
+		if err := v.putSnapshotCatalogEntryLocked(ctx, ptr); err != nil {
+			return "", 0, err
+		}
+	}
 	v.snapshotPointers = append(v.snapshotPointers, ptr)
 
 	return snapshotName, sequence, nil
+}
+
+func (v *Volume) snapshotCatalogPrefixLocked() string {
+	return fmt.Sprintf("volumes/%s/snapshots/", v.volumeID)
+}
+
+func (v *Volume) snapshotCatalogKeyLocked(name string) string {
+	return v.snapshotCatalogPrefixLocked() + name + ".json"
+}
+
+func (v *Volume) putSnapshotCatalogEntryLocked(ctx context.Context, pointer *sdsv1.SnapshotPointer) error {
+	encoded, err := protojson.Marshal(pointer)
+	if err != nil {
+		return fmt.Errorf("failed to encode snapshot catalogue entry: %w", err)
+	}
+	entryStream := blob.NewByteStreamFromBytes(encoded)
+	defer errutil.CloseAndLog(entryStream, "snapshot catalogue entry")
+	if _, err := v.backend.PutObject(ctx, "", v.snapshotCatalogKeyLocked(pointer.GetName()), entryStream); err != nil {
+		return fmt.Errorf("failed to write snapshot catalogue entry for %q: %w", pointer.GetName(), err)
+	}
+	return nil
+}
+
+func (v *Volume) getSnapshotCatalogEntryLocked(ctx context.Context, name string) (*sdsv1.SnapshotPointer, error) {
+	key := v.snapshotCatalogKeyLocked(name)
+	var encoded bytes.Buffer
+	if err := v.backend.GetObject(ctx, "", key, 0, 0, &encoded); err != nil {
+		return nil, fmt.Errorf("failed to read snapshot catalogue entry %s: %w", key, err)
+	}
+	pointer := &sdsv1.SnapshotPointer{}
+	if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(encoded.Bytes(), pointer); err != nil {
+		return nil, fmt.Errorf("failed to decode snapshot catalogue entry %s: %w", key, err)
+	}
+	if pointer.GetName() == "" || pointer.GetLocation() == "" {
+		return nil, fmt.Errorf("snapshot catalogue entry %s is empty or missing required fields", key)
+	}
+	if pointer.GetName() != name {
+		return nil, fmt.Errorf("snapshot catalogue entry %s has name %q, want %q", key, pointer.GetName(), name)
+	}
+	return pointer, nil
+}
+
+func (v *Volume) readSnapshotCatalogLocked(ctx context.Context) (map[string]*sdsv1.SnapshotPointer, error) {
+	prefix := v.snapshotCatalogPrefixLocked()
+	objects, err := v.backend.ListObjects(ctx, "", prefix)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list snapshot catalogue: %w", err)
+	}
+	entries := make(map[string]*sdsv1.SnapshotPointer, len(objects))
+	for _, object := range objects {
+		if !strings.HasSuffix(object.Key, ".json") {
+			return nil, fmt.Errorf("unexpected snapshot catalogue object %s", object.Key)
+		}
+		keyName := strings.TrimSuffix(strings.TrimPrefix(object.Key, prefix), ".json")
+		if !isValidSnapshotName(keyName) {
+			return nil, fmt.Errorf("invalid snapshot catalogue key %s", object.Key)
+		}
+		pointer, err := v.getSnapshotCatalogEntryLocked(ctx, keyName)
+		if err != nil {
+			return nil, err
+		}
+		entries[keyName] = pointer
+	}
+	return entries, nil
 }
 
 // ListSnapshots returns all snapshot pointers for this volume sorted chronologically / by position.
@@ -7687,20 +7782,35 @@ func (v *Volume) ListSnapshots(ctx context.Context) ([]*sdsv1.SnapshotPointer, e
 }
 
 func (v *Volume) listSnapshotsLocked(ctx context.Context) ([]*sdsv1.SnapshotPointer, error) {
+	pointers, _, _, err := v.listSnapshotsWithMissingLocked(ctx)
+	return pointers, err
+}
+
+func (v *Volume) listSnapshotsWithMissingLocked(ctx context.Context) ([]*sdsv1.SnapshotPointer, map[string]bool, map[string]*sdsv1.SnapshotPointer, error) {
+	missing := make(map[string]bool)
 	pointersByLoc := make(map[string]*sdsv1.SnapshotPointer)
 	for _, ptr := range v.snapshotPointers {
 		if ptr.GetRestoredFrom() != "" {
 			continue
 		}
+		if v.backend != nil && ptr.GetLocation() != "" && (ptr.GetName() != path.Base(ptr.GetLocation()) || ptr.GetClonedFrom() != "") {
+			unnamed := proto.CloneOf(ptr)
+			unnamed.Name = path.Base(ptr.GetLocation())
+			unnamed.ClonedFrom = ""
+			pointersByLoc[ptr.GetLocation()] = unnamed
+			continue
+		}
 		pointersByLoc[ptr.GetLocation()] = ptr
 	}
 
+	var res []*sdsv1.SnapshotPointer
+	var catalog map[string]*sdsv1.SnapshotPointer
 	if v.backend != nil && v.indexFactory != nil {
 		format := v.indexFactory.Format()
 		prefix := fmt.Sprintf("streams/%s/snapshots/%s/", v.streamID.String(), format)
 		entries, err := v.backend.ListObjects(ctx, "", prefix)
 		if err != nil {
-			return nil, fmt.Errorf("failed to list snapshot objects from backend: %w", err)
+			return nil, nil, nil, fmt.Errorf("failed to list snapshot objects from backend: %w", err)
 		}
 		existingKeys := make(map[string]bool, len(entries))
 		for _, entry := range entries {
@@ -7724,7 +7834,7 @@ func (v *Volume) listSnapshotsLocked(ctx context.Context) ([]*sdsv1.SnapshotPoin
 					_, pos, parseErr = table.ParseSnapshotKey(key)
 				}
 				if parseErr != nil {
-					return nil, fmt.Errorf("failed to parse snapshot key %q: %w", key, parseErr)
+					return nil, nil, nil, fmt.Errorf("failed to parse snapshot key %q: %w", key, parseErr)
 				}
 				ptr := &sdsv1.SnapshotPointer{
 					Position: pos,
@@ -7735,9 +7845,23 @@ func (v *Volume) listSnapshotsLocked(ctx context.Context) ([]*sdsv1.SnapshotPoin
 				pointersByLoc[key] = ptr
 			}
 		}
+
+		catalog, err = v.readSnapshotCatalogLocked(ctx)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		for _, pointer := range catalog {
+			location := pointer.GetLocation()
+			if !existingKeys[location] {
+				missing[location] = true
+				scoped.Log(ctx).Error(objectstore.ErrNotFound, "snapshot in catalogue has no snapshot object",
+					"volume", v.volumeID, "snapshot", pointer.GetName(), "location", location)
+			}
+			delete(pointersByLoc, location)
+			res = append(res, pointer)
+		}
 	}
 
-	var res []*sdsv1.SnapshotPointer
 	for _, ptr := range pointersByLoc {
 		res = append(res, ptr)
 	}
@@ -7747,7 +7871,53 @@ func (v *Volume) listSnapshotsLocked(ctx context.Context) ([]*sdsv1.SnapshotPoin
 		}
 		return res[i].GetName() < res[j].GetName()
 	})
-	return res, nil
+	return res, missing, catalog, nil
+}
+
+// LookupSnapshot resolves a snapshot by catalogue name or unnamed file/location and verifies its object exists.
+func (v *Volume) LookupSnapshot(ctx context.Context, snapshotName string) (*sdsv1.SnapshotPointer, error) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return v.lookupSnapshotLocked(ctx, snapshotName, true)
+}
+
+func (v *Volume) lookupSnapshotLocked(ctx context.Context, snapshotName string, requireObject bool) (*sdsv1.SnapshotPointer, error) {
+	if snapshotName == "" {
+		return nil, fmt.Errorf("%w: %q", ErrSnapshotNotFound, snapshotName)
+	}
+	var pointer *sdsv1.SnapshotPointer
+	if v.backend != nil && isValidSnapshotName(snapshotName) {
+		entry, err := v.getSnapshotCatalogEntryLocked(ctx, snapshotName)
+		if err == nil {
+			pointer = entry
+		} else if !errors.Is(err, objectstore.ErrNotFound) {
+			return nil, err
+		}
+	}
+	if pointer == nil {
+		pointers, err := v.listSnapshotsLocked(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, candidate := range pointers {
+			if snapshotMatches(candidate, snapshotName) {
+				pointer = candidate
+				break
+			}
+		}
+	}
+	if pointer == nil {
+		return nil, fmt.Errorf("%w: %q", ErrSnapshotNotFound, snapshotName)
+	}
+	if requireObject && v.backend != nil && pointer.GetLocation() != "" {
+		if err := v.backend.GetObject(ctx, "", pointer.GetLocation(), 0, 1, io.Discard); err != nil {
+			if errors.Is(err, objectstore.ErrNotFound) {
+				return nil, fmt.Errorf("%w: snapshot %q object %q is missing", ErrSnapshotObjectMissing, snapshotName, pointer.GetLocation())
+			}
+			return nil, fmt.Errorf("failed to verify snapshot %q object %q: %w", snapshotName, pointer.GetLocation(), err)
+		}
+	}
+	return pointer, nil
 }
 
 // GetSnapshotInfo returns metadata (position, created_at timestamp) for a snapshot.
@@ -7778,16 +7948,11 @@ func snapshotInfoFromPointer(pointer *sdsv1.SnapshotPointer) *pb.SnapshotInfo {
 }
 
 func (v *Volume) getSnapshotInfoLocked(ctx context.Context, snapshotName string) (*pb.SnapshotInfo, error) {
-	pointers, err := v.listSnapshotsLocked(ctx)
+	pointer, err := v.lookupSnapshotLocked(ctx, snapshotName, false)
 	if err != nil {
 		return nil, err
 	}
-	for _, pointer := range pointers {
-		if snapshotMatches(pointer, snapshotName) {
-			return snapshotInfoFromPointer(pointer), nil
-		}
-	}
-	return nil, fmt.Errorf("snapshot %q not found", snapshotName)
+	return snapshotInfoFromPointer(pointer), nil
 }
 
 // ErrSnapshotNotFound indicates that the requested snapshot was not found.
@@ -7807,7 +7972,7 @@ func (v *Volume) DeleteSnapshot(ctx context.Context, name string) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
-	pointers, err := v.listSnapshotsLocked(ctx)
+	pointers, missing, catalog, err := v.listSnapshotsWithMissingLocked(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to list snapshots: %w", err)
 	}
@@ -7826,8 +7991,27 @@ func (v *Volume) DeleteSnapshot(ctx context.Context, name string) error {
 		return nil
 	}
 
-	newestPointer := pointers[len(pointers)-1]
-	if targetPointer.GetLocation() == newestPointer.GetLocation() {
+	catalogEntry, targetInCatalog := catalog[targetPointer.GetName()]
+	targetInCatalog = targetInCatalog && catalogEntry.GetLocation() == targetPointer.GetLocation()
+	if targetInCatalog {
+		for entryName, entryPointer := range catalog {
+			if entryName != targetPointer.GetName() && entryPointer.GetLocation() == targetPointer.GetLocation() {
+				if err := v.backend.DeleteObject(ctx, "", v.snapshotCatalogKeyLocked(targetPointer.GetName())); err != nil {
+					return fmt.Errorf("failed to delete snapshot catalogue entry for %q: %w", name, err)
+				}
+				return nil
+			}
+		}
+	}
+
+	var newestPointer *sdsv1.SnapshotPointer
+	for index := len(pointers) - 1; index >= 0; index-- {
+		if !missing[pointers[index].GetLocation()] {
+			newestPointer = pointers[index]
+			break
+		}
+	}
+	if newestPointer != nil && targetPointer.GetLocation() == newestPointer.GetLocation() {
 		return ErrNewestSnapshot
 	}
 
@@ -7839,6 +8023,11 @@ func (v *Volume) DeleteSnapshot(ctx context.Context, name string) error {
 	if v.backend != nil && targetPointer.GetLocation() != "" {
 		if err := v.backend.DeleteObject(ctx, "", targetPointer.GetLocation()); err != nil {
 			return fmt.Errorf("failed to delete snapshot object %s: %w", targetPointer.GetLocation(), err)
+		}
+	}
+	if v.backend != nil && targetInCatalog {
+		if err := v.backend.DeleteObject(ctx, "", v.snapshotCatalogKeyLocked(targetPointer.GetName())); err != nil {
+			return fmt.Errorf("failed to delete snapshot catalogue entry for %q: %w", name, err)
 		}
 	}
 
@@ -7906,20 +8095,9 @@ func (v *Volume) writeRestoreRecord(ctx context.Context, snapshotName string) (*
 		return nil, 0, fmt.Errorf("no index factory configured")
 	}
 
-	pointers, err := v.listSnapshotsLocked(ctx)
+	targetPtr, err := v.lookupSnapshotLocked(ctx, snapshotName, true)
 	if err != nil {
-		return nil, 0, fmt.Errorf("failed to list snapshots: %w", err)
-	}
-
-	var targetPtr *sdsv1.SnapshotPointer
-	for _, p := range pointers {
-		if snapshotMatches(p, snapshotName) {
-			targetPtr = p
-			break
-		}
-	}
-	if targetPtr == nil {
-		return nil, 0, fmt.Errorf("%w: %q", ErrSnapshotNotFound, snapshotName)
+		return nil, 0, err
 	}
 
 	if err := v.flushOverlayLocked(ctx); err != nil {
@@ -8133,6 +8311,12 @@ func (v *Volume) InitFromSnapshot(ctx context.Context, sourceVolumeID, snapshotN
 	if v.stream != nil && v.stream.ReplicationLevel() == walclient.Permanent {
 		if err := v.stream.Flush(ctx); err != nil {
 			return fmt.Errorf("failed to flush WAL stream: %w", err)
+		}
+	}
+
+	if freshKey != "" {
+		if err := v.putSnapshotCatalogEntryLocked(ctx, pointer); err != nil {
+			return err
 		}
 	}
 
