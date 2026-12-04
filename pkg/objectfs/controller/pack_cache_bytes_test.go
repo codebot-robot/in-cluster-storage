@@ -189,13 +189,16 @@ func TestControllerPackCacheUnderflowLogAndSpanEvent(t *testing.T) {
 		t.Fatalf("expected 1 parent span, got %d", len(recorded))
 	}
 	events := recorded[0].Events()
-	if len(events) != 1 || events[0].Name != eventPackCacheUnderflow {
-		t.Fatalf("expected 1 %s event, got %+v", eventPackCacheUnderflow, events)
+	const expectedMessage = "local pack cache bytes went below zero"
+	if len(events) != 1 || events[0].Name != expectedMessage {
+		t.Fatalf("expected 1 %q event, got %+v", expectedMessage, events)
 	}
 	eventAttributes := attribute.NewSet(events[0].Attributes...)
-	gotTotal, okTotal := eventAttributes.Value(attributePackCacheTotalBytes)
-	gotSubtract, okSubtract := eventAttributes.Value(attributePackCacheSubtractBytes)
-	if !okTotal || gotTotal.AsInt64() != 16 || !okSubtract || gotSubtract.AsInt64() != 64 {
+	gotError, okError := eventAttributes.Value("error")
+	gotTotal, okTotal := eventAttributes.Value("total")
+	gotDelta, okDelta := eventAttributes.Value("delta")
+	if !okError || gotError.AsString() != errPackCacheBytesUnderflow.Error() ||
+		!okTotal || gotTotal.AsInt64() != 16 || !okDelta || gotDelta.AsInt64() != 64 {
 		t.Fatalf("unexpected underflow event attributes: %v", events[0].Attributes)
 	}
 }

@@ -43,7 +43,6 @@ import (
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
 	otelcodes "go.opentelemetry.io/otel/codes"
-	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -241,12 +240,8 @@ const (
 	spanStagingDrainSync     = "objectfs.controller.staging_drain.sync"
 	spanPackCacheEvictorPass = "objectfs.controller.pack_cache_evictor.pass"
 
-	eventPackCacheUnderflow = "objectfs.controller.pack_cache.underflow"
-
-	attributeEvictorPacks           = "objectfs.pack_cache_evictor.packs"
-	attributeEvictorBytes           = "objectfs.pack_cache_evictor.bytes"
-	attributePackCacheTotalBytes    = "objectfs.pack_cache.total_bytes"
-	attributePackCacheSubtractBytes = "objectfs.pack_cache.subtract_bytes"
+	attributeEvictorPacks = "objectfs.pack_cache_evictor.packs"
+	attributeEvictorBytes = "objectfs.pack_cache_evictor.bytes"
 )
 
 var errPackCacheBytesUnderflow = errors.New("local pack cache bytes underflow")
@@ -2270,16 +2265,10 @@ func (s *Server) subLocalPackCacheBytes(ctx context.Context, delta int64) {
 	}
 	s.diskLimits.mu.Unlock()
 	if underflow {
-		scoped.Log(ctx).Error(errPackCacheBytesUnderflow, "local pack cache bytes went below zero",
+		scoped.Error(ctx, errPackCacheBytesUnderflow, "local pack cache bytes went below zero",
 			"total", previousBytes,
 			"delta", delta,
 		)
-		if span := trace.SpanFromContext(ctx); span.IsRecording() {
-			span.AddEvent(eventPackCacheUnderflow, trace.WithAttributes(
-				attribute.Int64(attributePackCacheTotalBytes, previousBytes),
-				attribute.Int64(attributePackCacheSubtractBytes, delta),
-			))
-		}
 	}
 }
 
