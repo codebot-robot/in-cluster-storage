@@ -593,8 +593,8 @@ func TestStagingDrain_HighAndLowWaterMarks(t *testing.T) {
 	if count := countVolume1.Load(); count != 0 {
 		t.Fatalf("sync started while staged total was below high-water mark (75%%): count = %d", count)
 	}
-	if idleSpans := spans.spansNamed(spanStagingDrainPass); len(idleSpans) != 0 {
-		t.Fatalf("expected 0 %s spans below high-water mark, got %d", spanStagingDrainPass, len(idleSpans))
+	if idleSpans := spans.spansNamed(spanStagingDrainSync); len(idleSpans) != 0 {
+		t.Fatalf("expected 0 %s spans below high-water mark, got %d", spanStagingDrainSync, len(idleSpans))
 	}
 
 	// Step 2: Stage Candidate 2 (1500 KiB >= 1 MiB) and Candidate 3 (1500 KiB >= 1 MiB).
@@ -608,6 +608,7 @@ func TestStagingDrain_HighAndLowWaterMarks(t *testing.T) {
 	// A 60% low-water mutant would stop here without starting Candidate 3.
 	// The 50% low-water mark requires starting Candidate 3, dropping total to 4000 KiB <= 5120 KiB.
 	waitStagedAtOrBelow(t, server, 5120*1024)
+	spans.waitForSpans(t, spanStagingDrainSync, 3)
 
 	if count := countVolume1.Load(); count != 1 {
 		t.Fatalf("Volume 1 started %d times, want 1", count)
@@ -892,7 +893,6 @@ func TestStagingDrain_FailedSyncAfterEpisodeEndsDoesNotStaleSkip(t *testing.T) {
 	// Stage 1500 KiB so total is strictly between low-water (4096 KiB) and high-water (6144 KiB).
 	// With draining ended, the failed sync must not be recorded in skippedThisEpisode.
 	setupTestVolume(ctx, t, server, "test-stale-vol-between", 1500*1024, nil)
-	passSpans := spans.waitForSpans(t, spanStagingDrainPass, 1)
 	syncsBefore := len(spans.spansNamed(spanStagingDrainSync))
 	close(gateRelease)
 
@@ -902,18 +902,14 @@ func TestStagingDrain_FailedSyncAfterEpisodeEndsDoesNotStaleSkip(t *testing.T) {
 	failedSync := syncSpans[syncsBefore]
 	syncAttributes := attribute.NewSet(failedSync.Attributes()...)
 	gotVolume, okVolume := syncAttributes.Value(attributeVolume)
-	if failedSync.Parent().SpanID() != passSpans[0].SpanContext().SpanID() || !okVolume || gotVolume.AsString() != volumeHighID ||
+	if !okVolume || gotVolume.AsString() != volumeHighID ||
 		failedSync.Status().Code != otelcodes.Error ||
 		!strings.Contains(failedSync.Status().Description, "injected backend upload error") ||
 		len(failedSync.Events()) != 0 {
-		t.Fatalf("unexpected failed drain sync span: parent=%s wantParent=%s attributes=%v status=%v(%q) events=%d",
-			failedSync.Parent().SpanID(), passSpans[0].SpanContext().SpanID(), failedSync.Attributes(),
-			failedSync.Status().Code, failedSync.Status().Description, len(failedSync.Events()))
+		t.Fatalf("unexpected failed drain sync span: attributes=%v status=%v(%q) events=%d",
+			failedSync.Attributes(), failedSync.Status().Code, failedSync.Status().Description, len(failedSync.Events()))
 	}
 	wakeAndAwaitPass(t, server)
-	if passCount := len(spans.spansNamed(spanStagingDrainPass)); passCount != len(passSpans) {
-		t.Fatalf("expected result-only pass to emit no %s span: got %d, want %d", spanStagingDrainPass, passCount, len(passSpans))
-	}
 
 	// Step 4: Total rises above the high-water mark:
 	// Stage 1500 KiB on a trigger volume: total becomes 5512 + 1500 = 7012 KiB > 6144 KiB.
@@ -1078,13 +1074,7 @@ func TestStagingDrain_AtMostFourSyncsAtOnce(t *testing.T) {
 			t.Fatalf("timed out waiting for candidate %d to enter upload gate", i+1)
 		}
 	}
-	passSpans := spans.waitForSpans(t, spanStagingDrainPass, 1)
-	pass1Attributes := attribute.NewSet(passSpans[0].Attributes()...)
-	gotVolumes, okVolumes := pass1Attributes.Value(attributeDrainVolumesConsidered)
-	gotStarted, okStarted := pass1Attributes.Value(attributeDrainSyncsStarted)
-	if !okVolumes || gotVolumes.AsInt64() != 24 || !okStarted || gotStarted.AsInt64() != 4 {
-		t.Fatalf("unexpected pass 1 drain span attributes: %v", passSpans[0].Attributes())
-	}
+	wakeAndAwaitPass(t, server)
 
 	for i := 0; i < 4; i++ {
 		if count := startCounts[i].Load(); count != 1 {
@@ -1111,11 +1101,8 @@ func TestStagingDrain_AtMostFourSyncsAtOnce(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for 5th candidate upload to enter gate after releasing one")
 	}
-	passSpans = spans.waitForSpans(t, spanStagingDrainPass, 2)
-	pass2Attributes := attribute.NewSet(passSpans[1].Attributes()...)
-	if gotStarted2, ok := pass2Attributes.Value(attributeDrainSyncsStarted); !ok || gotStarted2.AsInt64() != 1 {
-		t.Fatalf("unexpected pass 2 drain span attributes: %v", passSpans[1].Attributes())
-	}
+	spans.waitForSpans(t, spanStagingDrainSync, 1)
+	wakeAndAwaitPass(t, server)
 
 	if count := startCounts[4].Load(); count != 1 {
 		t.Fatalf("Candidate 5 started %d times after releasing one, want 1", count)
@@ -1167,7 +1154,6 @@ func TestStagingDrain_ExternalSyncsDoNotCountTowardLimit(t *testing.T) {
 	ctx := t.Context()
 	backend := newTokenGateBackend(NewMemoryBackend())
 	ceilingBytes := int64(32 * 1024 * 1024)
-	spans := watchSpans(t)
 	server := NewTestServer(t, backend, WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10*time.Minute))
 
 	// Ceiling: 32 MiB (32768 KiB). High-water (75%): 24576 KiB. Low-water (50%): 16384 KiB.
@@ -1232,7 +1218,7 @@ func TestStagingDrain_ExternalSyncsDoNotCountTowardLimit(t *testing.T) {
 			t.Fatalf("timed out waiting for drain candidate %d to enter upload gate", i+1)
 		}
 	}
-	spans.waitForSpans(t, spanStagingDrainPass, 1)
+	wakeAndAwaitPass(t, server)
 
 	// Exactly four drain-started candidates must be running.
 	for i := 0; i < 4; i++ {
