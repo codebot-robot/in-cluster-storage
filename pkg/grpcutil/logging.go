@@ -52,7 +52,7 @@ func UnaryServerInterceptor() grpc.UnaryServerInterceptor {
 				logger = logger.WithValues("volume", volumeID)
 			}
 		}
-		return handler(scoped.WithLog(ctx, logger), request)
+		return handler(ExtractTraceContext(scoped.WithLog(ctx, logger)), request)
 	}
 }
 
@@ -75,7 +75,7 @@ func StreamServerInterceptor() grpc.StreamServerInterceptor {
 		logger := scoped.Log(ctx).WithValues("rpc.service", service, "rpc.method", method)
 		wrapped := &streamServerStream{
 			ServerStream: stream,
-			ctx:          scoped.WithLog(ctx, logger),
+			ctx:          ExtractTraceContext(scoped.WithLog(ctx, logger)),
 		}
 		return handler(server, wrapped)
 	}
