@@ -245,6 +245,7 @@ spec:
           args:
             - "--v=5"
             - "--endpoint=unix:///csi/csi.sock"
+            - "--health-address=:8081"
             - "--nodeid=$(NODE_ID)"
             - "--controller-address=objectfs-controller:50051"
             - "--fuse-holder-socket=/run/objectfs/fuse-holder.sock"
@@ -255,6 +256,22 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+          ports:
+            - containerPort: 8081
+              name: healthz
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: healthz
+            periodSeconds: 1
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: healthz
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
           volumeMounts:
             - name: socket-dir
               mountPath: /csi
@@ -414,6 +431,7 @@ spec:
           args:
             - "--v=5"
             - "--port=50051"
+            - "--health-address=:8081"
             - "--csi-endpoint=unix:///csi/csi.sock"
             - "--backend=$(OBJECT_STORAGE_BACKEND)"
             - "--wal-dir=/var/lib/objectfs/controller/wal"
@@ -433,6 +451,21 @@ spec:
                   fieldPath: metadata.namespace
           ports:
             - containerPort: 50051
+            - containerPort: 8081
+              name: healthz
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: healthz
+            periodSeconds: 1
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: healthz
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
           volumeMounts:
             - name: socket-dir
               mountPath: /csi

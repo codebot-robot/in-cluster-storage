@@ -27,6 +27,7 @@ import (
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/healthz"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped/otlp"
@@ -37,6 +38,7 @@ import (
 
 var (
 	port                      = flag.Int("port", 50051, "gRPC server port")
+	healthAddress             = flag.String("health-address", "", "HTTP address for /healthz and /readyz probes (e.g. :8081; empty disables)")
 	dataDir                   = flag.String("data-dir", "/data", "Local directory for caching WAL segments")
 	dataDirLockTimeout        = flag.Duration("data-dir-lock-timeout", 30*time.Second, "How long to wait for data directory lock before failing (0 fails immediately)")
 	backendType               = flag.String("backend", "", "Object storage backend URL (e.g. gs://bucket/prefix, s3://bucket/prefix, memory://)")
@@ -57,12 +59,18 @@ func main() {
 		klog.Fatalf("missing required flag: --backend (e.g. gs://bucket/prefix, s3://bucket/prefix, memory://)")
 	}
 
-	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", *port))
-	if err != nil {
-		klog.Fatalf("failed to listen on port %d: %v", *port, err)
-	}
-
 	ctx := scoped.WithLog(context.Background(), klog.Background())
+	healthServer, err := healthz.Start(ctx, *healthAddress)
+	if err != nil {
+		scoped.Log(ctx).Error(err, "failed to start health server")
+		os.Exit(1)
+	}
+	defer func() {
+		if closeErr := healthServer.Close(context.Background()); closeErr != nil {
+			scoped.Log(ctx).Error(closeErr, "failed to close health server")
+		}
+	}()
+
 	shutdownTelemetry, err := otlp.Setup(ctx, "wal-buffer")
 	if err != nil {
 		scoped.Log(ctx).Error(err, "failed to initialize telemetry")
@@ -97,6 +105,11 @@ func main() {
 		klog.Fatalf("failed to initialize WAL buffer server: %v", err)
 	}
 
+	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", *port))
+	if err != nil {
+		klog.Fatalf("failed to listen on port %d: %v", *port, err)
+	}
+
 	grpcServer := grpc.NewServer()
 	pb.RegisterWalBufferServer(grpcServer, srv)
 
@@ -106,11 +119,14 @@ func main() {
 	go func() {
 		<-sigChan
 		scoped.Log(ctx).Info("Shutting down WAL buffer server...")
+		healthServer.SetReady(false)
 		grpcServer.GracefulStop()
 	}()
 
+	healthServer.SetReady(true)
 	scoped.Log(ctx).Info("WAL Buffer Service listening", "port", *port, "lastPosition", srv.LastPosition(), "backend", *backendType, "dataDir", *dataDir)
 	serveErr := grpcServer.Serve(listener)
+	healthServer.SetReady(false)
 	if err := srv.Close(); err != nil {
 		scoped.Log(ctx).Error(err, "failed to close server on shutdown")
 		klog.Flush()
