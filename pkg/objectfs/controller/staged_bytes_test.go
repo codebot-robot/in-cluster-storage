@@ -141,7 +141,7 @@ func TestControllerStagedBytesAccounting(t *testing.T) {
 	}
 
 	// Close volume 2 while it still has 30 KiB unsynced staged writes.
-	volume2, err := server.getOrCreateVolume(volume2ID)
+	volume2, err := server.getOrCreateVolume(t.Context(), volume2ID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume volume 2 failed: %v", err)
 	}
@@ -267,7 +267,7 @@ func TestControllerStagedBytesAccounting_CloseVolumeWithInFlightSync(t *testing.
 	}
 
 	// Close the first volume while the sync is in flight.
-	volume1, err := server.getOrCreateVolume(volume1ID)
+	volume1, err := server.getOrCreateVolume(t.Context(), volume1ID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume vol1 failed: %v", err)
 	}
@@ -301,7 +301,7 @@ func TestControllerStagedBytesAccounting_CloseVolumeWithInFlightSync(t *testing.
 	}
 
 	// Assert controller-wide staged total equals the second volume's staged bytes.
-	volume2, err := server.getOrCreateVolume(volume2ID)
+	volume2, err := server.getOrCreateVolume(t.Context(), volume2ID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume vol2 failed: %v", err)
 	}

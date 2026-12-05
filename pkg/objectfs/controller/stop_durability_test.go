@@ -79,7 +79,7 @@ func setupStopDurabilityTest(t *testing.T, ctx context.Context, stream *stopTest
 	if err != nil || createResponse.GetError() != 0 {
 		t.Fatalf("CreateFile failed: %v", err)
 	}
-	volume, err := server.getOrCreateVolume("test-stop-volume")
+	volume, err := server.getOrCreateVolume(t.Context(), "test-stop-volume")
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}

@@ -75,7 +75,7 @@ func TestSyncAndCloseFsyncLockOrder(t *testing.T) {
 		callTimeout       = 5 * time.Second
 	)
 
-	primaryVolume, err := server.getOrCreateVolume(primaryVolumeID)
+	primaryVolume, err := server.getOrCreateVolume(t.Context(), primaryVolumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume(%s) failed: %v", primaryVolumeID, err)
 	}

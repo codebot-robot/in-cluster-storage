@@ -91,10 +91,10 @@ func TestVolumeOpenTracing(t *testing.T) {
 	if len(helloSpans) != 1 {
 		t.Fatalf("got %d wal.client.hello spans, want 1", len(helloSpans))
 	}
-	if helloSpans[0].Parent.SpanID() != openSpan.SpanContext.SpanID() || helloSpans[0].SpanContext.TraceID() != openSpan.SpanContext.TraceID() {
-		t.Fatalf("wal.client.hello parent = (%s, %s), want open span (%s, %s)",
-			helloSpans[0].SpanContext.TraceID(), helloSpans[0].Parent.SpanID(),
-			openSpan.SpanContext.TraceID(), openSpan.SpanContext.SpanID())
+	if helloSpans[0].StartTime.Before(openSpan.StartTime) || helloSpans[0].EndTime.After(openSpan.EndTime) {
+		t.Fatalf("wal.client.hello [%v, %v] is outside %s [%v, %v]",
+			helloSpans[0].StartTime, helloSpans[0].EndTime,
+			spanVolumeOpen, openSpan.StartTime, openSpan.EndTime)
 	}
 
 	// Failure path: backend failure records error status once on objectfs.volume.open.

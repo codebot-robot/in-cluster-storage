@@ -69,7 +69,7 @@ func mustGetVolume(t *testing.T, server *Server, volumeID string) *Volume {
 }
 
 func resolvePath(ctx context.Context, server *Server, volumeID, p string) (uint64, error) {
-	vol, err := server.getOrCreateVolume(volumeID)
+	vol, err := server.getOrCreateVolume(ctx, volumeID)
 	if err != nil {
 		return 0, err
 	}
@@ -1434,7 +1434,7 @@ func TestVolumeRestoreSnapshotReturnsSnapshotInfo(t *testing.T) {
 	server := NewTestServer(t, backend)
 	volumeID := "test-volume-restore-info"
 
-	vol, err := server.getOrCreateVolume(volumeID)
+	vol, err := server.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("failed to create volume: %v", err)
 	}
@@ -1751,7 +1751,7 @@ func TestVolume_RebuildIndexTargetlessWALStream(t *testing.T) {
 	)
 	defer server.Close()
 
-	vol, err := server.getOrCreateVolume(volumeID)
+	vol, err := server.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
@@ -2023,7 +2023,7 @@ func TestCreateVolume_ConsistencyMode(t *testing.T) {
 			t.Errorf("%s: CreateVolume code = %v, want %v", testCase.name, status.Code(err), testCase.wantCode)
 		}
 		if testCase.wantCode == codes.OK {
-			vol, err := server.getOrCreateVolume(testCase.name)
+			vol, err := server.getOrCreateVolume(t.Context(), testCase.name)
 			if err != nil {
 				t.Fatalf("%s: getOrCreateVolume failed: %v", testCase.name, err)
 			}
@@ -5531,7 +5531,7 @@ func TestServerEIOOnError(t *testing.T) {
 	ino := createResp.GetAttr().GetInode().GetIno()
 
 	// Flush volume for chunk 0
-	vol, err := server.getOrCreateVolume(volumeID)
+	vol, err := server.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
@@ -5681,7 +5681,7 @@ func TestInlineToChunkedTransitionUploadsChunk0OnRestart(t *testing.T) {
 		t.Fatalf("WriteFile at chunk 2 failed: %v, err=%d", err, code)
 	}
 
-	vol1, err := server1.getOrCreateVolume(volumeID)
+	vol1, err := server1.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}

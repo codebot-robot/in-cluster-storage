@@ -131,7 +131,7 @@ func TestSyncBarrier_FsyncWaitsOnNewestCommitSequence(t *testing.T) {
 		t.Fatalf("CreateFile failed: %v (code %d)", err, createResponse.GetError())
 	}
 
-	volume, err := server.getOrCreateVolume(volumeID)
+	volume, err := server.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
@@ -201,7 +201,7 @@ func TestSyncBarrier_EmptyFilteredSyncWaitsOnNewestCommitSequence(t *testing.T) 
 		t.Fatalf("WriteFile failed: %v (code %d)", err, writeResponse.GetError())
 	}
 
-	volume, err := server.getOrCreateVolume(volumeID)
+	volume, err := server.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
@@ -281,7 +281,7 @@ func TestSyncBarrier_EmptySyncFlushFailureReturnsError(t *testing.T) {
 		}
 		fileInodeID := createResponse.GetAttr().GetInode().GetIno()
 
-		volume, err := server.getOrCreateVolume(volumeID)
+		volume, err := server.getOrCreateVolume(t.Context(), volumeID)
 		if err != nil {
 			t.Fatalf("getOrCreateVolume failed: %v", err)
 		}
@@ -316,7 +316,7 @@ func TestSyncBarrier_EmptySyncFlushFailureReturnsError(t *testing.T) {
 		}
 		fileInodeID := createResponse.GetAttr().GetInode().GetIno()
 
-		volume, err := server.getOrCreateVolume(volumeID)
+		volume, err := server.getOrCreateVolume(t.Context(), volumeID)
 		if err != nil {
 			t.Fatalf("getOrCreateVolume failed: %v", err)
 		}
@@ -362,7 +362,7 @@ func TestSyncBarrier_EmptySyncFlushFailureReturnsError(t *testing.T) {
 			t.Fatalf("WriteFile failed: %v (code %d)", err, writeResponse.GetError())
 		}
 
-		volume, err := server.getOrCreateVolume(volumeID)
+		volume, err := server.getOrCreateVolume(t.Context(), volumeID)
 		if err != nil {
 			t.Fatalf("getOrCreateVolume failed: %v", err)
 		}
@@ -389,7 +389,7 @@ func newBarrierTestVolume(t *testing.T, stream *recordingStream, volumeID string
 		WithServerStreamFactory(func(string) (walclient.Stream, error) { return stream, nil }),
 		WithServerDurability(walclient.Witness),
 	)
-	volume, err := server.getOrCreateVolume(volumeID)
+	volume, err := server.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}

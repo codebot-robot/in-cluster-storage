@@ -71,7 +71,7 @@ func TestController_UnversionedUpgrade(t *testing.T) {
 	)
 	defer srv.Close()
 
-	vol, err := srv.getOrCreateVolume("vol-legacy")
+	vol, err := srv.getOrCreateVolume(t.Context(), "vol-legacy")
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed with acceptUnversioned: %v", err)
 	}

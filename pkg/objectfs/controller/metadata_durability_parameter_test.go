@@ -105,7 +105,7 @@ func TestMetadataDurability_CSIParameter(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CreateVolume failed for %s (%s): %v", volumeName, scenario.parameterValue, err)
 		}
-		volume, err := server.getOrCreateVolume(volumeName)
+		volume, err := server.getOrCreateVolume(t.Context(), volumeName)
 		if err != nil {
 			t.Fatalf("getOrCreateVolume failed for %s: %v", volumeName, err)
 		}
@@ -133,7 +133,7 @@ func TestMetadataDurability_CSIParameter(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("idempotent CreateVolume with no mode parameter failed: %v", err)
 	}
-	existingOperationVolume, err := server.getOrCreateVolume("volume-param-operation")
+	existingOperationVolume, err := server.getOrCreateVolume(t.Context(), "volume-param-operation")
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
@@ -175,7 +175,7 @@ func TestMetadataDurability_CSIParameter(t *testing.T) {
 	if status.Code(err) != codes.AlreadyExists {
 		t.Fatalf("expected AlreadyExists, got %v (%v)", status.Code(err), err)
 	}
-	existingBarrierVolume, err := server.getOrCreateVolume("volume-param-barrier")
+	existingBarrierVolume, err := server.getOrCreateVolume(t.Context(), "volume-param-barrier")
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
@@ -199,7 +199,7 @@ func TestMetadataDurability_CSIParameter(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("CreateVolume failed for %s: %v", conflictVolumeName, err)
 	}
-	conflictVolume, err := server.getOrCreateVolume(conflictVolumeName)
+	conflictVolume, err := server.getOrCreateVolume(t.Context(), conflictVolumeName)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed for %s: %v", conflictVolumeName, err)
 	}

@@ -1303,7 +1303,7 @@ func TestOpenBarrier_StagedInodeBlocksAndReturnsFreshAttrs(t *testing.T) {
 	defer func() { _ = server.Close() }()
 
 	volumeID := "test-barrier-staged-vol"
-	vol, err := server.getOrCreateVolume(volumeID)
+	vol, err := server.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
@@ -1374,7 +1374,7 @@ func TestOpenBarrier_CleanInodeDoesNotBlock(t *testing.T) {
 	defer func() { _ = server.Close() }()
 
 	volumeID := "test-barrier-clean-vol"
-	vol, err := server.getOrCreateVolume(volumeID)
+	vol, err := server.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
@@ -1441,7 +1441,7 @@ func TestOpenBarrier_TimeoutReturnsEIO(t *testing.T) {
 	}()
 
 	volumeID := "test-barrier-timeout-vol"
-	vol, err := server.getOrCreateVolume(volumeID)
+	vol, err := server.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
@@ -1498,7 +1498,7 @@ func TestOpenBarrier_WaitsOnInFlightSync(t *testing.T) {
 	}()
 
 	volumeID := "test-barrier-wait-inflight-vol"
-	vol, err := server.getOrCreateVolume(volumeID)
+	vol, err := server.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
@@ -1607,7 +1607,7 @@ func TestOpenBarrier_DegradedReturnsEIOImmediately(t *testing.T) {
 	defer func() { _ = server.Close() }()
 
 	volumeID := "test-barrier-degraded-vol"
-	vol, err := server.getOrCreateVolume(volumeID)
+	vol, err := server.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
@@ -1670,7 +1670,7 @@ func TestWatchVolume_ConflictingConsistencyModeRejected(t *testing.T) {
 	defer func() { _ = server.Close() }()
 
 	volumeID := "test-watch-conflict-vol"
-	vol, err := server.getOrCreateVolume(volumeID)
+	vol, err := server.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
@@ -1778,7 +1778,7 @@ func TestOpenBarrier_SurvivesControllerRestartOverSameMetadataDir(t *testing.T) 
 	}
 
 	// Flush volume state and close server 1
-	vol1, err := server1.getOrCreateVolume(volumeID)
+	vol1, err := server1.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed on server1: %v", err)
 	}
@@ -1798,7 +1798,7 @@ func TestOpenBarrier_SurvivesControllerRestartOverSameMetadataDir(t *testing.T) 
 	)
 	defer func() { _ = server2.Close() }()
 
-	vol2, err := server2.getOrCreateVolume(volumeID)
+	vol2, err := server2.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed on server2: %v", err)
 	}
@@ -1867,7 +1867,7 @@ func newScratchStagingHelper(t *testing.T, volumeID string) *scratchStagingHelpe
 	rawBackend := NewMemoryBackend()
 	backend := newRecordingBackend(rawBackend)
 	server := NewTestServer(t, backend, WithServerMetadataDir(metadataDirectory))
-	volume, err := server.getOrCreateVolume(volumeID)
+	volume, err := server.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
@@ -1997,7 +1997,7 @@ func TestStageAndSync_ScratchOpenPack_RestartClearsScratchAndBumpsEpoch(t *testi
 	createScratchRemnant(t, helper.scratchDirectory)
 
 	server2 := NewTestServer(t, helper.backend, WithServerMetadataDir(helper.metadataDirectory))
-	volume2, err := server2.getOrCreateVolume(helper.volumeID)
+	volume2, err := server2.getOrCreateVolume(t.Context(), helper.volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed on server2: %v", err)
 	}
@@ -2046,7 +2046,7 @@ func TestStagedPackRetainedUntilAllReferencingInodesCommit(t *testing.T) {
 		}
 	}()
 
-	volume, err := server.getOrCreateVolume(volumeID)
+	volume, err := server.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
@@ -2170,7 +2170,7 @@ func TestPackObjectKeysDistinctAcrossRestart(t *testing.T) {
 		}
 	}()
 
-	volume, err := server.getOrCreateVolume(volumeID)
+	volume, err := server.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
@@ -2275,7 +2275,7 @@ func TestLocalPackRead_NoBackendRoundTripOnCommittedRead(t *testing.T) {
 	}
 
 	// 3. Evict pack by reducing staging capacity and verify fallback to backend GetObject
-	vol, err := server.getOrCreateVolume(volumeID)
+	vol, err := server.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
@@ -2429,7 +2429,7 @@ func TestStagingSlotSeals_RotationAndMetrics(t *testing.T) {
 	server := NewTestServer(t, NewMemoryBackend(), WithServerMaxStagingBytes(256*1024*1024))
 	volumeID := "test-slot-seals-vol"
 
-	vol, err := server.getOrCreateVolume(volumeID)
+	vol, err := server.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
@@ -2523,7 +2523,7 @@ func TestCloseToOpen_MultiChunkBarrierRepro(t *testing.T) {
 		}
 	})
 
-	volume, err := server.getOrCreateVolume(volumeID)
+	volume, err := server.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
@@ -2654,7 +2654,7 @@ func TestCloseToOpen_MultiChunkBarrierRepro(t *testing.T) {
 func setupStagedVolume(t *testing.T, backend ObjectStorageBackend, opts ...ServerOption) (*Server, *Volume, uint64) {
 	t.Helper()
 	server := NewTestServer(t, backend, opts...)
-	volume, err := server.getOrCreateVolume("test-vol")
+	volume, err := server.getOrCreateVolume(t.Context(), "test-vol")
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
@@ -2893,7 +2893,7 @@ func TestStageAndSync_EmptySyncFinishPreservesConcurrentSync(t *testing.T) {
 		if realSyncPanic != nil {
 			// If the real sync panicked while holding stagingMu, release the orphaned
 			// lock so server.Close does not deadlock during cleanup.
-			volume, err := server.getOrCreateVolume(volumeID)
+			volume, err := server.getOrCreateVolume(t.Context(), volumeID)
 			if err != nil {
 				t.Errorf("getOrCreateVolume failed during cleanup: %v", err)
 			} else if volume != nil {
@@ -3023,7 +3023,7 @@ func TestStageAndSync_EmptySyncFinishPreservesConcurrentSync(t *testing.T) {
 		t.Fatalf("ReadFile failed: err=%v, resp=%v", err, readResponse)
 	}
 
-	volume, err := server.getOrCreateVolume(volumeID)
+	volume, err := server.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
@@ -3047,7 +3047,7 @@ func TestServer_Shutdown_ParkedUploadsTimeoutPreservesVolumes(t *testing.T) {
 	volume2ID := "test-parked-vol-2"
 
 	setupVolume := func(volumeID string) (*Volume, uint64) {
-		volume, err := server.getOrCreateVolume(volumeID)
+		volume, err := server.getOrCreateVolume(t.Context(), volumeID)
 		if err != nil {
 			t.Fatalf("getOrCreateVolume %s failed: %v", volumeID, err)
 		}
@@ -3127,7 +3127,7 @@ func TestServer_Shutdown_FlushesStagedData(t *testing.T) {
 	server := NewTestServer(t, backend)
 	volumeID := "test-shutdown-flush-vol"
 
-	volume, err := server.getOrCreateVolume(volumeID)
+	volume, err := server.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
@@ -3183,7 +3183,7 @@ func TestStageAndSync_SingleInFlightSyncRuleFailsLoudly(t *testing.T) {
 	}()
 
 	volumeID := "test-single-sync-rule"
-	volume, err := server.getOrCreateVolume(volumeID)
+	volume, err := server.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}

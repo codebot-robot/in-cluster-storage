@@ -88,7 +88,7 @@ func TestSync_WaitsForInFlightUpload(t *testing.T) {
 	}()
 
 	volumeID := "test-sync-wait-vol"
-	vol, err := server.getOrCreateVolume(volumeID)
+	vol, err := server.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
@@ -152,7 +152,7 @@ func TestSync_FailedBackgroundUploadRetriedBySync(t *testing.T) {
 		}()
 
 		volumeID := "test-fail-retry-success-vol"
-		vol, err := server.getOrCreateVolume(volumeID)
+		vol, err := server.getOrCreateVolume(t.Context(), volumeID)
 		if err != nil {
 			t.Fatalf("getOrCreateVolume failed: %v", err)
 		}
@@ -220,7 +220,7 @@ func TestSync_FailedBackgroundUploadRetriedBySync(t *testing.T) {
 		}()
 
 		volumeID := "test-fail-retry-surfaces-vol"
-		vol, err := server.getOrCreateVolume(volumeID)
+		vol, err := server.getOrCreateVolume(t.Context(), volumeID)
 		if err != nil {
 			t.Fatalf("getOrCreateVolume failed: %v", err)
 		}
@@ -278,7 +278,7 @@ func TestSync_DoesNotPayForPacksSealedEarlier(t *testing.T) {
 	}()
 
 	volumeID := "test-sync-early-sealed-vol"
-	vol, err := server.getOrCreateVolume(volumeID)
+	vol, err := server.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}

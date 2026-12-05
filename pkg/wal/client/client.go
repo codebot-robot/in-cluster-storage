@@ -37,7 +37,6 @@ import (
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
 	otelcodes "go.opentelemetry.io/otel/codes"
-	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -394,7 +393,7 @@ func openStream(ctx context.Context, dir string, streamID uuid.UUID, target stri
 		retainedBytes += int64(wal.ClientHeaderSize + len(rec.Payload))
 	}
 
-	logger := scoped.Log(trace.ContextWithSpanContext(ctx, trace.SpanContext{})).WithValues("stream", streamID.String())
+	logger := scoped.Log(ctx).WithValues("stream", streamID.String())
 	cancelCtx, cancelFunc := context.WithCancel(scoped.WithLog(context.Background(), logger))
 
 	s := &streamImpl{
@@ -437,7 +436,7 @@ func openStream(ctx context.Context, dir string, streamID uuid.UUID, target stri
 
 	// Start background replication loop
 	s.wg.Add(1)
-	go s.backgroundReplicationLoop(trace.SpanContextFromContext(ctx))
+	go s.backgroundReplicationLoop()
 
 	helloTimeout := 5 * time.Second
 	if deadline, ok := ctx.Deadline(); ok {
@@ -945,7 +944,7 @@ func (s *streamImpl) retryDegradedTruncate(ctx context.Context) bool {
 	}
 }
 
-func (s *streamImpl) backgroundReplicationLoop(initialSpanContext trace.SpanContext) {
+func (s *streamImpl) backgroundReplicationLoop() {
 	defer close(s.replicationDone)
 	defer s.wg.Done()
 
@@ -974,13 +973,7 @@ func (s *streamImpl) backgroundReplicationLoop(initialSpanContext trace.SpanCont
 			continue
 		}
 
-		helloParent := initialSpanContext
-		select {
-		case <-s.initialHelloAckDone:
-			helloParent = trace.SpanContext{}
-		default:
-		}
-		err := s.runStreamSession(helloParent)
+		err := s.runStreamSession()
 		if err != nil && !errors.Is(err, context.Canceled) && status.Code(err) != codes.Canceled {
 			s.mu.Lock()
 			s.lastSessionErr = err
@@ -1037,7 +1030,7 @@ func (s *streamImpl) backgroundReplicationLoop(initialSpanContext trace.SpanCont
 	}
 }
 
-func (s *streamImpl) runStreamSession(helloParent trace.SpanContext) error {
+func (s *streamImpl) runStreamSession() error {
 	select {
 	case <-s.closing:
 		return nil
@@ -1052,11 +1045,7 @@ func (s *streamImpl) runStreamSession(helloParent trace.SpanContext) error {
 		return errors.New("gRPC client is nil")
 	}
 
-	helloCtx := ctx
-	if helloParent.IsValid() {
-		helloCtx = trace.ContextWithSpanContext(ctx, helloParent)
-	}
-	stream, helloAck, err := s.connectAndHello(helloCtx, client)
+	stream, helloAck, err := s.connectAndHello(ctx, client)
 	if err != nil {
 		return err
 	}

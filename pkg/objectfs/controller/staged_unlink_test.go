@@ -29,7 +29,7 @@ import (
 func newStagedDropVolume(t *testing.T, backend ObjectStorageBackend) (*Server, *Volume) {
 	t.Helper()
 	server := NewTestServer(t, backend)
-	volume, err := server.getOrCreateVolume("test-vol")
+	volume, err := server.getOrCreateVolume(t.Context(), "test-vol")
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}

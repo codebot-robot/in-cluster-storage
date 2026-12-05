@@ -646,7 +646,7 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) *Server {
 	return s
 }
 
-func (s *Server) openStreamForVolume(ctx context.Context, volumeID string, dir string) (walclient.Stream, error) {
+func (s *Server) openStreamForVolume(volumeID string, dir string) (walclient.Stream, error) {
 	if s.wal.streamFactory != nil {
 		return s.wal.streamFactory(volumeID)
 	}
@@ -673,12 +673,12 @@ func (s *Server) openStreamForVolume(ctx context.Context, volumeID string, dir s
 	if len(s.wal.dialOpts) > 0 {
 		walOpts = append(walOpts, walclient.WithDialOptions(s.wal.dialOpts...))
 	}
-	return walclient.Open(ctx, dir, streamID, s.wal.target, walOpts...)
+	return walclient.Open(context.Background(), dir, streamID, s.wal.target, walOpts...)
 }
 
-func (s *Server) createVolumeInstanceLocked(ctx context.Context, volumeID string) (*Volume, error) {
+func (s *Server) createVolumeInstanceLocked(volumeID string) (*Volume, error) {
 	var volumeOptions []VolumeOption
-	stream, err := s.openStreamForVolume(ctx, volumeID, s.wal.dir)
+	stream, err := s.openStreamForVolume(volumeID, s.wal.dir)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open stream for volume %s: %w", volumeID, err)
 	}
@@ -750,7 +750,7 @@ func (s *Server) openVolumeLocked(ctx context.Context, volumeID string) (volume 
 		span.End()
 	}()
 
-	volume, err = s.createVolumeInstanceLocked(openCtx, volumeID)
+	volume, err = s.createVolumeInstanceLocked(volumeID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create volume %s: %w", volumeID, err)
 	}
@@ -765,11 +765,7 @@ func (s *Server) openVolumeLocked(ctx context.Context, volumeID string) (volume 
 	return volume, nil
 }
 
-func (s *Server) getOrCreateVolume(volumeID string) (*Volume, error) {
-	return s.getOrCreateVolumeContext(context.Background(), volumeID)
-}
-
-func (s *Server) getOrCreateVolumeContext(ctx context.Context, volumeID string) (*Volume, error) {
+func (s *Server) getOrCreateVolume(ctx context.Context, volumeID string) (*Volume, error) {
 	if !isValidVolumeID(volumeID) {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid volume ID %q (must match [A-Za-z0-9._-] and not be '.' or '..')", volumeID)
 	}
@@ -1046,7 +1042,7 @@ func (s *Server) Target() string {
 
 // GetVolume returns the Volume instance for the given volumeID, or an error if creation fails.
 func (s *Server) GetVolume(volumeID string) (*Volume, error) {
-	return s.getOrCreateVolume(volumeID)
+	return s.getOrCreateVolume(context.Background(), volumeID)
 }
 
 // CreateVolumeFromSnapshot creates a new volume initialized from a snapshot of a source volume.
@@ -1061,7 +1057,7 @@ func (s *Server) CreateVolumeFromSnapshot(ctx context.Context, newVolumeID, sour
 		return status.Error(codes.InvalidArgument, "snapshot_name is required")
 	}
 
-	sourceVolume, err := s.getOrCreateVolumeContext(ctx, sourceVolumeID)
+	sourceVolume, err := s.getOrCreateVolume(ctx, sourceVolumeID)
 	if err != nil {
 		return volInitError(err)
 	}
@@ -1084,7 +1080,7 @@ func (s *Server) CreateVolumeFromSnapshot(ctx context.Context, newVolumeID, sour
 		return status.Errorf(codes.AlreadyExists, "volume %s already exists", newVolumeID)
 	}
 
-	newVolume, err := s.createVolumeInstanceLocked(context.WithoutCancel(ctx), newVolumeID)
+	newVolume, err := s.createVolumeInstanceLocked(newVolumeID)
 	if err != nil {
 		return fmt.Errorf("failed to create volume %s: %w", newVolumeID, err)
 	}
@@ -1116,8 +1112,7 @@ func withVolume[Response any](ctx context.Context, s *Server, volumeID string,
 		var zero Response
 		return zero, status.Error(codes.InvalidArgument, "volume_id is required")
 	}
-	ctx = grpcutil.ExtractTraceContext(ctx)
-	volume, err := s.getOrCreateVolumeContext(ctx, volumeID)
+	volume, err := s.getOrCreateVolume(ctx, volumeID)
 	if err != nil {
 		var zero Response
 		return zero, volInitError(err)
@@ -1384,7 +1379,6 @@ func (s *Server) Rename(ctx context.Context, req *pb.RenameRequest) (*pb.RenameR
 }
 
 func (s *Server) Fsync(ctx context.Context, req *pb.FsyncRequest) (*pb.FsyncResponse, error) {
-	ctx = grpcutil.ExtractTraceContext(ctx)
 	return withVolume(ctx, s, req.GetVolumeId(),
 		func(volume *Volume) (*pb.FsyncResponse, error) {
 			stagingEpoch, pos, err := volume.FsyncWithEpoch(ctx, req.GetInode(), req.GetBlocking(), req.GetStagingEpoch(), req.GetTrigger())
@@ -1524,7 +1518,7 @@ func (s *Server) WatchVolume(req *pb.WatchVolumeRequest, stream pb.ObjectFSContr
 
 	// The volume is now always loaded so the initial bookmark can carry its position,
 	// whereas previously it was loaded only when a consistency mode was sent.
-	volume, err := s.getOrCreateVolumeContext(grpcutil.ExtractTraceContext(stream.Context()), req.GetVolumeId())
+	volume, err := s.getOrCreateVolume(stream.Context(), req.GetVolumeId())
 	if err != nil {
 		return volInitError(err)
 	}
@@ -1871,7 +1865,7 @@ func (s *Server) findVolume(ctx context.Context, volumeID string) (*Volume, erro
 			return nil, status.Errorf(codes.Internal, "failed to check volume in backend: %v", err)
 		}
 		if len(objects) > 0 {
-			return s.getOrCreateVolumeContext(ctx, volumeID)
+			return s.getOrCreateVolume(ctx, volumeID)
 		}
 	}
 	return nil, status.Errorf(codes.NotFound, "volume %s not found", volumeID)
@@ -2220,7 +2214,7 @@ func (s *Server) RepairVolume(ctx context.Context, req *pb.RepairVolumeRequest) 
 		oldPath = movedPath
 	}
 
-	newStream, err := s.openStreamForVolume(context.WithoutCancel(ctx), volumeID, s.wal.dir)
+	newStream, err := s.openStreamForVolume(volumeID, s.wal.dir)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to reopen stream for volume %s: %v", volumeID, err)
 	}

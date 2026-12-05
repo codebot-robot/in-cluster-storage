@@ -100,7 +100,7 @@ func (c *CSIController) CreateVolume(ctx context.Context, req *csi.CreateVolumeR
 	}
 
 	// Initialize the volume in the server
-	volume, err := c.server.getOrCreateVolumeContext(ctx, volumeID)
+	volume, err := c.server.getOrCreateVolume(ctx, volumeID)
 	if err != nil {
 		if _, ok := status.FromError(err); ok {
 			return nil, err

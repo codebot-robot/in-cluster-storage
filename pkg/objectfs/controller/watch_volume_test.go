@@ -239,7 +239,7 @@ func TestWatchVolume_ConsistencyModeMismatch_SurfacesStatusError(t *testing.T) {
 	client := newWatchTestClient(t, server)
 	volumeID := "test-watch-mismatch-vol"
 
-	volume, err := server.getOrCreateVolume(volumeID)
+	volume, err := server.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}

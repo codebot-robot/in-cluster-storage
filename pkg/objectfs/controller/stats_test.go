@@ -44,7 +44,7 @@ func TestVolume_StatsTracking(t *testing.T) {
 	server := NewTestServer(t, storage)
 
 	volumeID := "test-stats-vol"
-	vol, err := server.getOrCreateVolume(volumeID)
+	vol, err := server.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
@@ -200,7 +200,7 @@ func TestVolume_InodeAllocatorNoReuseAcrossRestart(t *testing.T) {
 			WithServerWAL(walDir, bt.Target, walclient.Witness),
 			WithServerWALDialOptions(bt.DialOpts...),
 		)
-		vol1, err := server1.getOrCreateVolume(volumeID)
+		vol1, err := server1.getOrCreateVolume(t.Context(), volumeID)
 		if err != nil {
 			t.Fatalf("getOrCreateVolume failed: %v", err)
 		}
@@ -241,7 +241,7 @@ func TestVolume_InodeAllocatorNoReuseAcrossRestart(t *testing.T) {
 			WithServerWALDialOptions(bt.DialOpts...),
 		)
 		defer server2.Close()
-		vol2, err := server2.getOrCreateVolume(volumeID)
+		vol2, err := server2.getOrCreateVolume(t.Context(), volumeID)
 		if err != nil {
 			t.Fatalf("getOrCreateVolume failed: %v", err)
 		}
@@ -288,7 +288,7 @@ func TestVolume_InodeAllocatorRecomputeWhenStatsDeleted(t *testing.T) {
 			WithServerWAL(walDir, bt.Target, walclient.Witness),
 			WithServerWALDialOptions(bt.DialOpts...),
 		)
-		vol1, err := server1.getOrCreateVolume(volumeID)
+		vol1, err := server1.getOrCreateVolume(t.Context(), volumeID)
 		if err != nil {
 			t.Fatalf("getOrCreateVolume failed: %v", err)
 		}
@@ -345,7 +345,7 @@ func TestVolume_InodeAllocatorRecomputeWhenStatsDeleted(t *testing.T) {
 			WithServerWAL(walDir, bt.Target, walclient.Witness),
 			WithServerWALDialOptions(bt.DialOpts...),
 		)
-		vol2, err := server2.getOrCreateVolume(volumeID)
+		vol2, err := server2.getOrCreateVolume(t.Context(), volumeID)
 		if err != nil {
 			t.Fatalf("getOrCreateVolume run 2 failed: %v", err)
 		}
@@ -405,7 +405,7 @@ func TestVolume_CrashWithUnappliedBacklogAndRecovery(t *testing.T) {
 			WithServerLocalStorageDir(filepath.Join(dir, "session1")),
 			WithServerMetadataApplierBatchSize(1000),
 		)
-		vol1, err := server1.getOrCreateVolume(volumeID)
+		vol1, err := server1.getOrCreateVolume(t.Context(), volumeID)
 		if err != nil {
 			t.Fatalf("getOrCreateVolume failed: %v", err)
 		}
@@ -446,7 +446,7 @@ func TestVolume_CrashWithUnappliedBacklogAndRecovery(t *testing.T) {
 			WithServerWALDialOptions(bt.DialOpts...),
 			WithServerLocalStorageDir(filepath.Join(dir, "session2")),
 		)
-		_, err := server2.getOrCreateVolume(volumeID)
+		_, err := server2.getOrCreateVolume(t.Context(), volumeID)
 		if err != nil {
 			t.Fatalf("getOrCreateVolume failed: %v", err)
 		}
@@ -494,7 +494,7 @@ func TestVolume_LiveStatsMatchesFullRecountAfterRecovery(t *testing.T) {
 			WithServerLocalStorageDir(session1Dir),
 			WithServerMetadataApplierBatchSize(1000),
 		)
-		vol1, err := server1.getOrCreateVolume(volumeID)
+		vol1, err := server1.getOrCreateVolume(t.Context(), volumeID)
 		if err != nil {
 			t.Fatalf("getOrCreateVolume failed: %v", err)
 		}
@@ -589,7 +589,7 @@ func TestVolume_LiveStatsMatchesFullRecountAfterRecovery(t *testing.T) {
 			WithServerWALDialOptions(bt.DialOpts...),
 			WithServerLocalStorageDir(session1Dir),
 		)
-		vol2, err := server2.getOrCreateVolume(volumeID)
+		vol2, err := server2.getOrCreateVolume(t.Context(), volumeID)
 		if err != nil {
 			t.Fatalf("getOrCreateVolume session 2 failed: %v", err)
 		}
@@ -614,7 +614,7 @@ func TestVolume_LiveStatsMatchesFullRecountAfterRecovery(t *testing.T) {
 			WithServerWALDialOptions(bt.DialOpts...),
 			WithServerLocalStorageDir(session3Dir),
 		)
-		vol3, err := server3.getOrCreateVolume(volumeID)
+		vol3, err := server3.getOrCreateVolume(t.Context(), volumeID)
 		if err != nil {
 			t.Fatalf("getOrCreateVolume session 3 failed: %v", err)
 		}
@@ -638,7 +638,7 @@ func TestVolume_DebugStatsCheckCatchesSkippedUpdate(t *testing.T) {
 	server := NewTestServer(t, storage, WithServerStatsCheck())
 	defer server.Close()
 
-	vol, err := server.getOrCreateVolume("test-debug-check-vol")
+	vol, err := server.getOrCreateVolume(t.Context(), "test-debug-check-vol")
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
@@ -924,7 +924,7 @@ func TestVolume_SequenceNumberContinuityAcrossRestart(t *testing.T) {
 			WithServerWAL(walDir, bt.Target, walclient.Witness),
 			WithServerWALDialOptions(bt.DialOpts...),
 		)
-		vol1, err := server1.getOrCreateVolume(volumeID)
+		vol1, err := server1.getOrCreateVolume(t.Context(), volumeID)
 		if err != nil {
 			t.Fatalf("getOrCreateVolume session 1 failed: %v", err)
 		}
@@ -983,7 +983,7 @@ func TestVolume_SequenceNumberContinuityAcrossRestart(t *testing.T) {
 				return nil
 			})),
 		)
-		vol2, err := server2.getOrCreateVolume(volumeID)
+		vol2, err := server2.getOrCreateVolume(t.Context(), volumeID)
 		if err != nil {
 			t.Fatalf("getOrCreateVolume session 2 failed: %v", err)
 		}
