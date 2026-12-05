@@ -246,16 +246,16 @@ func TestStartStartupSpanAndEndSpan(t *testing.T) {
 		}
 	})
 
-	startupCtx, endStartup := StartStartupSpan(t.Context(), "test.startup")
+	startupCtx, startupSpan := StartStartupSpan(t.Context(), "test.startup")
 	_, childSpan := StartSpan(startupCtx, "test.startup.phase")
 	var childError error
 	EndSpan(childSpan, &childError)
-	endStartup(nil)
-	endStartup(errors.New("ignored after completion"))
+	var startupOK error
+	EndSpan(startupSpan, &startupOK)
 
-	_, endFailed := StartStartupSpan(t.Context(), "test.startup.failed")
+	_, failedStartupSpan := StartStartupSpan(t.Context(), "test.startup.failed")
 	startupError := errors.New("backend unreachable")
-	endFailed(startupError)
+	EndSpan(failedStartupSpan, &startupError)
 
 	_, failedPhase := StartSpan(t.Context(), "test.phase.failed")
 	phaseError := errors.New("certificate missing")

@@ -54,6 +54,9 @@ var (
 const spanStartup = "wal.buffer.startup"
 
 func main() {
+	ctx := scoped.WithLog(context.Background(), klog.Background())
+	scoped.Log(ctx).Info("process starting", "binary", "wal-buffer", "startTime", scoped.ProcessStartTime().UTC().Format(time.RFC3339Nano))
+
 	klog.InitFlags(nil)
 	flag.Parse()
 
@@ -61,13 +64,52 @@ func main() {
 		klog.Fatalf("missing required flag: --backend (e.g. gs://bucket/prefix, s3://bucket/prefix, memory://)")
 	}
 
-	if err := run(); err != nil {
+	if err := run(ctx); err != nil {
 		klog.Fatalf("%v", err)
 	}
 }
 
-func run() (err error) {
-	ctx := scoped.WithLog(context.Background(), klog.Background())
+func startup(ctx context.Context) (listener net.Listener, grpcServer *grpc.Server, srv *buffer.Server, err error) {
+	startupCtx, span := scoped.StartStartupSpan(ctx, spanStartup)
+	defer scoped.EndSpan(span, &err)
+
+	backend, err := objectstore.Open(startupCtx, *backendType)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to initialize backend %q: %w", *backendType, err)
+	}
+	scoped.Log(startupCtx).Info("startup step complete", "step", "objectstore.open", "elapsed", time.Since(scoped.ProcessStartTime()))
+
+	cfg := buffer.ServerConfig{
+		Backend:            backend,
+		DataDir:            *dataDir,
+		DataDirLockTimeout: *dataDirLockTimeout,
+		FlushInterval:      *flushInterval,
+		FlushBytes:         *flushBytes,
+		TailCacheBytes:     *tailCacheBytes,
+		BatchMaxDelay:      *batchMaxDelay,
+		BatchMaxSize:       *batchMaxSize,
+		AcceptUnversioned:  *acceptUnversionedSegments,
+		WriterLockGrace:    *writerLockGrace,
+	}
+
+	srv, err = buffer.NewServerWithRetry(startupCtx, cfg)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to initialize WAL buffer server: %w", err)
+	}
+	scoped.Log(startupCtx).Info("startup step complete", "step", "wal.recover", "elapsed", time.Since(scoped.ProcessStartTime()))
+
+	listener, err = net.Listen("tcp", fmt.Sprintf(":%d", *port))
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to listen on port %d: %w", *port, err)
+	}
+
+	grpcServer = grpc.NewServer()
+	pb.RegisterWalBufferServer(grpcServer, srv)
+
+	return listener, grpcServer, srv, nil
+}
+
+func run(ctx context.Context) error {
 	healthServer, err := healthz.Start(ctx, *healthAddress)
 	if err != nil {
 		return fmt.Errorf("failed to start health server: %w", err)
@@ -88,39 +130,10 @@ func run() (err error) {
 		}
 	}()
 
-	startupCtx, endStartup := scoped.StartStartupSpan(ctx, spanStartup)
-	defer func() { endStartup(err) }()
-
-	backend, err := objectstore.Open(startupCtx, *backendType)
+	listener, grpcServer, srv, err := startup(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to initialize backend %q: %w", *backendType, err)
+		return err
 	}
-
-	cfg := buffer.ServerConfig{
-		Backend:            backend,
-		DataDir:            *dataDir,
-		DataDirLockTimeout: *dataDirLockTimeout,
-		FlushInterval:      *flushInterval,
-		FlushBytes:         *flushBytes,
-		TailCacheBytes:     *tailCacheBytes,
-		BatchMaxDelay:      *batchMaxDelay,
-		BatchMaxSize:       *batchMaxSize,
-		AcceptUnversioned:  *acceptUnversionedSegments,
-		WriterLockGrace:    *writerLockGrace,
-	}
-
-	srv, err := buffer.NewServerWithRetry(startupCtx, cfg)
-	if err != nil {
-		return fmt.Errorf("failed to initialize WAL buffer server: %w", err)
-	}
-
-	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", *port))
-	if err != nil {
-		return fmt.Errorf("failed to listen on port %d: %w", *port, err)
-	}
-
-	grpcServer := grpc.NewServer()
-	pb.RegisterWalBufferServer(grpcServer, srv)
 
 	// Graceful shutdown handling
 	sigChan := make(chan os.Signal, 1)
@@ -132,9 +145,8 @@ func run() (err error) {
 		grpcServer.GracefulStop()
 	}()
 
-	endStartup(nil)
 	healthServer.SetReady(true)
-	scoped.Log(ctx).Info("WAL Buffer Service listening", "port", *port, "lastPosition", srv.LastPosition(), "backend", *backendType, "dataDir", *dataDir)
+	scoped.Log(ctx).Info("WAL Buffer Service listening", "port", *port, "lastPosition", srv.LastPosition(), "backend", *backendType, "dataDir", *dataDir, "elapsed", time.Since(scoped.ProcessStartTime()))
 	serveErr := grpcServer.Serve(listener)
 	healthServer.SetReady(false)
 	if err := srv.Close(); err != nil {

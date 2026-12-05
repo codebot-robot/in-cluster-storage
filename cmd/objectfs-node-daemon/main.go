@@ -73,6 +73,9 @@ const (
 )
 
 func main() {
+	ctx := scoped.WithLog(context.Background(), klog.Background())
+	scoped.Log(ctx).Info("process starting", "binary", "objectfs-node-daemon", "startTime", scoped.ProcessStartTime().UTC().Format(time.RFC3339Nano))
+
 	klog.InitFlags(nil)
 	flag.Parse()
 
@@ -83,19 +86,56 @@ func main() {
 		klog.Fatal("--fuse-holder-socket must be provided")
 	}
 
-	if err := run(); err != nil {
+	if err := run(ctx); err != nil {
 		klog.Fatalf("%v", err)
 	}
 }
 
-func run() (err error) {
-	ctx := scoped.WithLog(context.Background(), klog.Background())
+func startup(ctx context.Context) (listener net.Listener, server *grpc.Server, driver *objectFSDriver, err error) {
+	startupCtx, span := scoped.StartStartupSpan(ctx, spanStartup)
+	defer scoped.EndSpan(span, &err)
 
 	proto, addr, err := parseEndpoint(*endpoint)
 	if err != nil {
-		return err
+		return nil, nil, nil, err
 	}
 
+	server = grpc.NewServer(
+		grpc.UnaryInterceptor(grpcutil.UnaryServerInterceptor()),
+		grpc.StreamInterceptor(grpcutil.StreamServerInterceptor()),
+	)
+
+	driver, err = newDriver(startupCtx, *nodeID, *controllerAddress, *cacheDir, *cacheSizeMB*1024*1024, *diskCacheSizeMB*1024*1024, *controllerRPCTimeout, *controllerSyncTimeout, *syncOnClose, *backgroundSyncInterval, *clientCertDir, *insecureFlag, *fuseHolderSocket)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to initialize driver: %w", err)
+	}
+	scoped.Log(startupCtx).Info("startup step complete", "step", "driver.init", "elapsed", time.Since(scoped.ProcessStartTime()))
+
+	driver.debug = *debug
+	if err := driver.reattachHeldMounts(startupCtx); err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to re-attach held mounts: %w", err)
+	}
+	scoped.Log(startupCtx).Info("startup step complete", "step", "reattach", "elapsed", time.Since(scoped.ProcessStartTime()))
+
+	if proto == "unix" {
+		addr = filepath.FromSlash(addr)
+		if err := os.Remove(addr); err != nil && !os.IsNotExist(err) {
+			return nil, nil, nil, fmt.Errorf("failed to remove %s: %w", addr, err)
+		}
+	}
+
+	listener, err = net.Listen(proto, addr)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to listen: %w", err)
+	}
+
+	csi.RegisterIdentityServer(server, driver)
+	csi.RegisterNodeServer(server, driver)
+
+	return listener, server, driver, nil
+}
+
+func run(ctx context.Context) error {
 	healthServer, err := healthz.Start(ctx, *healthAddress)
 	if err != nil {
 		return fmt.Errorf("failed to start health server: %w", err)
@@ -116,21 +156,9 @@ func run() (err error) {
 		}
 	}()
 
-	startupCtx, endStartup := scoped.StartStartupSpan(ctx, spanStartup)
-	defer func() { endStartup(err) }()
-
-	server := grpc.NewServer(
-		grpc.UnaryInterceptor(grpcutil.UnaryServerInterceptor()),
-		grpc.StreamInterceptor(grpcutil.StreamServerInterceptor()),
-	)
-
-	driver, err := newDriver(startupCtx, *nodeID, *controllerAddress, *cacheDir, *cacheSizeMB*1024*1024, *diskCacheSizeMB*1024*1024, *controllerRPCTimeout, *controllerSyncTimeout, *syncOnClose, *backgroundSyncInterval, *clientCertDir, *insecureFlag, *fuseHolderSocket)
+	listener, server, driver, err := startup(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to initialize driver: %w", err)
-	}
-	driver.debug = *debug
-	if err := driver.reattachHeldMounts(startupCtx); err != nil {
-		return fmt.Errorf("failed to re-attach held mounts: %w", err)
+		return err
 	}
 	defer func() {
 		if closeErr := driver.Close(); closeErr != nil {
@@ -138,24 +166,8 @@ func run() (err error) {
 		}
 	}()
 
-	if proto == "unix" {
-		addr = filepath.FromSlash(addr)
-		if err := os.Remove(addr); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("failed to remove %s: %w", addr, err)
-		}
-	}
-
-	listener, err := net.Listen(proto, addr)
-	if err != nil {
-		return fmt.Errorf("failed to listen: %w", err)
-	}
-
-	csi.RegisterIdentityServer(server, driver)
-	csi.RegisterNodeServer(server, driver)
-
-	endStartup(nil)
 	healthServer.SetReady(true)
-	scoped.Log(ctx).Info("ObjectFS CSI driver listening", "endpoint", *endpoint)
+	scoped.Log(ctx).Info("ObjectFS CSI driver listening", "endpoint", *endpoint, "elapsed", time.Since(scoped.ProcessStartTime()))
 	serveErr := server.Serve(listener)
 	healthServer.SetReady(false)
 	if serveErr != nil {

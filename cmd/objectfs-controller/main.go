@@ -242,6 +242,9 @@ func parseEndpoint(endpoint string) (string, string, error) {
 }
 
 func main() {
+	ctx := scoped.WithLog(context.Background(), klog.Background())
+	scoped.Log(ctx).Info("process starting", "binary", "objectfs-controller", "startTime", scoped.ProcessStartTime().UTC().Format(time.RFC3339Nano))
+
 	klog.InitFlags(nil)
 	options := NewOptions()
 	options.AddFlags(flag.CommandLine)
@@ -251,22 +254,23 @@ func main() {
 		klog.Fatalf("%v", err)
 	}
 
-	if err := run(*options); err != nil {
+	if err := run(ctx, *options); err != nil {
 		klog.Fatalf("%v", err)
 	}
 }
 
-func run(options Options) (err error) {
-	ctx := scoped.WithLog(context.Background(), klog.Background())
-	healthServer, err := healthz.Start(ctx, options.HealthAddress)
-	if err != nil {
-		return fmt.Errorf("failed to start health server: %w", err)
-	}
-	defer func() {
-		if closeErr := healthServer.Close(context.Background()); closeErr != nil {
-			scoped.Log(ctx).Error(closeErr, "failed to close health server")
-		}
-	}()
+type startedController struct {
+	listener    net.Listener
+	grpcServer  *grpc.Server
+	csiListener net.Listener
+	csiServer   *grpc.Server
+	server      *controller.Server
+	tableCache  *pebble.Cache
+}
+
+func startup(ctx context.Context, options Options) (started *startedController, err error) {
+	startupCtx, span := scoped.StartStartupSpan(ctx, spanStartup)
+	defer scoped.EndSpan(span, &err)
 
 	// Controller registration uses explicit options: WithDisableWAL(true)
 	// (stream is the source of truth, position and rows move in one batch),
@@ -274,9 +278,9 @@ func run(options Options) (err error) {
 	// keeps Pebble's ramp default (starts at min(256KB, MemTableSize) and doubles up to 4MB).
 	var tableOptions []table.Option
 	tableOptions = append(tableOptions, table.WithDisableWAL(true)) // stream is the source of truth, position and rows move in one batch
+	var tableCache *pebble.Cache
 	if options.MetadataIndexCacheMB > 0 {
-		tableCache := pebble.NewCache(int64(options.MetadataIndexCacheMB) * 1024 * 1024)
-		defer tableCache.Unref()
+		tableCache = pebble.NewCache(int64(options.MetadataIndexCacheMB) * 1024 * 1024)
 		tableOptions = append(tableOptions, table.WithCache(tableCache))
 	}
 	if options.AcceptUnversionedSegments {
@@ -285,23 +289,11 @@ func run(options Options) (err error) {
 	}
 	sds.RegisterIndexFactory(table.NewFactory(tableOptions...))
 
-	shutdownTelemetry, err := otlp.Setup(ctx, "objectfs-controller")
-	if err != nil {
-		return fmt.Errorf("failed to initialize telemetry: %w", err)
-	}
-	defer func() {
-		if shutdownErr := shutdownTelemetry(context.Background()); shutdownErr != nil {
-			scoped.Log(ctx).Error(shutdownErr, "failed to shut down telemetry")
-		}
-	}()
-
-	startupCtx, endStartup := scoped.StartStartupSpan(ctx, spanStartup)
-	defer func() { endStartup(err) }()
-
 	backend, err := objectstore.Open(startupCtx, options.Backend)
 	if err != nil {
-		return fmt.Errorf("failed to initialize backend %q: %w", options.Backend, err)
+		return nil, fmt.Errorf("failed to initialize backend %q: %w", options.Backend, err)
 	}
+	scoped.Log(startupCtx).Info("startup step complete", "step", "objectstore.open", "elapsed", time.Since(scoped.ProcessStartTime()))
 
 	var serverOptions []controller.ServerOption
 	if options.MetadataIndex != "" {
@@ -345,7 +337,7 @@ func run(options Options) (err error) {
 	serverOptions = append(serverOptions, controller.WithServerMetadataDurability(options.MetadataDurability))
 	walDurabilityLevel, err := waldurability.ToLevel(options.WALDurability)
 	if err != nil {
-		return fmt.Errorf("invalid WAL durability: %w", err)
+		return nil, fmt.Errorf("invalid WAL durability: %w", err)
 	}
 	serverOptions = append(serverOptions, controller.WithServerWAL(options.WALDir, options.WALTarget, walDurabilityLevel))
 
@@ -358,7 +350,7 @@ func run(options Options) (err error) {
 		)
 	} else {
 		if !grpcutil.DirExists(options.ServerCertDir) {
-			return fmt.Errorf("server certificate directory %s does not exist; pass --insecure for plaintext local dev", options.ServerCertDir)
+			return nil, fmt.Errorf("server certificate directory %s does not exist; pass --insecure for plaintext local dev", options.ServerCertDir)
 		}
 
 		checkLeafExpiry(ctx, filepath.Join(options.ServerCertDir, "tls.crt"), time.Now())
@@ -377,8 +369,9 @@ func run(options Options) (err error) {
 
 		tlsCreds, err := grpcutil.NewServerTLSFromDir(startupCtx, options.ServerCertDir)
 		if err != nil {
-			return fmt.Errorf("failed to load server TLS credentials from %s: %w", options.ServerCertDir, err)
+			return nil, fmt.Errorf("failed to load server TLS credentials from %s: %w", options.ServerCertDir, err)
 		}
+		scoped.Log(startupCtx).Info("startup step complete", "step", "grpcutil.tls.load", "elapsed", time.Since(scoped.ProcessStartTime()))
 
 		ns := options.Namespace
 		if ns == "" {
@@ -400,7 +393,7 @@ func run(options Options) (err error) {
 	}
 	server := controller.NewServer(backend, serverOptions...)
 	if err := server.Start(ctx); err != nil {
-		return fmt.Errorf("failed to start server: %w", err)
+		return nil, fmt.Errorf("failed to start server: %w", err)
 	}
 	csiController := controller.NewCSIController(server)
 
@@ -412,23 +405,24 @@ func run(options Options) (err error) {
 	csi.RegisterIdentityServer(grpcServer, csiController)
 	csi.RegisterControllerServer(grpcServer, csiController)
 
+	var csiListener net.Listener
 	var csiServer *grpc.Server
 	if options.CSIEndpoint != "" {
 		proto, addr, err := parseEndpoint(options.CSIEndpoint)
 		if err != nil {
-			return fmt.Errorf("failed to parse csi-endpoint %s: %w", options.CSIEndpoint, err)
+			return nil, fmt.Errorf("failed to parse csi-endpoint %s: %w", options.CSIEndpoint, err)
 		}
 
 		if proto == "unix" {
 			addr = filepath.FromSlash(addr)
 			if err := os.Remove(addr); err != nil && !os.IsNotExist(err) {
-				return fmt.Errorf("failed to remove %s: %w", addr, err)
+				return nil, fmt.Errorf("failed to remove %s: %w", addr, err)
 			}
 		}
 
-		csiListener, err := net.Listen(proto, addr)
+		csiListener, err = net.Listen(proto, addr)
 		if err != nil {
-			return fmt.Errorf("failed to listen on CSI endpoint %s: %w", options.CSIEndpoint, err)
+			return nil, fmt.Errorf("failed to listen on CSI endpoint %s: %w", options.CSIEndpoint, err)
 		}
 
 		csiServer = grpc.NewServer(
@@ -437,18 +431,60 @@ func run(options Options) (err error) {
 		)
 		csi.RegisterIdentityServer(csiServer, csiController)
 		csi.RegisterControllerServer(csiServer, csiController)
-
-		go func() {
-			scoped.Log(ctx).Info("ObjectFS CSI controller listening", "endpoint", options.CSIEndpoint)
-			if err := csiServer.Serve(csiListener); err != nil {
-				klog.Fatalf("failed to serve CSI controller: %v", err)
-			}
-		}()
+		scoped.Log(startupCtx).Info("startup step complete", "step", "csi.listen", "elapsed", time.Since(scoped.ProcessStartTime()))
 	}
 
 	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", options.Port))
 	if err != nil {
-		return fmt.Errorf("failed to listen: %w", err)
+		return nil, fmt.Errorf("failed to listen: %w", err)
+	}
+
+	return &startedController{
+		listener:    listener,
+		grpcServer:  grpcServer,
+		csiListener: csiListener,
+		csiServer:   csiServer,
+		server:      server,
+		tableCache:  tableCache,
+	}, nil
+}
+
+func run(ctx context.Context, options Options) error {
+	healthServer, err := healthz.Start(ctx, options.HealthAddress)
+	if err != nil {
+		return fmt.Errorf("failed to start health server: %w", err)
+	}
+	defer func() {
+		if closeErr := healthServer.Close(context.Background()); closeErr != nil {
+			scoped.Log(ctx).Error(closeErr, "failed to close health server")
+		}
+	}()
+
+	shutdownTelemetry, err := otlp.Setup(ctx, "objectfs-controller")
+	if err != nil {
+		return fmt.Errorf("failed to initialize telemetry: %w", err)
+	}
+	defer func() {
+		if shutdownErr := shutdownTelemetry(context.Background()); shutdownErr != nil {
+			scoped.Log(ctx).Error(shutdownErr, "failed to shut down telemetry")
+		}
+	}()
+
+	started, err := startup(ctx, options)
+	if err != nil {
+		return err
+	}
+	if started.tableCache != nil {
+		defer started.tableCache.Unref()
+	}
+
+	if started.csiServer != nil {
+		go func() {
+			scoped.Log(ctx).Info("ObjectFS CSI controller listening", "endpoint", options.CSIEndpoint)
+			if err := started.csiServer.Serve(started.csiListener); err != nil {
+				klog.Fatalf("failed to serve CSI controller: %v", err)
+			}
+		}()
 	}
 
 	sigChan := make(chan os.Signal, 1)
@@ -457,19 +493,18 @@ func run(options Options) (err error) {
 		<-sigChan
 		scoped.Log(ctx).Info("Shutting down ObjectFS controller...")
 		healthServer.SetReady(false)
-		server.BeginShutdown()
-		if csiServer != nil {
-			csiServer.GracefulStop()
+		started.server.BeginShutdown()
+		if started.csiServer != nil {
+			started.csiServer.GracefulStop()
 		}
-		grpcServer.GracefulStop()
+		started.grpcServer.GracefulStop()
 	}()
 
-	endStartup(nil)
 	healthServer.SetReady(true)
-	scoped.Log(ctx).Info("ObjectFS Controller listening", "port", options.Port, "flushInterval", options.FlushInterval)
-	serveErr := grpcServer.Serve(listener)
+	scoped.Log(ctx).Info("ObjectFS Controller listening", "port", options.Port, "flushInterval", options.FlushInterval, "elapsed", time.Since(scoped.ProcessStartTime()))
+	serveErr := started.grpcServer.Serve(started.listener)
 	healthServer.SetReady(false)
-	if err := server.Shutdown(ctx, options.ShutdownTimeout, shutdownRetryInterval); err != nil {
+	if err := started.server.Shutdown(ctx, options.ShutdownTimeout, shutdownRetryInterval); err != nil {
 		scoped.Log(ctx).Error(err, "failed to shutdown server")
 		klog.Flush()
 		os.Exit(1)
