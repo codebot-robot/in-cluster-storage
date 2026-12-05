@@ -29,8 +29,11 @@ import (
 
 	"github.com/fsnotify/fsnotify"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/credentials"
 )
+
+const spanTLSLoad = "grpcutil.tls.load"
 
 // CertReloader dynamically monitors and reloads TLS certificates and trust pools from a directory.
 type CertReloader struct {
@@ -141,7 +144,10 @@ func (r *CertReloader) run(ctx context.Context) {
 
 // NewCertReloader initializes a reloader that watches dir for certificate updates
 // and periodically reloads trust material.
-func NewCertReloader(ctx context.Context, dir string) (*CertReloader, error) {
+func NewCertReloader(ctx context.Context, dir string) (reloader *CertReloader, err error) {
+	ctx, span := scoped.StartSpan(ctx, spanTLSLoad)
+	defer scoped.EndSpan(span, &err)
+
 	if dir == "" {
 		return nil, fmt.Errorf("certificate directory path must not be empty")
 	}
@@ -179,7 +185,7 @@ func NewCertReloader(ctx context.Context, dir string) (*CertReloader, error) {
 		}
 	}
 
-	go r.run(ctx)
+	go r.run(trace.ContextWithSpanContext(ctx, trace.SpanContext{}))
 
 	return r, nil
 }

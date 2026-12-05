@@ -51,7 +51,12 @@ var (
 	writerLockGrace           = flag.Duration("writer-lock-grace", buffer.DefaultWriterLockGrace, "Grace period for stream writer lock reservation after holder disconnects")
 )
 
+const spanStartup = "wal.buffer.startup"
+
 func main() {
+	ctx := scoped.WithLog(context.Background(), klog.Background())
+	scoped.Log(ctx).Info("process starting", "binary", "wal-buffer", "startTime", scoped.ProcessStartTime().UTC().Format(time.RFC3339Nano))
+
 	klog.InitFlags(nil)
 	flag.Parse()
 
@@ -59,33 +64,20 @@ func main() {
 		klog.Fatalf("missing required flag: --backend (e.g. gs://bucket/prefix, s3://bucket/prefix, memory://)")
 	}
 
-	ctx := scoped.WithLog(context.Background(), klog.Background())
-	healthServer, err := healthz.Start(ctx, *healthAddress)
-	if err != nil {
-		scoped.Log(ctx).Error(err, "failed to start health server")
-		os.Exit(1)
+	if err := run(ctx); err != nil {
+		klog.Fatalf("%v", err)
 	}
-	defer func() {
-		if closeErr := healthServer.Close(context.Background()); closeErr != nil {
-			scoped.Log(ctx).Error(closeErr, "failed to close health server")
-		}
-	}()
+}
 
-	shutdownTelemetry, err := otlp.Setup(ctx, "wal-buffer")
-	if err != nil {
-		scoped.Log(ctx).Error(err, "failed to initialize telemetry")
-		os.Exit(1)
-	}
-	defer func() {
-		if shutdownErr := shutdownTelemetry(context.Background()); shutdownErr != nil {
-			scoped.Log(ctx).Error(shutdownErr, "failed to shut down telemetry")
-		}
-	}()
+func startup(ctx context.Context) (listener net.Listener, grpcServer *grpc.Server, srv *buffer.Server, err error) {
+	startupCtx, span := scoped.StartStartupSpan(ctx, spanStartup)
+	defer scoped.EndSpan(span, &err)
 
-	backend, err := objectstore.Open(ctx, *backendType)
+	backend, err := objectstore.Open(startupCtx, *backendType)
 	if err != nil {
-		klog.Fatalf("failed to initialize backend %q: %v", *backendType, err)
+		return nil, nil, nil, fmt.Errorf("failed to initialize backend %q: %w", *backendType, err)
 	}
+	scoped.Log(startupCtx).Info("startup step complete", "step", "objectstore.open", "elapsed", time.Since(scoped.ProcessStartTime()))
 
 	cfg := buffer.ServerConfig{
 		Backend:            backend,
@@ -100,18 +92,48 @@ func main() {
 		WriterLockGrace:    *writerLockGrace,
 	}
 
-	srv, err := buffer.NewServerWithRetry(ctx, cfg)
+	srv, err = buffer.NewServerWithRetry(startupCtx, cfg)
 	if err != nil {
-		klog.Fatalf("failed to initialize WAL buffer server: %v", err)
+		return nil, nil, nil, fmt.Errorf("failed to initialize WAL buffer server: %w", err)
+	}
+	scoped.Log(startupCtx).Info("startup step complete", "step", "wal.recover", "elapsed", time.Since(scoped.ProcessStartTime()))
+
+	listener, err = net.Listen("tcp", fmt.Sprintf(":%d", *port))
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to listen on port %d: %w", *port, err)
 	}
 
-	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", *port))
-	if err != nil {
-		klog.Fatalf("failed to listen on port %d: %v", *port, err)
-	}
-
-	grpcServer := grpc.NewServer()
+	grpcServer = grpc.NewServer()
 	pb.RegisterWalBufferServer(grpcServer, srv)
+
+	return listener, grpcServer, srv, nil
+}
+
+func run(ctx context.Context) error {
+	healthServer, err := healthz.Start(ctx, *healthAddress)
+	if err != nil {
+		return fmt.Errorf("failed to start health server: %w", err)
+	}
+	defer func() {
+		if closeErr := healthServer.Close(context.Background()); closeErr != nil {
+			scoped.Log(ctx).Error(closeErr, "failed to close health server")
+		}
+	}()
+
+	shutdownTelemetry, err := otlp.Setup(ctx, "wal-buffer")
+	if err != nil {
+		return fmt.Errorf("failed to initialize telemetry: %w", err)
+	}
+	defer func() {
+		if shutdownErr := shutdownTelemetry(context.Background()); shutdownErr != nil {
+			scoped.Log(ctx).Error(shutdownErr, "failed to shut down telemetry")
+		}
+	}()
+
+	listener, grpcServer, srv, err := startup(ctx)
+	if err != nil {
+		return err
+	}
 
 	// Graceful shutdown handling
 	sigChan := make(chan os.Signal, 1)
@@ -124,15 +146,14 @@ func main() {
 	}()
 
 	healthServer.SetReady(true)
-	scoped.Log(ctx).Info("WAL Buffer Service listening", "port", *port, "lastPosition", srv.LastPosition(), "backend", *backendType, "dataDir", *dataDir)
+	scoped.Log(ctx).Info("WAL Buffer Service listening", "port", *port, "lastPosition", srv.LastPosition(), "backend", *backendType, "dataDir", *dataDir, "elapsed", time.Since(scoped.ProcessStartTime()))
 	serveErr := grpcServer.Serve(listener)
 	healthServer.SetReady(false)
 	if err := srv.Close(); err != nil {
-		scoped.Log(ctx).Error(err, "failed to close server on shutdown")
-		klog.Flush()
-		os.Exit(1)
+		return fmt.Errorf("failed to close server on shutdown: %w", err)
 	}
 	if serveErr != nil {
-		klog.Fatalf("failed to serve: %v", serveErr)
+		return fmt.Errorf("failed to serve: %w", serveErr)
 	}
+	return nil
 }

@@ -28,6 +28,7 @@ import (
 	"github.com/go-logr/logr/funcr"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
@@ -230,5 +231,59 @@ func TestError(t *testing.T) {
 		!okRetry || !gotRetry.AsBool() ||
 		!okDelay || gotDelay.AsString() != "5s" {
 		t.Fatalf("unexpected event attributes: %v", event.Attributes)
+	}
+}
+
+func TestStartStartupSpanAndEndSpan(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	tracerProvider := trace.NewTracerProvider(trace.WithSyncer(exporter))
+	previousProvider := otel.GetTracerProvider()
+	otel.SetTracerProvider(tracerProvider)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previousProvider)
+		if err := tracerProvider.Shutdown(context.WithoutCancel(t.Context())); err != nil {
+			t.Errorf("failed to shut down tracer provider: %v", err)
+		}
+	})
+
+	startupCtx, startupSpan := StartStartupSpan(t.Context(), "test.startup")
+	_, childSpan := StartSpan(startupCtx, "test.startup.phase")
+	var childError error
+	EndSpan(childSpan, &childError)
+	var startupOK error
+	EndSpan(startupSpan, &startupOK)
+
+	_, failedStartupSpan := StartStartupSpan(t.Context(), "test.startup.failed")
+	startupError := errors.New("backend unreachable")
+	EndSpan(failedStartupSpan, &startupError)
+
+	_, failedPhase := StartSpan(t.Context(), "test.phase.failed")
+	phaseError := errors.New("certificate missing")
+	EndSpan(failedPhase, &phaseError)
+
+	spans := exporter.GetSpans()
+	if len(spans) != 4 {
+		t.Fatalf("expected 4 spans, got %d", len(spans))
+	}
+	byName := make(map[string]tracetest.SpanStub, len(spans))
+	for _, span := range spans {
+		byName[span.Name] = span
+	}
+
+	okStartup := byName["test.startup"]
+	if !okStartup.StartTime.Equal(ProcessStartTime()) || okStartup.Status.Code != codes.Unset || len(okStartup.Events) != 0 {
+		t.Fatalf("unexpected ok startup span: start=%v want=%v status=%+v events=%d",
+			okStartup.StartTime, ProcessStartTime(), okStartup.Status, len(okStartup.Events))
+	}
+	if byName["test.startup.phase"].Parent.SpanID() != okStartup.SpanContext.SpanID() {
+		t.Fatalf("expected child span parent %s, got %s", okStartup.SpanContext.SpanID(), byName["test.startup.phase"].Parent.SpanID())
+	}
+	failedStartup := byName["test.startup.failed"]
+	if failedStartup.Status.Code != codes.Error || failedStartup.Status.Description != startupError.Error() || len(failedStartup.Events) != 0 {
+		t.Fatalf("unexpected failed startup span: status=%+v events=%d", failedStartup.Status, len(failedStartup.Events))
+	}
+	failedPhaseSpan := byName["test.phase.failed"]
+	if failedPhaseSpan.Status.Code != codes.Error || failedPhaseSpan.Status.Description != phaseError.Error() || len(failedPhaseSpan.Events) != 0 {
+		t.Fatalf("unexpected failed phase span: status=%+v events=%d", failedPhaseSpan.Status, len(failedPhaseSpan.Events))
 	}
 }

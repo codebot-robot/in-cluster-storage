@@ -22,13 +22,18 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped/otlp"
+	"github.com/google/uuid"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	colmetricpb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
@@ -42,6 +47,7 @@ func prepareTestEnv(t *testing.T) {
 		"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
 		"OTEL_EXPORTER_OTLP_COMPRESSION", "OTEL_EXPORTER_OTLP_TRACES_COMPRESSION",
 		"OTEL_EXPORTER_OTLP_METRICS_COMPRESSION", "OTEL_SERVICE_NAME",
+		"OTEL_RESOURCE_ATTRIBUTES",
 	} {
 		t.Setenv(key, "")
 	}
@@ -189,5 +195,50 @@ func TestSetupUnreachableEndpoint(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > bound+500*time.Millisecond {
 		t.Fatalf("shutdown exceeded bound: took %v (bound %v)", elapsed, bound)
+	}
+}
+
+func TestNewResourceProcessIdentity(t *testing.T) {
+	prepareTestEnv(t)
+
+	telemetryResource, err := otlp.NewResource(t.Context(), "objectfs-test-service")
+	if err != nil {
+		t.Fatalf("NewResource failed: %v", err)
+	}
+	secondResource, err := otlp.NewResource(t.Context(), "objectfs-test-service")
+	if err != nil {
+		t.Fatalf("second NewResource failed: %v", err)
+	}
+
+	exporter := tracetest.NewInMemoryExporter()
+	tracerProvider := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter), sdktrace.WithResource(telemetryResource))
+	otel.SetTracerProvider(tracerProvider)
+	t.Cleanup(func() {
+		if err := tracerProvider.Shutdown(context.WithoutCancel(t.Context())); err != nil {
+			t.Errorf("failed to shut down tracer provider: %v", err)
+		}
+	})
+
+	_, span := scoped.StartSpan(t.Context(), "test.identity")
+	span.End()
+
+	spans := exporter.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("expected 1 span, got %d", len(spans))
+	}
+	attributes := attribute.NewSet(spans[0].Resource.Attributes()...)
+	gotService, _ := attributes.Value("service.name")
+	gotInstance, _ := attributes.Value("service.instance.id")
+	gotCreated, _ := attributes.Value("process.creation.time")
+	gotPID, _ := attributes.Value("process.pid")
+	secondInstance, _ := secondResource.Set().Value("service.instance.id")
+
+	parsedCreated, parseErr := time.Parse(time.RFC3339Nano, gotCreated.AsString())
+	if _, uuidErr := uuid.Parse(gotInstance.AsString()); gotService.AsString() != "objectfs-test-service" ||
+		uuidErr != nil || secondInstance.AsString() != gotInstance.AsString() ||
+		parseErr != nil || !parsedCreated.Equal(scoped.ProcessStartTime().UTC()) ||
+		gotPID.AsInt64() != int64(os.Getpid()) {
+		t.Fatalf("unexpected resource attributes: service=%q instance=%q(%q) created=%q pid=%d",
+			gotService.AsString(), gotInstance.AsString(), secondInstance.AsString(), gotCreated.AsString(), gotPID.AsInt64())
 	}
 }

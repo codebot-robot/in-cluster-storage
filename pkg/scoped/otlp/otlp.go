@@ -27,7 +27,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
+	"github.com/google/uuid"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -40,11 +43,33 @@ import (
 // context passed to the shutdown function has no deadline.
 const DefaultShutdownTimeout = 5 * time.Second
 
+var processInstanceID = uuid.NewString()
+
 func noopShutdown(context.Context) error { return nil }
 
 func endpointConfigured(signalEnvVar string) bool {
 	return strings.TrimSpace(os.Getenv(signalEnvVar)) != "" ||
 		strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")) != ""
+}
+
+// NewResource constructs the OpenTelemetry resource for this process execution,
+// setting service.instance.id, process.creation.time, process.pid, and
+// service.name before applying environment and telemetry SDK detectors.
+func NewResource(ctx context.Context, serviceName string) (*resource.Resource, error) {
+	attributes := []attribute.KeyValue{
+		semconv.ServiceInstanceID(processInstanceID),
+		semconv.ProcessCreationTime(scoped.ProcessStartTime().UTC().Format(time.RFC3339Nano)),
+		semconv.ProcessPID(os.Getpid()),
+	}
+	if serviceName != "" {
+		attributes = append(attributes, semconv.ServiceName(serviceName))
+	}
+	return resource.New(
+		ctx,
+		resource.WithAttributes(attributes...),
+		resource.WithFromEnv(),
+		resource.WithTelemetrySDK(),
+	)
 }
 
 // Setup installs global OpenTelemetry tracer and meter providers exporting over
@@ -61,11 +86,7 @@ func Setup(ctx context.Context, serviceName string) (func(context.Context) error
 		return noopShutdown, nil
 	}
 
-	resourceOptions := []resource.Option{resource.WithFromEnv(), resource.WithTelemetrySDK()}
-	if serviceName != "" {
-		resourceOptions = append([]resource.Option{resource.WithAttributes(semconv.ServiceName(serviceName))}, resourceOptions...)
-	}
-	telemetryResource, err := resource.New(ctx, resourceOptions...)
+	telemetryResource, err := NewResource(ctx, serviceName)
 	if err != nil {
 		return nil, fmt.Errorf("build telemetry resource: %w", err)
 	}
