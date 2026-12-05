@@ -54,6 +54,8 @@ const (
 	defaultStartupRetryInitialBackoff = 1 * time.Second
 	defaultStartupRetryMaxBackoff     = 15 * time.Second
 
+	defaultFlushRetryInterval = 5 * time.Second
+
 	spanFlush                = "wal.buffer.flush"
 	spanStartupRecover       = "wal.buffer.startup.recover"
 	spanStartupLock          = "wal.buffer.startup.lock"
@@ -72,6 +74,7 @@ const (
 	flushTriggerSizeThreshold flushTrigger = "size_threshold"
 	flushTriggerExplicit      flushTrigger = "explicit"
 	flushTriggerPeriodic      flushTrigger = "periodic"
+	flushTriggerRetry         flushTrigger = "retry"
 )
 
 // Clock provides time operations for Server.
@@ -355,6 +358,9 @@ type Server struct {
 
 	// Lifecycle and background worker coordination (self-synchronized; not guarded by a mutex).
 
+	// flushRetry schedules a retry flush after a failed flush and is stopped on success.
+	flushRetry *time.Timer
+
 	// stopChan is closed on Server.Close to signal background workers and sessions to terminate.
 	stopChan chan struct{}
 
@@ -558,8 +564,10 @@ func NewServer(ctx context.Context, cfg ServerConfig) (server *Server, err error
 		unflushedBytes:      unflushedBytes,
 		incomingChan:        make(chan incomingItem, 1024),
 		tailWaiters:         make(map[chan struct{}]struct{}),
+		flushRetry:          time.NewTimer(defaultFlushRetryInterval),
 		stopChan:            make(chan struct{}),
 	}
+	s.flushRetry.Stop()
 	s.flushCond = sync.NewCond(&s.flushMu)
 
 	// Populate initial streams state
@@ -1662,23 +1670,34 @@ func (s *Server) ActiveLoops() int {
 	return int(s.activeLoops.Load())
 }
 
+// periodicFlushLoop flushes buffered WAL segments on the configured interval
+// and retries after defaultFlushRetryInterval whenever a flush fails.
+// s.flushRetry is created stopped, reset on flush failure, and stopped on
+// flush success, so a healthy server only wakes on the periodic ticker.
 func (s *Server) periodicFlushLoop(interval time.Duration) {
 	defer s.periodicFlushWg.Done()
 	defer s.activeLoops.Add(-1)
 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	defer s.flushRetry.Stop()
+
+	runFlush := func(trigger flushTrigger) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if _, err := s.flushInternal(ctx, trigger); err != nil {
+			scoped.Log(ctx).Error(err, "background flush failed", "trigger", string(trigger))
+		}
+	}
 
 	for {
 		select {
 		case <-s.stopChan:
 			return
+		case <-s.flushRetry.C:
+			runFlush(flushTriggerRetry)
 		case <-ticker.C:
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			if _, err := s.flushInternal(ctx, flushTriggerPeriodic); err != nil {
-				klog.Warningf("periodic flush failed: %v", err)
-			}
-			cancel()
+			runFlush(flushTriggerPeriodic)
 		}
 	}
 }
@@ -1717,6 +1736,7 @@ func (s *Server) flushInternal(ctx context.Context, trigger flushTrigger) (*pb.F
 		s.isFlushing = false
 		if err == nil {
 			s.flushSeq++
+			s.flushRetry.Stop()
 		} else {
 			s.unflushedMu.Lock()
 			s.unflushedRecords = append(recordsToFlush, s.unflushedRecords...)
@@ -1724,6 +1744,7 @@ func (s *Server) flushInternal(ctx context.Context, trigger flushTrigger) (*pb.F
 				s.unflushedBytes += int64(wal.LogHeaderSize + len(r.Payload))
 			}
 			s.unflushedMu.Unlock()
+			s.flushRetry.Reset(defaultFlushRetryInterval)
 		}
 		s.flushCond.Broadcast()
 
