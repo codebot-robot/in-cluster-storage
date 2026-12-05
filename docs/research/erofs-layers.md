@@ -1,5 +1,7 @@
 # Research: Exploring Storing and Managing Volume Snapshots as EROFS Layers
 
+> **Note:** "AgentFS" in this document refers to the earlier CSI driver (now `objectfs`'s `exclusive-local` mode), not the planned [`agentfs`](../agentfs.md) project.
+
 **Author:** codebot-robot / Gemini CLI  
 **Date:** June 19, 2026  
 **Status:** Proposed & Implemented  

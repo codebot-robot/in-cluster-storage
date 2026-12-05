@@ -1,5 +1,6 @@
 # Structured Data Streams (SDS) Wire Format Specification
 
+> **Project:** structured-data-streams  
 > **Version:** v0 (draft; may change incompatibly)  
 > **Status:** Normative Specification  
 > **Design Rationale & Architecture:** [`docs/structured-data-streams.md`](structured-data-streams.md)

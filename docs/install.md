@@ -1,5 +1,7 @@
 # ObjectFS Persistent Deployment & Installation Guide
 
+> **Project:** objectfs
+
 This guide describes how to deploy **ObjectFS** in Kubernetes clusters with persistent cloud object storage (Google Cloud Storage or Amazon S3), a central Write-Ahead Log (WAL) buffer, and local `hostPath` caching.
 
 > **Important:** The `objectfs-controller` and `wal-buffer` pods will not start (they exit with a clear error) until you set the `backend` field in the `objectfs-config` ConfigMap.

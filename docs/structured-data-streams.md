@@ -1,5 +1,6 @@
 # Structured Data Streams: SQL, OLTP and OLAP as Snapshots over a Stream of Proto Records
 
+> **Project:** structured-data-streams  
 > **Status:** Architecture and design rationale document. For the normative wire format specification, see [`docs/sds-spec.md`](sds-spec.md). It builds on the existing Streams service ([`docs/streams.md`](streams.md)) and borrows the log-plus-snapshot pattern that ObjectFS already uses ([`docs/objectfs.md`](objectfs.md)).
 
 ---
