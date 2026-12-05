@@ -39,6 +39,8 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped/otlp"
 	gofuse "github.com/hanwen/go-fuse/v2/fuse"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -453,6 +455,7 @@ func (d *objectFSDriver) getClient(ctx context.Context) (pb.ObjectFSControllerCl
 		grpcutil.DialOptions(
 			grpc.WithTransportCredentials(creds),
 			grpc.WithDefaultCallOptions(grpc.WaitForReady(true)),
+			grpc.WithStatsHandler(otelgrpc.NewClientHandler(otelgrpc.WithMeterProvider(metricnoop.NewMeterProvider()))),
 		)...,
 	)
 	if err != nil {

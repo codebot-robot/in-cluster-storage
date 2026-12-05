@@ -32,7 +32,6 @@ import (
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
-	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller/controllertest"
 	"github.com/hanwen/go-fuse/v2/fuse"
 	"google.golang.org/grpc"
@@ -137,7 +136,7 @@ func startRetryFaultController(t *testing.T) (pb.ObjectFSControllerClient, *retr
 		}
 	})
 
-	grpcServer := grpc.NewServer(grpc.UnaryInterceptor(grpcutil.UnaryServerInterceptor()))
+	grpcServer := grpc.NewServer()
 	wrapper := newRetryFaultControllerServer(controllertest.NewTestServer(nil))
 	pb.RegisterObjectFSControllerServer(grpcServer, wrapper)
 

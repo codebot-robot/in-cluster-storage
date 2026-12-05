@@ -34,8 +34,6 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/go-logr/logr"
 	"github.com/hanwen/go-fuse/v2/fuse"
-	"go.opentelemetry.io/otel/attribute"
-	otelcodes "go.opentelemetry.io/otel/codes"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
@@ -69,15 +67,6 @@ const LongWatcherGapThreshold = 10 * time.Second
 
 // DefaultPrefetchWindow is the number of chunks to prefetch ahead (32 chunks * 64KB = 2 MiB).
 const DefaultPrefetchWindow = 32
-
-const (
-	spanFsync        = "objectfs.fuse.fsync"
-	spanFsyncAttempt = "objectfs.fuse.fsync.attempt"
-
-	attributeVolume      = "objectfs.volume"
-	attributeSyncTrigger = "objectfs.sync.trigger"
-	attributeAttempt     = "objectfs.attempt"
-)
 
 type dentryKey struct {
 	parent uint64
@@ -2147,40 +2136,6 @@ const MaxSyncRunChunks = 32
 // capped at 2 MiB to remain comfortably within the default 4 MiB gRPC receive limit.
 const MaxSyncRunBytes = 2 * 1024 * 1024
 
-func (fs *ObjectFS) callFsync(ctx context.Context, request *pb.FsyncRequest) (*pb.FsyncResponse, error) {
-	ctx, span := scoped.StartSpan(
-		ctx,
-		spanFsync,
-		attribute.String(attributeVolume, request.GetVolumeId()),
-		attribute.String(attributeSyncTrigger, request.GetTrigger().String()),
-	)
-	var response *pb.FsyncResponse
-	var err error
-	defer func() {
-		if err != nil {
-			span.SetStatus(otelcodes.Error, err.Error())
-		} else if errno := response.GetError(); errno != 0 {
-			span.SetStatus(otelcodes.Error, syscall.Errno(errno).Error())
-		}
-		span.End()
-	}()
-
-	attempt := 0
-	response, err = grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
-		attempt++
-		attemptCtx, attemptSpan := scoped.StartSpan(ctx, spanFsyncAttempt, attribute.Int(attributeAttempt, attempt))
-		attemptResponse, attemptErr := fs.client.Fsync(grpcutil.InjectTraceContext(attemptCtx), request)
-		if attemptErr != nil {
-			attemptSpan.SetStatus(otelcodes.Error, attemptErr.Error())
-		} else if errno := attemptResponse.GetError(); errno != 0 {
-			attemptSpan.SetStatus(otelcodes.Error, syscall.Errno(errno).Error())
-		}
-		attemptSpan.End()
-		return attemptResponse, attemptErr
-	})
-	return response, err
-}
-
 func (fs *ObjectFS) pushDirtyChunksToStaging(ctx context.Context, inode uint64) (int64, [][]int, map[int]Generation, error) {
 	dirtySize, sizeGen, hasDirtySize := fs.cache.GetDirtySize(inode)
 	if hasDirtySize {
@@ -2309,7 +2264,9 @@ func (fs *ObjectFS) pushDirtyChunksToStaging(ctx context.Context, inode uint64) 
 					StagingEpoch: lastEpoch,
 					Trigger:      pb.FsyncRequest_SYNC_TRIGGER_BEFORE_OPERATION,
 				}
-				fResp, fErr := fs.callFsync(ctx, fsyncRequest)
+				fResp, fErr := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
+					return fs.client.Fsync(ctx, fsyncRequest)
+				})
 				if fErr != nil {
 					fs.logRPCError(ctx, "Fsync(ENOSPC)", fErr)
 					return 0, nil, nil, fErr
@@ -2415,7 +2372,9 @@ func (fs *ObjectFS) syncVolumeBlocking(ctx context.Context, trigger pb.FsyncRequ
 		StagingEpoch: lastEpoch,
 		Trigger:      trigger,
 	}
-	resp, err := fs.callFsync(ctx, request)
+	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
+		return fs.client.Fsync(ctx, request)
+	})
 	if err != nil {
 		fs.logRPCError(ctx, "Fsync(volume)", err)
 		return err
@@ -2475,7 +2434,9 @@ func (fs *ObjectFS) syncVolumeNonBlocking(ctx context.Context, trigger pb.FsyncR
 		StagingEpoch: lastEpoch,
 		Trigger:      trigger,
 	}
-	resp, err := fs.callFsync(ctx, request)
+	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
+		return fs.client.Fsync(ctx, request)
+	})
 	if err != nil {
 		fs.logRPCError(ctx, "Fsync(volume)", err)
 		return err
@@ -2550,7 +2511,9 @@ func (fs *ObjectFS) syncClosedInodes(ctx context.Context) error {
 				StagingEpoch: item.epoch,
 				Trigger:      pb.FsyncRequest_SYNC_TRIGGER_CLOSE,
 			}
-			resp, err := fs.callFsync(gctx, request)
+			resp, err := grpcutil.Retry(gctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
+				return fs.client.Fsync(ctx, request)
+			})
 			if err != nil {
 				fs.logRPCError(gctx, "Fsync", err)
 				return err
@@ -2572,7 +2535,9 @@ func (fs *ObjectFS) syncClosedInodes(ctx context.Context) error {
 					StagingEpoch: newEpoch,
 					Trigger:      pb.FsyncRequest_SYNC_TRIGGER_CLOSE,
 				}
-				retryResp, rErr := fs.callFsync(gctx, retryRequest)
+				retryResp, rErr := grpcutil.Retry(gctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
+					return fs.client.Fsync(ctx, retryRequest)
+				})
 				if rErr != nil {
 					fs.logRPCError(gctx, "Fsync(retry)", rErr)
 					return rErr
@@ -2622,7 +2587,9 @@ func (fs *ObjectFS) syncAndFsyncLocked(ctx context.Context, inode uint64, blocki
 		StagingEpoch: epoch,
 		Trigger:      trigger,
 	}
-	resp, err := fs.callFsync(ctx, request)
+	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
+		return fs.client.Fsync(ctx, request)
+	})
 	if err != nil {
 		fs.logRPCError(ctx, "Fsync", err)
 		return err
@@ -2640,7 +2607,9 @@ func (fs *ObjectFS) syncAndFsyncLocked(ctx context.Context, inode uint64, blocki
 			StagingEpoch: newEpoch,
 			Trigger:      trigger,
 		}
-		retryResp, rErr := fs.callFsync(ctx, retryRequest)
+		retryResp, rErr := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
+			return fs.client.Fsync(ctx, retryRequest)
+		})
 		if rErr != nil {
 			fs.logRPCError(ctx, "Fsync(retry)", rErr)
 			return rErr
@@ -2709,7 +2678,9 @@ func (fs *ObjectFS) FsyncDir(cancel <-chan struct{}, input *fuse.FsyncIn) fuse.S
 		Blocking: true,
 		Trigger:  pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST,
 	}
-	response, err := fs.callFsync(ctx, request)
+	response, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
+		return fs.client.Fsync(ctx, request)
+	})
 	if err != nil {
 		return fs.grpcErrorToStatus(ctx, "FsyncDir", err)
 	}

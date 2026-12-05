@@ -18,43 +18,92 @@ package fuse
 
 import (
 	"context"
+	"errors"
+	"net"
 	"strings"
 	"testing"
-	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller/controllertest"
 	"github.com/hanwen/go-fuse/v2/fuse"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/attribute"
 	otelcodes "go.opentelemetry.io/otel/codes"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
+	"go.opentelemetry.io/otel/propagation"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/test/bufconn"
 )
 
-func findAttr(attributes []attribute.KeyValue, key string) (attribute.Value, bool) {
-	for _, item := range attributes {
-		if string(item.Key) == key {
-			return item.Value, true
-		}
-	}
-	return attribute.Value{}, false
-}
-
-func TestFUSEFsyncTracing(t *testing.T) {
+func TestFUSEFsyncGRPCTracing(t *testing.T) {
 	exporter := tracetest.NewInMemoryExporter()
 	tracerProvider := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter))
-	previousProvider := otel.GetTracerProvider()
+	metricReader := sdkmetric.NewManualReader()
+	meterProvider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(metricReader))
+
+	previousTracer := otel.GetTracerProvider()
+	previousMeter := otel.GetMeterProvider()
+	previousPropagator := otel.GetTextMapPropagator()
 	otel.SetTracerProvider(tracerProvider)
+	otel.SetMeterProvider(meterProvider)
+	otel.SetTextMapPropagator(propagation.TraceContext{})
 	t.Cleanup(func() {
-		otel.SetTracerProvider(previousProvider)
+		otel.SetTracerProvider(previousTracer)
+		otel.SetMeterProvider(previousMeter)
+		otel.SetTextMapPropagator(previousPropagator)
 		if err := tracerProvider.Shutdown(context.WithoutCancel(t.Context())); err != nil {
-			t.Errorf("failed to shut down tracer provider: %v", err)
+			t.Errorf("shut down tracer provider: %v", err)
+		}
+		if err := meterProvider.Shutdown(context.WithoutCancel(t.Context())); err != nil {
+			t.Errorf("shut down meter provider: %v", err)
 		}
 	})
 
-	client, wrapper := startRetryFaultController(t)
-	const volumeID = "vol-trace-fsync"
-	objectFS := NewObjectFS(client, volumeID, pb.WriteMode_FSYNC, NewNodeCache(1024*1024))
+	listener := bufconn.Listen(1024 * 1024)
+	t.Cleanup(func() {
+		if err := listener.Close(); err != nil {
+			t.Errorf("close listener: %v", err)
+		}
+	})
+
+	grpcServer := grpc.NewServer(
+		grpc.StatsHandler(otelgrpc.NewServerHandler(otelgrpc.WithMeterProvider(metricnoop.NewMeterProvider()))),
+	)
+	wrapper := newRetryFaultControllerServer(controllertest.NewTestServer(nil))
+	pb.RegisterObjectFSControllerServer(grpcServer, wrapper)
+
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- grpcServer.Serve(listener) }()
+	t.Cleanup(func() {
+		grpcServer.Stop()
+		if err := <-serveDone; err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+			t.Errorf("grpcServer.Serve: %v", err)
+		}
+	})
+
+	conn, err := grpc.NewClient(
+		"passthrough:///bufnet",
+		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return listener.Dial() }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithStatsHandler(otelgrpc.NewClientHandler(otelgrpc.WithMeterProvider(metricnoop.NewMeterProvider()))),
+	)
+	if err != nil {
+		t.Fatalf("grpc.NewClient: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := conn.Close(); err != nil {
+			t.Errorf("close client conn: %v", err)
+		}
+	})
+
+	const volumeID = "vol-grpc-trace-fsync"
+	objectFS := NewObjectFS(pb.NewObjectFSControllerClient(conn), volumeID, pb.WriteMode_FSYNC, NewNodeCache(1024*1024))
 
 	var createOut fuse.CreateOut
 	if st := objectFS.Create(nil, &fuse.CreateIn{
@@ -76,75 +125,46 @@ func TestFUSEFsyncTracing(t *testing.T) {
 		t.Fatalf("Fsync failed: %v", st)
 	}
 
-	var fsyncSpans []tracetest.SpanStub
-	var attemptSpans []tracetest.SpanStub
-	var syncSpans []tracetest.SpanStub
-	for _, span := range exporter.GetSpans() {
-		switch span.Name {
-		case spanFsync:
-			if vol, ok := findAttr(span.Attributes, attributeVolume); ok && vol.AsString() == volumeID {
-				fsyncSpans = append(fsyncSpans, span)
-			}
-		case spanFsyncAttempt:
-			attemptSpans = append(attemptSpans, span)
-		case "objectfs.volume.sync":
-			if vol, ok := findAttr(span.Attributes, attributeVolume); ok && vol.AsString() == volumeID {
-				syncSpans = append(syncSpans, span)
-			}
+	const fsyncMethod = "objectfs.v1alpha1.ObjectFSController/Fsync"
+	var failedClient, okClient, okServer *tracetest.SpanStub
+	var syncSpan *tracetest.SpanStub
+	spans := exporter.GetSpans()
+	for i := range spans {
+		span := &spans[i]
+		switch {
+		case span.Name == fsyncMethod && span.SpanKind == trace.SpanKindClient && span.Status.Code == otelcodes.Error:
+			failedClient = span
+		case span.Name == fsyncMethod && span.SpanKind == trace.SpanKindClient && span.Status.Code == otelcodes.Unset:
+			okClient = span
+		case span.Name == fsyncMethod && span.SpanKind == trace.SpanKindServer && span.Status.Code == otelcodes.Unset:
+			okServer = span
+		case span.Name == "objectfs.volume.sync":
+			syncSpan = span
 		}
 	}
 
-	if len(fsyncSpans) != 1 {
-		t.Fatalf("got %d %s spans, want 1", len(fsyncSpans), spanFsync)
+	if failedClient == nil || !strings.Contains(failedClient.Status.Description, "transient fsync unavailable") {
+		t.Fatalf("missing failed client span with error status; got %+v", failedClient)
 	}
-	parent := fsyncSpans[0]
-	if parent.Status.Code != otelcodes.Unset {
-		t.Fatalf("fsync span status = %v (%q), want Unset", parent.Status.Code, parent.Status.Description)
+	if okClient == nil || okServer == nil || syncSpan == nil {
+		t.Fatalf("missing expected spans: okClient=%v okServer=%v syncSpan=%v", okClient != nil, okServer != nil, syncSpan != nil)
 	}
-	if trigger, ok := findAttr(parent.Attributes, attributeSyncTrigger); !ok || trigger.AsString() != pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST.String() {
-		t.Fatalf("fsync %s = (%v, %v), want %q", attributeSyncTrigger, trigger, ok, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST.String())
+	if okServer.SpanContext.TraceID() != okClient.SpanContext.TraceID() || okServer.Parent.SpanID() != okClient.SpanContext.SpanID() {
+		t.Fatalf("server span (%s, parent=%s) not a child of client span (%s, id=%s)",
+			okServer.SpanContext.TraceID(), okServer.Parent.SpanID(),
+			okClient.SpanContext.TraceID(), okClient.SpanContext.SpanID())
 	}
-	if len(attemptSpans) != 2 {
-		t.Fatalf("got %d %s spans, want 2", len(attemptSpans), spanFsyncAttempt)
-	}
-	for index, attempt := range attemptSpans {
-		if attempt.Parent.SpanID() != parent.SpanContext.SpanID() || attempt.SpanContext.TraceID() != parent.SpanContext.TraceID() {
-			t.Fatalf("attempt[%d] not a child of fsync span", index)
-		}
-		if num, ok := findAttr(attempt.Attributes, attributeAttempt); !ok || num.AsInt64() != int64(index+1) {
-			t.Fatalf("attempt[%d] %s = (%v, %v), want %d", index, attributeAttempt, num, ok, index+1)
-		}
-	}
-	if attemptSpans[0].Status.Code != otelcodes.Error || !strings.Contains(attemptSpans[0].Status.Description, "transient fsync unavailable") {
-		t.Fatalf("attempt[0] status = %v (%q), want Error with message", attemptSpans[0].Status.Code, attemptSpans[0].Status.Description)
-	}
-	if attemptSpans[1].Status.Code != otelcodes.Unset {
-		t.Fatalf("attempt[1] status = %v (%q), want Unset", attemptSpans[1].Status.Code, attemptSpans[1].Status.Description)
-	}
-	if len(syncSpans) != 1 {
-		t.Fatalf("got %d objectfs.volume.sync spans, want 1", len(syncSpans))
-	}
-	if syncSpans[0].Parent.SpanID() != attemptSpans[1].SpanContext.SpanID() || syncSpans[0].SpanContext.TraceID() != parent.SpanContext.TraceID() {
-		t.Fatalf("objectfs.volume.sync parent = (%s, %s), want attempt[1] (%s, %s)",
-			syncSpans[0].SpanContext.TraceID(), syncSpans[0].Parent.SpanID(),
-			parent.SpanContext.TraceID(), attemptSpans[1].SpanContext.SpanID())
+	if syncSpan.SpanContext.TraceID() != okClient.SpanContext.TraceID() || syncSpan.Parent.SpanID() != okServer.SpanContext.SpanID() {
+		t.Fatalf("objectfs.volume.sync (%s, parent=%s) not a child of server span (%s, id=%s)",
+			syncSpan.SpanContext.TraceID(), syncSpan.Parent.SpanID(),
+			okServer.SpanContext.TraceID(), okServer.SpanContext.SpanID())
 	}
 
-	// Failure path: persistent Unavailable marks fsync span with Error status.
-	exporter.Reset()
-	failingFS := NewObjectFSWithTimeout(client, volumeID, pb.WriteMode_FSYNC, NewNodeCache(1024*1024), 100*time.Millisecond)
-	failingFS.syncTimeout = 100 * time.Millisecond
-	wrapper.setAlwaysFail("Fsync", true)
-	if st := failingFS.FsyncDir(nil, &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID}}); st == fuse.OK {
-		t.Fatal("expected FsyncDir to fail when controller is persistently unavailable")
+	var rm metricdata.ResourceMetrics
+	if err := metricReader.Collect(t.Context(), &rm); err != nil {
+		t.Fatalf("collect metrics: %v", err)
 	}
-	var failedFsync []tracetest.SpanStub
-	for _, span := range exporter.GetSpans() {
-		if span.Name == spanFsync {
-			failedFsync = append(failedFsync, span)
-		}
-	}
-	if len(failedFsync) != 1 || failedFsync[0].Status.Code != otelcodes.Error || failedFsync[0].Status.Description == "" {
-		t.Fatalf("unexpected failed fsync spans: %+v", failedFsync)
+	if len(rm.ScopeMetrics) != 0 {
+		t.Fatalf("expected no otelgrpc metrics with no-op meter provider, got %d scope(s)", len(rm.ScopeMetrics))
 	}
 }

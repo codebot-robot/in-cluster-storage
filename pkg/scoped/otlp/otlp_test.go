@@ -29,6 +29,7 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped/otlp"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
 	colmetricpb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
@@ -45,13 +46,16 @@ func prepareTestEnv(t *testing.T) {
 	} {
 		t.Setenv(key, "")
 	}
-	previousTracer, previousMeter := otel.GetTracerProvider(), otel.GetMeterProvider()
+	previousTracer, previousMeter, previousPropagator := otel.GetTracerProvider(), otel.GetMeterProvider(), otel.GetTextMapPropagator()
 	t.Cleanup(func() {
 		if otel.GetTracerProvider() != previousTracer {
 			otel.SetTracerProvider(previousTracer)
 		}
 		if otel.GetMeterProvider() != previousMeter {
 			otel.SetMeterProvider(previousMeter)
+		}
+		if otel.GetTextMapPropagator() != previousPropagator {
+			otel.SetTextMapPropagator(previousPropagator)
 		}
 	})
 }
@@ -126,7 +130,12 @@ func TestSetupExportsSpansAndMetrics(t *testing.T) {
 	})
 
 	ctx, span := scoped.StartSpan(t.Context(), "test.span")
+	carrier := propagation.MapCarrier{}
+	otel.GetTextMapPropagator().Inject(ctx, carrier)
 	span.End()
+	if carrier.Get("traceparent") == "" {
+		t.Fatal("expected global propagator to inject W3C traceparent header")
+	}
 	counter, err := otel.Meter("otlp_test").Int64Counter("test.counter")
 	if err != nil {
 		t.Fatalf("create counter: %v", err)
