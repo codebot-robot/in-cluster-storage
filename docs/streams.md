@@ -1,5 +1,7 @@
 # Streams (WAL) Architecture & Design
 
+> **Project:** structured-data-streams
+
 This document describes the design, implementation, durability semantics, wire formats, and roadmap for the **Streams** service (historically implemented under the `wal` package) in the `in-cluster-storage` project.
 
 ---

@@ -1,5 +1,7 @@
 # Design Note: Close-to-Open Consistency as a StorageClass Option
 
+> **Project:** objectfs
+
 ## 1. Semantics
 
 A `consistency: close-to-open` StorageClass parameter guarantees that if process $P_1$ on node $N_1$ writes to file $F$ and successfully completes `close(2)` (serviced via FUSE `Release`), any subsequent `open(2)` of $F$ by process $P_2$ on node $N_2$ starting after $P_1$'s `close(2)` returns will observe all modifications made to $F$ prior to that close.

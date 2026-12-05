@@ -1,5 +1,7 @@
 # Research: Content Addressable Storage (CAS) via CSI
 
+> **Note:** "AgentFS" in this document refers to the earlier CSI driver (now `objectfs`'s `exclusive-local` mode), not the planned [`agentfs`](../agentfs.md) project.
+
 This document records the research, design decisions, and implementation details for supporting **Content Addressable Storage (CAS)** via a custom Unix Domain Socket (UDS) API in the `in-cluster-storage` (AgentFS) CSI driver.
 
 ## Objective

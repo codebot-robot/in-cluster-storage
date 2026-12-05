@@ -1,5 +1,7 @@
 # Research: Optimizing AgentFS Base Layer Population with EROFS
 
+> **Note:** "AgentFS" in this document refers to the earlier CSI driver (now `objectfs`'s `exclusive-local` mode), not the planned [`agentfs`](../agentfs.md) project.
+
 **Author:** Gemini CLI / codebot-robot  
 **Date:** June 15, 2026  
 **Status:** Implemented / Configurable Feature  

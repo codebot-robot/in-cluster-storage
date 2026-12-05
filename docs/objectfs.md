@@ -1,5 +1,7 @@
 # ObjectFS Architecture & Design
 
+> **Project:** objectfs
+
 This document describes the design, architecture, metadata management, storage layout, caching mechanisms, and future roadmap for **ObjectFS** in the `in-cluster-storage` project.
 
 ---
@@ -649,7 +651,7 @@ The following items represent the planned roadmap and architectural evolution fo
 - [ ] **Kernel-Level Lazy-Loading & EROFS Materialisation:** For very large volumes where eager download is measured to be too slow, evaluate on-demand lazy materialisation with an EROFS lower layer and chunk fetches (deferred until measured necessary).
 
 ### 3. Enlightened Applications & CAS Unix Domain Socket (UDS) API
-- [ ] **In-Filesystem Control Socket:** Expose a well-known Unix Domain Socket path inside the mounted volume (e.g. `/.in-cluster-storage/api` or `/.objectfs/api`).
+- [ ] **In-Filesystem Control Socket:** Expose a Unix Domain Socket inside `.agentfs/` at the volume root (planned as part of `agentfs`; see [`docs/agentfs.md`](agentfs.md)).
 - [ ] **Zero-Copy `SCM_RIGHTS` Blob Retrieval:** Allow enlightened applications (such as AI model runtimes, build systems, or data processors) to query cached blobs directly by SHA-256 over the socket. The node daemon transfers an open file descriptor (`SCM_RIGHTS`) of the locally cached blob directly to the application, enabling zero-copy `mmap`/`read` access without data copying through FUSE or user-space memory buffers.
 
 ### 4. Blob Storage, Caching & Write Handling

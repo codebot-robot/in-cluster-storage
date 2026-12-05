@@ -1,5 +1,6 @@
 # Structured Data Streams (SDS) Table Snapshot Format Specification
 
+> **Project:** structured-data-streams  
 > **Version:** v1 (prototype)  
 > **Status:** Prototype Specification  
 > **Related Documents:** [`docs/sds-spec.md`](sds-spec.md), [`docs/structured-data-streams.md`](structured-data-streams.md)

@@ -1,10 +1,58 @@
-# ObjectFS
+# in-cluster-storage
+
+This repository contains three projects stacked on each other:
+
+```
+agentfs                   (.agentfs/ inside mounted volumes — planned)
+  └── objectfs            (file system and CSI driver — implemented, alpha)
+        └── structured-data-streams  (shared log, streams, change log, snapshots — implemented, alpha)
+```
+
+Each project builds on the one below it. Existing package and binary names (`pkg/wal`, `cmd/wal-buffer`, `pkg/sds`, `pkg/objectfs`, `cmd/objectfs-*`) are unchanged.
+
+## Projects
+
+### 1. structured-data-streams
+
+**Status:** Implemented (alpha; wire format v0 draft).
+
+A library and format for writing streams to an **object store** (S3 or GCS) and building typed state on top of them. It covers the first four layers in [`docs/streams.md`](docs/streams.md): the **object store**, the **shared log** (`pkg/wal/buffer`), the **stream** (the **stream client** in `pkg/wal/client` and the **stream server** in `cmd/wal-buffer`), and the **structured data stream** (record typing, the logical change log, and snapshots in `pkg/sds`, with CLI tooling in `cmd/sds`).
+
+- [`docs/streams.md`](docs/streams.md) — shared log, stream client/server, durability levels, and wire format
+- [`docs/structured-data-streams.md`](docs/structured-data-streams.md) — structured data stream design and projections
+- [`docs/sds-spec.md`](docs/sds-spec.md) — wire format specification
+- [`docs/sds-snapshot-format.md`](docs/sds-snapshot-format.md) — table snapshot format specification
+- [`docs/per-stream-files.md`](docs/per-stream-files.md) — periodic per-stream WAL files derived from the shared log
+- [`site/`](site/) — website source for `structured-data-streams.com`
+
+### 2. objectfs
+
+**Status:** Implemented (alpha).
+
+A POSIX-like file system and Kubernetes CSI driver built as an **application** on `structured-data-streams`. It stores each volume's metadata as a structured data stream with periodic snapshots and stores file contents in a content-addressable blob store (`pkg/objectfs/blob`), implemented across `objectfs-controller`, `objectfs-node-daemon`, `objectfs-fuse-holder`, and `objectfsctl` with two mount modes (`fuse` and `exclusive-local`).
+
+- [`docs/objectfs.md`](docs/objectfs.md) — architecture, mount modes, durability, and protocol
+- [`docs/install.md`](docs/install.md) — Kubernetes deployment with GCS or S3
+- [`docs/design/close-to-open.md`](docs/design/close-to-open.md) — close-to-open consistency design note
+- [`docs/torture-test.md`](docs/torture-test.md) — multi-node chaos and concurrency test
+
+### 3. agentfs
+
+**Status:** Planned (not yet built).
+
+Extends `objectfs` with features for agentic applications by reserving `.agentfs/` at the root of a mounted volume: a gRPC interface on a Unix domain socket in `.agentfs/` (for questions a file system call cannot ask, such as the history of a file) and `.agentfs/snapshots/...` where volume snapshots can be reached as directories.
+
+- [`docs/agentfs.md`](docs/agentfs.md) — planned design, existing primitives underneath, and open questions
+
+---
+
+## ObjectFS
 
 ObjectFS is an in-cluster, container-native distributed filesystem and Container Storage Interface (CSI) driver designed for Kubernetes. Engineered to bridge cloud object storage (Google Cloud Storage, Amazon S3) with low-latency local execution, ObjectFS provides POSIX filesystem semantics backed by structured data streams and content-addressable blob storage.
 
 ---
 
-## Architecture
+### Architecture
 
 ObjectFS separates metadata management from object payload storage, composed of the following core components:
 
@@ -25,16 +73,16 @@ ObjectFS separates metadata management from object payload storage, composed of 
 
 ---
 
-## Mount Modes
+### Mount Modes
 
 ObjectFS offers two distinct mount modes depending on workload access patterns:
 
-### 1. Standard FUSE Mode
+#### 1. Standard FUSE Mode
 - Ideal for shared, multi-reader, or distributed workloads.
 - Near-instant volume readiness without upfront data synchronization.
 - Read and write requests are handled on-demand via the node FUSE daemon, backed by intelligent in-memory and disk caching with write-through fsync semantics.
 
-### 2. Exclusive-Local Mode (`mode: exclusive-local`)
+#### 2. Exclusive-Local Mode (`mode: exclusive-local`)
 - Designed for high-throughput single-writer workloads (e.g., machine learning training, compilation, local databases) requiring native disk I/O performance.
 - Dynamically provisions via the `objectfs-exclusive-local` `StorageClass` with `ReadWriteOncePod` access mode.
 - Eagerly materialises volume files to node-local storage and mounts them using kernel-native **OverlayFS**.
@@ -46,7 +94,7 @@ ObjectFS offers two distinct mount modes depending on workload access patterns:
 
 ---
 
-## Deployment
+### Deployment
 
 Deploy the ObjectFS components to your Kubernetes cluster:
 
@@ -58,7 +106,7 @@ kubectl apply -f k8s/wal.yaml
 kubectl apply -f k8s/objectfs.yaml
 ```
 
-### Example Pod Usage (CSI Ephemeral Volume)
+#### Example Pod Usage (CSI Ephemeral Volume)
 
 ```yaml
 apiVersion: v1
@@ -85,17 +133,17 @@ For persistent volume claim (PVC) workflows and detailed configuration options, 
 
 ---
 
-## Testing & Verification
+### Testing & Verification
 
 The repository contains comprehensive unit, integration, chaos, and end-to-end test suites.
 
-### Running Unit Tests
+#### Running Unit Tests
 Execute standard Go unit tests across all packages:
 ```bash
 GOTOOLCHAIN=auto go test -v ./...
 ```
 
-### Running E2E Presubmit Groups
+#### Running E2E Presubmit Groups
 The end-to-end test suite runs against local `kind` clusters and is divided into focused presubmit groups (which can also be run directly with `OBJECTFS_E2E_GROUP=<key> RUN_E2E=1 go test ./tests/e2e/`):
 ```bash
 # Core single-node ObjectFS and WAL tests (default when OBJECTFS_E2E_GROUP is unset)
@@ -111,7 +159,7 @@ GOTOOLCHAIN=auto ./dev/ci/presubmits/ap-e2e-chaos
 GOTOOLCHAIN=auto ./dev/ci/presubmits/ap-e2e-exclusive
 ```
 
-### Race Detection
+#### Race Detection
 Run unit and integration tests with the Go race detector enabled:
 ```bash
 GOTOOLCHAIN=auto ./dev/ci/presubmits/ap-test-race

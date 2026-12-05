@@ -1,5 +1,7 @@
 # Experiment: Lazy-Loading the Base Layer with fanotify and EROFS
 
+> **Note:** "AgentFS" in this document refers to the earlier CSI driver (now `objectfs`'s `exclusive-local` mode), not the planned [`agentfs`](../agentfs.md) project.
+
 This document details our architectural investigation, design, and prototype implementation of lazy-loading the base filesystem layer for the AgentFS CSI driver to achieve fast pod scheduling and startup times.
 
 ---

@@ -1,5 +1,7 @@
 # Periodic Per-Stream Files from Shared Log
 
+> **Project:** structured-data-streams
+
 This document describes the design and lifecycle for periodic per-stream WAL files in `wal-buffer`, enabling cheap per-stream history reads, fast crash recovery, and snapshot-then-trim retention policies.
 
 ---
