@@ -67,11 +67,14 @@ var (
 	debug                  = flag.Bool("debug", false, "Log every FUSE request (for test/CI gates)")
 )
 
+const (
+	spanStartup  = "objectfs.node_daemon.startup"
+	spanReattach = "objectfs.node_daemon.reattach"
+)
+
 func main() {
 	klog.InitFlags(nil)
 	flag.Parse()
-
-	ctx := scoped.WithLog(context.Background(), klog.Background())
 
 	if *nodeID == "" {
 		klog.Fatal("nodeid must be provided")
@@ -80,15 +83,22 @@ func main() {
 		klog.Fatal("--fuse-holder-socket must be provided")
 	}
 
+	if err := run(); err != nil {
+		klog.Fatalf("%v", err)
+	}
+}
+
+func run() (err error) {
+	ctx := scoped.WithLog(context.Background(), klog.Background())
+
 	proto, addr, err := parseEndpoint(*endpoint)
 	if err != nil {
-		klog.Fatal(err)
+		return err
 	}
 
 	healthServer, err := healthz.Start(ctx, *healthAddress)
 	if err != nil {
-		scoped.Log(ctx).Error(err, "failed to start health server")
-		os.Exit(1)
+		return fmt.Errorf("failed to start health server: %w", err)
 	}
 	defer func() {
 		if closeErr := healthServer.Close(context.Background()); closeErr != nil {
@@ -96,23 +106,31 @@ func main() {
 		}
 	}()
 
-	if _, err := otlp.Setup(ctx, "objectfs-node-daemon"); err != nil {
-		scoped.Log(ctx).Error(err, "failed to initialize telemetry")
-		os.Exit(1)
+	shutdownTelemetry, err := otlp.Setup(ctx, "objectfs-node-daemon")
+	if err != nil {
+		return fmt.Errorf("failed to initialize telemetry: %w", err)
 	}
+	defer func() {
+		if shutdownErr := shutdownTelemetry(context.Background()); shutdownErr != nil {
+			scoped.Log(ctx).Error(shutdownErr, "failed to shut down telemetry")
+		}
+	}()
+
+	startupCtx, endStartup := scoped.StartStartupSpan(ctx, spanStartup)
+	defer func() { endStartup(err) }()
 
 	server := grpc.NewServer(
 		grpc.UnaryInterceptor(grpcutil.UnaryServerInterceptor()),
 		grpc.StreamInterceptor(grpcutil.StreamServerInterceptor()),
 	)
 
-	driver, err := newDriver(ctx, *nodeID, *controllerAddress, *cacheDir, *cacheSizeMB*1024*1024, *diskCacheSizeMB*1024*1024, *controllerRPCTimeout, *controllerSyncTimeout, *syncOnClose, *backgroundSyncInterval, *clientCertDir, *insecureFlag, *fuseHolderSocket)
+	driver, err := newDriver(startupCtx, *nodeID, *controllerAddress, *cacheDir, *cacheSizeMB*1024*1024, *diskCacheSizeMB*1024*1024, *controllerRPCTimeout, *controllerSyncTimeout, *syncOnClose, *backgroundSyncInterval, *clientCertDir, *insecureFlag, *fuseHolderSocket)
 	if err != nil {
-		klog.Fatalf("failed to initialize driver: %v", err)
+		return fmt.Errorf("failed to initialize driver: %w", err)
 	}
 	driver.debug = *debug
-	if err := driver.reattachHeldMounts(ctx); err != nil {
-		klog.Fatalf("failed to re-attach held mounts: %v", err)
+	if err := driver.reattachHeldMounts(startupCtx); err != nil {
+		return fmt.Errorf("failed to re-attach held mounts: %w", err)
 	}
 	defer func() {
 		if closeErr := driver.Close(); closeErr != nil {
@@ -123,25 +141,27 @@ func main() {
 	if proto == "unix" {
 		addr = filepath.FromSlash(addr)
 		if err := os.Remove(addr); err != nil && !os.IsNotExist(err) {
-			klog.Fatalf("failed to remove %s: %v", addr, err)
+			return fmt.Errorf("failed to remove %s: %w", addr, err)
 		}
 	}
 
 	listener, err := net.Listen(proto, addr)
 	if err != nil {
-		klog.Fatalf("failed to listen: %v", err)
+		return fmt.Errorf("failed to listen: %w", err)
 	}
 
 	csi.RegisterIdentityServer(server, driver)
 	csi.RegisterNodeServer(server, driver)
 
+	endStartup(nil)
 	healthServer.SetReady(true)
 	scoped.Log(ctx).Info("ObjectFS CSI driver listening", "endpoint", *endpoint)
-	if err := server.Serve(listener); err != nil {
-		healthServer.SetReady(false)
-		klog.Fatalf("failed to serve: %v", err)
-	}
+	serveErr := server.Serve(listener)
 	healthServer.SetReady(false)
+	if serveErr != nil {
+		return fmt.Errorf("failed to serve: %w", serveErr)
+	}
+	return nil
 }
 
 func parseEndpoint(endpoint string) (string, string, error) {
@@ -304,10 +324,13 @@ func parseMountModes(values map[string]string) (pb.WriteMode, pb.ConsistencyMode
 }
 
 // reattachHeldMounts queries the FUSE holder for active mounts and re-serves them.
-func (d *objectFSDriver) reattachHeldMounts(ctx context.Context) error {
+func (d *objectFSDriver) reattachHeldMounts(ctx context.Context) (err error) {
 	if d.fuseHolderSocket == "" {
 		return nil
 	}
+	ctx, span := scoped.StartSpan(ctx, spanReattach)
+	defer scoped.EndSpan(span, &err)
+
 	holder, err := d.dialHolder(d.fuseHolderSocket)
 	if err != nil {
 		return fmt.Errorf("failed to connect to fuse holder: %w", err)

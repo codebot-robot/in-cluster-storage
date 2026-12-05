@@ -20,20 +20,63 @@ package scoped
 import (
 	"context"
 	"fmt"
+	"sync"
+	"time"
 
 	"github.com/go-logr/logr"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 	"k8s.io/klog/v2"
 )
 
 const instrumentationScope = "github.com/gke-labs/in-cluster-storage"
 
+var processStartTime = time.Now()
+
+// ProcessStartTime returns the timestamp captured during package initialization,
+// before main runs.
+func ProcessStartTime() time.Time {
+	return processStartTime
+}
+
 // StartSpan starts a span from the package tracer using the global provider.
 // Callers must end the returned span.
 func StartSpan(ctx context.Context, name string, attributes ...attribute.KeyValue) (context.Context, trace.Span) {
 	return otel.Tracer(instrumentationScope).Start(ctx, name, trace.WithAttributes(attributes...))
+}
+
+// StartStartupSpan starts a span anchored at ProcessStartTime to trace process
+// start-up until the process is serving. The returned finish function sets error
+// status when err is non-nil and ends the span once; later calls are no-ops so
+// callers can both defer finish on error returns and call finish(nil) once
+// listeners are up.
+func StartStartupSpan(ctx context.Context, name string, attributes ...attribute.KeyValue) (context.Context, func(error)) {
+	ctx, span := otel.Tracer(instrumentationScope).Start(
+		ctx,
+		name,
+		trace.WithTimestamp(processStartTime),
+		trace.WithAttributes(attributes...),
+	)
+	var endOnce sync.Once
+	return ctx, func(err error) {
+		endOnce.Do(func() {
+			if err != nil {
+				span.SetStatus(codes.Error, err.Error())
+			}
+			span.End()
+		})
+	}
+}
+
+// EndSpan ends span, setting error status with (*err).Error() when err points
+// to a non-nil error.
+func EndSpan(span trace.Span, err *error) {
+	if err != nil && *err != nil {
+		span.SetStatus(codes.Error, (*err).Error())
+	}
+	span.End()
 }
 
 // Log returns the logger attached to the context, or the default klog logger if none is set.

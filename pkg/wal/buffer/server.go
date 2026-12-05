@@ -37,6 +37,7 @@ import (
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
 	otelcodes "go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"k8s.io/klog/v2"
@@ -53,10 +54,14 @@ const (
 	defaultStartupRetryInitialBackoff = 1 * time.Second
 	defaultStartupRetryMaxBackoff     = 15 * time.Second
 
-	spanFlush             = "wal.buffer.flush"
-	attributeFlushRecords = "wal.flush.records"
-	attributeFlushBytes   = "wal.flush.bytes"
-	attributeFlushTrigger = "wal.flush.trigger"
+	spanFlush                = "wal.buffer.flush"
+	spanStartupRecover       = "wal.buffer.startup.recover"
+	spanStartupLock          = "wal.buffer.startup.lock"
+	spanStartupListSegments  = "wal.buffer.startup.list_segments"
+	spanStartupStreamRecover = "wal.buffer.startup.stream_recover"
+	attributeFlushRecords    = "wal.flush.records"
+	attributeFlushBytes      = "wal.flush.bytes"
+	attributeFlushTrigger    = "wal.flush.trigger"
 )
 
 type flushTrigger string
@@ -370,7 +375,10 @@ type Server struct {
 }
 
 // NewServer creates and initializes a new WAL buffer Server.
-func NewServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
+func NewServer(ctx context.Context, cfg ServerConfig) (server *Server, err error) {
+	ctx, span := scoped.StartSpan(ctx, spanStartupRecover)
+	defer scoped.EndSpan(span, &err)
+
 	if cfg.Backend == nil {
 		return nil, errors.New("backend cannot be nil")
 	}
@@ -569,10 +577,10 @@ func NewServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 
 	s.checkAggregatedSegmentGC(ctx)
 
-	// Start background group commit worker
+	// Start background group commit worker without inheriting any startup span.
 	s.groupCommitWg.Add(1)
 	s.activeLoops.Add(1)
-	go s.groupCommitLoop(ctx)
+	go s.groupCommitLoop(trace.ContextWithSpanContext(ctx, trace.SpanContext{}))
 
 	// Start background flush worker
 	if cfg.FlushInterval > 0 {

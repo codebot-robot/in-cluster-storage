@@ -49,7 +49,10 @@ import (
 )
 
 // shutdownRetryInterval is the delay between drain retry attempts on SIGTERM.
-const shutdownRetryInterval = 1 * time.Second
+const (
+	shutdownRetryInterval = 1 * time.Second
+	spanStartup           = "objectfs.controller.startup"
+)
 
 // Options holds configuration for the ObjectFS controller.
 type Options struct {
@@ -253,7 +256,7 @@ func main() {
 	}
 }
 
-func run(options Options) error {
+func run(options Options) (err error) {
 	ctx := scoped.WithLog(context.Background(), klog.Background())
 	healthServer, err := healthz.Start(ctx, options.HealthAddress)
 	if err != nil {
@@ -292,7 +295,10 @@ func run(options Options) error {
 		}
 	}()
 
-	backend, err := objectstore.Open(ctx, options.Backend)
+	startupCtx, endStartup := scoped.StartStartupSpan(ctx, spanStartup)
+	defer func() { endStartup(err) }()
+
+	backend, err := objectstore.Open(startupCtx, options.Backend)
 	if err != nil {
 		return fmt.Errorf("failed to initialize backend %q: %w", options.Backend, err)
 	}
@@ -369,7 +375,7 @@ func run(options Options) error {
 			}
 		}()
 
-		tlsCreds, err := grpcutil.NewServerTLSFromDir(ctx, options.ServerCertDir)
+		tlsCreds, err := grpcutil.NewServerTLSFromDir(startupCtx, options.ServerCertDir)
 		if err != nil {
 			return fmt.Errorf("failed to load server TLS credentials from %s: %w", options.ServerCertDir, err)
 		}
@@ -458,6 +464,7 @@ func run(options Options) error {
 		grpcServer.GracefulStop()
 	}()
 
+	endStartup(nil)
 	healthServer.SetReady(true)
 	scoped.Log(ctx).Info("ObjectFS Controller listening", "port", options.Port, "flushInterval", options.FlushInterval)
 	serveErr := grpcServer.Serve(listener)

@@ -53,7 +53,10 @@ type directoryLock struct {
 // If another process holds the lock, it retries until acquired, the wait duration
 // passes, or the context is cancelled. If wait is zero, it fails immediately.
 // The lock file itself is never deleted.
-func acquireDirectoryLock(ctx context.Context, dataDirectory string, wait time.Duration) (*directoryLock, error) {
+func acquireDirectoryLock(ctx context.Context, dataDirectory string, wait time.Duration) (lock *directoryLock, err error) {
+	ctx, span := scoped.StartSpan(ctx, spanStartupLock)
+	defer scoped.EndSpan(span, &err)
+
 	if err := os.MkdirAll(dataDirectory, 0o755); err != nil {
 		return nil, fmt.Errorf("failed to create data directory %s: %w", dataDirectory, err)
 	}

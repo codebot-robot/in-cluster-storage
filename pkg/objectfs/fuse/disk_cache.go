@@ -52,8 +52,13 @@ type DiskBlobCache struct {
 	wrapWriter func(io.WriteCloser) io.WriteCloser
 }
 
+const spanDiskCacheOpen = "objectfs.fuse.disk_cache.open"
+
 // NewDiskBlobCache initializes or opens an on-disk blob cache in dir.
-func NewDiskBlobCache(ctx context.Context, dir string, maxBytes int64) (*DiskBlobCache, error) {
+func NewDiskBlobCache(ctx context.Context, dir string, maxBytes int64) (diskCache *DiskBlobCache, err error) {
+	ctx, span := scoped.StartSpan(ctx, spanDiskCacheOpen)
+	defer scoped.EndSpan(span, &err)
+
 	if dir == "" {
 		dir = "/var/cache/objectfs"
 	}

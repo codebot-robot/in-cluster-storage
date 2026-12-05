@@ -26,6 +26,7 @@ import (
 	"strings"
 
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
+	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal"
 )
 
@@ -37,7 +38,10 @@ const (
 // ListSegmentsFromBackend lists all segment objects in permanent storage under streams/wal/segments/,
 // sorted in ascending order by start position. It returns the list of segment object keys
 // and the highest last_position across all discovered segments (0 if no segments exist).
-func ListSegmentsFromBackend(ctx context.Context, backend objectstore.Backend) ([]string, uint64, error) {
+func ListSegmentsFromBackend(ctx context.Context, backend objectstore.Backend) (keys []string, lastPos uint64, err error) {
+	ctx, span := scoped.StartSpan(ctx, spanStartupListSegments)
+	defer scoped.EndSpan(span, &err)
+
 	entries, err := backend.ListObjects(ctx, "", SegmentsPrefix)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to list segments under %s: %w", SegmentsPrefix, err)

@@ -978,7 +978,10 @@ func (s *StreamStore) CheckSegmentGC(ctx context.Context) ([]string, error) {
 
 // Recover scans local per-stream directories, recovers torn records, discovers
 // remote sealed objects, and replays missing records from the aggregated log.
-func (s *StreamStore) Recover(ctx context.Context, aggRecords []*wal.LogRecord) error {
+func (s *StreamStore) Recover(ctx context.Context, aggRecords []*wal.LogRecord) (err error) {
+	ctx, span := scoped.StartSpan(ctx, spanStartupStreamRecover)
+	defer scoped.EndSpan(span, &err)
+
 	streamIDs := make(map[uuid.UUID]struct{})
 	streamsDir := filepath.Join(s.dataDir, "streams")
 	entries, err := os.ReadDir(streamsDir)

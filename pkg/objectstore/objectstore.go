@@ -31,7 +31,10 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/inmemorystorage"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/internal/storeerrors"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/s3storage"
+	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 )
+
+const spanOpen = "objectstore.open"
 
 var (
 	// ErrNotSupported is returned when an operation (such as generating a redirect URL)
@@ -87,7 +90,10 @@ func StorageKey(volumeID, key string) string {
 //   - file:///path/to/dir
 //   - s3://bucket/prefix?endpoint=http://minio:9000&region=us-east-1
 //   - gs://bucket/prefix (or gcs://bucket/prefix)
-func Open(ctx context.Context, rawURL string) (Backend, error) {
+func Open(ctx context.Context, rawURL string) (backend Backend, err error) {
+	ctx, span := scoped.StartSpan(ctx, spanOpen)
+	defer scoped.EndSpan(span, &err)
+
 	if rawURL == "" || rawURL == "memory" || rawURL == "memory://" {
 		return inmemorystorage.New(), nil
 	}
