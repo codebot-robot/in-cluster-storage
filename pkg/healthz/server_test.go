@@ -17,7 +17,6 @@ limitations under the License.
 package healthz
 
 import (
-	"errors"
 	"io"
 	"net/http"
 	"testing"
@@ -48,7 +47,6 @@ func TestServerHealthzAndReadyz(t *testing.T) {
 		t.Fatalf("Start with empty address = (%v, %v), want (nil, nil)", disabled, err)
 	}
 	disabled.SetReady(true)
-	disabled.SetLiveCheck(func() error { return errors.New("ignored") })
 	if err := disabled.Close(ctx); err != nil {
 		t.Fatalf("Close on nil Server = %v, want nil", err)
 	}
@@ -82,17 +80,7 @@ func TestServerHealthzAndReadyz(t *testing.T) {
 		t.Fatalf("/healthz after ready = %d, want %d", status, http.StatusOK)
 	}
 
-	// Failed liveness check fails both /healthz and /readyz.
-	server.SetLiveCheck(func() error { return errors.New("loop exited") })
-	if status := getStatus(t, base+"/healthz"); status != http.StatusInternalServerError {
-		t.Fatalf("/healthz with failed liveCheck = %d, want %d", status, http.StatusInternalServerError)
-	}
-	if status := getStatus(t, base+"/readyz"); status != http.StatusServiceUnavailable {
-		t.Fatalf("/readyz with failed liveCheck = %d, want %d", status, http.StatusServiceUnavailable)
-	}
-
-	// Clearing liveness check and marking not ready (shutdown): /healthz 200, /readyz 503.
-	server.SetLiveCheck(nil)
+	// Marking not ready (shutdown): /healthz stays 200, /readyz returns 503.
 	server.SetReady(false)
 	if status := getStatus(t, base+"/healthz"); status != http.StatusOK {
 		t.Fatalf("/healthz during shutdown = %d, want %d", status, http.StatusOK)

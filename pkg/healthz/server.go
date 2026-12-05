@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -33,13 +32,7 @@ import (
 // Server exposes /healthz and /readyz on a dedicated HTTP listener.
 // All methods are safe to call on a nil Server.
 type Server struct {
-	ready atomic.Bool
-
-	// mu guards liveCheck.
-	mu sync.RWMutex
-	// liveCheck reports whether the process's main loops are still making progress. Guarded by mu.
-	liveCheck func() error
-
+	ready      atomic.Bool
 	listener   net.Listener
 	httpServer *http.Server
 }
@@ -86,16 +79,6 @@ func (s *Server) SetReady(ready bool) {
 	s.ready.Store(ready)
 }
 
-// SetLiveCheck sets an optional check evaluated by /healthz and /readyz.
-func (s *Server) SetLiveCheck(check func() error) {
-	if s == nil {
-		return
-	}
-	s.mu.Lock()
-	s.liveCheck = check
-	s.mu.Unlock()
-}
-
 // Close gracefully shuts down the HTTP server.
 func (s *Server) Close(ctx context.Context) error {
 	if s == nil {
@@ -106,31 +89,13 @@ func (s *Server) Close(ctx context.Context) error {
 	return s.httpServer.Shutdown(shutdownCtx)
 }
 
-func (s *Server) checkLive() error {
-	s.mu.RLock()
-	check := s.liveCheck
-	s.mu.RUnlock()
-	if check == nil {
-		return nil
-	}
-	return check()
-}
-
 func (s *Server) handleHealthz(writer http.ResponseWriter, request *http.Request) {
-	if err := s.checkLive(); err != nil {
-		http.Error(writer, err.Error(), http.StatusInternalServerError)
-		return
-	}
 	writeOK(writer, request)
 }
 
 func (s *Server) handleReadyz(writer http.ResponseWriter, request *http.Request) {
 	if !s.ready.Load() {
 		http.Error(writer, "not ready", http.StatusServiceUnavailable)
-		return
-	}
-	if err := s.checkLive(); err != nil {
-		http.Error(writer, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
 	writeOK(writer, request)

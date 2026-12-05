@@ -105,14 +105,6 @@ func main() {
 		klog.Fatalf("failed to initialize WAL buffer server: %v", err)
 	}
 
-	expectedLoops := srv.ActiveLoops()
-	healthServer.SetLiveCheck(func() error {
-		if loops := srv.ActiveLoops(); loops < expectedLoops {
-			return fmt.Errorf("background loops stopped (%d/%d active)", loops, expectedLoops)
-		}
-		return nil
-	})
-
 	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", *port))
 	if err != nil {
 		klog.Fatalf("failed to listen on port %d: %v", *port, err)
@@ -135,7 +127,6 @@ func main() {
 	scoped.Log(ctx).Info("WAL Buffer Service listening", "port", *port, "lastPosition", srv.LastPosition(), "backend", *backendType, "dataDir", *dataDir)
 	serveErr := grpcServer.Serve(listener)
 	healthServer.SetReady(false)
-	healthServer.SetLiveCheck(nil)
 	if err := srv.Close(); err != nil {
 		scoped.Log(ctx).Error(err, "failed to close server on shutdown")
 		klog.Flush()
