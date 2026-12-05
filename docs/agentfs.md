@@ -27,7 +27,7 @@ Inside a mounted volume, `agentfs` reserves one directory at the volume root: `.
 
 ### 1. In-Volume gRPC Socket (Planned)
 
-A gRPC interface exposed on a Unix domain socket inside `.agentfs/`. It answers questions that a POSIX file system call cannot express—for example, the history of a file (earlier revisions, metadata changes, and timestamps). Because the socket is inside the mounted volume, a process with access to the mount can call it without network access to `objectfs-controller` or controller credentials.
+A gRPC interface exposed on a Unix domain socket inside `.agentfs/`. It answers questions that a POSIX file system call cannot express—for example, the history of a file.
 
 ### 2. Snapshot Directories at `.agentfs/snapshots/...` (Planned)
 
