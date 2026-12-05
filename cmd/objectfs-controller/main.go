@@ -34,6 +34,7 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
+	"github.com/gke-labs/in-cluster-storage/pkg/healthz"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/metadatadurability"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/waldurability"
@@ -53,6 +54,7 @@ const shutdownRetryInterval = 1 * time.Second
 // Options holds configuration for the ObjectFS controller.
 type Options struct {
 	Port                      int
+	HealthAddress             string
 	ServerCertDir             string
 	Insecure                  bool
 	Namespace                 string
@@ -134,6 +136,7 @@ func (v *metadataIndexValue) Set(value string) error {
 // AddFlags registers flags into the provided FlagSet.
 func (o *Options) AddFlags(flagSet *flag.FlagSet) {
 	flagSet.IntVar(&o.Port, "port", o.Port, "The server port")
+	flagSet.StringVar(&o.HealthAddress, "health-address", o.HealthAddress, "HTTP address for /healthz and /readyz probes (e.g. :8081; empty disables)")
 	flagSet.StringVar(&o.ServerCertDir, "server-cert-dir", o.ServerCertDir, "Directory containing tls.key, tls.crt, and trust/*.crt for mTLS")
 	flagSet.BoolVar(&o.Insecure, "insecure", o.Insecure, "Disable TLS and client certificate authentication (dev only)")
 	flagSet.StringVar(&o.Namespace, "namespace", o.Namespace, "Kubernetes namespace for caller authorization (default from POD_NAMESPACE)")
@@ -251,6 +254,17 @@ func main() {
 }
 
 func run(options Options) error {
+	ctx := scoped.WithLog(context.Background(), klog.Background())
+	healthServer, err := healthz.Start(ctx, options.HealthAddress)
+	if err != nil {
+		return fmt.Errorf("failed to start health server: %w", err)
+	}
+	defer func() {
+		if closeErr := healthServer.Close(context.Background()); closeErr != nil {
+			scoped.Log(ctx).Error(closeErr, "failed to close health server")
+		}
+	}()
+
 	// Controller registration uses explicit options: WithDisableWAL(true)
 	// (stream is the source of truth, position and rows move in one batch),
 	// and one process-wide pebble.Cache shared by all volumes. Memtable size
@@ -268,12 +282,6 @@ func run(options Options) error {
 	}
 	sds.RegisterIndexFactory(table.NewFactory(tableOptions...))
 
-	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", options.Port))
-	if err != nil {
-		return fmt.Errorf("failed to listen: %w", err)
-	}
-
-	ctx := scoped.WithLog(context.Background(), klog.Background())
 	shutdownTelemetry, err := otlp.Setup(ctx, "objectfs-controller")
 	if err != nil {
 		return fmt.Errorf("failed to initialize telemetry: %w", err)
@@ -432,11 +440,17 @@ func run(options Options) error {
 		}()
 	}
 
+	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", options.Port))
+	if err != nil {
+		return fmt.Errorf("failed to listen: %w", err)
+	}
+
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-sigChan
 		scoped.Log(ctx).Info("Shutting down ObjectFS controller...")
+		healthServer.SetReady(false)
 		server.BeginShutdown()
 		if csiServer != nil {
 			csiServer.GracefulStop()
@@ -444,8 +458,10 @@ func run(options Options) error {
 		grpcServer.GracefulStop()
 	}()
 
+	healthServer.SetReady(true)
 	scoped.Log(ctx).Info("ObjectFS Controller listening", "port", options.Port, "flushInterval", options.FlushInterval)
 	serveErr := grpcServer.Serve(listener)
+	healthServer.SetReady(false)
 	if err := server.Shutdown(ctx, options.ShutdownTimeout, shutdownRetryInterval); err != nil {
 		scoped.Log(ctx).Error(err, "failed to shutdown server")
 		klog.Flush()

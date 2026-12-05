@@ -31,6 +31,7 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
+	"github.com/gke-labs/in-cluster-storage/pkg/healthz"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/consistency"
 	objectfuse "github.com/gke-labs/in-cluster-storage/pkg/objectfs/fuse"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/fuseholder"
@@ -50,6 +51,7 @@ import (
 
 var (
 	endpoint               = flag.String("endpoint", "unix:///tmp/csi.sock", "CSI endpoint")
+	healthAddress          = flag.String("health-address", "", "HTTP address for /healthz and /readyz probes (e.g. :8081; empty disables)")
 	nodeID                 = flag.String("nodeid", "", "node id")
 	controllerAddress      = flag.String("controller-address", "objectfs-controller:50051", "ObjectFS Controller address")
 	clientCertDir          = flag.String("client-cert-dir", "/etc/objectfs/certs/client", "Directory containing tls.key, tls.crt, and trust/*.crt for mTLS")
@@ -69,7 +71,7 @@ func main() {
 	klog.InitFlags(nil)
 	flag.Parse()
 
-	ctx := context.Background()
+	ctx := scoped.WithLog(context.Background(), klog.Background())
 
 	if *nodeID == "" {
 		klog.Fatal("nodeid must be provided")
@@ -83,17 +85,16 @@ func main() {
 		klog.Fatal(err)
 	}
 
-	if proto == "unix" {
-		addr = filepath.FromSlash(addr)
-		if err := os.Remove(addr); err != nil && !os.IsNotExist(err) {
-			klog.Fatalf("failed to remove %s: %v", addr, err)
-		}
-	}
-
-	listener, err := net.Listen(proto, addr)
+	healthServer, err := healthz.Start(ctx, *healthAddress)
 	if err != nil {
-		klog.Fatalf("failed to listen: %v", err)
+		scoped.Log(ctx).Error(err, "failed to start health server")
+		os.Exit(1)
 	}
+	defer func() {
+		if closeErr := healthServer.Close(context.Background()); closeErr != nil {
+			scoped.Log(ctx).Error(closeErr, "failed to close health server")
+		}
+	}()
 
 	if _, err := otlp.Setup(ctx, "objectfs-node-daemon"); err != nil {
 		scoped.Log(ctx).Error(err, "failed to initialize telemetry")
@@ -119,13 +120,28 @@ func main() {
 		}
 	}()
 
+	if proto == "unix" {
+		addr = filepath.FromSlash(addr)
+		if err := os.Remove(addr); err != nil && !os.IsNotExist(err) {
+			klog.Fatalf("failed to remove %s: %v", addr, err)
+		}
+	}
+
+	listener, err := net.Listen(proto, addr)
+	if err != nil {
+		klog.Fatalf("failed to listen: %v", err)
+	}
+
 	csi.RegisterIdentityServer(server, driver)
 	csi.RegisterNodeServer(server, driver)
 
+	healthServer.SetReady(true)
 	scoped.Log(ctx).Info("ObjectFS CSI driver listening", "endpoint", *endpoint)
 	if err := server.Serve(listener); err != nil {
+		healthServer.SetReady(false)
 		klog.Fatalf("failed to serve: %v", err)
 	}
+	healthServer.SetReady(false)
 }
 
 func parseEndpoint(endpoint string) (string, string, error) {

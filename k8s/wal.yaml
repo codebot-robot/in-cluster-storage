@@ -74,6 +74,7 @@ spec:
           args:
             - "--v=5"
             - "--port=50051"
+            - "--health-address=:8081"
             - "--data-dir=/var/lib/objectfs/wal-buffer"
             - "--backend=$(OBJECT_STORAGE_BACKEND)"
           env:
@@ -85,6 +86,21 @@ spec:
           ports:
             - containerPort: 50051
               name: grpc
+            - containerPort: 8081
+              name: healthz
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: healthz
+            periodSeconds: 1
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: healthz
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
           volumeMounts:
             - name: data-dir
               mountPath: /var/lib/objectfs/wal-buffer
