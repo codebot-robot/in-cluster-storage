@@ -237,6 +237,7 @@ type stagingDrain struct {
 }
 
 const (
+	spanVolumeOpen           = "objectfs.volume.open"
 	spanStagingDrainSync     = "objectfs.controller.staging_drain.sync"
 	spanPackCacheEvictorPass = "objectfs.controller.pack_cache_evictor.pass"
 
@@ -740,7 +741,31 @@ func (s *Server) createVolumeInstanceLocked(volumeID string) (*Volume, error) {
 	return NewVolume(volumeID, s.backend, s.broadcaster, volumeOptions...)
 }
 
-func (s *Server) getOrCreateVolume(volumeID string) (*Volume, error) {
+func (s *Server) openVolumeLocked(ctx context.Context, volumeID string) (volume *Volume, err error) {
+	openCtx, span := scoped.StartSpan(context.WithoutCancel(ctx), spanVolumeOpen, attribute.String(attributeVolume, volumeID))
+	defer func() {
+		if err != nil {
+			span.SetStatus(otelcodes.Error, err.Error())
+		}
+		span.End()
+	}()
+
+	volume, err = s.createVolumeInstanceLocked(volumeID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create volume %s: %w", volumeID, err)
+	}
+	if err = volume.LoadFromBackend(openCtx); err != nil {
+		errutil.CloseAndLog(volume, "unloaded volume")
+		return nil, fmt.Errorf("failed to load volume %s from backend: %w", volumeID, err)
+	}
+	if volume.IsDeleted() {
+		errutil.CloseAndLog(volume, "deleted volume")
+		return nil, status.Errorf(codes.NotFound, "volume %s has been deleted", volumeID)
+	}
+	return volume, nil
+}
+
+func (s *Server) getOrCreateVolume(ctx context.Context, volumeID string) (*Volume, error) {
 	if !isValidVolumeID(volumeID) {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid volume ID %q (must match [A-Za-z0-9._-] and not be '.' or '..')", volumeID)
 	}
@@ -754,17 +779,9 @@ func (s *Server) getOrCreateVolume(volumeID string) (*Volume, error) {
 	}
 	if !ok {
 		var err error
-		volume, err = s.createVolumeInstanceLocked(volumeID)
+		volume, err = s.openVolumeLocked(ctx, volumeID)
 		if err != nil {
-			return nil, fmt.Errorf("failed to create volume %s: %w", volumeID, err)
-		}
-		if err := volume.LoadFromBackend(context.Background()); err != nil {
-			errutil.CloseAndLog(volume, "unloaded volume")
-			return nil, fmt.Errorf("failed to load volume %s from backend: %w", volumeID, err)
-		}
-		if volume.IsDeleted() {
-			errutil.CloseAndLog(volume, "deleted volume")
-			return nil, status.Errorf(codes.NotFound, "volume %s has been deleted", volumeID)
+			return nil, err
 		}
 		s.volumes[volumeID] = volume
 	}
@@ -1025,7 +1042,7 @@ func (s *Server) Target() string {
 
 // GetVolume returns the Volume instance for the given volumeID, or an error if creation fails.
 func (s *Server) GetVolume(volumeID string) (*Volume, error) {
-	return s.getOrCreateVolume(volumeID)
+	return s.getOrCreateVolume(context.Background(), volumeID)
 }
 
 // CreateVolumeFromSnapshot creates a new volume initialized from a snapshot of a source volume.
@@ -1040,7 +1057,7 @@ func (s *Server) CreateVolumeFromSnapshot(ctx context.Context, newVolumeID, sour
 		return status.Error(codes.InvalidArgument, "snapshot_name is required")
 	}
 
-	sourceVolume, err := s.getOrCreateVolume(sourceVolumeID)
+	sourceVolume, err := s.getOrCreateVolume(ctx, sourceVolumeID)
 	if err != nil {
 		return volInitError(err)
 	}
@@ -1095,7 +1112,7 @@ func withVolume[Response any](ctx context.Context, s *Server, volumeID string,
 		var zero Response
 		return zero, status.Error(codes.InvalidArgument, "volume_id is required")
 	}
-	volume, err := s.getOrCreateVolume(volumeID)
+	volume, err := s.getOrCreateVolume(ctx, volumeID)
 	if err != nil {
 		var zero Response
 		return zero, volInitError(err)
@@ -1501,7 +1518,7 @@ func (s *Server) WatchVolume(req *pb.WatchVolumeRequest, stream pb.ObjectFSContr
 
 	// The volume is now always loaded so the initial bookmark can carry its position,
 	// whereas previously it was loaded only when a consistency mode was sent.
-	volume, err := s.getOrCreateVolume(req.GetVolumeId())
+	volume, err := s.getOrCreateVolume(stream.Context(), req.GetVolumeId())
 	if err != nil {
 		return volInitError(err)
 	}
@@ -1848,7 +1865,7 @@ func (s *Server) findVolume(ctx context.Context, volumeID string) (*Volume, erro
 			return nil, status.Errorf(codes.Internal, "failed to check volume in backend: %v", err)
 		}
 		if len(objects) > 0 {
-			return s.getOrCreateVolume(volumeID)
+			return s.getOrCreateVolume(ctx, volumeID)
 		}
 	}
 	return nil, status.Errorf(codes.NotFound, "volume %s not found", volumeID)

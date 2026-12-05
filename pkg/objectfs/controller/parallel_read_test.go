@@ -86,7 +86,7 @@ func TestParallelReadFile_SleepingBackend(t *testing.T) {
 	defer func() { _ = server.Close() }()
 
 	volumeID := "test-parallel-read-vol"
-	vol, err := server.getOrCreateVolume(volumeID)
+	vol, err := server.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
@@ -171,7 +171,7 @@ func TestParallelReadFile_DropVolumeLockDuringBlobIO(t *testing.T) {
 	}()
 
 	volumeID := "test-lock-drop-vol"
-	vol, err := server.getOrCreateVolume(volumeID)
+	vol, err := server.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
@@ -270,7 +270,7 @@ func TestWriteFileWithEpoch_DoesNotHoldStagingMuDuringBaseChunkGet(t *testing.T)
 	}()
 
 	volumeID := "test-staging-lock-drop-vol"
-	vol, err := server.getOrCreateVolume(volumeID)
+	vol, err := server.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}

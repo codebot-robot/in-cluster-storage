@@ -147,7 +147,7 @@ func startAsyncWrite(ctx context.Context, server *Server, volumeID string, inode
 func setupTestVolume(ctx context.Context, t *testing.T, server *Server, volumeID string, dataBytes int64, hook func()) *Volume {
 	t.Helper()
 	inode := createTestInode(ctx, t, server, volumeID, "/file.bin")
-	volume, getError := server.getOrCreateVolume(volumeID)
+	volume, getError := server.getOrCreateVolume(t.Context(), volumeID)
 	if getError != nil {
 		t.Fatalf("getOrCreateVolume %s failed: %v", volumeID, getError)
 	}
@@ -236,7 +236,7 @@ func TestStagingCeiling_BlocksThenProceeds(t *testing.T) {
 		t.Fatalf("expected LocalStagingBytes = %d after sync and unblock, got %d", 10*1024, staged)
 	}
 
-	volume1, getError := server.getOrCreateVolume(volume1ID)
+	volume1, getError := server.getOrCreateVolume(t.Context(), volume1ID)
 	if getError != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", getError)
 	}
@@ -292,7 +292,7 @@ func TestStagingCeiling_TimeoutReturnsENOSPC(t *testing.T) {
 	}
 
 	unblock()
-	volume1, getError := server.getOrCreateVolume(volume1ID)
+	volume1, getError := server.getOrCreateVolume(t.Context(), volume1ID)
 	if getError != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", getError)
 	}
@@ -363,7 +363,7 @@ func TestStagingCeiling_CancellationReturnsContextError(t *testing.T) {
 	}
 
 	unblock()
-	volume1, getError := server.getOrCreateVolume(volume1ID)
+	volume1, getError := server.getOrCreateVolume(t.Context(), volume1ID)
 	if getError != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", getError)
 	}
@@ -458,7 +458,7 @@ func TestStagingCeiling_TriggerSyncIfStaged_ZeroLengthWriteSyncs(t *testing.T) {
 	server := NewTestServer(t, NewMemoryBackend())
 	volumeID := "test-zero-len-vol"
 	inode := createTestInode(ctx, t, server, volumeID, "/empty.bin")
-	volume, err := server.getOrCreateVolume(volumeID)
+	volume, err := server.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
@@ -553,7 +553,7 @@ func TestStagingDrain_VolumeGrowingAboveHighWaterTriggersDrain(t *testing.T) {
 	// The drain loop must automatically trigger volume 0, dropping staged bytes to 6900 - 1500 = 5400 KiB.
 	waitStagedAtOrBelow(t, server, 5400*1024)
 
-	growVolume, getError := server.getOrCreateVolume("test-grow-vol-0")
+	growVolume, getError := server.getOrCreateVolume(t.Context(), "test-grow-vol-0")
 	if getError != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", getError)
 	}

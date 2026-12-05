@@ -44,6 +44,8 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/sds"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds/projection/sqlite"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds/projection/table"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"google.golang.org/grpc"
 	"k8s.io/klog/v2"
 )
@@ -341,10 +343,12 @@ func startup(ctx context.Context, options Options) (started *startedController, 
 	}
 	serverOptions = append(serverOptions, controller.WithServerWAL(options.WALDir, options.WALTarget, walDurabilityLevel))
 
+	statsHandler := otelgrpc.NewServerHandler(otelgrpc.WithMeterProvider(metricnoop.NewMeterProvider()))
 	var grpcServer *grpc.Server
 	if options.Insecure {
 		scoped.Log(ctx).Info("Serving plaintext gRPC without TLS or authentication (--insecure is set)")
 		grpcServer = grpc.NewServer(
+			grpc.StatsHandler(statsHandler),
 			grpc.UnaryInterceptor(grpcutil.UnaryServerInterceptor()),
 			grpc.StreamInterceptor(grpcutil.StreamServerInterceptor()),
 		)
@@ -386,6 +390,7 @@ func startup(ctx context.Context, options Options) (started *startedController, 
 			Insecure:  false,
 		})
 		grpcServer = grpc.NewServer(
+			grpc.StatsHandler(statsHandler),
 			grpc.Creds(tlsCreds),
 			grpc.ChainUnaryInterceptor(grpcutil.UnaryServerInterceptor(), authInterceptor.UnaryServerInterceptor()),
 			grpc.ChainStreamInterceptor(grpcutil.StreamServerInterceptor(), authInterceptor.StreamServerInterceptor()),

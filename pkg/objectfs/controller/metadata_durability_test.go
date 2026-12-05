@@ -47,7 +47,7 @@ func newMetadataDurabilityTestServer(t *testing.T, stream *recordingStream, mode
 			t.Errorf("server.Close failed: %v", err)
 		}
 	})
-	volume, err := server.getOrCreateVolume("test-vol")
+	volume, err := server.getOrCreateVolume(t.Context(), "test-vol")
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}

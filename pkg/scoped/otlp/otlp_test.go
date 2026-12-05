@@ -52,12 +52,16 @@ func prepareTestEnv(t *testing.T) {
 		t.Setenv(key, "")
 	}
 	previousTracer, previousMeter := otel.GetTracerProvider(), otel.GetMeterProvider()
+	previousPropagator := otel.GetTextMapPropagator()
 	t.Cleanup(func() {
 		if otel.GetTracerProvider() != previousTracer {
 			otel.SetTracerProvider(previousTracer)
 		}
 		if otel.GetMeterProvider() != previousMeter {
 			otel.SetMeterProvider(previousMeter)
+		}
+		if len(otel.GetTextMapPropagator().Fields()) != len(previousPropagator.Fields()) {
+			otel.SetTextMapPropagator(previousPropagator)
 		}
 	})
 }
@@ -75,6 +79,15 @@ func setupWithReceiver(t *testing.T, serviceName string, handler http.HandlerFun
 	return shutdown
 }
 
+func hasField(fields []string, want string) bool {
+	for _, field := range fields {
+		if field == want {
+			return true
+		}
+	}
+	return false
+}
+
 func hasServiceName(attributes []*commonpb.KeyValue, want string) bool {
 	for _, item := range attributes {
 		if item.GetKey() == "service.name" && item.GetValue().GetStringValue() == want {
@@ -86,14 +99,14 @@ func hasServiceName(attributes []*commonpb.KeyValue, want string) bool {
 
 func TestSetupUnconfigured(t *testing.T) {
 	prepareTestEnv(t)
-	previousTracer, previousMeter := otel.GetTracerProvider(), otel.GetMeterProvider()
+	previousTracer, previousMeter, previousPropagator := otel.GetTracerProvider(), otel.GetMeterProvider(), otel.GetTextMapPropagator()
 
 	shutdown, err := otlp.Setup(t.Context(), "test-service")
 	if err != nil {
 		t.Fatalf("Setup failed: %v", err)
 	}
-	if otel.GetTracerProvider() != previousTracer || otel.GetMeterProvider() != previousMeter {
-		t.Fatal("expected global providers to remain untouched when unconfigured")
+	if otel.GetTracerProvider() != previousTracer || otel.GetMeterProvider() != previousMeter || len(otel.GetTextMapPropagator().Fields()) != len(previousPropagator.Fields()) {
+		t.Fatal("expected global providers and propagator to remain untouched when unconfigured")
 	}
 	if err := shutdown(t.Context()); err != nil {
 		t.Fatalf("shutdown failed: %v", err)
@@ -132,6 +145,9 @@ func TestSetupExportsSpansAndMetrics(t *testing.T) {
 	})
 
 	ctx, span := scoped.StartSpan(t.Context(), "test.span")
+	if !hasField(otel.GetTextMapPropagator().Fields(), "traceparent") {
+		t.Fatalf("expected global propagator to include traceparent, got %v", otel.GetTextMapPropagator().Fields())
+	}
 	span.End()
 	counter, err := otel.Meter("otlp_test").Int64Counter("test.counter")
 	if err != nil {

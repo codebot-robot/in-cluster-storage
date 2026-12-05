@@ -64,7 +64,7 @@ func TestReadFile_ResendsWhenObjectStoreUnavailable(t *testing.T) {
 		t.Fatalf("Fsync failed: err=%v errno=%d", err, synced.GetError())
 	}
 
-	volume, err := server.getOrCreateVolume(volumeID)
+	volume, err := server.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}

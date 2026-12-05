@@ -49,7 +49,7 @@ func TestVolumeRelease_GetAttrCompletesWhileDurabilityWaitBlocked(t *testing.T) 
 	ino := createResp.GetAttr().GetInode().GetIno()
 	fh := createResp.GetFh()
 
-	volume, err := server.getOrCreateVolume("test-release-durability-vol")
+	volume, err := server.getOrCreateVolume(t.Context(), "test-release-durability-vol")
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}

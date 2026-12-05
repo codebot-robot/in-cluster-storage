@@ -115,7 +115,7 @@ func TestMetadataDurability_SurvivesControllerRestart(t *testing.T) {
 	firstServer := environment.newServer(t, pb.MetadataDurability_BARRIER)
 
 	volumeWithStoredMode := "volume-persisted-mode"
-	storedVolume, err := firstServer.getOrCreateVolume(volumeWithStoredMode)
+	storedVolume, err := firstServer.getOrCreateVolume(t.Context(), volumeWithStoredMode)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed for %s: %v", volumeWithStoredMode, err)
 	}
@@ -124,7 +124,7 @@ func TestMetadataDurability_SurvivesControllerRestart(t *testing.T) {
 	}
 
 	volumeWithDefaultMode := "volume-default-mode"
-	if _, err := firstServer.getOrCreateVolume(volumeWithDefaultMode); err != nil {
+	if _, err := firstServer.getOrCreateVolume(t.Context(), volumeWithDefaultMode); err != nil {
 		t.Fatalf("getOrCreateVolume failed for %s: %v", volumeWithDefaultMode, err)
 	}
 
@@ -144,7 +144,7 @@ func TestMetadataDurability_SurvivesControllerRestart(t *testing.T) {
 		}
 	}()
 
-	restartedStoredVolume, err := secondServer.getOrCreateVolume(volumeWithStoredMode)
+	restartedStoredVolume, err := secondServer.getOrCreateVolume(t.Context(), volumeWithStoredMode)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed for %s: %v", volumeWithStoredMode, err)
 	}
@@ -152,7 +152,7 @@ func TestMetadataDurability_SurvivesControllerRestart(t *testing.T) {
 		t.Fatalf("persisted durability mode did not survive restart: got %v, want OPERATION", restartedStoredVolume.MetadataDurability())
 	}
 
-	restartedDefaultVolume, err := secondServer.getOrCreateVolume(volumeWithDefaultMode)
+	restartedDefaultVolume, err := secondServer.getOrCreateVolume(t.Context(), volumeWithDefaultMode)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed for %s: %v", volumeWithDefaultMode, err)
 	}
@@ -179,7 +179,7 @@ func TestMetadataDurability_PreExistingFieldsSurviveReadModifyWrite(t *testing.T
 	}()
 
 	volumeID := "volume-pre-existing-fields"
-	volume, err := server.getOrCreateVolume(volumeID)
+	volume, err := server.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}

@@ -76,7 +76,7 @@ func TestWALDurability_WaitsUseEffectiveLevel(t *testing.T) {
 		}
 	}()
 
-	volume, err := server.getOrCreateVolume("vol-effective-level")
+	volume, err := server.getOrCreateVolume(t.Context(), "vol-effective-level")
 	if err != nil {
 		t.Fatalf("getOrCreateVolume: %v", err)
 	}
@@ -150,7 +150,7 @@ func TestWALDurability_PersistRejections(t *testing.T) {
 			t.Errorf("server.Close: %v", err)
 		}
 	}()
-	volume, err := server.getOrCreateVolume("vol-reject")
+	volume, err := server.getOrCreateVolume(t.Context(), "vol-reject")
 	if err != nil {
 		t.Fatalf("getOrCreateVolume: %v", err)
 	}
@@ -169,14 +169,14 @@ func TestWALDurability_SurvivesRestartAndControllerDefault(t *testing.T) {
 	environment := newDurabilityTestEnvironment(t, ctx)
 
 	server1 := newServerWithWALDurability(t, environment, walclient.Local)
-	storedVolume, err := server1.getOrCreateVolume("vol-stored")
+	storedVolume, err := server1.getOrCreateVolume(t.Context(), "vol-stored")
 	if err != nil {
 		t.Fatalf("getOrCreateVolume: %v", err)
 	}
 	if err := storedVolume.PersistWalDurability(ctx, pb.WalDurability_WITNESS); err != nil {
 		t.Fatalf("PersistWalDurability: %v", err)
 	}
-	if _, err := server1.getOrCreateVolume("vol-unstored"); err != nil {
+	if _, err := server1.getOrCreateVolume(t.Context(), "vol-unstored"); err != nil {
 		t.Fatalf("getOrCreateVolume: %v", err)
 	}
 	assertVolumeWALDurability(ctx, t, server1, "vol-stored", pb.WalDurability_WITNESS)
@@ -191,13 +191,13 @@ func TestWALDurability_SurvivesRestartAndControllerDefault(t *testing.T) {
 			t.Errorf("server2.Close: %v", err)
 		}
 	}()
-	restartedStored, err := server2.getOrCreateVolume("vol-stored")
+	restartedStored, err := server2.getOrCreateVolume(t.Context(), "vol-stored")
 	if err != nil {
 		t.Fatalf("getOrCreateVolume restart: %v", err)
 	}
 	assertVolumeDurabilitySettings(t, restartedStored, pb.WalDurability_WITNESS, pb.WalDurability_WITNESS)
 
-	restartedDefault, err := server2.getOrCreateVolume("vol-unstored")
+	restartedDefault, err := server2.getOrCreateVolume(t.Context(), "vol-unstored")
 	if err != nil {
 		t.Fatalf("getOrCreateVolume restart: %v", err)
 	}
@@ -216,7 +216,7 @@ func TestWALDurability_LoadVolumeInfoPath(t *testing.T) {
 			t.Errorf("server.Close: %v", err)
 		}
 	}()
-	volume, err := server.getOrCreateVolume("vol-load-info")
+	volume, err := server.getOrCreateVolume(t.Context(), "vol-load-info")
 	if err != nil {
 		t.Fatalf("getOrCreateVolume: %v", err)
 	}
@@ -242,7 +242,7 @@ func TestWALDurability_UnknownStoredValueFailsLoad(t *testing.T) {
 	ctx := t.Context()
 	environment := newDurabilityTestEnvironment(t, ctx)
 	server1 := newServerWithWALDurability(t, environment, walclient.Local)
-	volume, err := server1.getOrCreateVolume("vol-unknown-durability")
+	volume, err := server1.getOrCreateVolume(t.Context(), "vol-unknown-durability")
 	if err != nil {
 		t.Fatalf("getOrCreateVolume: %v", err)
 	}
@@ -276,7 +276,7 @@ func TestWALDurability_UnknownStoredValueFailsLoad(t *testing.T) {
 		}
 	}()
 
-	restartedVolume, err := server2.getOrCreateVolume("vol-unknown-durability")
+	restartedVolume, err := server2.getOrCreateVolume(t.Context(), "vol-unknown-durability")
 	if err == nil {
 		t.Fatalf("expected getOrCreateVolume to fail on restart for unknown WAL durability, got volume with effective=%v", restartedVolume.WalDurability())
 	}
