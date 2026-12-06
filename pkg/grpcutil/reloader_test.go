@@ -344,8 +344,10 @@ func TestServerCertReload_NoRestart(t *testing.T) {
 	// Swap server material without restarting server
 	writeMaterial(t, serverDir, b2.certPEM, b2.keyPEM, bClient.caPEM)
 
-	// Wait for server to reload rotated material
-	waitForCertSerial(t, serverCreds.(interface{ Reloader() *CertReloader }).Reloader(), b2.serial, 5*time.Second)
+	// Trigger server reload of rotated material
+	if err := serverCreds.(interface{ Reloader() *CertReloader }).Reloader().Reload(ctx); err != nil {
+		t.Fatalf("server Reload failed: %v", err)
+	}
 
 	// 3. New handshake without restarting server observes ServerCert2
 	clientCreds2, err := NewClientTLSFromDir(ctx, clientDir)
@@ -451,8 +453,10 @@ func TestClientCertReload_NoRestart(t *testing.T) {
 	// Swap client certificate files to client-identity-2 without restarting client or server
 	writeMaterial(t, clientDir, bClient2.certPEM, bClient2.keyPEM, bServer.caPEM)
 
-	// Wait for client to reload rotated material
-	waitForCertSerial(t, clientCreds.(interface{ Reloader() *CertReloader }).Reloader(), bClient2.serial, 5*time.Second)
+	// Trigger client reload of rotated material
+	if err := clientCreds.(interface{ Reloader() *CertReloader }).Reloader().Reload(ctx); err != nil {
+		t.Fatalf("client Reload failed: %v", err)
+	}
 
 	// Next handshake uses client-identity-2
 	conn2, err := grpc.NewClient(lis.Addr().String(),
@@ -525,8 +529,10 @@ func TestClientCAReload_OnVerificationFailure(t *testing.T) {
 	// Rotate server to Server2 (signed by CA2)
 	writeMaterial(t, serverDir, bServer2.certPEM, bServer2.keyPEM, bClient.caPEM)
 
-	// Wait for server to reload rotated material
-	waitForCertSerial(t, serverCreds.(interface{ Reloader() *CertReloader }).Reloader(), bServer2.serial, 5*time.Second)
+	// Trigger server reload of rotated material
+	if err := serverCreds.(interface{ Reloader() *CertReloader }).Reloader().Reload(ctx); err != nil {
+		t.Fatalf("server Reload failed: %v", err)
+	}
 
 	// Update client trust directory with CA2 file
 	writeFileAtomic(t, filepath.Join(clientDir, "trust", "ca2.crt"), bServer2.caPEM, 0644)
@@ -680,7 +686,7 @@ func TestReloader_FailedReloadKeepsLastGoodMaterial(t *testing.T) {
 	dir := t.TempDir()
 	writeMaterial(t, dir, b.certPEM, b.keyPEM, b.caPEM)
 
-	reloader, err := NewCertReloader(ctx, dir)
+	reloader, err := NewCertReloader(ctx, dir, DefaultReloadInterval)
 	if err != nil {
 		t.Fatalf("NewCertReloader failed: %v", err)
 	}
@@ -743,4 +749,29 @@ func TestReloader_DeduplicateTrustBundle(t *testing.T) {
 	if pool == nil {
 		t.Fatalf("expected non-nil cert pool")
 	}
+}
+
+func TestReloader_PeriodicReload(t *testing.T) {
+	ctx := t.Context()
+	initial := generateCertBundle(t, "ca-1", "localhost", true, 751)
+	rotated := generateCertBundle(t, "ca-2", "localhost", true, 752)
+	dir := t.TempDir()
+	writeMaterial(t, dir, initial.certPEM, initial.keyPEM, initial.caPEM)
+
+	if _, err := NewCertReloader(ctx, dir, 0); err == nil {
+		t.Fatalf("expected error for non-positive reload interval")
+	}
+
+	reloader, err := NewCertReloader(ctx, dir, 20*time.Millisecond)
+	if err != nil {
+		t.Fatalf("NewCertReloader failed: %v", err)
+	}
+	defer func() {
+		if closeErr := reloader.Close(); closeErr != nil {
+			t.Logf("reloader close: %v", closeErr)
+		}
+	}()
+
+	writeMaterial(t, dir, rotated.certPEM, rotated.keyPEM, rotated.caPEM)
+	waitForCertSerial(t, reloader, rotated.serial, 5*time.Second)
 }
