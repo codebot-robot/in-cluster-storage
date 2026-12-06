@@ -599,9 +599,6 @@ spec:
 	}
 	t.Logf("Observed rotated certificate in objectfs-admin-pod mount")
 
-	// Wait briefly for reloader to pick up file changes
-	time.Sleep(2 * time.Second)
-
 	// 1. Existing daemon keeps working: mount and write to volume via CSI driver
 	pod4Name := "objectfs-pod-rotation-verify"
 	pod4Yaml := fmt.Sprintf(`
@@ -643,7 +640,7 @@ spec:
 	t.Logf("Existing daemon successfully processed I/O after certificate rotation without restart")
 
 	// 2. New connection from admin pod uses newly rotated certificate and succeeds.
-	// Poll with a deadline of two minutes to allow controller volume mount to sync.
+	// Poll with a deadline of two minutes to allow controller volume mount to sync and pick up the rotation within the reload interval (60 s).
 	deadlineConn := time.Now().Add(2 * time.Minute)
 	var adminOutAfter string
 	var adminErrAfter error

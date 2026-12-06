@@ -137,9 +137,9 @@ func ServerTLSConfigFromDir(dir string) (*tls.Config, error) {
 }
 
 // NewServerTLSFromDir creates gRPC server TransportCredentials requiring client certificates,
-// backed by dynamic live reload of certificates and trust pools.
+// picking up certificate and trust pool rotations within the reload interval (60 s).
 func NewServerTLSFromDir(ctx context.Context, dir string) (credentials.TransportCredentials, error) {
-	reloader, err := NewCertReloader(ctx, dir)
+	reloader, err := NewCertReloader(ctx, dir, DefaultReloadInterval)
 	if err != nil {
 		return nil, err
 	}
@@ -186,9 +186,9 @@ func ClientTLSConfigFromDir(dir string) (*tls.Config, error) {
 }
 
 // NewClientTLSFromDir creates gRPC client TransportCredentials presenting client certificates,
-// backed by dynamic live reload of certificates and trust pools.
+// picking up certificate and trust pool rotations within the reload interval (60 s).
 func NewClientTLSFromDir(ctx context.Context, dir string) (credentials.TransportCredentials, error) {
-	reloader, err := NewCertReloader(ctx, dir)
+	reloader, err := NewCertReloader(ctx, dir, DefaultReloadInterval)
 	if err != nil {
 		return nil, err
 	}

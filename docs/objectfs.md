@@ -397,7 +397,7 @@ ObjectFS enforces network isolation, transport encryption, and role-based mutual
    - **Rotation Procedure:** Re-running the `certsigner` Job updates the Secrets in place with new leaf certificates and a new CA, while carrying forward the previous CA certificate into the single `trust/ca.crt` trust bundle (carrying current and previous CA). This CA trust overlap allows controller and node daemons to verify both old and new certificates during the kubelet volume sync window without interruption or restart (no restart needed). Preserving this trust overlap is required for restart-free rotation:
      1. Delete the completed Job: `kubectl delete job objectfs-certsigner -n kube-objectfs-system`
      2. Re-apply the manifest (`kubectl apply -f k8s/objectfs.yaml`) to trigger a fresh Job run. Do not delete the Secrets, so `certsigner` can carry the previous CA forward into the trust bundle.
-     Controller and node daemons dynamically reload renewed certificates and the overlapping CA trust pool without restart (no restart needed).
+     Controller and node daemons pick up renewed certificates and the overlapping CA trust pool within the reload interval (60 s) without restart (no restart needed).
      3. Fallback restart path (if manual restart is desired or if Secrets were deleted, breaking CA overlap): `kubectl rollout restart statefulset objectfs-controller daemonset objectfs-node-daemon -n kube-objectfs-system`
 
 5. **Administrative Path for `objectfsctl`:**

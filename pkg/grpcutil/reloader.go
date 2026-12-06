@@ -27,24 +27,28 @@ import (
 	"sync"
 	"time"
 
-	"github.com/fsnotify/fsnotify"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/credentials"
 )
 
-const spanTLSLoad = "grpcutil.tls.load"
+const (
+	spanTLSLoad = "grpcutil.tls.load"
 
-// CertReloader dynamically monitors and reloads TLS certificates and trust pools from a directory.
+	// DefaultReloadInterval is the periodic reload interval used in production.
+	DefaultReloadInterval = 60 * time.Second
+)
+
+// CertReloader periodically reloads TLS certificates and trust pools from a directory.
 type CertReloader struct {
-	dir        string
-	reloadMu   sync.Mutex
-	mu         sync.RWMutex
-	cert       *tls.Certificate
-	trustPool  *x509.CertPool
-	lastFailed bool
+	dir            string
+	reloadInterval time.Duration
+	reloadMu       sync.Mutex
+	mu             sync.RWMutex
+	cert           *tls.Certificate
+	trustPool      *x509.CertPool
+	lastFailed     bool
 
-	watcher  *fsnotify.Watcher
 	stopOnce sync.Once
 	stopCh   chan struct{}
 	doneCh   chan struct{}
@@ -108,10 +112,8 @@ func (r *CertReloader) Reload(ctx context.Context) error {
 func (r *CertReloader) run(ctx context.Context) {
 	defer close(r.doneCh)
 
-	ticker := time.NewTicker(60 * time.Second)
+	ticker := time.NewTicker(r.reloadInterval)
 	defer ticker.Stop()
-
-	trustDir := filepath.Join(r.dir, "trust")
 
 	for {
 		select {
@@ -121,68 +123,32 @@ func (r *CertReloader) run(ctx context.Context) {
 			if err := r.Reload(ctx); err != nil {
 				scoped.Log(ctx).V(4).Info("periodic reload failed", "dir", r.dir, "err", err)
 			}
-		case event, ok := <-r.watcher.Events:
-			if !ok {
-				return
-			}
-			if event.Op&fsnotify.Create != 0 && DirExists(trustDir) {
-				if err := r.watcher.Add(trustDir); err != nil {
-					scoped.Log(ctx).V(4).Info("watching trust directory", "dir", trustDir, "err", err)
-				}
-			}
-			if err := r.Reload(ctx); err != nil {
-				scoped.Log(ctx).V(4).Info("event-triggered reload failed", "dir", r.dir, "err", err)
-			}
-		case err, ok := <-r.watcher.Errors:
-			if !ok {
-				return
-			}
-			scoped.Log(ctx).Info("watcher error", "dir", r.dir, "err", err)
 		}
 	}
 }
 
-// NewCertReloader initializes a reloader that watches dir for certificate updates
-// and periodically reloads trust material.
-func NewCertReloader(ctx context.Context, dir string) (reloader *CertReloader, err error) {
+// NewCertReloader initializes a reloader that loads TLS material from dir and
+// picks up rotations within reloadInterval (60 s in production).
+func NewCertReloader(ctx context.Context, dir string, reloadInterval time.Duration) (reloader *CertReloader, err error) {
 	ctx, span := scoped.StartSpan(ctx, spanTLSLoad)
 	defer scoped.EndSpan(span, &err)
 
 	if dir == "" {
 		return nil, fmt.Errorf("certificate directory path must not be empty")
 	}
+	if reloadInterval <= 0 {
+		return nil, fmt.Errorf("reload interval must be positive, got %v", reloadInterval)
+	}
 
 	r := &CertReloader{
-		dir:    dir,
-		stopCh: make(chan struct{}),
-		doneCh: make(chan struct{}),
+		dir:            dir,
+		reloadInterval: reloadInterval,
+		stopCh:         make(chan struct{}),
+		doneCh:         make(chan struct{}),
 	}
 
 	if err := r.reload(); err != nil {
 		return nil, err
-	}
-
-	watcher, err := fsnotify.NewWatcher()
-	if err != nil {
-		return nil, fmt.Errorf("failed to create fsnotify watcher: %w", err)
-	}
-	r.watcher = watcher
-
-	if err := watcher.Add(dir); err != nil {
-		if closeErr := watcher.Close(); closeErr != nil {
-			scoped.Log(ctx).Info("failed to close watcher", "err", closeErr)
-		}
-		return nil, fmt.Errorf("failed to watch directory %s: %w", dir, err)
-	}
-
-	trustDir := filepath.Join(dir, "trust")
-	if DirExists(trustDir) {
-		if err := watcher.Add(trustDir); err != nil {
-			if closeErr := watcher.Close(); closeErr != nil {
-				scoped.Log(ctx).Info("failed to close watcher", "err", closeErr)
-			}
-			return nil, fmt.Errorf("failed to watch trust directory %s: %w", trustDir, err)
-		}
 	}
 
 	go r.run(trace.ContextWithSpanContext(ctx, trace.SpanContext{}))
@@ -190,21 +156,12 @@ func NewCertReloader(ctx context.Context, dir string) (reloader *CertReloader, e
 	return r, nil
 }
 
-// Close stops the background watcher and ticker loops.
+// Close stops the background ticker loop.
 func (r *CertReloader) Close() error {
-	var closed bool
 	r.stopOnce.Do(func() {
-		closed = true
 		close(r.stopCh)
 	})
-	if !closed {
-		return nil
-	}
-	err := r.watcher.Close()
 	<-r.doneCh
-	if err != nil {
-		return fmt.Errorf("failed to close watcher for %s: %w", r.dir, err)
-	}
 	return nil
 }
 
