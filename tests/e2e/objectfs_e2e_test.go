@@ -28,6 +28,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"sigs.k8s.io/yaml"
 )
 
 var (
@@ -82,6 +84,119 @@ func TestMain(m *testing.M) {
 	}
 
 	os.Exit(code)
+}
+
+func splitYAMLDocuments(manifest string) []string {
+	var documents []string
+	var current strings.Builder
+	for _, line := range strings.Split(manifest, "\n") {
+		if strings.TrimSpace(line) == "---" {
+			documents = append(documents, current.String())
+			current.Reset()
+			continue
+		}
+		if current.Len() > 0 {
+			current.WriteByte('\n')
+		}
+		current.WriteString(line)
+	}
+	if current.Len() > 0 {
+		documents = append(documents, current.String())
+	}
+	return documents
+}
+
+func podTemplateContainers(document map[string]any) ([]any, error) {
+	spec, ok := document["spec"].(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("missing spec")
+	}
+	template, ok := spec["template"].(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("missing spec.template")
+	}
+	podSpec, ok := template["spec"].(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("missing spec.template.spec")
+	}
+	containers, ok := podSpec["containers"].([]any)
+	if !ok {
+		return nil, fmt.Errorf("missing spec.template.spec.containers")
+	}
+	return containers, nil
+}
+
+func injectNodeDaemonGRPCLogging(objectfsManifest string) (string, error) {
+	const (
+		daemonSetName = "objectfs-node-daemon"
+		containerName = "objectfs-node-daemon"
+	)
+
+	var (
+		marshaledDocuments []string
+		foundDaemonSet     bool
+		foundContainer     bool
+	)
+
+	for _, rawDocument := range splitYAMLDocuments(objectfsManifest) {
+		var document map[string]any
+		if err := yaml.Unmarshal([]byte(rawDocument), &document); err != nil {
+			return "", fmt.Errorf("unmarshaling objectfs manifest document: %w", err)
+		}
+		if len(document) == 0 {
+			continue
+		}
+
+		kind, _ := document["kind"].(string)
+		metadata, _ := document["metadata"].(map[string]any)
+		name, _ := metadata["name"].(string)
+
+		if kind == "DaemonSet" && name == daemonSetName {
+			foundDaemonSet = true
+			containers, err := podTemplateContainers(document)
+			if err != nil {
+				return "", fmt.Errorf("DaemonSet %q: %w", daemonSetName, err)
+			}
+			for _, item := range containers {
+				container, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				if name, _ := container["name"].(string); name != containerName {
+					continue
+				}
+				foundContainer = true
+				var env []any
+				if existing, ok := container["env"]; ok && existing != nil {
+					env, ok = existing.([]any)
+					if !ok {
+						return "", fmt.Errorf("DaemonSet %q container %q env is not a list", daemonSetName, containerName)
+					}
+				}
+				env = append(env, map[string]any{
+					"name":  "GRPC_GO_LOG_SEVERITY_LEVEL",
+					"value": "info",
+				})
+				container["env"] = env
+				break
+			}
+		}
+
+		marshaled, err := yaml.Marshal(document)
+		if err != nil {
+			return "", fmt.Errorf("marshaling objectfs manifest document: %w", err)
+		}
+		marshaledDocuments = append(marshaledDocuments, string(marshaled))
+	}
+
+	if !foundDaemonSet {
+		return "", fmt.Errorf("DaemonSet %q not found in manifest", daemonSetName)
+	}
+	if !foundContainer {
+		return "", fmt.Errorf("container %q not found in DaemonSet %q", containerName, daemonSetName)
+	}
+
+	return strings.Join(marshaledDocuments, "---\n"), nil
 }
 
 func setupSharedObjectFSCluster(t *testing.T) (*Harness, string) {
@@ -189,6 +304,11 @@ spec:
 		walManifest = strings.ReplaceAll(walManifest, "env:\n            - name: OBJECT_STORAGE_BACKEND", awsEnvWAL)
 
 		objectfsManifest, walManifest, sharedSingleNodeOTelDeployed = enableClusterOTel(t.Logf, sharedSingleNodeClusterName, objectfsManifest, walManifest)
+		objectfsManifest, err = injectNodeDaemonGRPCLogging(objectfsManifest)
+		if err != nil {
+			sharedSingleNodeErr = fmt.Errorf("failed to inject node daemon gRPC logging: %w", err)
+			return
+		}
 
 		initH.ApDeploy(t, map[string]string{
 			"fakes3":     fakes3Manifest,
@@ -1229,6 +1349,11 @@ spec:
 		walManifest = strings.ReplaceAll(walManifest, "env:\n            - name: OBJECT_STORAGE_BACKEND", awsEnvWAL)
 
 		objectfsManifest, walManifest, sharedMultiNodeOTelDeployed = enableClusterOTel(t.Logf, sharedMultiNodeClusterName, objectfsManifest, walManifest)
+		objectfsManifest, err = injectNodeDaemonGRPCLogging(objectfsManifest)
+		if err != nil {
+			sharedMultiNodeErr = fmt.Errorf("failed to inject node daemon gRPC logging: %w", err)
+			return
+		}
 
 		initH.ApDeploy(t, map[string]string{
 			"fakes3":     fakes3Manifest,

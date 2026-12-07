@@ -631,6 +631,10 @@ spec:
 			saveOTelArtifacts(t.Logf, clusterName)
 		})
 	}
+	objectfsManifest, err = injectNodeDaemonGRPCLogging(objectfsManifest)
+	if err != nil {
+		t.Fatalf("Failed to inject node daemon gRPC logging: %v", err)
+	}
 
 	t.Logf("Deploying ObjectFS (on %s) and WAL Buffer with --debug-mutation-check and mounts --debug", node1)
 	h.ApDeploy(t, map[string]string{
