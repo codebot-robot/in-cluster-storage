@@ -39,8 +39,8 @@ func TestConnectParams(t *testing.T) {
 	if params.Backoff.MaxDelay != 2*time.Second {
 		t.Errorf("expected MaxDelay 2s, got %v", params.Backoff.MaxDelay)
 	}
-	if params.MinConnectTimeout != 5*time.Second {
-		t.Errorf("expected MinConnectTimeout 5s, got %v", params.MinConnectTimeout)
+	if params.MinConnectTimeout != 1*time.Second {
+		t.Errorf("expected MinConnectTimeout 1s, got %v", params.MinConnectTimeout)
 	}
 }
 

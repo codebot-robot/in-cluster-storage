@@ -34,7 +34,7 @@ func ConnectParams() grpc.ConnectParams {
 			Jitter:     0.2,
 			MaxDelay:   2 * time.Second,
 		},
-		MinConnectTimeout: 5 * time.Second,
+		MinConnectTimeout: 1 * time.Second,
 	}
 }
 
