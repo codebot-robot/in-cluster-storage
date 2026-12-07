@@ -234,13 +234,9 @@ type objectFSDriver struct {
 	fuseHolderSocket       string
 	debug                  bool
 
-	logCtx           context.Context
-	clientConn       *grpc.ClientConn
-	ownsClientConn   bool
-	stateWatchCancel context.CancelFunc
-	stateWatchDone   chan struct{}
-	client           pb.ObjectFSControllerClient
-	dialHolder       func(socketPath string) (fuseHolderClient, error)
+	clientConn *grpc.ClientConn
+	client     pb.ObjectFSControllerClient
+	dialHolder func(socketPath string) (fuseHolderClient, error)
 
 	mu     sync.Mutex
 	mounts map[string]*activeMount
@@ -274,10 +270,6 @@ func newDriver(ctx context.Context, nodeID, controllerAddress, cacheDir string, 
 	if err != nil {
 		scoped.Log(ctx).Info("failed to initialize DiskBlobCache", "path", cacheDir, "err", err)
 	}
-	baseCtx := ctx
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
 	return &objectFSDriver{
 		nodeID:                 nodeID,
 		controllerAddress:      controllerAddress,
@@ -292,47 +284,18 @@ func newDriver(ctx context.Context, nodeID, controllerAddress, cacheDir string, 
 		clientCertDir:          clientCertDir,
 		insecure:               insecure,
 		fuseHolderSocket:       fuseHolderSocket,
-		logCtx:                 trace.ContextWithSpanContext(context.WithoutCancel(baseCtx), trace.SpanContext{}),
 		dialHolder:             dialFuseHolder,
 		mounts:                 make(map[string]*activeMount),
 	}, nil
 }
 
-func (d *objectFSDriver) controllerLogContext(ctx context.Context) context.Context {
-	if d.logCtx != nil {
-		return d.logCtx
-	}
-	if ctx == nil {
-		return context.Background()
-	}
-	return trace.ContextWithSpanContext(context.WithoutCancel(ctx), trace.SpanContext{})
-}
-
 func (d *objectFSDriver) Close() error {
 	d.mu.Lock()
-	watchCancel, watchDone := d.stateWatchCancel, d.stateWatchDone
-	d.stateWatchCancel, d.stateWatchDone = nil, nil
-	var connection *grpc.ClientConn
-	if d.ownsClientConn {
-		connection, d.clientConn, d.client, d.ownsClientConn = d.clientConn, nil, nil, false
+	defer d.mu.Unlock()
+	if d.diskCache != nil {
+		return d.diskCache.Close()
 	}
-	diskCache := d.diskCache
-	d.diskCache = nil
-	d.mu.Unlock()
-
-	if watchCancel != nil {
-		watchCancel()
-		<-watchDone
-	}
-
-	var closeErr error
-	if connection != nil {
-		closeErr = errors.Join(closeErr, connection.Close())
-	}
-	if diskCache != nil {
-		closeErr = errors.Join(closeErr, diskCache.Close())
-	}
-	return closeErr
+	return nil
 }
 
 // unmountFUSEViaHolder unmounts the FUSE filesystem at targetPath via the FUSE holder service.
@@ -540,7 +503,7 @@ func (d *objectFSDriver) getClient(ctx context.Context) (pb.ObjectFSControllerCl
 		creds = tlsCreds
 	}
 
-	logCtx := d.controllerLogContext(ctx)
+	logCtx := trace.ContextWithSpanContext(context.WithoutCancel(ctx), trace.SpanContext{})
 	conn, err := grpc.NewClient(d.controllerAddress,
 		grpcutil.DialOptions(
 			grpc.WithContextDialer(newControllerDialer(logCtx)),
@@ -553,20 +516,9 @@ func (d *objectFSDriver) getClient(ctx context.Context) (pb.ObjectFSControllerCl
 		return nil, fmt.Errorf("failed to connect to controller at %s: %w", d.controllerAddress, err)
 	}
 
-	watchCtx, watchCancel := context.WithCancel(logCtx)
-	watchDone := make(chan struct{})
-	watchStarted := make(chan struct{})
-	initialState := conn.GetState()
-	go func() {
-		defer close(watchDone)
-		watchControllerConnectivity(watchCtx, conn, d.controllerAddress, initialState, watchStarted)
-	}()
-	<-watchStarted
+	go watchControllerConnectivity(logCtx, conn, d.controllerAddress, conn.GetState())
 
 	d.clientConn = conn
-	d.ownsClientConn = true
-	d.stateWatchCancel = watchCancel
-	d.stateWatchDone = watchDone
 	d.client = pb.NewObjectFSControllerClient(conn)
 	return d.client, nil
 }

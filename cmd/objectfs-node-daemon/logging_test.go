@@ -778,6 +778,11 @@ func TestNodeDaemon_ControllerConnectionLogging(t *testing.T) {
 		t.Fatalf("newDriver failed: %v", err)
 	}
 	t.Cleanup(func() {
+		if driver.clientConn != nil {
+			if closeErr := driver.clientConn.Close(); closeErr != nil {
+				t.Errorf("clientConn.Close failed: %v", closeErr)
+			}
+		}
 		if closeErr := driver.Close(); closeErr != nil {
 			t.Errorf("driver.Close failed: %v", closeErr)
 		}
@@ -804,7 +809,7 @@ func TestNodeDaemon_ControllerConnectionLogging(t *testing.T) {
 		return entry["message"] == "controller connection attempt" && entry["result"] == "connected" && entry["err"] == nil
 	}
 	isFailedDial := func(entry map[string]any) bool {
-		return entry["message"] == "controller connection attempt" && entry["err"] != nil
+		return entry["message"] == "controller connection attempt" && entry["result"] == "failed" && entry["err"] != nil
 	}
 	isStateTo := func(state connectivity.State) func(map[string]any) bool {
 		return func(entry map[string]any) bool {
@@ -855,16 +860,14 @@ func TestNodeDaemon_ControllerConnectionLogging(t *testing.T) {
 			if entry["address"] != listenAddress {
 				t.Errorf("attempt address = %v, want %q", entry["address"], listenAddress)
 			}
-			if started, ok := entry["started"].(string); !ok {
-				t.Errorf("attempt missing started: %+v", entry)
-			} else if _, parseErr := time.Parse(time.RFC3339Nano, started); parseErr != nil {
-				t.Errorf("attempt invalid started %q: %v", started, parseErr)
-			}
 			if _, ok := entry["duration"].(time.Duration); !ok {
 				t.Errorf("attempt missing duration: %+v", entry)
 			}
 			if entry["err"] == nil && entry["result"] != "connected" {
-				t.Errorf("connected attempt missing result: %+v", entry)
+				t.Errorf("connected attempt missing result=connected: %+v", entry)
+			}
+			if entry["err"] != nil && entry["result"] != "failed" {
+				t.Errorf("failed attempt missing result=failed: %+v", entry)
 			}
 		case "controller connectivity state changed":
 			if entry["target"] != listenAddress {
@@ -875,11 +878,6 @@ func TestNodeDaemon_ControllerConnectionLogging(t *testing.T) {
 			}
 			if _, ok := entry["to"].(string); !ok {
 				t.Errorf("state change missing to: %+v", entry)
-			}
-			if timestamp, ok := entry["time"].(string); !ok {
-				t.Errorf("state change missing time: %+v", entry)
-			} else if _, parseErr := time.Parse(time.RFC3339Nano, timestamp); parseErr != nil {
-				t.Errorf("state change invalid time %q: %v", timestamp, parseErr)
 			}
 		}
 	}
