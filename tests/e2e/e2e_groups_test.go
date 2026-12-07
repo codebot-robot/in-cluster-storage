@@ -25,6 +25,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"sigs.k8s.io/yaml"
 )
 
 func findE2ETestFunctions(t *testing.T, dir string) (map[string]*ast.FuncDecl, *token.FileSet) {
@@ -704,32 +706,87 @@ func TestInjectNodeDaemonGRPCLogging(t *testing.T) {
 		t.Fatal("default manifests under k8s/ must not set GRPC_GO_LOG_SEVERITY_LEVEL")
 	}
 
-	objectfsManifest := injectNodeDaemonGRPCLogging(string(objectfsBytes))
-	if count := strings.Count(objectfsManifest, "GRPC_GO_LOG_SEVERITY_LEVEL"); count != 1 {
-		t.Fatalf("objectfs manifest GRPC_GO_LOG_SEVERITY_LEVEL count = %d; want 1 (node-daemon only)", count)
+	// Run in the real cluster setup order: textual OTEL injection first, then YAML round-trip injection last.
+	withOTel, _ := injectOTelEnvironment(string(objectfsBytes), string(walBytes), otelEndpoint)
+	got, err := injectNodeDaemonGRPCLogging(withOTel)
+	if err != nil {
+		t.Fatalf("injectNodeDaemonGRPCLogging failed: %v", err)
 	}
 
-	foundInNodeDaemon := false
-	for _, document := range strings.Split(objectfsManifest, "---") {
-		if strings.Contains(document, "kind: DaemonSet") && strings.Contains(document, "name: objectfs-node-daemon") {
-			if !strings.Contains(document, "name: GRPC_GO_LOG_SEVERITY_LEVEL\n              value: \"info\"") {
-				t.Fatal("objectfs-node-daemon DaemonSet missing GRPC_GO_LOG_SEVERITY_LEVEL=info")
+	var (
+		otelEndpointCount int
+		grpcLogCount      int
+		grpcLogInDaemon   bool
+	)
+	for _, rawDoc := range splitYAMLDocuments(got) {
+		var doc map[string]any
+		if err := yaml.Unmarshal([]byte(rawDoc), &doc); err != nil {
+			t.Fatalf("unmarshaling output manifest document: %v", err)
+		}
+		if len(doc) == 0 {
+			continue
+		}
+		containers, err := podTemplateContainers(doc)
+		if err != nil {
+			continue
+		}
+		kind, _ := doc["kind"].(string)
+		metadata, _ := doc["metadata"].(map[string]any)
+		docName, _ := metadata["name"].(string)
+
+		for _, item := range containers {
+			container, ok := item.(map[string]any)
+			if !ok {
+				continue
 			}
-			foundInNodeDaemon = true
-		} else if strings.Contains(document, "GRPC_GO_LOG_SEVERITY_LEVEL") {
-			t.Fatalf("unexpected GRPC_GO_LOG_SEVERITY_LEVEL outside objectfs-node-daemon DaemonSet")
+			containerName, _ := container["name"].(string)
+			envList, _ := container["env"].([]any)
+			for _, envItem := range envList {
+				envVar, ok := envItem.(map[string]any)
+				if !ok {
+					continue
+				}
+				switch envVar["name"] {
+				case "OTEL_EXPORTER_OTLP_ENDPOINT":
+					otelEndpointCount++
+				case "GRPC_GO_LOG_SEVERITY_LEVEL":
+					grpcLogCount++
+					if kind != "DaemonSet" || docName != "objectfs-node-daemon" || containerName != "objectfs-node-daemon" {
+						t.Fatalf("unexpected GRPC_GO_LOG_SEVERITY_LEVEL in %s/%s container %q", kind, docName, containerName)
+					}
+					if envVar["value"] != "info" {
+						t.Fatalf("GRPC_GO_LOG_SEVERITY_LEVEL value = %v; want %q", envVar["value"], "info")
+					}
+					grpcLogInDaemon = true
+				}
+			}
 		}
 	}
-	if !foundInNodeDaemon {
-		t.Fatal("objectfs-node-daemon DaemonSet not found in k8s/objectfs.yaml")
+
+	if otelEndpointCount != 2 {
+		t.Fatalf("parsed manifest OTEL_EXPORTER_OTLP_ENDPOINT count = %d; want 2", otelEndpointCount)
+	}
+	if grpcLogCount != 1 || !grpcLogInDaemon {
+		t.Fatalf("parsed manifest GRPC_GO_LOG_SEVERITY_LEVEL count = %d (in node daemon = %v); want 1 in objectfs-node-daemon", grpcLogCount, grpcLogInDaemon)
 	}
 
-	withOTel, _ := injectOTelEnvironment(objectfsManifest, string(walBytes), otelEndpoint)
-	if count := strings.Count(withOTel, "GRPC_GO_LOG_SEVERITY_LEVEL"); count != 1 {
-		t.Fatalf("manifest after OTel injection GRPC_GO_LOG_SEVERITY_LEVEL count = %d; want 1", count)
+	if _, err := injectNodeDaemonGRPCLogging("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: other\n"); err == nil {
+		t.Fatal("injectNodeDaemonGRPCLogging succeeded on manifest without objectfs-node-daemon DaemonSet; want error")
 	}
-	if count := strings.Count(withOTel, "OTEL_EXPORTER_OTLP_ENDPOINT"); count != 2 {
-		t.Fatalf("manifest after OTel injection OTEL_EXPORTER_OTLP_ENDPOINT count = %d; want 2", count)
+
+	missingContainerManifest := `apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: objectfs-node-daemon
+spec:
+  template:
+    spec:
+      containers:
+        - name: other-container
+          image: busybox
+`
+	if _, err := injectNodeDaemonGRPCLogging(missingContainerManifest); err == nil {
+		t.Fatal("injectNodeDaemonGRPCLogging succeeded on DaemonSet without objectfs-node-daemon container; want error")
 	}
 }
 

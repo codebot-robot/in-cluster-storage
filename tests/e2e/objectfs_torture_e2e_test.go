@@ -624,13 +624,16 @@ spec:
               value: "us-east-1"
             - name: OBJECT_STORAGE_BACKEND`
 	walManifest = strings.ReplaceAll(walManifest, "env:\n            - name: OBJECT_STORAGE_BACKEND", awsEnvWAL)
-	objectfsManifest = injectNodeDaemonGRPCLogging(objectfsManifest)
 	var otelDeployed bool
 	objectfsManifest, walManifest, otelDeployed = enableClusterOTel(t.Logf, clusterName, objectfsManifest, walManifest)
 	if otelDeployed {
 		t.Cleanup(func() {
 			saveOTelArtifacts(t.Logf, clusterName)
 		})
+	}
+	objectfsManifest, err = injectNodeDaemonGRPCLogging(objectfsManifest)
+	if err != nil {
+		t.Fatalf("Failed to inject node daemon gRPC logging: %v", err)
 	}
 
 	t.Logf("Deploying ObjectFS (on %s) and WAL Buffer with --debug-mutation-check and mounts --debug", node1)
