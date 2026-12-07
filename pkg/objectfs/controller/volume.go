@@ -2192,7 +2192,7 @@ func (v *Volume) persistVolumeInfo(ctx context.Context, mutate func(*pb.VolumeIn
 			beforeMessage = storedMessage
 			exists = true
 			if existing, ok := storedMessage.(*pb.VolumeInfo); ok && existing != nil {
-				volumeInfo = proto.Clone(existing).(*pb.VolumeInfo)
+				volumeInfo = proto.CloneOf(existing)
 			}
 		}
 	}
@@ -2653,10 +2653,10 @@ func (v *Volume) Stats() VolumeStats {
 	}
 	var st *pb.VolumeStats
 	if v.liveStats != nil {
-		st = proto.Clone(v.liveStats).(*pb.VolumeStats)
+		st = proto.CloneOf(v.liveStats)
 	} else if m := v.metadataView.Stats(); m != nil {
 		if vs, ok := m.(*pb.VolumeStats); ok && vs != nil {
-			st = proto.Clone(vs).(*pb.VolumeStats)
+			st = proto.CloneOf(vs)
 		}
 	}
 	if st == nil {
@@ -3127,7 +3127,7 @@ func (v *Volume) toEntryAttr(row *pb.Inode, name, redirectURL string) *pb.EntryA
 		name = "/"
 	}
 	if v.rootInodeID != 0 && ino == v.rootInodeID && v.rootInodeID != 1 {
-		rowCopy := proto.Clone(row).(*pb.Inode)
+		rowCopy := proto.CloneOf(row)
 		rowCopy.Ino = proto.Uint64(1)
 		row = rowCopy
 	}
@@ -6830,7 +6830,7 @@ func (v *Volume) initLiveStatsLocked() {
 	if v.metadataView != nil {
 		if m := v.metadataView.Stats(); m != nil {
 			if vs, ok := m.(*pb.VolumeStats); ok && vs != nil {
-				v.liveStats = proto.Clone(vs).(*pb.VolumeStats)
+				v.liveStats = proto.CloneOf(vs)
 				return
 			}
 		}
@@ -6864,7 +6864,7 @@ func (v *Volume) rebuildRestoreSnapshot(ctx context.Context, oldIdx sds.LocalInd
 		statsPK := sds.NewKeyFromBytes([]byte(VolumeStatsRowName))
 		if msg, ok, sErr := restoredIdx.Get(ctx, VolumeStatsTypeName, statsPK); sErr == nil && ok && msg != nil {
 			if vs, ok := msg.(*pb.VolumeStats); ok && vs != nil && highestReplayedIno > vs.GetMaxIno() {
-				updatedStats := proto.Clone(vs).(*pb.VolumeStats)
+				updatedStats := proto.CloneOf(vs)
 				updatedStats.MaxIno = highestReplayedIno
 				if v.metadataStream != nil {
 					if def, _, ok := v.metadataStream.Registry().LookupByName(VolumeStatsTypeName); ok {
@@ -7161,7 +7161,7 @@ func (v *Volume) rebuildIndex(ctx context.Context) (sds.LocalIndex, uint64, erro
 	statsPK := sds.NewKeyFromBytes([]byte(VolumeStatsRowName))
 	if msg, ok, sErr := rebuiltIdx.Get(ctx, VolumeStatsTypeName, statsPK); sErr == nil && ok && msg != nil {
 		if vs, ok := msg.(*pb.VolumeStats); ok && vs != nil && highestReplayedIno > vs.GetMaxIno() {
-			updatedStats := proto.Clone(vs).(*pb.VolumeStats)
+			updatedStats := proto.CloneOf(vs)
 			updatedStats.MaxIno = highestReplayedIno
 			if def, _, ok := v.metadataStream.Registry().LookupByName(VolumeStatsTypeName); ok {
 				kBytes, vBytes, err := sds.SplitKeyAndNonKey(updatedStats, def.GetKeyFields())

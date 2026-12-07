@@ -779,7 +779,7 @@ func (fs *ObjectFS) recordInodeAttr(ino *pb.Inode) {
 	if fs.inodeAttrs == nil {
 		fs.inodeAttrs = make(map[uint64]*pb.Inode)
 	}
-	fs.inodeAttrs[ino.GetIno()] = proto.Clone(ino).(*pb.Inode)
+	fs.inodeAttrs[ino.GetIno()] = proto.CloneOf(ino)
 }
 
 func (fs *ObjectFS) removeInodeAttr(inodeID uint64) {

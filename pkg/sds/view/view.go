@@ -82,7 +82,7 @@ func WithoutMutationCheck() Option {
 // WithStats configures typed statistics tracking for the View.
 func WithStats(initial proto.Message, update StatsUpdateFunc) Option {
 	return func(v *View) {
-		v.statsRow = proto.Clone(initial)
+		v.statsRow = proto.CloneOf(initial)
 		v.statsUpdate = update
 	}
 }
@@ -401,12 +401,12 @@ func (v *View) loadStatsLocked(ctx context.Context) error {
 		return fmt.Errorf("failed to get stats from index: %w", err)
 	}
 	if ok && msg != nil {
-		v.statsRow = proto.Clone(msg)
+		v.statsRow = proto.CloneOf(msg)
 		return nil
 	}
 
 	// Stats row missing: recompute via full scan over all registered types
-	newStats := proto.Clone(v.statsRow)
+	newStats := proto.CloneOf(v.statsRow)
 	hasRows := false
 
 	for _, tdef := range v.reg.Export().GetTypes() {
@@ -463,7 +463,7 @@ func (v *View) Stats() proto.Message {
 	if _, _, ok := v.reg.LookupByName(statsTypeName); !ok {
 		return nil
 	}
-	return proto.Clone(v.statsRow)
+	return proto.CloneOf(v.statsRow)
 }
 
 // BeforeLookupFunc returns the before-image of a row identified by (typeName, key).
@@ -558,7 +558,7 @@ func (v *View) computeBatchStats(ctx context.Context, changes []sds.Change, base
 		return changes, baseStats, nil
 	}
 
-	newStats := proto.Clone(baseStats)
+	newStats := proto.CloneOf(baseStats)
 	statsTypeName := string(newStats.ProtoReflect().Descriptor().FullName())
 
 	beforeLookup := func(typeName string, key sds.Key) (proto.Message, bool, error) {

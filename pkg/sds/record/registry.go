@@ -99,7 +99,7 @@ func internOrCloneTypeDef(def *sdsv1.TypeDefinition) *sdsv1.TypeDefinition {
 			KeyFields:   kf,
 		}
 	}
-	return proto.Clone(def).(*sdsv1.TypeDefinition)
+	return proto.CloneOf(def)
 }
 
 func maybeInternTypeDef(def *sdsv1.TypeDefinition) {
