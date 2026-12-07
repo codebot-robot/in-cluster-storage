@@ -35,6 +35,7 @@ import (
 	"github.com/go-logr/logr"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/test/bufconn"
 	"k8s.io/klog/v2"
@@ -723,5 +724,163 @@ func TestNodeDaemon_DiskBlobCacheInitWarningLogging(t *testing.T) {
 	}
 	if entry["err"] == nil {
 		t.Fatal("expected err to be set on log entry")
+	}
+}
+
+func (s *nodeLoggingTestSink) Entries() []map[string]any {
+	s.state.mu.Lock()
+	defer s.state.mu.Unlock()
+	copied := make([]map[string]any, len(s.state.entries))
+	copy(copied, s.state.entries)
+	return copied
+}
+
+func TestNodeDaemon_ControllerConnectionLogging(t *testing.T) {
+	sink := newNodeLoggingTestSink()
+	ctx := scoped.WithLog(t.Context(), logr.New(sink))
+
+	startServer := func(address string) (net.Listener, *grpc.Server) {
+		t.Helper()
+		listener, err := net.Listen("tcp", address)
+		if err != nil {
+			t.Fatalf("net.Listen(%q) failed: %v", address, err)
+		}
+		server := grpc.NewServer()
+		pb.RegisterObjectFSControllerServer(server, controllertest.NewTestServer(nil))
+		go func() {
+			if serveErr := server.Serve(listener); serveErr != nil && !errors.Is(serveErr, net.ErrClosed) {
+				t.Logf("grpc serve error: %v", serveErr)
+			}
+		}()
+		return listener, server
+	}
+	waitUntil := func(description string, check func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			if check() {
+				return
+			}
+		}
+		t.Fatalf("timed out waiting for %s", description)
+	}
+
+	firstListener, firstServer := startServer("127.0.0.1:0")
+	listenAddress := firstListener.Addr().String()
+	firstStopped := false
+	t.Cleanup(func() {
+		if !firstStopped {
+			firstServer.Stop()
+		}
+	})
+
+	driver, err := newDriver(ctx, "test-node", listenAddress, t.TempDir(), 1024*1024, 10*1024*1024, 5*time.Second, 10*time.Second, true, 30*time.Second, "", true, "")
+	if err != nil {
+		t.Fatalf("newDriver failed: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := driver.Close(); closeErr != nil {
+			t.Errorf("driver.Close failed: %v", closeErr)
+		}
+	})
+
+	client, err := driver.getClient(ctx)
+	if err != nil {
+		t.Fatalf("getClient failed: %v", err)
+	}
+	if _, err := client.GetVolumeStats(ctx, &pb.GetVolumeStatsRequest{VolumeId: "vol-conn-log"}); err != nil {
+		t.Fatalf("initial GetVolumeStats failed: %v", err)
+	}
+
+	count := func(predicate func(map[string]any) bool) int {
+		total := 0
+		for _, entry := range sink.Entries() {
+			if predicate(entry) {
+				total++
+			}
+		}
+		return total
+	}
+	isConnected := func(entry map[string]any) bool {
+		return entry["message"] == "controller connection attempt" && entry["result"] == "connected" && entry["err"] == nil
+	}
+	isFailedDial := func(entry map[string]any) bool {
+		return entry["message"] == "controller connection attempt" && entry["err"] != nil
+	}
+	isStateTo := func(state connectivity.State) func(map[string]any) bool {
+		return func(entry map[string]any) bool {
+			return entry["message"] == "controller connectivity state changed" && entry["to"] == state.String()
+		}
+	}
+
+	waitUntil("initial connected attempt and READY state", func() bool {
+		return count(isConnected) >= 1 && count(isStateTo(connectivity.Ready)) >= 1
+	})
+
+	firstServer.Stop()
+	firstStopped = true
+	if closeErr := firstListener.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+		t.Fatalf("firstListener.Close failed: %v", closeErr)
+	}
+
+	rpcCtx, rpcCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer rpcCancel()
+	rpcDone := make(chan error, 1)
+	go func() {
+		_, callErr := client.GetVolumeStats(rpcCtx, &pb.GetVolumeStatsRequest{VolumeId: "vol-conn-log"})
+		rpcDone <- callErr
+	}()
+
+	waitUntil("failed attempt and TRANSIENT_FAILURE state", func() bool {
+		return count(isFailedDial) >= 1 && count(isStateTo(connectivity.TransientFailure)) >= 1
+	})
+
+	secondListener, secondServer := startServer(listenAddress)
+	t.Cleanup(func() {
+		secondServer.Stop()
+		if closeErr := secondListener.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Errorf("secondListener.Close failed: %v", closeErr)
+		}
+	})
+
+	if callErr := <-rpcDone; callErr != nil {
+		t.Fatalf("WaitForReady GetVolumeStats after restart failed: %v", callErr)
+	}
+	waitUntil("reconnect attempt and second READY state", func() bool {
+		return count(isConnected) >= 2 && count(isStateTo(connectivity.Ready)) >= 2
+	})
+
+	for _, entry := range sink.Entries() {
+		switch entry["message"] {
+		case "controller connection attempt":
+			if entry["address"] != listenAddress {
+				t.Errorf("attempt address = %v, want %q", entry["address"], listenAddress)
+			}
+			if started, ok := entry["started"].(string); !ok {
+				t.Errorf("attempt missing started: %+v", entry)
+			} else if _, parseErr := time.Parse(time.RFC3339Nano, started); parseErr != nil {
+				t.Errorf("attempt invalid started %q: %v", started, parseErr)
+			}
+			if _, ok := entry["duration"].(time.Duration); !ok {
+				t.Errorf("attempt missing duration: %+v", entry)
+			}
+			if entry["err"] == nil && entry["result"] != "connected" {
+				t.Errorf("connected attempt missing result: %+v", entry)
+			}
+		case "controller connectivity state changed":
+			if entry["target"] != listenAddress {
+				t.Errorf("state target = %v, want %q", entry["target"], listenAddress)
+			}
+			if _, ok := entry["from"].(string); !ok {
+				t.Errorf("state change missing from: %+v", entry)
+			}
+			if _, ok := entry["to"].(string); !ok {
+				t.Errorf("state change missing to: %+v", entry)
+			}
+			if timestamp, ok := entry["time"].(string); !ok {
+				t.Errorf("state change missing time: %+v", entry)
+			} else if _, parseErr := time.Parse(time.RFC3339Nano, timestamp); parseErr != nil {
+				t.Errorf("state change invalid time %q: %v", timestamp, parseErr)
+			}
+		}
 	}
 }
