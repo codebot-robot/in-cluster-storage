@@ -84,6 +84,13 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
+func injectNodeDaemonGRPCLogging(objectfsManifest string) string {
+	const entry = `            - name: GRPC_GO_LOG_SEVERITY_LEVEL
+              value: "info"
+`
+	return strings.Replace(objectfsManifest, "            - name: NODE_ID", entry+"            - name: NODE_ID", 1)
+}
+
 func setupSharedObjectFSCluster(t *testing.T) (*Harness, string) {
 	t.Helper()
 
@@ -188,6 +195,7 @@ spec:
             - name: OBJECT_STORAGE_BACKEND`
 		walManifest = strings.ReplaceAll(walManifest, "env:\n            - name: OBJECT_STORAGE_BACKEND", awsEnvWAL)
 
+		objectfsManifest = injectNodeDaemonGRPCLogging(objectfsManifest)
 		objectfsManifest, walManifest, sharedSingleNodeOTelDeployed = enableClusterOTel(t.Logf, sharedSingleNodeClusterName, objectfsManifest, walManifest)
 
 		initH.ApDeploy(t, map[string]string{
@@ -1228,6 +1236,7 @@ spec:
             - name: OBJECT_STORAGE_BACKEND`
 		walManifest = strings.ReplaceAll(walManifest, "env:\n            - name: OBJECT_STORAGE_BACKEND", awsEnvWAL)
 
+		objectfsManifest = injectNodeDaemonGRPCLogging(objectfsManifest)
 		objectfsManifest, walManifest, sharedMultiNodeOTelDeployed = enableClusterOTel(t.Logf, sharedMultiNodeClusterName, objectfsManifest, walManifest)
 
 		initH.ApDeploy(t, map[string]string{

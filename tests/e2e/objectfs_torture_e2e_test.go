@@ -624,6 +624,7 @@ spec:
               value: "us-east-1"
             - name: OBJECT_STORAGE_BACKEND`
 	walManifest = strings.ReplaceAll(walManifest, "env:\n            - name: OBJECT_STORAGE_BACKEND", awsEnvWAL)
+	objectfsManifest = injectNodeDaemonGRPCLogging(objectfsManifest)
 	var otelDeployed bool
 	objectfsManifest, walManifest, otelDeployed = enableClusterOTel(t.Logf, clusterName, objectfsManifest, walManifest)
 	if otelDeployed {

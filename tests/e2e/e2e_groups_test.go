@@ -691,6 +691,48 @@ func TestInjectOTelEnvironment(t *testing.T) {
 	}
 }
 
+func TestInjectNodeDaemonGRPCLogging(t *testing.T) {
+	objectfsBytes, err := os.ReadFile(filepath.Join("..", "..", "k8s", "objectfs.yaml"))
+	if err != nil {
+		t.Fatalf("reading k8s/objectfs.yaml: %v", err)
+	}
+	walBytes, err := os.ReadFile(filepath.Join("..", "..", "k8s", "wal.yaml"))
+	if err != nil {
+		t.Fatalf("reading k8s/wal.yaml: %v", err)
+	}
+	if strings.Contains(string(objectfsBytes), "GRPC_GO_LOG_SEVERITY_LEVEL") || strings.Contains(string(walBytes), "GRPC_GO_LOG_SEVERITY_LEVEL") {
+		t.Fatal("default manifests under k8s/ must not set GRPC_GO_LOG_SEVERITY_LEVEL")
+	}
+
+	objectfsManifest := injectNodeDaemonGRPCLogging(string(objectfsBytes))
+	if count := strings.Count(objectfsManifest, "GRPC_GO_LOG_SEVERITY_LEVEL"); count != 1 {
+		t.Fatalf("objectfs manifest GRPC_GO_LOG_SEVERITY_LEVEL count = %d; want 1 (node-daemon only)", count)
+	}
+
+	foundInNodeDaemon := false
+	for _, document := range strings.Split(objectfsManifest, "---") {
+		if strings.Contains(document, "kind: DaemonSet") && strings.Contains(document, "name: objectfs-node-daemon") {
+			if !strings.Contains(document, "name: GRPC_GO_LOG_SEVERITY_LEVEL\n              value: \"info\"") {
+				t.Fatal("objectfs-node-daemon DaemonSet missing GRPC_GO_LOG_SEVERITY_LEVEL=info")
+			}
+			foundInNodeDaemon = true
+		} else if strings.Contains(document, "GRPC_GO_LOG_SEVERITY_LEVEL") {
+			t.Fatalf("unexpected GRPC_GO_LOG_SEVERITY_LEVEL outside objectfs-node-daemon DaemonSet")
+		}
+	}
+	if !foundInNodeDaemon {
+		t.Fatal("objectfs-node-daemon DaemonSet not found in k8s/objectfs.yaml")
+	}
+
+	withOTel, _ := injectOTelEnvironment(objectfsManifest, string(walBytes), otelEndpoint)
+	if count := strings.Count(withOTel, "GRPC_GO_LOG_SEVERITY_LEVEL"); count != 1 {
+		t.Fatalf("manifest after OTel injection GRPC_GO_LOG_SEVERITY_LEVEL count = %d; want 1", count)
+	}
+	if count := strings.Count(withOTel, "OTEL_EXPORTER_OTLP_ENDPOINT"); count != 2 {
+		t.Fatalf("manifest after OTel injection OTEL_EXPORTER_OTLP_ENDPOINT count = %d; want 2", count)
+	}
+}
+
 func TestOTelDisabledWhenArtifactsUnset(t *testing.T) {
 	t.Setenv("ARTIFACTS", "")
 	previousRunner := runBoundedCommand
