@@ -718,21 +718,21 @@ func TestInjectNodeDaemonGRPCLogging(t *testing.T) {
 		grpcLogCount      int
 		grpcLogInDaemon   bool
 	)
-	for _, rawDoc := range splitYAMLDocuments(got) {
-		var doc map[string]any
-		if err := yaml.Unmarshal([]byte(rawDoc), &doc); err != nil {
+	for _, rawDocument := range splitYAMLDocuments(got) {
+		var document map[string]any
+		if err := yaml.Unmarshal([]byte(rawDocument), &document); err != nil {
 			t.Fatalf("unmarshaling output manifest document: %v", err)
 		}
-		if len(doc) == 0 {
+		if len(document) == 0 {
 			continue
 		}
-		containers, err := podTemplateContainers(doc)
+		containers, err := podTemplateContainers(document)
 		if err != nil {
 			continue
 		}
-		kind, _ := doc["kind"].(string)
-		metadata, _ := doc["metadata"].(map[string]any)
-		docName, _ := metadata["name"].(string)
+		kind, _ := document["kind"].(string)
+		metadata, _ := document["metadata"].(map[string]any)
+		documentName, _ := metadata["name"].(string)
 
 		for _, item := range containers {
 			container, ok := item.(map[string]any)
@@ -751,8 +751,8 @@ func TestInjectNodeDaemonGRPCLogging(t *testing.T) {
 					otelEndpointCount++
 				case "GRPC_GO_LOG_SEVERITY_LEVEL":
 					grpcLogCount++
-					if kind != "DaemonSet" || docName != "objectfs-node-daemon" || containerName != "objectfs-node-daemon" {
-						t.Fatalf("unexpected GRPC_GO_LOG_SEVERITY_LEVEL in %s/%s container %q", kind, docName, containerName)
+					if kind != "DaemonSet" || documentName != "objectfs-node-daemon" || containerName != "objectfs-node-daemon" {
+						t.Fatalf("unexpected GRPC_GO_LOG_SEVERITY_LEVEL in %s/%s container %q", kind, documentName, containerName)
 					}
 					if envVar["value"] != "info" {
 						t.Fatalf("GRPC_GO_LOG_SEVERITY_LEVEL value = %v; want %q", envVar["value"], "info")

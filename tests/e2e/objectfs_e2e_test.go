@@ -87,11 +87,11 @@ func TestMain(m *testing.M) {
 }
 
 func splitYAMLDocuments(manifest string) []string {
-	var docs []string
+	var documents []string
 	var current strings.Builder
 	for _, line := range strings.Split(manifest, "\n") {
 		if strings.TrimSpace(line) == "---" {
-			docs = append(docs, current.String())
+			documents = append(documents, current.String())
 			current.Reset()
 			continue
 		}
@@ -101,13 +101,13 @@ func splitYAMLDocuments(manifest string) []string {
 		current.WriteString(line)
 	}
 	if current.Len() > 0 {
-		docs = append(docs, current.String())
+		documents = append(documents, current.String())
 	}
-	return docs
+	return documents
 }
 
-func podTemplateContainers(doc map[string]any) ([]any, error) {
-	spec, ok := doc["spec"].(map[string]any)
+func podTemplateContainers(document map[string]any) ([]any, error) {
+	spec, ok := document["spec"].(map[string]any)
 	if !ok {
 		return nil, fmt.Errorf("missing spec")
 	}
@@ -133,27 +133,27 @@ func injectNodeDaemonGRPCLogging(objectfsManifest string) (string, error) {
 	)
 
 	var (
-		marshaledDocs  []string
-		foundDaemonSet bool
-		foundContainer bool
+		marshaledDocuments []string
+		foundDaemonSet     bool
+		foundContainer     bool
 	)
 
-	for _, rawDoc := range splitYAMLDocuments(objectfsManifest) {
-		var doc map[string]any
-		if err := yaml.Unmarshal([]byte(rawDoc), &doc); err != nil {
+	for _, rawDocument := range splitYAMLDocuments(objectfsManifest) {
+		var document map[string]any
+		if err := yaml.Unmarshal([]byte(rawDocument), &document); err != nil {
 			return "", fmt.Errorf("unmarshaling objectfs manifest document: %w", err)
 		}
-		if len(doc) == 0 {
+		if len(document) == 0 {
 			continue
 		}
 
-		kind, _ := doc["kind"].(string)
-		metadata, _ := doc["metadata"].(map[string]any)
+		kind, _ := document["kind"].(string)
+		metadata, _ := document["metadata"].(map[string]any)
 		name, _ := metadata["name"].(string)
 
 		if kind == "DaemonSet" && name == daemonSetName {
 			foundDaemonSet = true
-			containers, err := podTemplateContainers(doc)
+			containers, err := podTemplateContainers(document)
 			if err != nil {
 				return "", fmt.Errorf("DaemonSet %q: %w", daemonSetName, err)
 			}
@@ -162,7 +162,7 @@ func injectNodeDaemonGRPCLogging(objectfsManifest string) (string, error) {
 				if !ok {
 					continue
 				}
-				if cName, _ := container["name"].(string); cName != containerName {
+				if name, _ := container["name"].(string); name != containerName {
 					continue
 				}
 				foundContainer = true
@@ -182,11 +182,11 @@ func injectNodeDaemonGRPCLogging(objectfsManifest string) (string, error) {
 			}
 		}
 
-		out, err := yaml.Marshal(doc)
+		marshaled, err := yaml.Marshal(document)
 		if err != nil {
 			return "", fmt.Errorf("marshaling objectfs manifest document: %w", err)
 		}
-		marshaledDocs = append(marshaledDocs, string(out))
+		marshaledDocuments = append(marshaledDocuments, string(marshaled))
 	}
 
 	if !foundDaemonSet {
@@ -196,7 +196,7 @@ func injectNodeDaemonGRPCLogging(objectfsManifest string) (string, error) {
 		return "", fmt.Errorf("container %q not found in DaemonSet %q", containerName, daemonSetName)
 	}
 
-	return strings.Join(marshaledDocs, "---\n"), nil
+	return strings.Join(marshaledDocuments, "---\n"), nil
 }
 
 func setupSharedObjectFSCluster(t *testing.T) (*Harness, string) {
