@@ -3021,7 +3021,7 @@ func (c *recordingClient) WriteFile(ctx context.Context, in *pb.WriteFileRequest
 	if c.failWrite {
 		return nil, status.Errorf(codes.Internal, "injected write failure")
 	}
-	c.writeReqs = append(c.writeReqs, proto.Clone(in).(*pb.WriteFileRequest))
+	c.writeReqs = append(c.writeReqs, proto.CloneOf(in))
 	return c.ObjectFSControllerClient.WriteFile(ctx, in, opts...)
 }
 
@@ -3029,7 +3029,7 @@ func (c *recordingClient) TruncateFile(ctx context.Context, in *pb.TruncateFileR
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.callOrder = append(c.callOrder, "TruncateFile")
-	c.truncateReqs = append(c.truncateReqs, proto.Clone(in).(*pb.TruncateFileRequest))
+	c.truncateReqs = append(c.truncateReqs, proto.CloneOf(in))
 	if c.failTruncateCount > 0 {
 		c.failTruncateCount--
 		return nil, status.Errorf(codes.Internal, "injected truncate failure")
@@ -6986,7 +6986,7 @@ type recordingControllerClient struct {
 
 func (c *recordingControllerClient) Fsync(ctx context.Context, in *pb.FsyncRequest, opts ...grpc.CallOption) (*pb.FsyncResponse, error) {
 	c.mu.Lock()
-	c.lastRequest = proto.Clone(in).(*pb.FsyncRequest)
+	c.lastRequest = proto.CloneOf(in)
 	c.mu.Unlock()
 	return c.ObjectFSControllerClient.Fsync(ctx, in, opts...)
 }

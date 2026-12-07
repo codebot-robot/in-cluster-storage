@@ -348,7 +348,7 @@ func (n *CachedInode) mutate(fn func(*pb.Inode)) (*pb.Inode, *pb.Inode) {
 	before := n.Row
 	var newRow *pb.Inode
 	if n.Row != nil {
-		newRow = proto.Clone(n.Row).(*pb.Inode)
+		newRow = proto.CloneOf(n.Row)
 	} else {
 		newRow = &pb.Inode{}
 	}

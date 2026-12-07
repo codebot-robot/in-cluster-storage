@@ -23,7 +23,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	sdsv1 "github.com/gke-labs/in-cluster-storage/pkg/api/sds/v1"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds/record"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
@@ -160,7 +159,7 @@ func TestVolumeMetadataPinnedTypeIDs(t *testing.T) {
 	if !ok {
 		t.Fatalf("VolumeStats not found")
 	}
-	conflictingStats := proto.Clone(statsDef).(*sdsv1.TypeDefinition)
+	conflictingStats := proto.CloneOf(statsDef)
 	conflictingStats.Id = 19
 	if err := conflictingReg.Register(conflictingStats); err != nil {
 		t.Fatalf("failed registering conflicting type: %v", err)
