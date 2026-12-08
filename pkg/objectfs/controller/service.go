@@ -148,6 +148,9 @@ func checkRPCErr(err error) error {
 		// node side, not the controller, does the retrying.
 		return grpcutil.ResendStatus("object store unavailable", time.Second)
 	}
+	if _, resend := grpcutil.ResendDelay(err); resend {
+		return err
+	}
 	return nil
 }
 
