@@ -750,23 +750,22 @@ func TestObjectFSTortureE2E(t *testing.T) {
 		}
 	}
 
-	saveNodeDaemons := func(reason string) []string {
+	var savedNodeDaemonLogs []string
+	saveNodeDaemons := func(reason string) {
 		daemonPods := h.getPodNames("app=objectfs-node-daemon", "default")
 		slices.Sort(daemonPods)
-		var saved []string
-		for index, pod := range daemonPods {
+		for _, pod := range daemonPods {
 			podSuffix := strings.TrimPrefix(pod, "objectfs-node-daemon-")
-			if path := saveContainerLog(t, h, pod, "objectfs-node-daemon", "node-daemon", fmt.Sprintf("%s-%s", reason, podSuffix), index+1); path != "" {
-				saved = append(saved, path)
+			if path := saveContainerLog(t, h, pod, "objectfs-node-daemon", "node-daemon", fmt.Sprintf("%s-%s", reason, podSuffix), len(savedNodeDaemonLogs)+1); path != "" {
+				savedNodeDaemonLogs = append(savedNodeDaemonLogs, path)
 			}
 		}
-		return saved
 	}
 
 	t.Cleanup(func() {
 		saveController("end")
 		saveStreamServer("end")
-		savedNodeDaemonLogs := saveNodeDaemons("end")
+		saveNodeDaemons("end")
 		if t.Failed() {
 			dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
 			savedLogs := make([]string, 0, len(savedControllerLogs)+len(savedStreamServerLogs)+len(savedNodeDaemonLogs))
@@ -1286,6 +1285,7 @@ disruptionLoop:
 				}
 				tracker.EndOutage(5 * time.Second)
 				t.Logf("[%s] DISRUPTION: Controller scale-to-0 outage recovered in %v (fsync probe %v; 5s recovery window bounded)", time.Now().Format("15:04:05"), time.Since(recoveryStart).Round(time.Millisecond), probeDuration.Round(time.Millisecond))
+				saveNodeDaemons("after-controller-scale-to-zero")
 				continue
 			}
 
@@ -1313,6 +1313,7 @@ disruptionLoop:
 					t.Fatalf("Fsync recovery probe failed after controller kill: %v", err)
 				}
 				t.Logf("[%s] DISRUPTION: objectfs-controller-0 recovered in %v (fsync probe %v)", time.Now().Format("15:04:05"), time.Since(recoveryStart).Round(time.Millisecond), probeDuration.Round(time.Millisecond))
+				saveNodeDaemons("after-controller-kill")
 				nextControllerKill = time.Now().Add(90 * time.Second)
 				continue
 			}
