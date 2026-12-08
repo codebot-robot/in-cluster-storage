@@ -420,8 +420,8 @@ func TestTruncateFileAndPunchHole_ResendsWhenFileKeepsChanging(t *testing.T) {
 			if _, resend := grpcutil.ResendDelay(err); !resend {
 				t.Fatalf("expected resend status, got %v", err)
 			}
-			if got := int(attempts.Load()); got != maxConcurrentFileChangeAttempts {
-				t.Fatalf("attempts = %d, want %d", got, maxConcurrentFileChangeAttempts)
+			if got := int(attempts.Load()); got != maxChunkBlobFetches {
+				t.Fatalf("attempts = %d, want %d", got, maxChunkBlobFetches)
 			}
 		})
 	}
