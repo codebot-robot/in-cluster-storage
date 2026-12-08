@@ -292,7 +292,9 @@ type Server struct {
 	broadcaster *EventBroadcaster
 
 	shuttingDownOnce sync.Once
-	shuttingDown     chan struct{}
+	// shuttingDown is closed once by BeginShutdown to signal in-flight
+	// WatchVolume, GetBlob, and ReadFile calls to end with Unavailable.
+	shuttingDown chan struct{}
 
 	// wal holds the WAL settings and the connection built from them.
 	wal serverWAL
@@ -907,10 +909,52 @@ func (s *Server) stopVolumes(ctx context.Context, volumes []*Volume, timeout tim
 	return failed, failedErrors
 }
 
+// errServerShuttingDown is the cancellation cause applied to read RPC contexts
+// when BeginShutdown closes Server.shuttingDown.
+var errServerShuttingDown = errors.New("server shutting down")
+
+// withShutdownCancel derives a context from parent that is cancelled with
+// errServerShuttingDown when BeginShutdown closes s.shuttingDown.
+func (s *Server) withShutdownCancel(parent context.Context) (context.Context, func()) {
+	ctx, cancel := context.WithCancelCause(parent)
+	select {
+	case <-s.shuttingDown:
+		cancel(errServerShuttingDown)
+		return ctx, func() {}
+	default:
+	}
+	go func() {
+		select {
+		case <-s.shuttingDown:
+			cancel(errServerShuttingDown)
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, func() { cancel(nil) }
+}
+
+// shutdownError returns an Unavailable status when ctx was cancelled by
+// BeginShutdown or BeginShutdown has closed s.shuttingDown, or nil otherwise.
+func (s *Server) shutdownError(ctx context.Context) error {
+	if ctx.Err() != nil {
+		if errors.Is(context.Cause(ctx), errServerShuttingDown) {
+			return status.Error(codes.Unavailable, errServerShuttingDown.Error())
+		}
+		return nil
+	}
+	select {
+	case <-s.shuttingDown:
+		return status.Error(codes.Unavailable, errServerShuttingDown.Error())
+	default:
+		return nil
+	}
+}
+
 // BeginShutdown marks the server as shutting down so open WatchVolume streams
-// end promptly and new WatchVolume requests are refused with Unavailable.
-// Call this before grpc.Server.GracefulStop so GracefulStop can return once
-// in-flight unary calls finish. Safe to call more than once.
+// and in-flight GetBlob and ReadFile calls end promptly with Unavailable, and
+// new ones are refused the same way. Call this before grpc.Server.GracefulStop
+// so GracefulStop can return without waiting on object-store reads or index
+// refreshes. Safe to call more than once.
 func (s *Server) BeginShutdown() {
 	s.shuttingDownOnce.Do(func() {
 		if s.shuttingDown != nil {
@@ -1274,10 +1318,19 @@ func (s *Server) CreateFile(ctx context.Context, req *pb.CreateFileRequest) (*pb
 }
 
 func (s *Server) ReadFile(ctx context.Context, req *pb.ReadFileRequest) (*pb.ReadFileResponse, error) {
-	return withVolume(ctx, s, req.GetVolumeId(),
+	readCtx, cancel := s.withShutdownCancel(ctx)
+	defer cancel()
+	// Stop a call arriving after shutdown has begun from opening a volume.
+	if err := s.shutdownError(readCtx); err != nil {
+		return nil, err
+	}
+	return withVolume(readCtx, s, req.GetVolumeId(),
 		func(volume *Volume) (*pb.ReadFileResponse, error) {
-			data, totalSize, redirectURL, err := volume.ReadFile(ctx, req.GetInode(), req.GetOffset(), req.GetSize())
+			data, totalSize, redirectURL, err := volume.ReadFile(readCtx, req.GetInode(), req.GetOffset(), req.GetSize())
 			if err != nil {
+				if err := s.shutdownError(readCtx); err != nil {
+					return nil, err
+				}
 				if rpcErr := checkRPCErr(err); rpcErr != nil {
 					return nil, rpcErr
 				}
@@ -1612,9 +1665,13 @@ func (s *Server) GetBlob(req *pb.GetBlobRequest, stream pb.ObjectFSController_Ge
 		return status.Error(codes.InvalidArgument, "limit cannot be negative")
 	}
 
-	ctx := stream.Context()
+	ctx, cancel := s.withShutdownCancel(stream.Context())
+	defer cancel()
 	blobStream, err := s.blobStore.GetBlob(ctx, sha)
 	if err != nil {
+		if err := s.shutdownError(ctx); err != nil {
+			return err
+		}
 		if errors.Is(err, blob.ErrNotFound) {
 			return status.Errorf(codes.NotFound, "blob %s not found", sha)
 		}
@@ -1640,6 +1697,9 @@ func (s *Server) GetBlob(req *pb.GetBlobRequest, stream pb.ObjectFSController_Ge
 
 	buffer := make([]byte, 64*1024)
 	for {
+		if err := s.shutdownError(ctx); err != nil {
+			return err
+		}
 		bytesRead, readErr := reader.Read(buffer)
 		if bytesRead > 0 {
 			if err := stream.Send(&pb.GetBlobResponse{Data: buffer[:bytesRead]}); err != nil {
