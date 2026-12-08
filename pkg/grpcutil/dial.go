@@ -25,7 +25,9 @@ import (
 
 // ConnectParams returns the standard connection parameters for controller and buffer clients.
 // It bounds the reconnection backoff MaxDelay to 2 seconds (compared to gRPC's default 120 seconds)
-// so that clients recover within a few seconds after a service outage.
+// and sets MinConnectTimeout to 1 second so that clients recover promptly after a service outage
+// and do not wait several seconds on a stalled dial attempt (for example, to a stale Service
+// endpoint after a pod kill).
 func ConnectParams() grpc.ConnectParams {
 	return grpc.ConnectParams{
 		Backoff: backoff.Config{
@@ -34,7 +36,7 @@ func ConnectParams() grpc.ConnectParams {
 			Jitter:     0.2,
 			MaxDelay:   2 * time.Second,
 		},
-		MinConnectTimeout: 5 * time.Second,
+		MinConnectTimeout: 1 * time.Second,
 	}
 }
 
