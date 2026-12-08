@@ -38,6 +38,7 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/tempfile"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -108,6 +109,8 @@ type Store struct {
 	shaToLocation map[string]BlobLocation     // sha256Hex -> location
 	localPacks    map[string]*IncrementalPack // packKey -> local open or sealed pack
 	tableCache    *packTableCache
+
+	refreshGroup singleflight.Group
 }
 
 // NewStore creates a new Blob Store with the given backend and threshold.
@@ -306,7 +309,22 @@ func (s *Store) PutBlobs(ctx context.Context, blobs map[string]ByteStream) error
 }
 
 // RefreshIndexes discovers all packfiles in the backend and loads their packed headers and tables.
+// At most one refresh runs at a time; concurrent callers share the in-flight refresh while
+// honoring their own context cancellation.
 func (s *Store) RefreshIndexes(ctx context.Context) error {
+	refreshCtx := context.WithoutCancel(ctx)
+	results := s.refreshGroup.DoChan("refresh", func() (any, error) {
+		return nil, s.refreshIndexes(refreshCtx)
+	})
+	select {
+	case result := <-results:
+		return result.Err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *Store) refreshIndexes(ctx context.Context) error {
 	objects, err := s.backend.ListObjects(ctx, "", "blobs/")
 	if err != nil {
 		scoped.Log(ctx).Error(err, "failed to list blobs during RefreshIndexes")

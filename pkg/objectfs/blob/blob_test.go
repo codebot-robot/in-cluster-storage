@@ -21,6 +21,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -29,7 +30,9 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
@@ -1805,4 +1808,128 @@ func TestIncrementalPack_Seal_ScopedLog(t *testing.T) {
 	if sink.messages[len(sink.messages)-1] != expectedMessage {
 		t.Fatalf("expected last message %q, got %q", expectedMessage, sink.messages[len(sink.messages)-1])
 	}
+}
+
+type refreshCountingBackend struct {
+	ObjectStorageBackend
+	listCalls     atomic.Int64
+	packTableGets atomic.Int64
+	releaseList   chan struct{}
+}
+
+func (b *refreshCountingBackend) ListObjects(ctx context.Context, volumeID, prefix string) ([]ObjectEntry, error) {
+	b.listCalls.Add(1)
+	select {
+	case <-b.releaseList:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return b.ObjectStorageBackend.ListObjects(ctx, volumeID, prefix)
+}
+
+func (b *refreshCountingBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) error {
+	if strings.HasSuffix(key, ".pack") && offset == 0 {
+		b.packTableGets.Add(1)
+	}
+	return b.ObjectStorageBackend.GetObject(ctx, volumeID, key, offset, length, writer)
+}
+
+func runCountingRefreshTest(t *testing.T, packCount int, run func(t *testing.T, store *Store, releaseList chan struct{}, hashes []string, payloads [][]byte)) {
+	t.Helper()
+	memoryBackend := newTestMemoryBackend()
+	writerStore := NewStore(memoryBackend, 1000)
+	hashes := make([]string, packCount)
+	payloads := make([][]byte, packCount)
+	for i := range packCount {
+		data := fmt.Appendf(nil, "pack-blob-payload-%d", i)
+		hash := fmt.Sprintf("%x", sha256.Sum256(data))
+		if err := writerStore.PutBlobs(t.Context(), map[string]ByteStream{hash: NewByteStreamFromBytes(data)}); err != nil {
+			t.Fatalf("PutBlobs(%d) failed: %v", i, err)
+		}
+		hashes[i] = hash
+		payloads[i] = data
+	}
+	synctest.Test(t, func(t *testing.T) {
+		counting := &refreshCountingBackend{ObjectStorageBackend: memoryBackend, releaseList: make(chan struct{})}
+		run(t, NewStore(counting, 1000), counting.releaseList, hashes, payloads)
+		if got := counting.listCalls.Load(); got != 1 {
+			t.Errorf("ListObjects calls = %d, want 1", got)
+		}
+		// Each default-size pack takes one offset-0 read during a single refresh.
+		if got, want := counting.packTableGets.Load(), int64(packCount); got != want {
+			t.Errorf("pack table GetObject calls = %d, want %d", got, want)
+		}
+	})
+}
+
+func startGetBlob(ctx context.Context, store *Store, hash string, want []byte) <-chan error {
+	result := make(chan error, 1)
+	go func() {
+		stream, err := store.GetBlob(ctx, hash)
+		if err == nil {
+			got, readErr := io.ReadAll(stream)
+			err = errors.Join(readErr, stream.Close())
+			if err == nil && !bytes.Equal(got, want) {
+				err = fmt.Errorf("got %q, want %q", got, want)
+			}
+		}
+		result <- err
+	}()
+	return result
+}
+
+func TestRefreshIndexes_ConcurrentMissesShareRefresh(t *testing.T) {
+	runCountingRefreshTest(t, 8, func(t *testing.T, store *Store, releaseList chan struct{}, hashes []string, payloads [][]byte) {
+		results := make([]<-chan error, len(hashes))
+		for i := range hashes {
+			results[i] = startGetBlob(t.Context(), store, hashes[i], payloads[i])
+		}
+		synctest.Wait()
+		close(releaseList)
+
+		for i, result := range results {
+			if err := <-result; err != nil {
+				t.Errorf("GetBlob(%d) failed: %v", i, err)
+			}
+		}
+	})
+}
+
+func TestRefreshIndexes_WaiterCancelLeavesOthersServed(t *testing.T) {
+	runCountingRefreshTest(t, 4, func(t *testing.T, store *Store, releaseList chan struct{}, hashes []string, payloads [][]byte) {
+		firstCtx, cancelFirst := context.WithCancel(t.Context())
+		defer cancelFirst()
+		firstResult := startGetBlob(firstCtx, store, hashes[0], payloads[0])
+		synctest.Wait()
+
+		secondResult := startGetBlob(t.Context(), store, hashes[1], payloads[1])
+		listResult := make(chan error, 1)
+		go func() {
+			listed, _, err := store.ListBlobs(t.Context(), ListBlobsOptions{})
+			if err == nil && len(listed) != len(hashes) {
+				err = fmt.Errorf("ListBlobs returned %d hashes, want %d", len(listed), len(hashes))
+			}
+			listResult <- err
+		}()
+		synctest.Wait()
+
+		cancelFirst()
+		synctest.Wait()
+		select {
+		case err := <-firstResult:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("first GetBlob error = %v, want context.Canceled", err)
+			}
+		default:
+			t.Fatal("first GetBlob did not return promptly after cancellation")
+		}
+
+		close(releaseList)
+		if err := <-secondResult; err != nil {
+			t.Fatalf("second GetBlob failed: %v", err)
+		}
+		if err := <-listResult; err != nil {
+			t.Fatalf("ListBlobs failed: %v", err)
+		}
+	})
 }
