@@ -32,12 +32,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/tempfile"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -381,48 +381,39 @@ func (s *Store) RefreshIndexes(ctx context.Context) error {
 	if len(pendingPacks) == 0 {
 		return nil
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 
-	var nextIndex atomic.Int64
-	var stoppedEarly atomic.Bool
+	var group errgroup.Group
+	group.SetLimit(refreshIndexConcurrency)
 	packErrors := make([]error, len(pendingPacks))
-	workerCount := min(refreshIndexConcurrency, len(pendingPacks))
+	var cancelErr error
 
-	var wg sync.WaitGroup
-	for range workerCount {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for {
-				index := int(nextIndex.Add(1) - 1)
-				if index >= len(pendingPacks) {
-					return
-				}
-				if ctx.Err() != nil {
-					stoppedEarly.Store(true)
-					return
-				}
-				pack := pendingPacks[index]
-				packFile, rawTable, loadErr := s.loadPackTable(ctx, pack.key)
-				if loadErr != nil {
-					packErrors[index] = loadErr
-					continue
-				}
-				if pack.cacheable {
-					cache.store(ctx, pack.cacheKey, rawTable)
-				}
-				s.installPackTable(pack.key, packFile)
+	for index, pack := range pendingPacks {
+		if err := ctx.Err(); err != nil {
+			cancelErr = err
+			break
+		}
+		group.Go(func() error {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
-		}()
+			packFile, rawTable, loadErr := s.loadPackTable(ctx, pack.key)
+			if loadErr != nil {
+				packErrors[index] = loadErr
+				return nil
+			}
+			if pack.cacheable {
+				cache.store(ctx, pack.cacheKey, rawTable)
+			}
+			s.installPackTable(pack.key, packFile)
+			return nil
+		})
 	}
-	wg.Wait()
+	waitErr := group.Wait()
 
 	joined := errors.Join(packErrors...)
-	if stoppedEarly.Load() {
-		if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(joined, ctxErr) {
-			joined = errors.Join(joined, ctxErr)
+	for _, err := range []error{waitErr, cancelErr} {
+		if err != nil && !errors.Is(joined, err) {
+			joined = errors.Join(joined, err)
 		}
 	}
 	return joined
