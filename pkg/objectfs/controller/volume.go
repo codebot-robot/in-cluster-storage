@@ -1978,9 +1978,11 @@ func (v *Volume) resolveChunkSourceLocked(ctx context.Context, tx *sds.Tx, node 
 	return nil, "", nil
 }
 
-// maxConcurrentFileChangeAttempts bounds boundary-chunk blob fetches after
-// concurrent changes before returning a resend status to the caller.
-const maxConcurrentFileChangeAttempts = 5
+// maxChunkBlobFetches bounds the number of blob fetch rounds performed by
+// retryWithChunkBlobs (the first fetch is the normal case for a partial write
+// or boundary read over a committed chunk; subsequent fetches retry after
+// concurrent changes) before returning a resend status to the caller.
+const maxChunkBlobFetches = 5
 
 // chunkBlobRequest identifies a chunk blob to fetch outside v.mu and v.stagingMu.
 type chunkBlobRequest struct {
@@ -1990,23 +1992,23 @@ type chunkBlobRequest struct {
 }
 
 // retryWithChunkBlobs runs attempt with blobs fetched so far, fetching any
-// missing boundary chunks outside v.mu and v.stagingMu and retrying up to
-// maxConcurrentFileChangeAttempts fetches before returning a resend status.
-func (v *Volume) retryWithChunkBlobs(ctx context.Context, attempt func(prefetchedBlobs map[string][]byte) (*pb.EntryAttr, []chunkBlobRequest, error)) (*pb.EntryAttr, error) {
+// missing chunks outside v.mu and v.stagingMu and retrying up to
+// maxChunkBlobFetches fetches before returning a resend status.
+func (v *Volume) retryWithChunkBlobs(ctx context.Context, attempt func(prefetchedBlobs map[string][]byte) ([]chunkBlobRequest, error)) error {
 	prefetchedBlobs := make(map[string][]byte)
 	for fetches := 0; ; fetches++ {
 		if err := v.rejectMutation(); err != nil {
-			return nil, err
+			return err
 		}
-		attr, missing, err := attempt(prefetchedBlobs)
+		missing, err := attempt(prefetchedBlobs)
 		if err != nil || len(missing) == 0 {
-			return attr, err
+			return err
 		}
-		if fetches >= maxConcurrentFileChangeAttempts {
-			return nil, grpcutil.ResendStatus("file changed concurrently", 20*time.Millisecond)
+		if fetches >= maxChunkBlobFetches {
+			return grpcutil.ResendStatus("file changed concurrently", 20*time.Millisecond)
 		}
 		if err := v.fetchChunkBlobs(ctx, missing, prefetchedBlobs); err != nil {
-			return nil, err
+			return err
 		}
 	}
 }
@@ -4518,37 +4520,6 @@ func (v *Volume) Link(ctx context.Context, request *pb.LinkRequest) (*pb.EntryAt
 	return attr, nil
 }
 
-func (v *Volume) readBaseChunk(ctx context.Context, node *CachedInode, chunkIdx int) ([]byte, error) {
-	v.mu.Lock()
-	data, sha, err := v.resolveChunkSourceLocked(ctx, nil, node, chunkIdx)
-	ino := node.Row.GetIno()
-	blobStore := v.blobStore
-	v.mu.Unlock()
-
-	if err != nil {
-		return nil, err
-	}
-	if len(data) > 0 || sha == "" {
-		return data, nil
-	}
-
-	if blobStore == nil {
-		return nil, fmt.Errorf("read chunk: inode %d chunk %d: blob store not configured", ino, chunkIdx)
-	}
-	stream, err := blobStore.GetBlob(ctx, sha)
-	if err != nil {
-		return nil, fmt.Errorf("read chunk: inode %d chunk %d sha %s: %w", ino, chunkIdx, sha, err)
-	}
-	bData, err := io.ReadAll(stream)
-	if cErr := stream.Close(); cErr != nil && err == nil {
-		err = fmt.Errorf("read chunk: inode %d chunk %d sha %s close: %w", ino, chunkIdx, sha, cErr)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("read chunk: inode %d chunk %d sha %s read: %w", ino, chunkIdx, sha, err)
-	}
-	return bData, nil
-}
-
 func (v *Volume) ReadFile(ctx context.Context, inodeID uint64, offset, length int64) ([]byte, int64, string, error) {
 	if inodeID == 0 {
 		v.mu.RLock()
@@ -5164,29 +5135,20 @@ func (v *Volume) WriteFile(ctx context.Context, inodeID uint64, offset int64, da
 func (v *Volume) WriteFileWithEpoch(ctx context.Context, inodeID uint64, offset int64, data []byte, writeMode pb.WriteMode) (int64, int64, time.Time, int64, error) {
 	v.mu.RLock()
 	inodeID = v.normalizeInodeID(inodeID)
-	v.mu.RUnlock()
-
-	v.mu.RLock()
 	node, err := v.getOrLoadInodeLocked(ctx, nil, inodeID)
+	var chunkSize int64
+	if err == nil {
+		chunkSize = v.effectiveChunkSizeLocked(node)
+	}
 	v.mu.RUnlock()
 	if err != nil {
 		return 0, 0, time.Time{}, 0, err
 	}
-
 	if node.Row.GetIsDir() {
 		return 0, 0, time.Time{}, 0, fmt.Errorf("cannot write to directory: %w", syscall.EISDIR)
 	}
 
 	dataLength := int64(len(data))
-	now := time.Now()
-	chunkSize := int64(v.chunkSize)
-	if chunkSize == 0 {
-		chunkSize = 64 * 1024
-	}
-	if node.Row.GetChunkSize() > 0 {
-		chunkSize = int64(node.Row.GetChunkSize())
-	}
-
 	startChunk := int(offset / chunkSize)
 	endChunk := int((offset + dataLength - 1) / chunkSize)
 
@@ -5201,17 +5163,54 @@ func (v *Volume) WriteFileWithEpoch(ctx context.Context, inodeID uint64, offset 
 		}
 	}
 
-	// Identify which chunks require base chunk reads (partial chunk writes not yet staged).
-	// To avoid holding stagingMu across backend GetBlob, check staged chunks under stagingMu,
-	// fetch missing base chunks outside stagingMu (and outside v.mu), then reacquire stagingMu.
-	v.stagingMu.Lock()
-	if err := v.rejectMutationLocked(); err != nil {
-		v.stagingMu.Unlock()
+	var (
+		bytesWritten int64
+		newSize      int64
+		modifiedTime time.Time
+		stagingEpoch int64
+	)
+	err = v.retryWithChunkBlobs(ctx, func(prefetchedBlobs map[string][]byte) ([]chunkBlobRequest, error) {
+		var missing []chunkBlobRequest
+		var attemptError error
+		bytesWritten, newSize, modifiedTime, stagingEpoch, missing, attemptError = v.writeFileAttempt(ctx, inodeID, offset, data, prefetchedBlobs)
+		return missing, attemptError
+	})
+	if err != nil {
 		return 0, 0, time.Time{}, 0, err
 	}
+	return bytesWritten, newSize, modifiedTime, stagingEpoch, nil
+}
+
+// writeFileAttempt performs one lock-protected attempt of WriteFileWithEpoch
+// under v.mu.RLock -> v.stagingMu.Lock using prefetchedBlobs, mutating nothing
+// and returning missing base-chunk blob requests if any required chunk digest
+// is not yet prefetched.
+func (v *Volume) writeFileAttempt(ctx context.Context, inodeID uint64, offset int64, data []byte, prefetchedBlobs map[string][]byte) (int64, int64, time.Time, int64, []chunkBlobRequest, error) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+
+	inodeID = v.normalizeInodeID(inodeID)
+	node, err := v.getOrLoadInodeLocked(ctx, nil, inodeID)
+	if err != nil {
+		return 0, 0, time.Time{}, 0, nil, err
+	}
+	if node.Row.GetIsDir() {
+		return 0, 0, time.Time{}, 0, nil, fmt.Errorf("cannot write to directory: %w", syscall.EISDIR)
+	}
+
+	dataLength := int64(len(data))
+	chunkSize := v.effectiveChunkSizeLocked(node)
+	startChunk := int(offset / chunkSize)
+	endChunk := int((offset + dataLength - 1) / chunkSize)
+
+	v.stagingMu.Lock()
+	defer v.stagingMu.Unlock()
+
+	if err := v.rejectMutationLocked(); err != nil {
+		return 0, 0, time.Time{}, 0, nil, err
+	}
 	if v.stagedBytes+dataLength > v.limits.maxStagingBytes {
-		v.stagingMu.Unlock()
-		return 0, 0, time.Time{}, 0, syscall.ENOSPC
+		return 0, 0, time.Time{}, 0, nil, syscall.ENOSPC
 	}
 
 	currentSize := node.Row.GetSize()
@@ -5223,7 +5222,12 @@ func (v *Volume) WriteFileWithEpoch(ctx context.Context, inodeID uint64, offset 
 		calculatedSize = currentSize
 	}
 
-	var neededBaseChunks []int
+	// Resolve all needed base chunks before mutating staging state. If any
+	// required chunk digest is not yet in prefetchedBlobs, return the missing
+	// requests without changing anything so retryWithChunkBlobs fetches them
+	// outside v.mu and v.stagingMu.
+	baseChunks := make(map[int][]byte)
+	var missing []chunkBlobRequest
 	for i := startChunk; i <= endChunk; i++ {
 		if _, ok := v.stagedChunks[inodeID][i]; ok {
 			continue
@@ -5242,53 +5246,36 @@ func (v *Volume) WriteFileWithEpoch(ctx context.Context, inodeID uint64, offset 
 			expectedChunkLength = calculatedSize - int64(i)*chunkSize
 		}
 		if writeStart > 0 || writeEnd < expectedChunkLength {
-			neededBaseChunks = append(neededBaseChunks, i)
+			baseData, request, err := v.readPrefetchedChunkLocked(ctx, nil, node, i, prefetchedBlobs)
+			if err != nil {
+				return 0, 0, time.Time{}, 0, nil, err
+			}
+			if request.sha256 != "" {
+				missing = append(missing, request)
+				continue
+			}
+			if len(baseData) > 0 {
+				baseChunks[i] = baseData
+			}
 		}
 	}
-	v.stagingMu.Unlock()
-
-	baseChunks := make(map[int][]byte, len(neededBaseChunks))
-	for _, index := range neededBaseChunks {
-		baseData, err := v.readBaseChunk(ctx, node, index)
-		if err != nil {
-			return 0, 0, time.Time{}, 0, err
-		}
-		if len(baseData) > 0 {
-			baseChunks[index] = baseData
-		}
+	if len(missing) > 0 {
+		return 0, 0, time.Time{}, 0, missing, nil
 	}
 
-	v.stagingMu.Lock()
-	defer v.stagingMu.Unlock()
-
-	if err := v.rejectMutationLocked(); err != nil {
-		return 0, 0, time.Time{}, 0, err
-	}
-	if v.stagedBytes+dataLength > v.limits.maxStagingBytes {
-		return 0, 0, time.Time{}, 0, syscall.ENOSPC
-	}
-
-	currentSize = node.Row.GetSize()
-	if stagedSize, ok := v.stagedSizes[inodeID]; ok && stagedSize > currentSize {
-		currentSize = stagedSize
-	}
-	calculatedSize = offset + dataLength
-	if calculatedSize < currentSize {
-		calculatedSize = currentSize
-	}
-
-	// If there's inline data committed on the base inode and startChunk > 0 or write is partial,
-	// ensure base inline data is transferred to staged chunk 0
+	// If there's inline data committed on the base inode and chunk 0 is not yet
+	// staged, ensure base inline data is transferred to staged chunk 0.
 	if len(node.InlineData) > 0 {
 		if _, ok := v.stagedChunks[inodeID][0]; !ok {
 			reference, err := v.appendChunkLocked(ctx, node.InlineData)
 			if err != nil {
-				return 0, 0, time.Time{}, 0, err
+				return 0, 0, time.Time{}, 0, nil, err
 			}
 			v.setStagedChunkLocked(inodeID, 0, reference)
 		}
 	}
 
+	now := time.Now()
 	for i := startChunk; i <= endChunk; i++ {
 		chunkStart := int64(i) * chunkSize
 		chunkEnd := chunkStart + chunkSize
@@ -5319,11 +5306,10 @@ func (v *Volume) WriteFileWithEpoch(ctx context.Context, inodeID uint64, offset 
 			var err error
 			chunkData, err = v.readStagedChunkBytesLocked(ctx, existing)
 			if err != nil {
-				return 0, 0, time.Time{}, 0, fmt.Errorf("failed reading staged chunk %d: %w", i, err)
+				return 0, 0, time.Time{}, 0, nil, fmt.Errorf("failed reading staged chunk %d: %w", i, err)
 			}
 		} else if baseData, ok := baseChunks[i]; ok && len(baseData) > 0 {
-			chunkData = make([]byte, len(baseData))
-			copy(chunkData, baseData)
+			chunkData = baseData
 		}
 
 		if int64(len(chunkData)) < expectedChunkLength {
@@ -5334,7 +5320,7 @@ func (v *Volume) WriteFileWithEpoch(ctx context.Context, inodeID uint64, offset 
 		copy(chunkData[writeStart:writeEnd], data[dataStart:dataEnd])
 		reference, err := v.appendChunkLocked(ctx, chunkData)
 		if err != nil {
-			return 0, 0, time.Time{}, 0, err
+			return 0, 0, time.Time{}, 0, nil, err
 		}
 		v.setStagedChunkLocked(inodeID, i, reference)
 	}
@@ -5347,13 +5333,18 @@ func (v *Volume) WriteFileWithEpoch(ctx context.Context, inodeID uint64, offset 
 		v.coalesce.armTimer(v.runCoalesceSyncAndLog)
 	}
 
-	return dataLength, calculatedSize, now, v.stagingEpoch, nil
+	return dataLength, calculatedSize, now, v.stagingEpoch, nil, nil
 }
 
 func (v *Volume) TruncateFile(ctx context.Context, inodeID uint64, size int64) (*pb.EntryAttr, error) {
-	return v.retryWithChunkBlobs(ctx, func(prefetchedBlobs map[string][]byte) (*pb.EntryAttr, []chunkBlobRequest, error) {
-		return v.truncateFileAttempt(ctx, inodeID, size, prefetchedBlobs)
+	var attr *pb.EntryAttr
+	err := v.retryWithChunkBlobs(ctx, func(prefetchedBlobs map[string][]byte) ([]chunkBlobRequest, error) {
+		var missing []chunkBlobRequest
+		var attemptError error
+		attr, missing, attemptError = v.truncateFileAttempt(ctx, inodeID, size, prefetchedBlobs)
+		return missing, attemptError
 	})
+	return attr, err
 }
 
 func (v *Volume) effectiveChunkSizeLocked(node *CachedInode) int64 {
@@ -5620,9 +5611,14 @@ func (v *Volume) PunchHole(ctx context.Context, inodeID uint64, offset, length i
 		return nil, err
 	}
 
-	return v.retryWithChunkBlobs(ctx, func(prefetchedBlobs map[string][]byte) (*pb.EntryAttr, []chunkBlobRequest, error) {
-		return v.punchHoleAttempt(ctx, inodeID, offset, length, keepSize, prefetchedBlobs)
+	var attr *pb.EntryAttr
+	err := v.retryWithChunkBlobs(ctx, func(prefetchedBlobs map[string][]byte) ([]chunkBlobRequest, error) {
+		var missing []chunkBlobRequest
+		var attemptError error
+		attr, missing, attemptError = v.punchHoleAttempt(ctx, inodeID, offset, length, keepSize, prefetchedBlobs)
+		return missing, attemptError
 	})
+	return attr, err
 }
 
 // hasStagedChunkInRange reports whether inodeID has any staged chunk in
