@@ -2036,6 +2036,50 @@ func (v *Volume) fetchChunkBlobs(ctx context.Context, requests []chunkBlobReques
 	return nil
 }
 
+// resolveChunkRowLocked resolves a single committed chunk for inodeRow using
+// point lookups instead of scanning every FileChunk row of the file.
+// Callers hold v.mu for reading or writing; never performs backend I/O.
+// Returns in-memory inline bytes OR a blob SHA-256 to fetch, OR neither (hole).
+func (v *Volume) resolveChunkRowLocked(ctx context.Context, tx *sds.Tx, inodeRow *pb.Inode, chunkIndex int) ([]byte, string, error) {
+	if inodeRow.GetSize() > 0 {
+		chunk, ok, err := v.getFileChunkLocked(ctx, tx, inodeRow.GetIno(), uint32(chunkIndex))
+		if err != nil {
+			return nil, "", fmt.Errorf("read chunk: inode %d chunk %d: %w", inodeRow.GetIno(), chunkIndex, err)
+		}
+		if ok {
+			if chunkIndex == 0 && len(chunk.GetInlineData()) > 0 {
+				result := make([]byte, len(chunk.GetInlineData()))
+				copy(result, chunk.GetInlineData())
+				return result, "", nil
+			}
+			if chunk.GetSha256() != "" {
+				return nil, chunk.GetSha256(), nil
+			}
+		}
+	}
+
+	if chunkIndex == 0 && (inodeRow.GetSha256() != "" || inodeRow.GetContentSha256() != "") {
+		sha := inodeRow.GetSha256()
+		if sha == "" {
+			sha = inodeRow.GetContentSha256()
+		}
+		return nil, sha, nil
+	}
+
+	return nil, "", nil
+}
+
+func lookupPrefetchedBlob(inodeID uint64, chunkIndex int, data []byte, sha256Hex string, prefetchedBlobs map[string][]byte) ([]byte, chunkBlobRequest) {
+	if len(data) > 0 || sha256Hex == "" {
+		return data, chunkBlobRequest{}
+	}
+	cached, ok := prefetchedBlobs[sha256Hex]
+	if !ok {
+		return nil, chunkBlobRequest{inodeID: inodeID, chunkIndex: chunkIndex, sha256: sha256Hex}
+	}
+	return append([]byte(nil), cached...), chunkBlobRequest{}
+}
+
 // readPrefetchedChunkLocked resolves chunkIndex under v.mu without blob I/O,
 // returning a chunkBlobRequest if its blob digest is not yet in prefetchedBlobs.
 // Cached slices are cloned so callers can mutate them without aliasing shared digests.
@@ -2044,14 +2088,20 @@ func (v *Volume) readPrefetchedChunkLocked(ctx context.Context, tx *sds.Tx, node
 	if err != nil {
 		return nil, chunkBlobRequest{}, err
 	}
-	if len(data) > 0 || sha256Hex == "" {
-		return data, chunkBlobRequest{}, nil
+	resolved, request := lookupPrefetchedBlob(node.Row.GetIno(), chunkIndex, data, sha256Hex, prefetchedBlobs)
+	return resolved, request, nil
+}
+
+// readPrefetchedChunkRowLocked resolves chunkIndex via point lookup under v.mu
+// without blob I/O, returning a chunkBlobRequest if its blob digest is not yet
+// in prefetchedBlobs. Cached slices are cloned so callers can mutate them.
+func (v *Volume) readPrefetchedChunkRowLocked(ctx context.Context, tx *sds.Tx, inodeRow *pb.Inode, chunkIndex int, prefetchedBlobs map[string][]byte) ([]byte, chunkBlobRequest, error) {
+	data, sha256Hex, err := v.resolveChunkRowLocked(ctx, tx, inodeRow, chunkIndex)
+	if err != nil {
+		return nil, chunkBlobRequest{}, err
 	}
-	cached, ok := prefetchedBlobs[sha256Hex]
-	if !ok {
-		return nil, chunkBlobRequest{inodeID: node.Row.GetIno(), chunkIndex: chunkIndex, sha256: sha256Hex}, nil
-	}
-	return append([]byte(nil), cached...), chunkBlobRequest{}, nil
+	resolved, request := lookupPrefetchedBlob(inodeRow.GetIno(), chunkIndex, data, sha256Hex, prefetchedBlobs)
+	return resolved, request, nil
 }
 
 // VolumeID returns the volume identifier.
@@ -3083,10 +3133,10 @@ func (v *Volume) deleteInodeRowsLocked(ctx context.Context, tx *sds.Tx, ino uint
 	return nil
 }
 
-// getOrLoadInodeLocked loads or retrieves the cached inode row for inodeID.
+// getInodeRowLocked loads the inode row for inodeID without scanning its chunk rows.
 // Contract: the caller holds v.mu for reading or writing, and because read
 // paths hold it shared, the function must not write any Volume state.
-func (v *Volume) getOrLoadInodeLocked(ctx context.Context, tx *sds.Tx, inodeID uint64) (*CachedInode, error) {
+func (v *Volume) getInodeRowLocked(ctx context.Context, tx *sds.Tx, inodeID uint64) (*pb.Inode, error) {
 	inodeID = v.normalizeInodeID(inodeID)
 
 	key, err := pkInode.Extract(&pb.Inode{Ino: proto.Uint64(inodeID)})
@@ -3101,7 +3151,39 @@ func (v *Volume) getOrLoadInodeLocked(ctx context.Context, tx *sds.Tx, inodeID u
 	if !ok {
 		return nil, fmt.Errorf("inode %d: %w", inodeID, syscall.ENOENT)
 	}
-	inode := msg.(*pb.Inode)
+	return msg.(*pb.Inode), nil
+}
+
+// getFileChunkLocked retrieves a single committed FileChunk row for (inodeID, chunkIndex).
+// Contract: the caller holds v.mu for reading or writing, and because read
+// paths hold it shared, the function must not write any Volume state.
+func (v *Volume) getFileChunkLocked(ctx context.Context, tx *sds.Tx, inodeID uint64, chunkIndex uint32) (*pb.FileChunk, bool, error) {
+	key, err := pkFileChunk.Extract(&pb.FileChunk{
+		Ino:   proto.Uint64(inodeID),
+		Index: proto.Uint32(chunkIndex),
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	// Loaded FileChunk message is shared/immutable.
+	msg, ok, err := v.getSQLiteRowLocked(ctx, tx, "objectfs.v1alpha1.FileChunk", key)
+	if err != nil {
+		return nil, false, err
+	}
+	if !ok {
+		return nil, false, nil
+	}
+	return msg.(*pb.FileChunk), true, nil
+}
+
+// getOrLoadInodeLocked loads or retrieves the cached inode row for inodeID.
+// Contract: the caller holds v.mu for reading or writing, and because read
+// paths hold it shared, the function must not write any Volume state.
+func (v *Volume) getOrLoadInodeLocked(ctx context.Context, tx *sds.Tx, inodeID uint64) (*CachedInode, error) {
+	inode, err := v.getInodeRowLocked(ctx, tx, inodeID)
+	if err != nil {
+		return nil, err
+	}
 	node := &CachedInode{
 		Row: inode,
 	}
@@ -5135,16 +5217,16 @@ func (v *Volume) WriteFile(ctx context.Context, inodeID uint64, offset int64, da
 func (v *Volume) WriteFileWithEpoch(ctx context.Context, inodeID uint64, offset int64, data []byte, writeMode pb.WriteMode) (int64, int64, time.Time, int64, error) {
 	v.mu.RLock()
 	inodeID = v.normalizeInodeID(inodeID)
-	node, err := v.getOrLoadInodeLocked(ctx, nil, inodeID)
+	inodeRow, err := v.getInodeRowLocked(ctx, nil, inodeID)
 	var chunkSize int64
 	if err == nil {
-		chunkSize = v.effectiveChunkSizeLocked(node)
+		chunkSize = v.effectiveChunkSizeLocked(inodeRow)
 	}
 	v.mu.RUnlock()
 	if err != nil {
 		return 0, 0, time.Time{}, 0, err
 	}
-	if node.Row.GetIsDir() {
+	if inodeRow.GetIsDir() {
 		return 0, 0, time.Time{}, 0, fmt.Errorf("cannot write to directory: %w", syscall.EISDIR)
 	}
 
@@ -5190,16 +5272,16 @@ func (v *Volume) writeFileAttempt(ctx context.Context, inodeID uint64, offset in
 	defer v.mu.RUnlock()
 
 	inodeID = v.normalizeInodeID(inodeID)
-	node, err := v.getOrLoadInodeLocked(ctx, nil, inodeID)
+	inodeRow, err := v.getInodeRowLocked(ctx, nil, inodeID)
 	if err != nil {
 		return 0, 0, time.Time{}, 0, nil, err
 	}
-	if node.Row.GetIsDir() {
+	if inodeRow.GetIsDir() {
 		return 0, 0, time.Time{}, 0, nil, fmt.Errorf("cannot write to directory: %w", syscall.EISDIR)
 	}
 
 	dataLength := int64(len(data))
-	chunkSize := v.effectiveChunkSizeLocked(node)
+	chunkSize := v.effectiveChunkSizeLocked(inodeRow)
 	startChunk := int(offset / chunkSize)
 	endChunk := int((offset + dataLength - 1) / chunkSize)
 
@@ -5213,7 +5295,7 @@ func (v *Volume) writeFileAttempt(ctx context.Context, inodeID uint64, offset in
 		return 0, 0, time.Time{}, 0, nil, syscall.ENOSPC
 	}
 
-	currentSize := node.Row.GetSize()
+	currentSize := inodeRow.GetSize()
 	if stagedSize, ok := v.stagedSizes[inodeID]; ok && stagedSize > currentSize {
 		currentSize = stagedSize
 	}
@@ -5246,7 +5328,7 @@ func (v *Volume) writeFileAttempt(ctx context.Context, inodeID uint64, offset in
 			expectedChunkLength = calculatedSize - int64(i)*chunkSize
 		}
 		if writeStart > 0 || writeEnd < expectedChunkLength {
-			baseData, request, err := v.readPrefetchedChunkLocked(ctx, nil, node, i, prefetchedBlobs)
+			baseData, request, err := v.readPrefetchedChunkRowLocked(ctx, nil, inodeRow, i, prefetchedBlobs)
 			if err != nil {
 				return 0, 0, time.Time{}, 0, nil, err
 			}
@@ -5265,13 +5347,22 @@ func (v *Volume) writeFileAttempt(ctx context.Context, inodeID uint64, offset in
 
 	// If there's inline data committed on the base inode and chunk 0 is not yet
 	// staged, ensure base inline data is transferred to staged chunk 0.
-	if len(node.InlineData) > 0 {
+	// Check FileChunk(ino, 0) directly rather than inferring inline status from
+	// file size: TruncateFile extending an inline file keeps the inline row at
+	// index 0 while raising Inode.Size above maxInlineLen.
+	if inodeRow.GetSize() > 0 {
 		if _, ok := v.stagedChunks[inodeID][0]; !ok {
-			reference, err := v.appendChunkLocked(ctx, node.InlineData)
+			chunk0, found, err := v.getFileChunkLocked(ctx, nil, inodeRow.GetIno(), 0)
 			if err != nil {
-				return 0, 0, time.Time{}, 0, nil, err
+				return 0, 0, time.Time{}, 0, nil, fmt.Errorf("read chunk: inode %d chunk 0: %w", inodeRow.GetIno(), err)
 			}
-			v.setStagedChunkLocked(inodeID, 0, reference)
+			if found && len(chunk0.GetInlineData()) > 0 {
+				reference, err := v.appendChunkLocked(ctx, chunk0.GetInlineData())
+				if err != nil {
+					return 0, 0, time.Time{}, 0, nil, err
+				}
+				v.setStagedChunkLocked(inodeID, 0, reference)
+			}
 		}
 	}
 
@@ -5347,8 +5438,8 @@ func (v *Volume) TruncateFile(ctx context.Context, inodeID uint64, size int64) (
 	return attr, err
 }
 
-func (v *Volume) effectiveChunkSizeLocked(node *CachedInode) int64 {
-	if chunkSize := int64(node.Row.GetChunkSize()); chunkSize > 0 {
+func (v *Volume) effectiveChunkSizeLocked(row *pb.Inode) int64 {
+	if chunkSize := int64(row.GetChunkSize()); chunkSize > 0 {
 		return chunkSize
 	}
 	if v.chunkSize > 0 {
@@ -5424,7 +5515,7 @@ func (v *Volume) truncateFileAttempt(ctx context.Context, inodeID uint64, size i
 			return nil, nil, fmt.Errorf("truncate file: ensure inode chunks loaded: %w", err)
 		}
 		oldChunks := node.Chunks
-		chunkSize := v.effectiveChunkSizeLocked(node)
+		chunkSize := v.effectiveChunkSizeLocked(node.Row)
 
 		if size == 0 {
 			if err := v.truncateStagedChunks(ctx, inodeID, chunkSize, size, now); err != nil {
@@ -5685,7 +5776,7 @@ func (v *Volume) punchHoleAttempt(ctx context.Context, inodeID uint64, offset, l
 			return attr, nil, nil
 		}
 
-		cs := v.effectiveChunkSizeLocked(node)
+		cs := v.effectiveChunkSizeLocked(node.Row)
 
 		stagedFirst, stagedLast := punchStart/cs, (punchEnd-1)/cs
 		if len(node.InlineData) > 0 {
