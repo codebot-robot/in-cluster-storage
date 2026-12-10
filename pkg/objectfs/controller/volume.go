@@ -54,6 +54,7 @@ import (
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"k8s.io/klog/v2"
@@ -2734,6 +2735,19 @@ var (
 	pkVolumeInfo = sds.NewPrimaryKey(1)
 )
 
+// fileChunkKey builds the canonical primary key for a pb.FileChunk row
+// (ino=1, index=2) directly in protobuf wire format without constructing a
+// proto message or using reflection.
+func fileChunkKey(inodeID uint64, chunkIndex uint32) sds.Key {
+	// Two varint fields: 1-byte tag + up to 10-byte uint64 + 1-byte tag + up to 5-byte uint32.
+	var buffer [17]byte
+	encoded := protowire.AppendTag(buffer[:0], 1, protowire.VarintType)
+	encoded = protowire.AppendVarint(encoded, inodeID)
+	encoded = protowire.AppendTag(encoded, 2, protowire.VarintType)
+	encoded = protowire.AppendVarint(encoded, uint64(chunkIndex))
+	return sds.NewKeyFromBytes(encoded)
+}
+
 // VolumeStats contains aggregated operational and cache metrics for a Volume.
 type VolumeStats struct {
 	Lag            uint64
@@ -3158,13 +3172,7 @@ func (v *Volume) getInodeRowLocked(ctx context.Context, tx *sds.Tx, inodeID uint
 // Contract: the caller holds v.mu for reading or writing, and because read
 // paths hold it shared, the function must not write any Volume state.
 func (v *Volume) getFileChunkLocked(ctx context.Context, tx *sds.Tx, inodeID uint64, chunkIndex uint32) (*pb.FileChunk, bool, error) {
-	key, err := pkFileChunk.Extract(&pb.FileChunk{
-		Ino:   proto.Uint64(inodeID),
-		Index: proto.Uint32(chunkIndex),
-	})
-	if err != nil {
-		return nil, false, err
-	}
+	key := fileChunkKey(inodeID, chunkIndex)
 	// Loaded FileChunk message is shared/immutable.
 	msg, ok, err := v.getSQLiteRowLocked(ctx, tx, "objectfs.v1alpha1.FileChunk", key)
 	if err != nil {
