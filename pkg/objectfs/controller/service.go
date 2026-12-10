@@ -628,6 +628,9 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) *Server {
 	for _, opt := range opts {
 		opt(s)
 	}
+	if s.metadata.dir != "" {
+		s.blobStore.SetPackTableCacheDirectory(filepath.Join(s.metadata.dir, "_pack-tables"))
+	}
 	if s.wal.client != nil {
 		// Existing WAL client provided by test constructor
 	} else if s.wal.target != "" {

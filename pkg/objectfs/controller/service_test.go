@@ -4981,6 +4981,9 @@ func TestServerMetadataDirPersistenceAcrossRestart(t *testing.T) {
 	if _, err := os.Stat(sqlitePath); err != nil {
 		t.Fatalf("Expected SQLite DB at %s, got error: %v", sqlitePath, err)
 	}
+	if got, want := server1.blobStore.PackTableCacheDirectory(), filepath.Join(metadataDir, "_pack-tables"); got != want {
+		t.Fatalf("PackTableCacheDirectory = %q, want %q", got, want)
+	}
 
 	// Close first server
 	if err := server1.Close(); err != nil {
