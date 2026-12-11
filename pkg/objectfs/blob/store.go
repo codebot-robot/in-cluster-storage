@@ -37,6 +37,19 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/tempfile"
+	"golang.org/x/sync/errgroup"
+)
+
+const (
+	// defaultPackTableReadSize covers a v2 pack header and a default-size slot
+	// table in a single ranged read (32 + 1024*48 = 49,184 bytes).
+	defaultPackTableReadSize int64 = PackV2HeaderSize + int64(DefaultPackSlots)*PackV2SlotSize
+
+	// refreshIndexConcurrency bounds how many pack tables RefreshIndexes reads
+	// in parallel. 16 matches Volume.ReadFile's backend fan-out, keeps peak
+	// in-flight table buffers under 1 MiB (16 * 48 KiB), and stays well within
+	// object-store connection and rate limits.
+	refreshIndexConcurrency = 16
 )
 
 // ErrNotFound is returned when a requested blob does not exist in the store.
@@ -300,138 +313,178 @@ func (s *Store) RefreshIndexes(ctx context.Context) error {
 		return fmt.Errorf("failed to list blobs: %w", err)
 	}
 
-	s.mu.RLock()
+	type pendingPack struct {
+		key       string
+		cacheKey  string
+		cacheable bool
+	}
+
+	s.mu.Lock()
 	cache := s.tableCache
-	s.mu.RUnlock()
 	var activeCacheKeys map[string]struct{}
 	if cache != nil {
 		activeCacheKeys = make(map[string]struct{}, len(objects))
 	}
-
-	var packErrors []error
+	var pendingPacks []pendingPack
 	for _, objectEntry := range objects {
-		obj := objectEntry.Key
-		if strings.HasSuffix(obj, ".pack") {
+		objectKey := objectEntry.Key
+		if strings.HasSuffix(objectKey, ".pack") {
 			var cacheKey string
 			var cacheable bool
 			if cache != nil {
-				cacheKey, cacheable = packHashFromKey(obj)
+				cacheKey, cacheable = packHashFromKey(objectKey)
 				if cacheable {
 					activeCacheKeys[cacheKey] = struct{}{}
 				}
 			}
-
-			s.mu.RLock()
-			_, exists := s.packIndexes[obj]
-			s.mu.RUnlock()
-
-			if exists {
-				continue
+			if _, exists := s.packIndexes[objectKey]; !exists {
+				pendingPacks = append(pendingPacks, pendingPack{
+					key:       objectKey,
+					cacheKey:  cacheKey,
+					cacheable: cacheable,
+				})
 			}
-
-			if cacheable {
-				cachedPack, cacheErr := cache.load(cacheKey)
-				if cacheErr == nil {
-					s.mu.Lock()
-					s.indexPackLocked(obj, cachedPack.Version, cachedPack.Entries)
-					s.mu.Unlock()
-					continue
+			continue
+		}
+		baseName := strings.TrimPrefix(objectKey, "blobs/")
+		baseName = strings.TrimPrefix(baseName, "/")
+		if len(baseName) == 64 && !strings.Contains(baseName, ".") {
+			if _, exists := s.shaToLocation[baseName]; !exists {
+				s.shaToLocation[baseName] = BlobLocation{
+					IsStandalone: true,
 				}
-				if !errors.Is(cacheErr, os.ErrNotExist) {
-					scoped.Log(ctx).Info("cached pack table unreadable or corrupt; refetching from backend", "path", obj, "cacheKey", cacheKey, "err", cacheErr)
-				}
-			}
-
-			// Read at least PackV1HeaderSize (16 bytes) to inspect base header and version
-			var hdrBuf bytes.Buffer
-			if err := s.backend.GetObject(ctx, "", obj, 0, int64(PackV1HeaderSize), &hdrBuf); err != nil {
-				scoped.Log(ctx).Error(err, "failed reading header for packfile", "path", obj)
-				packErrors = append(packErrors, fmt.Errorf("read header for packfile %s: %w", obj, err))
-				continue
-			}
-			if hdrBuf.Len() < PackV1HeaderSize {
-				shortErr := fmt.Errorf("short header for packfile %s: got %d bytes, want %d", obj, hdrBuf.Len(), PackV1HeaderSize)
-				scoped.Log(ctx).Error(shortErr, "failed reading header for packfile", "path", obj)
-				packErrors = append(packErrors, shortErr)
-				continue
-			}
-
-			rawHdr := hdrBuf.Bytes()
-			baseHdr, err := ParseFileHeader(rawHdr[0:8])
-			if err != nil {
-				scoped.Log(ctx).Error(err, "invalid packfile header", "path", obj)
-				packErrors = append(packErrors, fmt.Errorf("invalid header for packfile %s: %w", obj, err))
-				continue
-			}
-			if baseHdr.FileType != FileTypePack {
-				typeErr := fmt.Errorf("invalid file type %d for packfile %s", baseHdr.FileType, obj)
-				scoped.Log(ctx).Error(typeErr, "invalid packfile header", "path", obj)
-				packErrors = append(packErrors, typeErr)
-				continue
-			}
-
-			var totalTableSize int64
-			if baseHdr.Version == VersionV1 {
-				entriesCount := int(binary.BigEndian.Uint32(rawHdr[8:12]))
-				totalTableSize = int64(PackV1HeaderSize + entriesCount*32 + (entriesCount+1)*4)
-			} else if baseHdr.Version == VersionV2 {
-				slotsCount := int(binary.BigEndian.Uint32(rawHdr[8:12]))
-				totalTableSize = int64(PackV2HeaderSize + slotsCount*int(PackV2SlotSize))
-			} else {
-				versionErr := fmt.Errorf("unsupported packfile version %d for %s", baseHdr.Version, obj)
-				scoped.Log(ctx).Error(versionErr, "unsupported packfile version", "version", baseHdr.Version, "path", obj)
-				packErrors = append(packErrors, versionErr)
-				continue
-			}
-
-			var totalBuf bytes.Buffer
-			if err := s.backend.GetObject(ctx, "", obj, 0, totalTableSize, &totalBuf); err != nil {
-				scoped.Log(ctx).Error(err, "failed reading tables for packfile", "path", obj)
-				packErrors = append(packErrors, fmt.Errorf("read table for packfile %s: %w", obj, err))
-				continue
-			}
-			if int64(totalBuf.Len()) < totalTableSize {
-				shortErr := fmt.Errorf("short table for packfile %s: got %d bytes, want %d", obj, totalBuf.Len(), totalTableSize)
-				scoped.Log(ctx).Error(shortErr, "failed reading tables for packfile", "path", obj)
-				packErrors = append(packErrors, shortErr)
-				continue
-			}
-
-			rawTable := totalBuf.Bytes()
-			packFile, err := DecodePackTable(bytes.NewReader(rawTable))
-			if err != nil {
-				scoped.Log(ctx).Error(err, "failed to decode table for packfile", "path", obj)
-				packErrors = append(packErrors, fmt.Errorf("decode table for packfile %s: %w", obj, err))
-				continue
-			}
-
-			if cacheable {
-				cache.store(ctx, cacheKey, rawTable)
-			}
-
-			s.mu.Lock()
-			s.indexPackLocked(obj, packFile.Version, packFile.Entries)
-			s.mu.Unlock()
-		} else {
-			baseName := strings.TrimPrefix(obj, "blobs/")
-			baseName = strings.TrimPrefix(baseName, "/")
-			if len(baseName) == 64 && !strings.Contains(baseName, ".") {
-				s.mu.Lock()
-				if _, exists := s.shaToLocation[baseName]; !exists {
-					s.shaToLocation[baseName] = BlobLocation{
-						IsStandalone: true,
-					}
-				}
-				s.mu.Unlock()
 			}
 		}
 	}
+	s.mu.Unlock()
 
 	if cache != nil {
-		cache.prune(ctx, activeCacheKeys)
+		defer cache.prune(ctx, activeCacheKeys)
+
+		uncached := pendingPacks[:0]
+		for _, pack := range pendingPacks {
+			if pack.cacheable {
+				cachedPack, cacheErr := cache.load(pack.cacheKey)
+				if cacheErr == nil {
+					s.installPackTable(pack.key, cachedPack)
+					continue
+				}
+				if !errors.Is(cacheErr, os.ErrNotExist) {
+					scoped.Log(ctx).Info("cached pack table unreadable or corrupt; refetching from backend", "path", pack.key, "cacheKey", pack.cacheKey, "err", cacheErr)
+				}
+			}
+			uncached = append(uncached, pack)
+		}
+		pendingPacks = uncached
 	}
 
-	return errors.Join(packErrors...)
+	if len(pendingPacks) == 0 {
+		return nil
+	}
+
+	var group errgroup.Group
+	group.SetLimit(refreshIndexConcurrency)
+	packErrors := make([]error, len(pendingPacks))
+	var cancelErr error
+
+	for index, pack := range pendingPacks {
+		if err := ctx.Err(); err != nil {
+			cancelErr = err
+			break
+		}
+		group.Go(func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			packFile, rawTable, loadErr := s.loadPackTable(ctx, pack.key)
+			if loadErr != nil {
+				packErrors[index] = loadErr
+				return nil
+			}
+			if pack.cacheable {
+				cache.store(ctx, pack.cacheKey, rawTable)
+			}
+			s.installPackTable(pack.key, packFile)
+			return nil
+		})
+	}
+	waitErr := group.Wait()
+
+	joined := errors.Join(packErrors...)
+	for _, err := range []error{waitErr, cancelErr} {
+		if err != nil && !errors.Is(joined, err) {
+			joined = errors.Join(joined, err)
+		}
+	}
+	return joined
+}
+
+func (s *Store) loadPackTable(ctx context.Context, packKey string) (*PackFile, []byte, error) {
+	var tableBuffer bytes.Buffer
+	if err := s.backend.GetObject(ctx, "", packKey, 0, defaultPackTableReadSize, &tableBuffer); err != nil {
+		scoped.Log(ctx).Error(err, "failed reading table for packfile", "path", packKey)
+		return nil, nil, fmt.Errorf("read table for packfile %s: %w", packKey, err)
+	}
+	if tableBuffer.Len() < PackV1HeaderSize {
+		shortErr := fmt.Errorf("short header for packfile %s: got %d bytes, want %d", packKey, tableBuffer.Len(), PackV1HeaderSize)
+		scoped.Log(ctx).Error(shortErr, "failed reading header for packfile", "path", packKey)
+		return nil, nil, shortErr
+	}
+
+	rawHeader := tableBuffer.Bytes()
+	baseHeader, err := ParseFileHeader(rawHeader[0:FileHeaderSize])
+	if err != nil {
+		scoped.Log(ctx).Error(err, "invalid packfile header", "path", packKey)
+		return nil, nil, fmt.Errorf("invalid header for packfile %s: %w", packKey, err)
+	}
+	if baseHeader.FileType != FileTypePack {
+		typeErr := fmt.Errorf("invalid file type %d for packfile %s", baseHeader.FileType, packKey)
+		scoped.Log(ctx).Error(typeErr, "invalid packfile header", "path", packKey)
+		return nil, nil, typeErr
+	}
+
+	var totalTableSize int64
+	switch baseHeader.Version {
+	case VersionV1:
+		entriesCount := int64(binary.BigEndian.Uint32(rawHeader[8:12]))
+		totalTableSize = int64(PackV1HeaderSize) + entriesCount*32 + (entriesCount+1)*4
+	case VersionV2:
+		slotsCount := int64(binary.BigEndian.Uint32(rawHeader[8:12]))
+		totalTableSize = int64(PackV2HeaderSize) + slotsCount*int64(PackV2SlotSize)
+	default:
+		versionErr := fmt.Errorf("unsupported packfile version %d for %s", baseHeader.Version, packKey)
+		scoped.Log(ctx).Error(versionErr, "unsupported packfile version", "version", baseHeader.Version, "path", packKey)
+		return nil, nil, versionErr
+	}
+
+	if readBytes := int64(tableBuffer.Len()); totalTableSize > readBytes && readBytes >= defaultPackTableReadSize {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		if err := s.backend.GetObject(ctx, "", packKey, readBytes, totalTableSize-readBytes, &tableBuffer); err != nil {
+			scoped.Log(ctx).Error(err, "failed reading tables for packfile", "path", packKey)
+			return nil, nil, fmt.Errorf("read table for packfile %s: %w", packKey, err)
+		}
+	}
+	if int64(tableBuffer.Len()) < totalTableSize {
+		shortErr := fmt.Errorf("short table for packfile %s: got %d bytes, want %d", packKey, tableBuffer.Len(), totalTableSize)
+		scoped.Log(ctx).Error(shortErr, "failed reading tables for packfile", "path", packKey)
+		return nil, nil, shortErr
+	}
+
+	rawTable := tableBuffer.Bytes()[:totalTableSize]
+	packFile, err := DecodePackTable(bytes.NewReader(rawTable))
+	if err != nil {
+		scoped.Log(ctx).Error(err, "failed to decode table for packfile", "path", packKey)
+		return nil, nil, fmt.Errorf("decode table for packfile %s: %w", packKey, err)
+	}
+	return packFile, rawTable, nil
+}
+
+func (s *Store) installPackTable(packKey string, packFile *PackFile) {
+	s.mu.Lock()
+	s.indexPackLocked(packKey, packFile.Version, packFile.Entries)
+	s.mu.Unlock()
 }
 
 // ListBlobsOptions specifies filtering and pagination options for ListBlobs.
