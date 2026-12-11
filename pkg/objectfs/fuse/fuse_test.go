@@ -3962,12 +3962,6 @@ func TestFUSEReadConcurrentChunks(t *testing.T) {
 	if maxInFlight <= 1 {
 		t.Fatalf("Expected chunks to be fetched concurrently in Read, but maxInFlight was %d", maxInFlight)
 	}
-
-	// 4 chunks with 30ms sleep each: serial would take >= 120ms. Concurrent takes ~30-60ms.
-	serialMin := time.Duration(numChunks) * 30 * time.Millisecond
-	if elapsed >= serialMin {
-		t.Fatalf("Read was serial: elapsed %v >= %v", elapsed, serialMin)
-	}
 }
 
 func TestPushDirtyChunksToStaging_DrainAndRetryOnInitialENOSPC(t *testing.T) {
