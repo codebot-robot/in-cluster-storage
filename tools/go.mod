@@ -1,6 +1,6 @@
 module github.com/gke-labs/in-cluster-storage/tools
 
-go 1.27.4
+go 1.27.5
 
 tool gotest.tools/gotestsum
 
