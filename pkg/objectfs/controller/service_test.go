@@ -4981,8 +4981,10 @@ func TestServerMetadataDirPersistenceAcrossRestart(t *testing.T) {
 	if _, err := os.Stat(sqlitePath); err != nil {
 		t.Fatalf("Expected SQLite DB at %s, got error: %v", sqlitePath, err)
 	}
-	if got, want := server1.blobStore.PackTableCacheDirectory(), filepath.Join(metadataDir, "_pack-tables"); got != want {
-		t.Fatalf("PackTableCacheDirectory = %q, want %q", got, want)
+	if err := server1.blobStore.PutBlobs(ctx, map[string]blob.ByteStream{
+		"pack-table-cache": blob.NewByteStreamFromBytes([]byte("pack-table-cache")),
+	}); err != nil {
+		t.Fatalf("PutBlobs failed on server1: %v", err)
 	}
 
 	// Close first server
@@ -4996,6 +4998,14 @@ func TestServerMetadataDirPersistenceAcrossRestart(t *testing.T) {
 		WithServerMetadataDir(metadataDir),
 	)
 	defer server2.Close()
+
+	if err := server2.blobStore.RefreshIndexes(ctx); err != nil {
+		t.Fatalf("RefreshIndexes failed on server2: %v", err)
+	}
+	cachedTables, err := filepath.Glob(filepath.Join(metadataDir, "_pack-tables", "*.pack"))
+	if err != nil || len(cachedTables) != 1 {
+		t.Fatalf("expected 1 cached pack table under %s, got %v (err=%v)", filepath.Join(metadataDir, "_pack-tables"), cachedTables, err)
+	}
 
 	// Read back file
 	readResp, err := server2.ReadFile(ctx, &pb.ReadFileRequest{
