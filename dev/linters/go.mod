@@ -1,6 +1,6 @@
 module github.com/gke-labs/in-cluster-storage/dev/linters
 
-go 1.27.4
+go 1.27.5
 
 require golang.org/x/tools v0.53.0
 
