@@ -1,6 +1,6 @@
 # Developer & Agent Guidelines
 
-This document describes how to set up your environment and run the full end-to-end (E2E) test suite (`dev/ci/presubmits/ap-e2e`) locally or within autonomous agent containers before submitting code changes (sections 1–3), how to handle errors (section 4), how to write commit messages and PR descriptions (section 5), the Go API rules we hold code to (section 6), PR scope (section 7), naming (section 8), logging (section 9), and testing (section 10).
+This document describes how to set up your environment and run the full end-to-end (E2E) test suite (`dev/ci/presubmits/ap-e2e`) locally or within autonomous agent containers before submitting code changes (sections 1–3), how to handle errors (section 4), how to write commit messages and PR descriptions (section 5), the Go API rules we hold code to (section 6), PR scope (section 7), naming (section 8), logging (section 9), testing (section 10), and telemetry (section 11).
 
 ---
 
@@ -232,3 +232,14 @@ New and touched code logs through `scoped.Log(ctx)` with key/value pairs (`log.I
 - **The compiler already checks that the code runs.** In Python or Ruby a unit test also proves the code has no typos and calls things that exist. In Go it does not need to, so a test has to earn its place by checking behaviour.
 - **When the e2e or torture tests cannot reach a failure, extend them.** Add the fault, the workload or the assertion there (for example a new disruption in `TestObjectFSTortureE2E`) before writing a scenario test around fakes. A test-only pull request that adds a large mocked scenario is suspect.
 - **For a fix, ask which existing suite would catch the regression,** and say so in the commit message. "A new test that fails without the fix" is not a requirement; it is one way to answer that question, and the right one only when the answer is small.
+
+---
+
+## 11. Telemetry
+
+**Emit the source data on the span; choose the metrics later.** We do not select metrics in advance. An operation records what it was given, what it did and what it observed as attributes of its span (`scoped.StartSpan` / `scoped.EndSpan`), and metrics are derived from spans when the data is read, with any span attribute available as a dimension. The full guidance, with links to OpenTelemetry's own, is in [docs/telemetry.md](docs/telemetry.md).
+
+- **One span per operation worth timing on its own;** no span per call on a hot path.
+- **A metric instrument is the exception:** for a path too hot to trace per call, or for state that must be visible while no operation runs. Choose it by OpenTelemetry's instrument-selection procedure, give it attributes from small fixed sets only, and create it through `pkg/scoped`.
+- **Names** follow OpenTelemetry's naming rules: lowercase, dotted from the component inward, declared as constants.
+- **A number that will be summed or graphed is not a log line.**
