@@ -14,13 +14,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package protoenum
+package protoenum_test
 
 import (
 	"flag"
 	"testing"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/protoenum"
 )
 
 func TestNameAndParse(t *testing.T) {
@@ -34,28 +35,28 @@ func TestNameAndParse(t *testing.T) {
 	}
 	descriptor := pb.ConsistencyMode(0).Descriptor()
 	for i := 0; i < len(testCases); i++ {
-		if got := Name(testCases[i].enum); got != testCases[i].want {
+		if got := protoenum.Name(testCases[i].enum); got != testCases[i].want {
 			t.Errorf("Name(%v) = %q, want %q", testCases[i].enum, got, testCases[i].want)
 		}
-		if got, err := Parse(descriptor, testCases[i].want); err != nil || pb.ConsistencyMode(got) != testCases[i].enum {
+		if got, err := protoenum.Parse(descriptor, testCases[i].want); err != nil || pb.ConsistencyMode(got) != testCases[i].enum {
 			t.Errorf("Parse(%q) = %v, %v, want %v, nil", testCases[i].want, got, err, testCases[i].enum)
 		}
 	}
-	if got := Name(pb.FsyncRequest_SYNC_TRIGGER_PERIODIC); got != "periodic" {
+	if got := protoenum.Name(pb.FsyncRequest_SYNC_TRIGGER_PERIODIC); got != "periodic" {
 		t.Errorf("Name(SYNC_TRIGGER_PERIODIC) = %q, want periodic", got)
 	}
-	if number, err := Parse(descriptor, "unknown"); err == nil || err.Error() != "unknown consistency-mode \"unknown\" (accepted values: standard, close-to-open)" {
+	if number, err := protoenum.Parse(descriptor, "unknown"); err == nil || err.Error() != "unknown consistency-mode \"unknown\" (accepted values: standard, close-to-open)" {
 		t.Errorf("Parse(\"unknown\") = %v, %v", number, err)
 	}
 }
 
 func TestValue_FlagSet(t *testing.T) {
 	var mode pb.ConsistencyMode
-	flagValue := NewValue(&mode)
-	if (*Value[pb.ConsistencyMode])(nil).String() != "" || flagValue.Type() != "consistency-mode" {
+	flagValue := protoenum.NewValue(&mode)
+	if (*protoenum.Value[pb.ConsistencyMode])(nil).String() != "" || flagValue.Type() != "consistency-mode" {
 		t.Errorf("unexpected nil String or Type")
 	}
-	if err := NewValue((*pb.ConsistencyMode)(nil)).Set("standard"); err == nil {
+	if err := protoenum.NewValue((*pb.ConsistencyMode)(nil)).Set("standard"); err == nil {
 		t.Errorf("NewValue(nil).Set() expected error, got nil")
 	}
 	flagSet := flag.NewFlagSet("test", flag.ContinueOnError)
