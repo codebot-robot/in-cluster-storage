@@ -27,6 +27,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -52,8 +53,10 @@ import (
 
 const (
 	// grpcGracefulStopTimeout bounds how long GracefulStop waits for in-flight
-	// RPCs on SIGTERM before Stop closes connections and cancels their contexts
-	// so shutdown always reaches Server.Shutdown.
+	// RPCs on SIGTERM before Stop closes connections and cancels their contexts.
+	// Handlers whose context is cancelled return so shutdown reaches
+	// Server.Shutdown; a handler that ignores cancellation (for example a volume
+	// open, which loads with a non-cancellable context) still blocks Stop.
 	grpcGracefulStopTimeout = 2 * time.Second
 	// shutdownRetryInterval is the delay between drain retry attempts on SIGTERM.
 	shutdownRetryInterval = 1 * time.Second
@@ -483,6 +486,27 @@ func stopGRPCServer(ctx context.Context, server *grpc.Server, name string, timeo
 	}
 }
 
+// stopControllerServers marks server as shutting down and stops the CSI and
+// ObjectFS gRPC servers concurrently so one grpcGracefulStopTimeout covers both
+// and a stuck handler on one server cannot prevent the other from being stopped.
+func stopControllerServers(ctx context.Context, server *controller.Server, grpcServer, csiServer *grpc.Server) {
+	server.BeginShutdown()
+	var wg sync.WaitGroup
+	if csiServer != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			stopGRPCServer(ctx, csiServer, "csi", grpcGracefulStopTimeout)
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		stopGRPCServer(ctx, grpcServer, "objectfs", grpcGracefulStopTimeout)
+	}()
+	wg.Wait()
+}
+
 func run(ctx context.Context, options Options) error {
 	healthServer, err := healthz.Start(ctx, options.HealthAddress)
 	if err != nil {
@@ -527,11 +551,7 @@ func run(ctx context.Context, options Options) error {
 		<-sigChan
 		scoped.Log(ctx).Info("Shutting down ObjectFS controller...")
 		healthServer.SetReady(false)
-		started.server.BeginShutdown()
-		if started.csiServer != nil {
-			stopGRPCServer(ctx, started.csiServer, "csi", grpcGracefulStopTimeout)
-		}
-		stopGRPCServer(ctx, started.grpcServer, "objectfs", grpcGracefulStopTimeout)
+		stopControllerServers(ctx, started.server, started.grpcServer, started.csiServer)
 	}()
 
 	healthServer.SetReady(true)

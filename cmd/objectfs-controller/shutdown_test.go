@@ -213,7 +213,7 @@ func TestShutdown_GracefulStopDeadlineForcesStopAndReleasesWriterLock(t *testing
 		t.Fatalf("client.GetBlob failed: %v", err)
 	}
 	getBlobEnded := make(chan error, 1)
-	go func() { _, recvErr := blobStream.Recv(); getBlobEnded <- recvErr }()
+	go func() { _, receiveErr := blobStream.Recv(); getBlobEnded <- receiveErr }()
 	readFileEnded := make(chan error, 1)
 	go func() {
 		_, readErr := client.ReadFile(ctx, &pb.ReadFileRequest{VolumeId: volumeID, Inode: inodeID, Offset: 0, Size: int64(len(payload))})
@@ -227,15 +227,14 @@ func TestShutdown_GracefulStopDeadlineForcesStopAndReleasesWriterLock(t *testing
 		}
 	}
 
-	// Execute the SIGTERM path: BeginShutdown, then GracefulStop with deadline -> Stop.
+	// Execute the SIGTERM path through the same shutdown function run() calls.
 	deadline := grpcGracefulStopTimeout + 2*time.Second
 	shutdownTimer := time.NewTimer(deadline)
 	defer shutdownTimer.Stop()
 
-	server1.BeginShutdown()
 	stopDone := make(chan struct{})
 	go func() {
-		stopGRPCServer(ctx, grpcServer, "objectfs", grpcGracefulStopTimeout)
+		stopControllerServers(ctx, server1, grpcServer, nil)
 		close(stopDone)
 	}()
 
@@ -263,7 +262,7 @@ func TestShutdown_GracefulStopDeadlineForcesStopAndReleasesWriterLock(t *testing
 	select {
 	case <-stopDone:
 	case <-shutdownTimer.C:
-		t.Fatalf("stopGRPCServer did not return within %v", deadline)
+		t.Fatalf("stopControllerServers did not return within %v", deadline)
 	}
 	for _, call := range []struct {
 		name string
