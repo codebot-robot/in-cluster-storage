@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -60,7 +61,7 @@ func refreshWithCounts(t *testing.T, backend *countingBackend, cacheDirectory st
 	return store
 }
 
-func putTestPack(t *testing.T, backend ObjectStorageBackend, payload []byte) (packKey, packHash, blobSHA string) {
+func putTestPack(t *testing.T, backend ObjectStorageBackend, payload []byte) (packKey, cacheKey, blobSHA string) {
 	t.Helper()
 	blobSHA = fmt.Sprintf("%x", sha256.Sum256(payload))
 	store := NewStore(backend, 0)
@@ -72,12 +73,10 @@ func putTestPack(t *testing.T, backend ObjectStorageBackend, payload []byte) (pa
 	for key := range store.packIndexes {
 		packKey = key
 	}
-	var ok bool
-	packHash, ok = packHashFromKey(packKey)
-	if !ok {
-		t.Fatalf("expected standard pack key, got %q", packKey)
+	if packKey == "" {
+		t.Fatalf("expected pack key to be indexed")
 	}
-	return packKey, packHash, blobSHA
+	return packKey, path.Base(packKey), blobSHA
 }
 
 func assertBlobContent(t *testing.T, store *Store, blobSHA string, expected []byte) {
@@ -100,12 +99,12 @@ func TestPackTableCache_WarmRefreshZeroTableReads(t *testing.T) {
 	backend := &countingBackend{ObjectStorageBackend: newTestMemoryBackend()}
 	cacheDirectory := t.TempDir()
 	payload := []byte("cached-pack-blob-content")
-	_, packHash, blobSHA := putTestPack(t, backend, payload)
+	_, cacheKey, blobSHA := putTestPack(t, backend, payload)
 
-	// Cold store populates the cache; entry is keyed by pack hash.
+	// Cold store populates the cache; entry is named after the pack object base name.
 	refreshWithCounts(t, backend, cacheDirectory, 1, 1)
-	if _, err := os.Stat(filepath.Join(cacheDirectory, packHash)); err != nil {
-		t.Fatalf("expected cache entry keyed by pack hash: %v", err)
+	if _, err := os.Stat(filepath.Join(cacheDirectory, cacheKey)); err != nil {
+		t.Fatalf("expected cache entry %s: %v", cacheKey, err)
 	}
 
 	// Second store on the same directory refreshes with one listing and zero table reads.
@@ -117,8 +116,8 @@ func TestPackTableCache_CorruptEntryRefetchedAndRepaired(t *testing.T) {
 	backend := &countingBackend{ObjectStorageBackend: newTestMemoryBackend()}
 	cacheDirectory := t.TempDir()
 	payload := []byte("corrupt-recovery-blob")
-	_, packHash, blobSHA := putTestPack(t, backend, payload)
-	entryPath := filepath.Join(cacheDirectory, packHash)
+	_, cacheKey, blobSHA := putTestPack(t, backend, payload)
+	entryPath := filepath.Join(cacheDirectory, cacheKey)
 
 	refreshWithCounts(t, backend, cacheDirectory, 1, 1)
 
@@ -143,8 +142,8 @@ func TestPackTableCache_CorruptEntryRefetchedAndRepaired(t *testing.T) {
 func TestPackTableCache_DeletedPackRemoved(t *testing.T) {
 	backend := &countingBackend{ObjectStorageBackend: newTestMemoryBackend()}
 	cacheDirectory := t.TempDir()
-	_, packHash1, _ := putTestPack(t, backend, []byte("pack-one-data"))
-	packKey2, packHash2, _ := putTestPack(t, backend, []byte("pack-two-data"))
+	_, cacheKey1, _ := putTestPack(t, backend, []byte("pack-one-data"))
+	packKey2, cacheKey2, _ := putTestPack(t, backend, []byte("pack-two-data"))
 
 	refreshWithCounts(t, backend, cacheDirectory, 1, 2)
 
@@ -153,10 +152,10 @@ func TestPackTableCache_DeletedPackRemoved(t *testing.T) {
 	}
 
 	refreshWithCounts(t, backend, cacheDirectory, 1, 0)
-	if _, err := os.Stat(filepath.Join(cacheDirectory, packHash1)); err != nil {
+	if _, err := os.Stat(filepath.Join(cacheDirectory, cacheKey1)); err != nil {
 		t.Fatalf("expected live cache entry to remain: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(cacheDirectory, packHash2)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(cacheDirectory, cacheKey2)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected deleted pack cache entry to be removed, got err=%v", err)
 	}
 }

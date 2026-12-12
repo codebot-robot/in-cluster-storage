@@ -29,7 +29,6 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -135,16 +134,6 @@ func (s *Store) SetPackTableCacheDirectory(directory string) {
 		return
 	}
 	s.tableCache = &packTableCache{directory: directory}
-}
-
-// PackTableCacheDirectory returns the configured pack table cache directory, or "".
-func (s *Store) PackTableCacheDirectory() string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.tableCache == nil {
-		return ""
-	}
-	return s.tableCache.directory
 }
 
 func (s *Store) indexPackLocked(packKey string, packVersion uint8, entries []BlobEntry) {
@@ -313,36 +302,21 @@ func (s *Store) RefreshIndexes(ctx context.Context) error {
 		return fmt.Errorf("failed to list blobs: %w", err)
 	}
 
-	type pendingPack struct {
-		key       string
-		cacheKey  string
-		cacheable bool
-	}
-
 	s.mu.Lock()
 	cache := s.tableCache
 	var activeCacheKeys map[string]struct{}
 	if cache != nil {
 		activeCacheKeys = make(map[string]struct{}, len(objects))
 	}
-	var pendingPacks []pendingPack
+	var pendingPacks []string
 	for _, objectEntry := range objects {
 		objectKey := objectEntry.Key
 		if strings.HasSuffix(objectKey, ".pack") {
-			var cacheKey string
-			var cacheable bool
 			if cache != nil {
-				cacheKey, cacheable = packHashFromKey(objectKey)
-				if cacheable {
-					activeCacheKeys[cacheKey] = struct{}{}
-				}
+				activeCacheKeys[path.Base(objectKey)] = struct{}{}
 			}
 			if _, exists := s.packIndexes[objectKey]; !exists {
-				pendingPacks = append(pendingPacks, pendingPack{
-					key:       objectKey,
-					cacheKey:  cacheKey,
-					cacheable: cacheable,
-				})
+				pendingPacks = append(pendingPacks, objectKey)
 			}
 			continue
 		}
@@ -362,18 +336,17 @@ func (s *Store) RefreshIndexes(ctx context.Context) error {
 		defer cache.prune(ctx, activeCacheKeys)
 
 		uncached := pendingPacks[:0]
-		for _, pack := range pendingPacks {
-			if pack.cacheable {
-				cachedPack, cacheErr := cache.load(pack.cacheKey)
-				if cacheErr == nil {
-					s.installPackTable(pack.key, cachedPack)
-					continue
-				}
-				if !errors.Is(cacheErr, os.ErrNotExist) {
-					scoped.Log(ctx).Info("cached pack table unreadable or corrupt; refetching from backend", "path", pack.key, "cacheKey", pack.cacheKey, "err", cacheErr)
-				}
+		for _, packKey := range pendingPacks {
+			cacheKey := path.Base(packKey)
+			cachedPack, cacheErr := cache.load(cacheKey)
+			if cacheErr == nil {
+				s.installPackTable(packKey, cachedPack)
+				continue
 			}
-			uncached = append(uncached, pack)
+			if !errors.Is(cacheErr, os.ErrNotExist) {
+				scoped.Log(ctx).Info("cached pack table unreadable or corrupt; refetching from backend", "path", packKey, "cacheKey", cacheKey, "err", cacheErr)
+			}
+			uncached = append(uncached, packKey)
 		}
 		pendingPacks = uncached
 	}
@@ -387,7 +360,7 @@ func (s *Store) RefreshIndexes(ctx context.Context) error {
 	packErrors := make([]error, len(pendingPacks))
 	var cancelErr error
 
-	for index, pack := range pendingPacks {
+	for index, packKey := range pendingPacks {
 		if err := ctx.Err(); err != nil {
 			cancelErr = err
 			break
@@ -396,15 +369,15 @@ func (s *Store) RefreshIndexes(ctx context.Context) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			packFile, rawTable, loadErr := s.loadPackTable(ctx, pack.key)
+			packFile, rawTable, loadErr := s.loadPackTable(ctx, packKey)
 			if loadErr != nil {
 				packErrors[index] = loadErr
 				return nil
 			}
-			if pack.cacheable {
-				cache.store(ctx, pack.cacheKey, rawTable)
+			if cache != nil {
+				cache.store(ctx, path.Base(packKey), rawTable)
 			}
-			s.installPackTable(pack.key, packFile)
+			s.installPackTable(packKey, packFile)
 			return nil
 		})
 	}
@@ -649,38 +622,6 @@ type packTableCache struct {
 	directory string
 }
 
-// packHashFromKey extracts the 64-hex pack hash from "blobs/<64-hex>-<count>.pack".
-func packHashFromKey(objectKey string) (string, bool) {
-	trimmed, ok := strings.CutPrefix(objectKey, "blobs/")
-	if !ok {
-		return "", false
-	}
-	stem, ok := strings.CutSuffix(trimmed, ".pack")
-	if !ok {
-		return "", false
-	}
-	hashPart, countPart, ok := strings.Cut(stem, "-")
-	if !ok || !isLowerHex64(hashPart) {
-		return "", false
-	}
-	if _, err := strconv.ParseUint(countPart, 10, 64); err != nil {
-		return "", false
-	}
-	return hashPart, true
-}
-
-func isLowerHex64(value string) bool {
-	if len(value) != 64 {
-		return false
-	}
-	for i := 0; i < len(value); i++ {
-		if (value[i] < '0' || value[i] > '9') && (value[i] < 'a' || value[i] > 'f') {
-			return false
-		}
-	}
-	return true
-}
-
 func (c *packTableCache) load(cacheKey string) (*PackFile, error) {
 	data, err := os.ReadFile(filepath.Join(c.directory, cacheKey))
 	if err != nil {
@@ -744,7 +685,7 @@ func (c *packTableCache) prune(ctx context.Context, activeKeys map[string]struct
 	}
 	for _, directoryEntry := range directoryEntries {
 		name := directoryEntry.Name()
-		if directoryEntry.IsDir() || !isLowerHex64(name) {
+		if directoryEntry.IsDir() || !strings.HasSuffix(name, ".pack") {
 			continue
 		}
 		if _, keep := activeKeys[name]; keep {
