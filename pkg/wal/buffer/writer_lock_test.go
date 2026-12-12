@@ -1743,3 +1743,50 @@ func TestWriterLock_ExpiredHolderEviction(t *testing.T) {
 		server.detachSession(ctx, streamID, client2State, "client-2", false)
 	})
 }
+
+func TestWriterLock_RestartGraceFromServerStart(t *testing.T) {
+	ctx := t.Context()
+	dataDirectory := t.TempDir()
+	store := newDiskWriterLockStore(filepath.Join(dataDirectory, "writer-locks"))
+	beforeExpiryStream := uuid.New()
+	afterExpiryStream := uuid.New()
+	for _, streamID := range []uuid.UUID{beforeExpiryStream, afterExpiryStream} {
+		if err := store.save(streamID, "client-1"); err != nil {
+			t.Fatalf("save holder file: %v", err)
+		}
+	}
+
+	clock := newFakeClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	server, err := NewServer(ctx, ServerConfig{
+		Backend:         inmemorystorage.New(),
+		DataDir:         dataDirectory,
+		FlushInterval:   10 * time.Second,
+		BatchMaxDelay:   time.Millisecond,
+		WriterLockGrace: 15 * time.Second,
+		Clock:           clock,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := server.Close(); err != nil {
+			t.Errorf("server.Close: %v", err)
+		}
+	})
+
+	clock.Advance(5 * time.Second)
+	_, _, _, _, err = server.attachSession(ctx, beforeExpiryStream, 1, "client-2")
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("expected codes.Unavailable before grace expiry, got %v", err)
+	}
+	if delay, resend := grpcutil.ResendDelay(err); !resend || delay != 10*time.Second {
+		t.Fatalf("ResendDelay(%v) = (%v, %v), want (%v, true)", err, delay, resend, 10*time.Second)
+	}
+
+	clock.Advance(15 * time.Second)
+	state, _, _, resumed, err := server.attachSession(ctx, afterExpiryStream, 1, "client-2")
+	if err != nil || resumed {
+		t.Fatalf("attach client-2 after server grace period: err=%v, resumed=%v", err, resumed)
+	}
+	server.detachSession(ctx, afterExpiryStream, state, "client-2", false)
+}

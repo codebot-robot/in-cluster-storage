@@ -296,6 +296,10 @@ type Server struct {
 	// clock provides time operations for lock grace periods.
 	clock Clock
 
+	// startedAt records when this server became ready to serve sessions.
+	// A holder loaded from disk after a restart gets one grace period counted from startedAt.
+	startedAt time.Time
+
 	// holderStore persists and loads stream writer lock holders.
 	holderStore writerLockStore
 
@@ -584,6 +588,8 @@ func NewServer(ctx context.Context, cfg ServerConfig) (server *Server, err error
 	}
 
 	s.checkAggregatedSegmentGC(ctx)
+
+	s.startedAt = s.clock.Now()
 
 	// Start background group commit worker without inheriting any startup span.
 	s.groupCommitWg.Add(1)
@@ -932,7 +938,7 @@ func (s *Server) attachSession(ctx context.Context, streamID uuid.UUID, sessionE
 	if firstLoad && holder != "" {
 		state.holder = holder
 		state.holderSessions = 0
-		state.lastSessionEnd = s.clock.Now()
+		state.lastSessionEnd = s.startedAt
 	}
 
 	select {
