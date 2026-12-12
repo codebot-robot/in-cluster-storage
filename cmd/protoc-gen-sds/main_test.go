@@ -90,7 +90,7 @@ func TestRunKeyOrderVsWireOrder(t *testing.T) {
 		t.Fatalf("run failed: %v", err)
 	}
 	content := response.GetFile()[0].GetContent()
-	if !strings.Contains(content, "func RowKey(second uint32, first uint64) sds.Key") {
+	if !strings.Contains(content, "func RowKey(second uint32, first uint64) sdskey.Key") {
 		t.Fatalf("expected parameters in key order, got:\n%s", content)
 	}
 	if strings.Index(content, "AppendTag(encoded, 1,") > strings.Index(content, "AppendTag(encoded, 2,") {

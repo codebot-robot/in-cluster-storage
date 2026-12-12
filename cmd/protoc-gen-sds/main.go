@@ -29,7 +29,7 @@ import (
 )
 
 const (
-	sdsPackage       = protogen.GoImportPath("github.com/gke-labs/in-cluster-storage/pkg/sds")
+	sdsKeyPackage    = protogen.GoImportPath("github.com/gke-labs/in-cluster-storage/pkg/sds/sdskey")
 	protowirePackage = protogen.GoImportPath("google.golang.org/protobuf/encoding/protowire")
 )
 
@@ -142,10 +142,10 @@ func emitMessageHelpers(generated *protogen.GeneratedFile, entry keyMessage) {
 		parameters[i] = fmt.Sprintf("%s %s", field.Desc.JSONName(), supportedKinds[field.Desc.Kind()].goType)
 	}
 	generated.P("// ", name, "PrimaryKey is the SDS primary key definition for ", name, ".")
-	generated.P("var ", name, "PrimaryKey = ", sdsPackage.Ident("NewPrimaryKey"), "(", strings.Join(numbers, ", "), ")")
+	generated.P("var ", name, "PrimaryKey = ", sdsKeyPackage.Ident("NewPrimaryKey"), "(", strings.Join(numbers, ", "), ")")
 	generated.P()
 	generated.P("// ", name, "Key builds the canonical SDS primary key for ", name, ".")
-	generated.P("func ", name, "Key(", strings.Join(parameters, ", "), ") ", sdsPackage.Ident("Key"), " {")
+	generated.P("func ", name, "Key(", strings.Join(parameters, ", "), ") ", sdsKeyPackage.Ident("Key"), " {")
 
 	fixedBytes := 0
 	var stringFields []*protogen.Field
@@ -183,7 +183,7 @@ func emitMessageHelpers(generated *protogen.GeneratedFile, entry keyMessage) {
 			generated.P("}")
 		}
 	}
-	generated.P("return ", sdsPackage.Ident("NewKeyFromBytes"), "(encoded)")
+	generated.P("return ", sdsKeyPackage.Ident("NewKeyFromBytes"), "(encoded)")
 	generated.P("}")
 	generated.P()
 }
