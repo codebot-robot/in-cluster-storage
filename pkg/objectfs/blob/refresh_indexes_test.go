@@ -205,9 +205,11 @@ func TestRefreshIndexes_ContextCancellation(t *testing.T) {
 	}
 
 	store := NewStore(backend, 0)
-	err := store.RefreshIndexes(ctx)
+	// Test the inner refresh worker pool directly: RefreshIndexes detaches its
+	// context so one cancelling waiter does not abort a shared refresh.
+	err := store.refreshIndexes(ctx)
 	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("RefreshIndexes error = %v, want context.Canceled", err)
+		t.Fatalf("refreshIndexes error = %v, want context.Canceled", err)
 	}
 	if got := backend.totalReads.Load(); got >= int64(packCount) {
 		t.Errorf("total reads = %d, expected refresh to stop before reading all %d packs", got, packCount)

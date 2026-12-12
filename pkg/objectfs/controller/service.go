@@ -318,6 +318,9 @@ type Server struct {
 	// evictor coordinates background eviction of uploaded packs in the local cache across volumes.
 	evictor packCacheEvictor
 
+	// indexRefresh coordinates the startup background blob index refresh.
+	indexRefresh Runnable
+
 	flushTicker *time.Ticker
 	stopFlush   chan struct{}
 	flushWg     sync.WaitGroup
@@ -795,7 +798,8 @@ func (s *Server) getOrCreateVolume(ctx context.Context, volumeID string) (*Volum
 }
 
 // Start starts background loops tied to ctx lifecycle. Callers must call Server.Start
-// to enable the staging drain loop and local pack cache evictor loop.
+// to enable the staging drain loop, local pack cache evictor loop, and startup
+// background blob index refresh.
 // Returns an error if called more than once or after the server is closed.
 // Requires no locks held.
 func (s *Server) Start(ctx context.Context) error {
@@ -806,7 +810,25 @@ func (s *Server) Start(ctx context.Context) error {
 		s.drain.Stop()
 		return fmt.Errorf("server %w", err)
 	}
+	if err := s.indexRefresh.Start(ctx, s.refreshBlobIndexes); err != nil {
+		s.evictor.Stop()
+		s.drain.Stop()
+		return fmt.Errorf("server %w", err)
+	}
 	return nil
+}
+
+// refreshBlobIndexes warms the blob store pack index once in the background at
+// server start. Stopping indexRefresh at shutdown cancels ctx so this call
+// returns via RefreshIndexes's caller-side select, while the shared refresh
+// itself runs detached and is left to finish or end with the process.
+func (s *Server) refreshBlobIndexes(ctx context.Context) {
+	if s.blobStore == nil || ctx.Err() != nil {
+		return
+	}
+	if err := s.blobStore.RefreshIndexes(ctx); err != nil && ctx.Err() == nil {
+		scoped.Log(ctx).Error(err, "background blob index refresh failed")
+	}
 }
 
 // Close stops background loops, periodic flushing, and closes all active volumes and streams.
@@ -824,6 +846,7 @@ func (s *Server) Close() error {
 	var ran bool
 	s.closeOnce.Do(func() {
 		ran = true
+		s.indexRefresh.Stop()
 		s.drain.Stop()
 		s.evictor.Stop()
 
@@ -928,6 +951,7 @@ func (s *Server) BeginShutdown() {
 func (s *Server) Shutdown(ctx context.Context, attemptTimeout, retryInterval time.Duration) error {
 	s.BeginShutdown()
 	s.stopPeriodicFlushLoop()
+	s.indexRefresh.Stop()
 	s.drain.Stop()
 	s.evictor.Stop()
 
