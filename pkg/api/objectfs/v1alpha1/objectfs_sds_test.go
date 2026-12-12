@@ -22,11 +22,11 @@ import (
 	"testing"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
-	"github.com/gke-labs/in-cluster-storage/pkg/sds"
+	"github.com/gke-labs/in-cluster-storage/pkg/sds/sdskey"
 	"google.golang.org/protobuf/proto"
 )
 
-func assertKeyMatchesExtract(t *testing.T, primaryKey *sds.PrimaryKey, message proto.Message, got sds.Key) {
+func assertKeyMatchesExtract(t *testing.T, primaryKey *sdskey.PrimaryKey, message proto.Message, got sdskey.Key) {
 	t.Helper()
 	want, err := primaryKey.Extract(message)
 	if err != nil {
@@ -35,7 +35,7 @@ func assertKeyMatchesExtract(t *testing.T, primaryKey *sds.PrimaryKey, message p
 	if !bytes.Equal(got.Bytes(), want.Bytes()) || got != want {
 		t.Fatalf("key = %x, want %x", got.Bytes(), want.Bytes())
 	}
-	if err := sds.ValidateKeyBytes(message.ProtoReflect().Descriptor(), primaryKey.FieldNumbers(), got.Bytes()); err != nil {
+	if err := sdskey.ValidateKeyBytes(message.ProtoReflect().Descriptor(), primaryKey.FieldNumbers(), got.Bytes()); err != nil {
 		t.Fatalf("ValidateKeyBytes(%x) failed: %v", got.Bytes(), err)
 	}
 }
@@ -80,8 +80,8 @@ func TestGeneratedObjectFSKeysMatchExtract(t *testing.T) {
 		for _, volumeID := range stringValues {
 			if volumeID == "" {
 				// VolumeInfo.volume_id is a proto3 implicit-presence string, so Extract rejects "".
-				if _, err := pb.VolumeInfoPrimaryKey.Extract(&pb.VolumeInfo{VolumeId: ""}); !errors.Is(err, sds.ErrMissingPrimaryKey) {
-					t.Fatalf("Extract(empty VolumeId) err = %v, want %v", err, sds.ErrMissingPrimaryKey)
+				if _, err := pb.VolumeInfoPrimaryKey.Extract(&pb.VolumeInfo{VolumeId: ""}); !errors.Is(err, sdskey.ErrMissingPrimaryKey) {
+					t.Fatalf("Extract(empty VolumeId) err = %v, want %v", err, sdskey.ErrMissingPrimaryKey)
 				}
 				if got := pb.VolumeInfoKey(""); !got.IsZero() {
 					t.Fatalf("VolumeInfoKey(%q) = %x, want empty key", "", got.Bytes())
