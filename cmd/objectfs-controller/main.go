@@ -547,17 +547,29 @@ func run(ctx context.Context, options Options) error {
 
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
+	stopDone := make(chan struct{})
+	var stopOnce sync.Once
+	triggerShutdown := func() {
+		stopOnce.Do(func() {
+			go func() {
+				stopControllerServers(ctx, started.server, started.grpcServer, started.csiServer)
+				close(stopDone)
+			}()
+		})
+	}
 	go func() {
 		<-sigChan
 		scoped.Log(ctx).Info("Shutting down ObjectFS controller...")
 		healthServer.SetReady(false)
-		stopControllerServers(ctx, started.server, started.grpcServer, started.csiServer)
+		triggerShutdown()
 	}()
 
 	healthServer.SetReady(true)
 	scoped.Log(ctx).Info("ObjectFS Controller listening", "port", options.Port, "flushInterval", options.FlushInterval, "elapsed", time.Since(scoped.ProcessStartTime()))
 	serveErr := started.grpcServer.Serve(started.listener)
 	healthServer.SetReady(false)
+	triggerShutdown()
+	<-stopDone
 	if err := started.server.Shutdown(ctx, options.ShutdownTimeout, shutdownRetryInterval); err != nil {
 		scoped.Log(ctx).Error(err, "failed to shutdown server")
 		klog.Flush()

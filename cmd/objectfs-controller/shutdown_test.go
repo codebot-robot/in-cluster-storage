@@ -29,6 +29,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/container-storage-interface/spec/lib/go/csi"
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller"
@@ -79,6 +80,46 @@ func (b *blockingPackReadBackend) GetObject(ctx context.Context, volumeID, key s
 		}
 	}
 	return b.ObjectStorageBackend.GetObject(ctx, volumeID, key, offset, length, writer)
+}
+
+type blockingCSIIdentityServer struct {
+	csi.UnimplementedIdentityServer
+	entered chan struct{}
+}
+
+func (s *blockingCSIIdentityServer) Probe(ctx context.Context, _ *csi.ProbeRequest) (*csi.ProbeResponse, error) {
+	select {
+	case s.entered <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return nil, status.FromContextError(ctx.Err()).Err()
+}
+
+func startTestGRPC(t *testing.T, register func(*grpc.Server)) (*grpc.Server, *grpc.ClientConn, chan error) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen failed: %v", err)
+	}
+	grpcServer := newGRPCServer()
+	register(grpcServer)
+	serveErrors := make(chan error, 1)
+	go func() { serveErrors <- grpcServer.Serve(listener) }()
+	connection, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("grpc.NewClient failed: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := connection.Close(); err != nil {
+			t.Errorf("connection.Close error: %v", err)
+		}
+		grpcServer.Stop()
+		if err := listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Errorf("listener.Close error: %v", err)
+		}
+	})
+	return grpcServer, connection, serveErrors
 }
 
 func newShutdownTestServer(t *testing.T, backend controller.ObjectStorageBackend, bufferTest *buffertest.BufferTest, clientID string) *controller.Server {
@@ -169,34 +210,18 @@ func TestShutdown_GracefulStopDeadlineForcesStopAndReleasesWriterLock(t *testing
 		release:              make(chan struct{}),
 	}
 	server1 := newShutdownTestServer(t, blockingBackend, bufferTest, "controller-1")
+	csiHandler := &blockingCSIIdentityServer{entered: make(chan struct{}, 1)}
 
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen failed: %v", err)
-	}
-	grpcServer := newGRPCServer()
-	pb.RegisterObjectFSControllerServer(grpcServer, server1)
-	serveErrors := make(chan error, 1)
-	go func() { serveErrors <- grpcServer.Serve(listener) }()
-
-	connection, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatalf("grpc.NewClient failed: %v", err)
-	}
+	grpcServer, connection, serveErrors := startTestGRPC(t, func(s *grpc.Server) { pb.RegisterObjectFSControllerServer(s, server1) })
+	csiServer, csiConnection, csiServeErrors := startTestGRPC(t, func(s *grpc.Server) { csi.RegisterIdentityServer(s, csiHandler) })
 	var unwindOnce, releaseOnce sync.Once
 	allowUnwind := func() { unwindOnce.Do(func() { close(blockingBackend.allowUnwind) }) }
 	t.Cleanup(func() {
 		releaseOnce.Do(func() { close(blockingBackend.release) })
 		allowUnwind()
-		if err := connection.Close(); err != nil {
-			t.Errorf("connection.Close error: %v", err)
-		}
-		grpcServer.Stop()
-		if err := listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
-			t.Errorf("listener.Close error: %v", err)
-		}
 	})
 	client := pb.NewObjectFSControllerClient(connection)
+	csiClient := csi.NewIdentityClient(csiConnection)
 
 	// Wait for startup index refresh and open the volume so server1 holds the WAL writer lock.
 	if _, err := client.ListBlobs(ctx, &pb.ListBlobsRequest{}); err != nil {
@@ -206,35 +231,36 @@ func TestShutdown_GracefulStopDeadlineForcesStopAndReleasesWriterLock(t *testing
 		t.Fatalf("Lookup failed: err=%v code=%d", err, response.GetError())
 	}
 
-	// Arm blocking on pack reads and start both GetBlob and ReadFile through gRPC.
+	// Arm blocking on pack reads and start GetBlob, ReadFile, and CSI Probe through gRPC.
 	blockingBackend.armed.Store(true)
 	blobStream, err := client.GetBlob(ctx, &pb.GetBlobRequest{Sha256: blobSHA})
 	if err != nil {
 		t.Fatalf("client.GetBlob failed: %v", err)
 	}
-	getBlobEnded := make(chan error, 1)
+	getBlobEnded, readFileEnded, csiProbeEnded := make(chan error, 1), make(chan error, 1), make(chan error, 1)
 	go func() { _, receiveErr := blobStream.Recv(); getBlobEnded <- receiveErr }()
-	readFileEnded := make(chan error, 1)
 	go func() {
 		_, readErr := client.ReadFile(ctx, &pb.ReadFileRequest{VolumeId: volumeID, Inode: inodeID, Offset: 0, Size: int64(len(payload))})
 		readFileEnded <- readErr
 	}()
-	for _, entered := range []chan struct{}{blockingBackend.getBlobEntered, blockingBackend.readFileEntered} {
+	go func() { _, probeErr := csiClient.Probe(ctx, &csi.ProbeRequest{}); csiProbeEnded <- probeErr }()
+	for _, entered := range []chan struct{}{blockingBackend.getBlobEntered, blockingBackend.readFileEntered, csiHandler.entered} {
 		select {
 		case <-entered:
 		case <-time.After(5 * time.Second):
-			t.Fatal("in-flight reads did not reach object store pack reads within 5s")
+			t.Fatal("in-flight RPCs did not reach blocking points within 5s")
 		}
 	}
 
 	// Execute the SIGTERM path through the same shutdown function run() calls.
-	deadline := grpcGracefulStopTimeout + 2*time.Second
+	// Deadline < 2*grpcGracefulStopTimeout verifies CSI and ObjectFS stop concurrently.
+	deadline := grpcGracefulStopTimeout + 1500*time.Millisecond
 	shutdownTimer := time.NewTimer(deadline)
 	defer shutdownTimer.Stop()
 
 	stopDone := make(chan struct{})
 	go func() {
-		stopControllerServers(ctx, server1, grpcServer, nil)
+		stopControllerServers(ctx, server1, grpcServer, csiServer)
 		close(stopDone)
 	}()
 
@@ -251,13 +277,18 @@ func TestShutdown_GracefulStopDeadlineForcesStopAndReleasesWriterLock(t *testing
 	}
 	allowUnwind()
 
-	select {
-	case serveErr := <-serveErrors:
-		if serveErr != nil {
-			t.Fatalf("grpcServer.Serve error: %v", serveErr)
+	for _, serve := range []struct {
+		name string
+		errs chan error
+	}{{"objectfs", serveErrors}, {"csi", csiServeErrors}} {
+		select {
+		case serveErr := <-serve.errs:
+			if serveErr != nil {
+				t.Fatalf("%s Serve error: %v", serve.name, serveErr)
+			}
+		case <-shutdownTimer.C:
+			t.Fatalf("%s Serve did not return within %v", serve.name, deadline)
 		}
-	case <-shutdownTimer.C:
-		t.Fatalf("grpcServer.Serve did not return within %v", deadline)
 	}
 	select {
 	case <-stopDone:
@@ -267,7 +298,7 @@ func TestShutdown_GracefulStopDeadlineForcesStopAndReleasesWriterLock(t *testing
 	for _, call := range []struct {
 		name string
 		done chan error
-	}{{"GetBlob", getBlobEnded}, {"ReadFile", readFileEnded}} {
+	}{{"GetBlob", getBlobEnded}, {"ReadFile", readFileEnded}, {"CSI Probe", csiProbeEnded}} {
 		select {
 		case callErr := <-call.done:
 			if status.Code(callErr) != codes.Unavailable {
