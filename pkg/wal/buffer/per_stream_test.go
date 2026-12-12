@@ -2113,7 +2113,7 @@ func TestServerStreams_AttachSessionDuringEvictionAttachedToMapState(t *testing.
 		t.Fatalf("attachSession failed: %v", err)
 	}
 
-	server.evictIdleStreams()
+	server.evictIdleStreams(ctx)
 
 	server.mu.RLock()
 	mapState := server.streams[streamID.String()]
@@ -2128,7 +2128,7 @@ func TestServerStreams_AttachSessionDuringEvictionAttachedToMapState(t *testing.
 
 	server.detachSession(ctx, streamID, state, "", false)
 
-	server.evictIdleStreams()
+	server.evictIdleStreams(ctx)
 
 	server.mu.RLock()
 	mapStateAfter := server.streams[streamID.String()]
@@ -2159,7 +2159,7 @@ func TestServerStreams_AttachSessionDuringEvictionAttachedToMapState(t *testing.
 		}()
 		go func() {
 			defer wg.Done()
-			server.evictIdleStreams()
+			server.evictIdleStreams(ctx)
 		}()
 		wg.Wait()
 
@@ -2190,7 +2190,7 @@ func TestServerStreams_AttachSessionDuringEvictionAttachedToMapState(t *testing.
 
 		server.detachSession(ctx, concurrentStreamID, attached, "", false)
 		server.detachSession(ctx, concurrentStreamID, secondAttached, "", false)
-		server.evictIdleStreams()
+		server.evictIdleStreams(ctx)
 	}
 }
 
@@ -2233,7 +2233,7 @@ func TestServerStreams_InFlightRecordPinsStateAgainstEviction(t *testing.T) {
 
 	// (1) A stream state with one record accounted as in flight and no attached
 	// sessions is kept by evictIdleStreams.
-	server.evictIdleStreams()
+	server.evictIdleStreams(ctx)
 
 	server.mu.RLock()
 	mapState := server.streams[streamID.String()]
@@ -2267,7 +2267,7 @@ func TestServerStreams_InFlightRecordPinsStateAgainstEviction(t *testing.T) {
 
 	// (2) After commitItems has processed that record, the next evictIdleStreams
 	// removes the state.
-	server.evictIdleStreams()
+	server.evictIdleStreams(ctx)
 
 	server.mu.RLock()
 	mapStateAfter := server.streams[streamID.String()]

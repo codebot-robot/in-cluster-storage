@@ -889,14 +889,14 @@ func TestWriterLock_IdleEvictionKeepsStreamInsideGracePeriod(t *testing.T) {
 
 	// Advance within grace period: eviction must keep the stream.
 	clock.Advance(5 * time.Second)
-	server.evictIdleStreams()
+	server.evictIdleStreams(t.Context())
 	if count := server.StreamCount(); count != 1 {
 		t.Fatalf("expected stream retained during grace period, got count %d", count)
 	}
 
 	// Advance past grace period: eviction removes the idle stream.
 	clock.Advance(15 * time.Second)
-	server.evictIdleStreams()
+	server.evictIdleStreams(t.Context())
 	if count := server.StreamCount(); count != 0 {
 		t.Fatalf("expected stream evicted after grace period, got count %d", count)
 	}
@@ -1218,7 +1218,7 @@ func TestWriterLock_FailedSave(t *testing.T) {
 	}
 
 	// 2. Run the eviction pass: the state must survive it because saveFailed is in memory.
-	server.evictIdleStreams()
+	server.evictIdleStreams(ctx)
 	if count := server.StreamCount(); count != 1 {
 		t.Fatalf("expected stream state to survive eviction after failed save, got count %d", count)
 	}
@@ -1379,7 +1379,7 @@ func TestWriterLock_ContentionWithEviction(t *testing.T) {
 			case <-stopEviction:
 				return
 			default:
-				server.evictIdleStreams()
+				server.evictIdleStreams(ctx)
 				runtime.Gosched()
 			}
 		}
@@ -1576,7 +1576,7 @@ func TestAppend_CleanEndSurvivesEvictionAndRestart(t *testing.T) {
 			}
 		}
 
-		server.evictIdleStreams()
+		server.evictIdleStreams(t.Context())
 		if count := server.StreamCount(); count != 0 {
 			t.Fatalf("expected stream state to be evicted, got count %d", count)
 		}
@@ -1639,7 +1639,7 @@ func TestWriterLock_ExpiredHolderEviction(t *testing.T) {
 		server, clock, _, streamID := setupGraceTest(t)
 
 		clock.Advance(20 * time.Second)
-		server.evictIdleStreams()
+		server.evictIdleStreams(ctx)
 		if count := server.StreamCount(); count != 0 {
 			t.Fatalf("expected stream evicted after grace period, got count %d", count)
 		}
@@ -1666,7 +1666,7 @@ func TestWriterLock_ExpiredHolderEviction(t *testing.T) {
 		defer server.detachSession(ctx, streamID, state, "client-1", false)
 
 		clock.Advance(60 * time.Second)
-		server.evictIdleStreams()
+		server.evictIdleStreams(ctx)
 		assertHolderKept(t, server, streamID)
 	})
 
@@ -1682,7 +1682,7 @@ func TestWriterLock_ExpiredHolderEviction(t *testing.T) {
 		}()
 
 		clock.Advance(60 * time.Second)
-		server.evictIdleStreams()
+		server.evictIdleStreams(ctx)
 		assertHolderKept(t, server, streamID)
 	})
 
@@ -1690,7 +1690,7 @@ func TestWriterLock_ExpiredHolderEviction(t *testing.T) {
 		server, clock, _, streamID := setupGraceTest(t)
 
 		clock.Advance(15*time.Second - time.Nanosecond)
-		server.evictIdleStreams()
+		server.evictIdleStreams(ctx)
 
 		if _, err := os.Stat(holderPath(server, streamID)); err != nil {
 			t.Fatalf("expected holder file retained 1ns before grace expiry, stat err=%v", err)
@@ -1704,7 +1704,7 @@ func TestWriterLock_ExpiredHolderEviction(t *testing.T) {
 		}
 
 		clock.Advance(time.Nanosecond)
-		server.evictIdleStreams()
+		server.evictIdleStreams(ctx)
 		if _, err := os.Stat(holderPath(server, streamID)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected holder file removed at grace expiry, stat err=%v", err)
 		}
@@ -1717,7 +1717,7 @@ func TestWriterLock_ExpiredHolderEviction(t *testing.T) {
 
 		clock.Advance(20 * time.Second)
 		failingStore.failRemove.Store(true)
-		server.evictIdleStreams()
+		server.evictIdleStreams(ctx)
 
 		if count := server.StreamCount(); count != 1 {
 			t.Fatalf("expected stream retained after failed remove, got count %d", count)
@@ -1732,7 +1732,7 @@ func TestWriterLock_ExpiredHolderEviction(t *testing.T) {
 			t.Fatalf("expected holder state unchanged after failed remove, got holder=%q lastSessionEnd=%v", holder, lastSessionEnd)
 		}
 
-		server.evictIdleStreams()
+		server.evictIdleStreams(ctx)
 		if count := server.StreamCount(); count != 0 {
 			t.Fatalf("expected stream evicted after retry, got count %d", count)
 		}
