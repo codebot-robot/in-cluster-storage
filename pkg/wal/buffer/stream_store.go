@@ -528,7 +528,7 @@ type StreamStore struct {
 	stopChan chan struct{}
 	wg       sync.WaitGroup
 
-	evictHook func()
+	evictHook func(context.Context)
 }
 
 // SetAcceptUnversioned configures whether unversioned segments/streams are accepted during recovery.
@@ -539,7 +539,7 @@ func (s *StreamStore) SetAcceptUnversioned(accept bool) {
 }
 
 // SetEvictHook registers a callback invoked on each idle eviction pass before writers are evicted.
-func (s *StreamStore) SetEvictHook(hook func()) {
+func (s *StreamStore) SetEvictHook(hook func(context.Context)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.evictHook = hook
@@ -656,7 +656,7 @@ func (s *StreamStore) checkSealsAndGC(ctx context.Context) {
 	s.mu.Unlock()
 
 	if evictHook != nil {
-		evictHook()
+		evictHook(ctx)
 	}
 
 	s.mu.Lock()

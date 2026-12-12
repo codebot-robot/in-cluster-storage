@@ -739,7 +739,7 @@ func (s *Server) StreamCount() int {
 	return len(s.streams)
 }
 
-func (s *Server) evictIdleStreams() {
+func (s *Server) evictIdleStreams(ctx context.Context) {
 	type streamEntry struct {
 		id    string
 		state *streamState
@@ -753,7 +753,7 @@ func (s *Server) evictIdleStreams() {
 	s.mu.RUnlock()
 
 	for _, entry := range entries {
-		s.evictOrExpireStream(entry.id, entry.state)
+		s.evictOrExpireStream(ctx, entry.id, entry.state)
 	}
 }
 
@@ -764,7 +764,7 @@ func (s *Server) evictIdleStreams() {
 // the holder file from disk before clearing state.holder and state.lastSessionEnd in memory.
 // If removal fails, the error is logged, memory is left unchanged, and the stream state stays
 // in s.streams so a later pass retries removal.
-func (s *Server) evictOrExpireStream(streamIDString string, state *streamState) {
+func (s *Server) evictOrExpireStream(ctx context.Context, streamIDString string, state *streamState) {
 	if !state.holderFile.mu.TryLock() {
 		return
 	}
@@ -772,7 +772,7 @@ func (s *Server) evictOrExpireStream(streamIDString string, state *streamState) 
 
 	streamID, err := uuid.Parse(streamIDString)
 	if err != nil {
-		scoped.Log(context.Background()).Error(err, "failed to parse stream ID during idle stream eviction", "stream", streamIDString)
+		scoped.Log(ctx).Error(err, "failed to parse stream ID during idle stream eviction", "stream", streamIDString)
 		return
 	}
 
@@ -793,7 +793,7 @@ func (s *Server) evictOrExpireStream(streamIDString string, state *streamState) 
 		s.mu.Unlock()
 
 		if err := state.holderFile.clearLocked(s.holderStore, streamID); err != nil {
-			scoped.Log(context.Background()).Error(err, "failed to remove expired stream writer lock holder", "stream", streamID)
+			scoped.Log(ctx).Error(err, "failed to remove expired stream writer lock holder", "stream", streamID)
 			return
 		}
 
