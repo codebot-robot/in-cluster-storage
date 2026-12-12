@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"flag"
 	"fmt"
 	"net"
@@ -35,6 +36,7 @@ import (
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/healthz"
+	"github.com/gke-labs/in-cluster-storage/pkg/lifecycle"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/metadatadurability"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/waldurability"
@@ -50,8 +52,14 @@ import (
 	"k8s.io/klog/v2"
 )
 
-// shutdownRetryInterval is the delay between drain retry attempts on SIGTERM.
 const (
+	// grpcGracefulStopTimeout bounds how long GracefulStop waits for in-flight
+	// RPCs on SIGTERM before Stop closes connections and cancels their contexts.
+	// Handlers whose context is cancelled return so shutdown reaches
+	// Server.Shutdown; a handler that ignores cancellation (for example a volume
+	// open, which loads with a non-cancellable context) still blocks Stop.
+	grpcGracefulStopTimeout = 2 * time.Second
+	// shutdownRetryInterval is the delay between drain retry attempts on SIGTERM.
 	shutdownRetryInterval = 1 * time.Second
 	spanStartup           = "objectfs.controller.startup"
 )
@@ -347,7 +355,7 @@ func startup(ctx context.Context, options Options) (started *startedController, 
 	var grpcServer *grpc.Server
 	if options.Insecure {
 		scoped.Log(ctx).Info("Serving plaintext gRPC without TLS or authentication (--insecure is set)")
-		grpcServer = grpc.NewServer(
+		grpcServer = newGRPCServer(
 			grpc.StatsHandler(statsHandler),
 			grpc.UnaryInterceptor(grpcutil.UnaryServerInterceptor()),
 			grpc.StreamInterceptor(grpcutil.StreamServerInterceptor()),
@@ -389,7 +397,7 @@ func startup(ctx context.Context, options Options) (started *startedController, 
 			Namespace: ns,
 			Insecure:  false,
 		})
-		grpcServer = grpc.NewServer(
+		grpcServer = newGRPCServer(
 			grpc.StatsHandler(statsHandler),
 			grpc.Creds(tlsCreds),
 			grpc.ChainUnaryInterceptor(grpcutil.UnaryServerInterceptor(), authInterceptor.UnaryServerInterceptor()),
@@ -430,7 +438,7 @@ func startup(ctx context.Context, options Options) (started *startedController, 
 			return nil, fmt.Errorf("failed to listen on CSI endpoint %s: %w", options.CSIEndpoint, err)
 		}
 
-		csiServer = grpc.NewServer(
+		csiServer = newGRPCServer(
 			grpc.UnaryInterceptor(grpcutil.UnaryServerInterceptor()),
 			grpc.StreamInterceptor(grpcutil.StreamServerInterceptor()),
 		)
@@ -452,6 +460,60 @@ func startup(ctx context.Context, options Options) (started *startedController, 
 		server:      server,
 		tableCache:  tableCache,
 	}, nil
+}
+
+// newGRPCServer constructs a gRPC server with WaitForHandlers enabled so Stop
+// does not return or unblock Serve until all active RPC handlers have exited.
+func newGRPCServer(options ...grpc.ServerOption) *grpc.Server {
+	return grpc.NewServer(append([]grpc.ServerOption{grpc.WaitForHandlers(true)}, options...)...)
+}
+
+// stopGRPCServer attempts a graceful stop of server and falls back to Stop if
+// graceful shutdown does not finish within timeout.
+func stopGRPCServer(ctx context.Context, server *grpc.Server, name string, timeout time.Duration) {
+	stopped := make(chan struct{})
+	go func() {
+		server.GracefulStop()
+		close(stopped)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-stopped:
+	case <-timer.C:
+		scoped.Log(ctx).Info("gRPC GracefulStop timed out; forcing Stop", "server", name, "timeout", timeout)
+		server.Stop()
+		<-stopped
+	}
+}
+
+// grpcServerRunnable adapts a gRPC server and its listener to lifecycle.Runnable.
+// It serves until ctx is cancelled, then runs GracefulStop with a deadline before
+// falling back to Stop, returning once Serve has returned.
+type grpcServerRunnable struct {
+	name     string
+	server   *grpc.Server
+	listener net.Listener
+	timeout  time.Duration
+}
+
+func (r *grpcServerRunnable) Run(ctx context.Context) error {
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- r.server.Serve(r.listener)
+	}()
+
+	select {
+	case err := <-serveDone:
+		return err
+	case <-ctx.Done():
+		stopGRPCServer(ctx, r.server, r.name, r.timeout)
+		err := <-serveDone
+		if errors.Is(err, grpc.ErrServerStopped) {
+			return nil
+		}
+		return err
+	}
 }
 
 func run(ctx context.Context, options Options) error {
@@ -483,39 +545,56 @@ func run(ctx context.Context, options Options) error {
 		defer started.tableCache.Unref()
 	}
 
+	var servers lifecycle.Group
 	if started.csiServer != nil {
-		go func() {
-			scoped.Log(ctx).Info("ObjectFS CSI controller listening", "endpoint", options.CSIEndpoint)
-			if err := started.csiServer.Serve(started.csiListener); err != nil {
-				klog.Fatalf("failed to serve CSI controller: %v", err)
-			}
-		}()
+		scoped.Log(ctx).Info("ObjectFS CSI controller listening", "endpoint", options.CSIEndpoint)
+		servers.Add("csi", &grpcServerRunnable{
+			name:     "csi",
+			server:   started.csiServer,
+			listener: started.csiListener,
+			timeout:  grpcGracefulStopTimeout,
+		})
 	}
+	servers.Add("objectfs", &grpcServerRunnable{
+		name:     "objectfs",
+		server:   started.grpcServer,
+		listener: started.listener,
+		timeout:  grpcGracefulStopTimeout,
+	})
 
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
-	go func() {
-		<-sigChan
-		scoped.Log(ctx).Info("Shutting down ObjectFS controller...")
-		healthServer.SetReady(false)
-		started.server.BeginShutdown()
-		if started.csiServer != nil {
-			started.csiServer.GracefulStop()
-		}
-		started.grpcServer.GracefulStop()
-	}()
+	signalCtx, stopSignals := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+
+	serversCtx, cancelServers := context.WithCancel(ctx)
+	defer cancelServers()
+	if err := servers.Start(serversCtx); err != nil {
+		return fmt.Errorf("failed to start gRPC servers: %w", err)
+	}
 
 	healthServer.SetReady(true)
 	scoped.Log(ctx).Info("ObjectFS Controller listening", "port", options.Port, "flushInterval", options.FlushInterval, "elapsed", time.Since(scoped.ProcessStartTime()))
-	serveErr := started.grpcServer.Serve(started.listener)
+
+	select {
+	case <-signalCtx.Done():
+		scoped.Log(ctx).Info("Shutting down ObjectFS controller...")
+	case <-servers.Done():
+	}
+
 	healthServer.SetReady(false)
+	started.server.BeginShutdown()
+	// Cancel the shared parent context so both servers begin GracefulStop
+	// together under one grpcGracefulStopTimeout; servers.Stop then waits
+	// for every Serve call (and its active handlers) to return.
+	cancelServers()
+	servers.Stop()
+
 	if err := started.server.Shutdown(ctx, options.ShutdownTimeout, shutdownRetryInterval); err != nil {
 		scoped.Log(ctx).Error(err, "failed to shutdown server")
 		klog.Flush()
 		os.Exit(1)
 	}
-	if serveErr != nil {
-		return fmt.Errorf("failed to serve: %w", serveErr)
+	if err := servers.Err(); err != nil {
+		return fmt.Errorf("failed to serve: %w", err)
 	}
 	return nil
 }

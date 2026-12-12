@@ -42,11 +42,11 @@ func (e *packCacheEvictor) wakeEvictor() {
 
 // evictorLoop runs a background loop responding to pack cache wake-up signals until ctx is cancelled.
 // Requires no locks held upon entry.
-func (s *Server) evictorLoop(ctx context.Context) {
+func (s *Server) evictorLoop(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return nil
 		case <-s.evictor.wake:
 		}
 

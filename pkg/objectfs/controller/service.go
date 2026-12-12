@@ -34,6 +34,7 @@ import (
 	walpb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
+	"github.com/gke-labs/in-cluster-storage/pkg/lifecycle"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/waldurability"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
@@ -318,7 +319,7 @@ type Server struct {
 	evictor packCacheEvictor
 
 	// background owns the server's background Runnables (drain, evictor, indexRefresh).
-	background RunnableGroup
+	background lifecycle.Group
 
 	flushTicker *time.Ticker
 	stopFlush   chan struct{}
@@ -627,9 +628,9 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) *Server {
 		},
 	}
 	s.diskLimits.spaceAvailable = sync.NewCond(&s.diskLimits.mu)
-	s.background.Add("drain", s.drainLoop)
-	s.background.Add("evictor", s.evictorLoop)
-	s.background.Add("indexRefresh", s.refreshBlobIndexes)
+	s.background.Add("drain", lifecycle.RunnableFunc(s.drainLoop))
+	s.background.Add("evictor", lifecycle.RunnableFunc(s.evictorLoop))
+	s.background.Add("indexRefresh", lifecycle.RunnableFunc(s.refreshBlobIndexes))
 	for _, opt := range opts {
 		opt(s)
 	}
@@ -815,13 +816,14 @@ func (s *Server) Start(ctx context.Context) error {
 // server start. Stopping indexRefresh at shutdown cancels ctx so this call
 // returns via RefreshIndexes's caller-side select, while the shared refresh
 // itself runs detached and is left to finish or end with the process.
-func (s *Server) refreshBlobIndexes(ctx context.Context) {
+func (s *Server) refreshBlobIndexes(ctx context.Context) error {
 	if s.blobStore == nil || ctx.Err() != nil {
-		return
+		return nil
 	}
 	if err := s.blobStore.RefreshIndexes(ctx); err != nil && ctx.Err() == nil {
 		scoped.Log(ctx).Error(err, "background blob index refresh failed")
 	}
+	return nil
 }
 
 // Close stops background loops, periodic flushing, and closes all active volumes and streams.
@@ -2500,7 +2502,7 @@ type volumeDrainResult struct {
 // Draining starts when unuploaded staged bytes cross the 75% high-water mark, and stops
 // once unuploaded staged bytes fall at or below the 50% low-water mark.
 // Requires no locks held upon entry.
-func (s *Server) drainLoop(ctx context.Context) {
+func (s *Server) drainLoop(ctx context.Context) error {
 	defer close(s.drain.loopDone)
 
 	draining := false
@@ -2524,7 +2526,7 @@ func (s *Server) drainLoop(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return nil
 		case <-s.drain.wake:
 		case result := <-drainDone:
 			handleDrainResult(result)
