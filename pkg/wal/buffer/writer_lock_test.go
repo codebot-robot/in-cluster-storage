@@ -1619,3 +1619,177 @@ func TestAppend_CleanEndSurvivesEvictionAndRestart(t *testing.T) {
 		}
 	})
 }
+
+func TestWriterLock_ExpiredHolderEviction(t *testing.T) {
+	ctx := t.Context()
+	holderPath := func(server *Server, streamID uuid.UUID) string {
+		return filepath.Join(server.cfg.DataDir, "writer-locks", streamID.String())
+	}
+	assertHolderKept := func(t *testing.T, server *Server, streamID uuid.UUID) {
+		t.Helper()
+		if _, err := os.Stat(holderPath(server, streamID)); err != nil {
+			t.Fatalf("expected holder file retained, stat err=%v", err)
+		}
+		if _, _, _, _, err := server.attachSession(ctx, streamID, 1, "client-2"); status.Code(err) != codes.Unavailable {
+			t.Fatalf("expected codes.Unavailable for client-2, got %v", err)
+		}
+	}
+
+	t.Run("expired holder forgotten", func(t *testing.T) {
+		server, clock, _, streamID := setupGraceTest(t)
+
+		clock.Advance(20 * time.Second)
+		server.evictIdleStreams()
+		if count := server.StreamCount(); count != 0 {
+			t.Fatalf("expected stream evicted after grace period, got count %d", count)
+		}
+		if _, err := os.Stat(holderPath(server, streamID)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected holder file removed after idle eviction, stat err=%v", err)
+		}
+
+		client2State, _, _, resumed, err := server.attachSession(ctx, streamID, 1, "client-2")
+		if err != nil || resumed {
+			t.Fatalf("attach client-2 after idle eviction past grace: err=%v, resumed=%v", err, resumed)
+		}
+		server.detachSession(ctx, streamID, client2State, "client-2", false)
+	})
+
+	t.Run("attached holder kept", func(t *testing.T) {
+		clock := newFakeClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+		server := newTestServerWithGrace(t, 15*time.Second, clock)
+		streamID := uuid.New()
+
+		state, _, _, _, err := server.attachSession(ctx, streamID, 1, "client-1")
+		if err != nil {
+			t.Fatalf("attach client-1: %v", err)
+		}
+		defer server.detachSession(ctx, streamID, state, "client-1", false)
+
+		clock.Advance(60 * time.Second)
+		server.evictIdleStreams()
+		assertHolderKept(t, server, streamID)
+	})
+
+	t.Run("in-flight appends kept", func(t *testing.T) {
+		server, clock, state, streamID := setupGraceTest(t)
+		state.mu.Lock()
+		state.inFlight = 1
+		state.mu.Unlock()
+		defer func() {
+			state.mu.Lock()
+			state.inFlight = 0
+			state.mu.Unlock()
+		}()
+
+		clock.Advance(60 * time.Second)
+		server.evictIdleStreams()
+		assertHolderKept(t, server, streamID)
+	})
+
+	t.Run("inside grace period kept", func(t *testing.T) {
+		server, clock, _, streamID := setupGraceTest(t)
+
+		clock.Advance(15*time.Second - time.Nanosecond)
+		server.evictIdleStreams()
+
+		if _, err := os.Stat(holderPath(server, streamID)); err != nil {
+			t.Fatalf("expected holder file retained 1ns before grace expiry, stat err=%v", err)
+		}
+		_, _, _, _, err := server.attachSession(ctx, streamID, 1, "client-2")
+		if status.Code(err) != codes.Unavailable {
+			t.Fatalf("expected codes.Unavailable 1ns before grace expiry, got %v", err)
+		}
+		if delay, resend := grpcutil.ResendDelay(err); !resend || delay != time.Nanosecond {
+			t.Fatalf("ResendDelay(%v) = (%v, %v), want (1ns, true)", err, delay, resend)
+		}
+
+		clock.Advance(time.Nanosecond)
+		server.evictIdleStreams()
+		if _, err := os.Stat(holderPath(server, streamID)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected holder file removed at grace expiry, stat err=%v", err)
+		}
+	})
+
+	t.Run("failed remove retried", func(t *testing.T) {
+		server, clock, state, streamID := setupGraceTest(t)
+		failingStore := &testHolderStore{writerLockStore: server.holderStore}
+		server.holderStore = failingStore
+
+		clock.Advance(20 * time.Second)
+		failingStore.failRemove.Store(true)
+		server.evictIdleStreams()
+
+		if count := server.StreamCount(); count != 1 {
+			t.Fatalf("expected stream retained after failed remove, got count %d", count)
+		}
+		if _, err := os.Stat(holderPath(server, streamID)); err != nil {
+			t.Fatalf("expected holder file retained after failed remove, stat err=%v", err)
+		}
+		state.mu.Lock()
+		holder, lastSessionEnd := state.holder, state.lastSessionEnd
+		state.mu.Unlock()
+		if holder != "client-1" || lastSessionEnd.IsZero() {
+			t.Fatalf("expected holder state unchanged after failed remove, got holder=%q lastSessionEnd=%v", holder, lastSessionEnd)
+		}
+
+		server.evictIdleStreams()
+		if count := server.StreamCount(); count != 0 {
+			t.Fatalf("expected stream evicted after retry, got count %d", count)
+		}
+		if _, err := os.Stat(holderPath(server, streamID)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected holder file removed after retry, stat err=%v", err)
+		}
+		client2State, _, _, resumed, err := server.attachSession(ctx, streamID, 1, "client-2")
+		if err != nil || resumed {
+			t.Fatalf("attach client-2 after retried eviction: err=%v, resumed=%v", err, resumed)
+		}
+		server.detachSession(ctx, streamID, client2State, "client-2", false)
+	})
+}
+
+func TestWriterLock_RestartGraceFromServerStart(t *testing.T) {
+	ctx := t.Context()
+	dataDirectory := t.TempDir()
+	store := newDiskWriterLockStore(filepath.Join(dataDirectory, "writer-locks"))
+	beforeExpiryStream := uuid.New()
+	afterExpiryStream := uuid.New()
+	for _, streamID := range []uuid.UUID{beforeExpiryStream, afterExpiryStream} {
+		if err := store.save(streamID, "client-1"); err != nil {
+			t.Fatalf("save holder file: %v", err)
+		}
+	}
+
+	clock := newFakeClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	server, err := NewServer(ctx, ServerConfig{
+		Backend:         inmemorystorage.New(),
+		DataDir:         dataDirectory,
+		FlushInterval:   10 * time.Second,
+		BatchMaxDelay:   time.Millisecond,
+		WriterLockGrace: 15 * time.Second,
+		Clock:           clock,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := server.Close(); err != nil {
+			t.Errorf("server.Close: %v", err)
+		}
+	})
+
+	clock.Advance(5 * time.Second)
+	_, _, _, _, err = server.attachSession(ctx, beforeExpiryStream, 1, "client-2")
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("expected codes.Unavailable before grace expiry, got %v", err)
+	}
+	if delay, resend := grpcutil.ResendDelay(err); !resend || delay != 10*time.Second {
+		t.Fatalf("ResendDelay(%v) = (%v, %v), want (%v, true)", err, delay, resend, 10*time.Second)
+	}
+
+	clock.Advance(15 * time.Second)
+	state, _, _, resumed, err := server.attachSession(ctx, afterExpiryStream, 1, "client-2")
+	if err != nil || resumed {
+		t.Fatalf("attach client-2 after server grace period: err=%v, resumed=%v", err, resumed)
+	}
+	server.detachSession(ctx, afterExpiryStream, state, "client-2", false)
+}
