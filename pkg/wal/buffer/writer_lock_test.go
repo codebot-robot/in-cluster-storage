@@ -1142,7 +1142,9 @@ func TestWriterLock_BlockedSave(t *testing.T) {
 	}
 	closeServer.holderStore = closeBlocker
 
+	closeAttachDone := make(chan struct{})
 	go func() {
+		defer close(closeAttachDone)
 		_, _, _, _, _ = closeServer.attachSession(ctx, uuid.New(), 1, "client-close")
 	}()
 	select {
@@ -1164,6 +1166,7 @@ func TestWriterLock_BlockedSave(t *testing.T) {
 		t.Fatal("Server.Close blocked waiting for save in progress")
 	}
 	close(closeBlocker.unblockSave)
+	<-closeAttachDone
 
 	// After the save is released the second claimant is refused as held by another client.
 	close(blocker.unblockSave)
