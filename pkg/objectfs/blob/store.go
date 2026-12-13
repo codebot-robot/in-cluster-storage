@@ -574,10 +574,13 @@ func (s *Store) readLocatedBlob(ctx context.Context, sha256Hex string, loc BlobL
 		return stream, err
 	}
 
-	// Read range from packfile
+	// Read range from packfile. Skip GetObject when StoredLength is 0 because
+	// backends interpret a 0 length as "read to end of object".
 	var buf bytes.Buffer
-	if err := s.backend.GetObject(ctx, "", loc.PackKey, int64(loc.Entry.DataOffset), int64(loc.Entry.StoredLength), &buf); err != nil {
-		return nil, fmt.Errorf("failed to read blob slice from pack %s: %w", loc.PackKey, err)
+	if loc.Entry.StoredLength > 0 {
+		if err := s.backend.GetObject(ctx, "", loc.PackKey, int64(loc.Entry.DataOffset), int64(loc.Entry.StoredLength), &buf); err != nil {
+			return nil, fmt.Errorf("failed to read blob slice from pack %s: %w", loc.PackKey, err)
+		}
 	}
 	if loc.PackVersion == VersionV1 {
 		return DecodeBlobFromPayload(ctx, &buf, loc.Entry)
