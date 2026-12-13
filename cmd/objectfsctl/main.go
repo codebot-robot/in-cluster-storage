@@ -122,6 +122,7 @@ func newBlobsCommand(opts *options) *cobra.Command {
 
 	blobsCmd.AddCommand(newBlobsListCommand(opts))
 	blobsCmd.AddCommand(newBlobsGetCommand(opts))
+	blobsCmd.AddCommand(newBlobsCompactCommand(opts))
 
 	return blobsCmd
 }
@@ -245,6 +246,72 @@ func newBlobsGetCommand(opts *options) *cobra.Command {
 	cmd.Flags().Int64Var(&getOpts.offset, "offset", 0, "Offset in bytes to start reading from")
 	cmd.Flags().Int64Var(&getOpts.limit, "limit", 0, "Maximum number of bytes to read (0 = no limit)")
 	return cmd
+}
+
+type blobsCompactOptions struct {
+	*options
+	maxInputPackBytes int64
+	targetPackBytes   int64
+}
+
+func newBlobsCompactCommand(opts *options) *cobra.Command {
+	compactOptions := &blobsCompactOptions{options: opts}
+	command := &cobra.Command{
+		Use:   "compact",
+		Short: "Compact small blob packs into one larger pack",
+		Args:  cobra.NoArgs,
+		RunE: func(command *cobra.Command, args []string) error {
+			if !command.Flags().Changed("max-input-pack-bytes") {
+				return fmt.Errorf("--max-input-pack-bytes is required")
+			}
+			if !command.Flags().Changed("target-pack-bytes") {
+				return fmt.Errorf("--target-pack-bytes is required")
+			}
+
+			client, connection, err := dialServer(command.Context(), compactOptions.options)
+			if err != nil {
+				return err
+			}
+			defer errutil.CloseAndLog(connection, "server connection")
+
+			response, err := client.CompactPacks(command.Context(), &pb.CompactPacksRequest{
+				MaxInputPackBytes: compactOptions.maxInputPackBytes,
+				TargetPackBytes:   compactOptions.targetPackBytes,
+			})
+			if err != nil {
+				return fmt.Errorf("failed to compact packs: %w", err)
+			}
+
+			output := command.OutOrStdout()
+			var printErr error
+			printf := func(format string, values ...any) {
+				if printErr != nil {
+					return
+				}
+				if _, err := fmt.Fprintf(output, format, values...); err != nil {
+					printErr = fmt.Errorf("failed writing to output: %w", err)
+				}
+			}
+
+			if response.GetOutputPackKey() == "" {
+				printf("No packs compacted (bytes read: %d)\n", response.GetBytesRead())
+				return printErr
+			}
+
+			printf("Output pack:   %s\n", response.GetOutputPackKey())
+			printf("Blobs copied:  %d\n", response.GetBlobsCopied())
+			printf("Bytes read:    %d\n", response.GetBytesRead())
+			printf("Bytes written: %d\n", response.GetBytesWritten())
+			printf("Input packs (%d):\n", len(response.GetInputPackKeys()))
+			for _, packKey := range response.GetInputPackKeys() {
+				printf("  %s\n", packKey)
+			}
+			return printErr
+		},
+	}
+	command.Flags().Int64Var(&compactOptions.maxInputPackBytes, "max-input-pack-bytes", 0, "Compact packs strictly smaller than this size in bytes (required)")
+	command.Flags().Int64Var(&compactOptions.targetPackBytes, "target-pack-bytes", 0, "Target size in bytes of the compacted output pack (required)")
+	return command
 }
 
 func newVolumesCommand(opts *options) *cobra.Command {
