@@ -700,6 +700,38 @@ spec:
 	return h, node1, node2
 }
 
+func summarizeCompactPacksOutput(output string) string {
+	trimmed := strings.TrimSpace(output)
+	if strings.HasPrefix(trimmed, "No packs compacted") {
+		if line, _, ok := strings.Cut(trimmed, "\n"); ok {
+			return strings.TrimSpace(line)
+		}
+		return trimmed
+	}
+
+	var outputPack, blobsCopied, bytesRead, bytesWritten, inputPacks string
+	for _, line := range strings.Split(trimmed, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "Output pack:"):
+			outputPack = strings.TrimSpace(strings.TrimPrefix(line, "Output pack:"))
+		case strings.HasPrefix(line, "Blobs copied:"):
+			blobsCopied = strings.TrimSpace(strings.TrimPrefix(line, "Blobs copied:"))
+		case strings.HasPrefix(line, "Bytes read:"):
+			bytesRead = strings.TrimSpace(strings.TrimPrefix(line, "Bytes read:"))
+		case strings.HasPrefix(line, "Bytes written:"):
+			bytesWritten = strings.TrimSpace(strings.TrimPrefix(line, "Bytes written:"))
+		case strings.HasPrefix(line, "Input packs (") && strings.HasSuffix(line, "):"):
+			inputPacks = strings.TrimSuffix(strings.TrimPrefix(line, "Input packs ("), "):")
+		}
+	}
+	if outputPack != "" {
+		return fmt.Sprintf("output_pack=%s input_packs=%s blobs=%s bytes_read=%s bytes_written=%s",
+			outputPack, inputPacks, blobsCopied, bytesRead, bytesWritten)
+	}
+	return strings.Join(strings.Fields(trimmed), " ")
+}
+
 func TestObjectFSTortureE2E(t *testing.T) {
 	requireE2EGroup(t, "torture")
 
@@ -726,7 +758,7 @@ func TestObjectFSTortureE2E(t *testing.T) {
 
 	t.Logf("================================================================================")
 	t.Logf("ObjectFS Torture Test: duration=%v, K=%d/node, masterSeed=%d", duration, kPerNode, masterSeed)
-	t.Logf("Disruptions active: controller kill (~90s), wal-buffer kill (~120s), controller outage, object store outage (~240s), snapshot")
+	t.Logf("Disruptions active: controller kill (~90s), wal-buffer kill (~120s), controller outage, object store outage (~240s), snapshot, pack compaction (~180s)")
 	t.Logf("Deferred disruptions: node daemon restart pending #132 (FUSE fd handoff)")
 	t.Logf("================================================================================")
 
@@ -1171,8 +1203,11 @@ echo "$h1 $h2"
 		// sustained object store unavailability across concurrent workloads,
 		// while leaving ample healthy runtime within the torture duration
 		// (the hang detector adds overlapping outage time to stepDeadline).
-		objectStoreOutageDuration = 30 * time.Second
-		objectStoreOutageInterval = 240 * time.Second
+		objectStoreOutageDuration   = 30 * time.Second
+		objectStoreOutageInterval   = 240 * time.Second
+		packCompactionMaxInputBytes = 1 << 20
+		packCompactionTargetBytes   = 64 << 20
+		packCompactionInterval      = 180 * time.Second
 	)
 
 	nextWalBufferKill := runStart.Add(45 * time.Second) // offset from controller kills
@@ -1182,6 +1217,11 @@ echo "$h1 $h2"
 		objectStoreOutageInitialDelay = maxDelay
 	}
 	nextObjectStoreOutage := runStart.Add(objectStoreOutageInitialDelay)
+	packCompactionInitialDelay := 75 * time.Second
+	if maxDelay := duration / 5; maxDelay < packCompactionInitialDelay {
+		packCompactionInitialDelay = maxDelay
+	}
+	nextPackCompaction := runStart.Add(packCompactionInitialDelay)
 	outageTriggerTime := runStart.Add(duration / 3)
 	snapshotTriggerTime := runStart.Add(duration / 2)
 	outageDone := false
@@ -1210,6 +1250,31 @@ disruptionLoop:
 					t.Fatalf("Failed to create mid-run snapshot: %v (out: %s)", snapErr, snapOut)
 				}
 				t.Logf("[%s] Mid-run snapshot created: %s", time.Now().Format("15:04:05"), strings.TrimSpace(snapOut))
+			}
+
+			// Disruption 6: Pack compaction (leaves input packs in place;
+			// subsequent controller restarts re-list the bucket and serve
+			// blobs from the compacted packs).
+			if now.After(nextPackCompaction) {
+				compactStart := time.Now()
+				compactOutput, compactErr := h.RunInPod(
+					"objectfs-admin-pod", "default",
+					"objectfsctl", "--server", "objectfs-controller:50051",
+					"blobs", "compact",
+					"--max-input-pack-bytes", strconv.Itoa(packCompactionMaxInputBytes),
+					"--target-pack-bytes", strconv.Itoa(packCompactionTargetBytes),
+				)
+				if compactErr != nil {
+					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
+					t.Fatalf("Failed to compact packs: %v (out: %s)", compactErr, strings.TrimSpace(compactOutput))
+				}
+				t.Logf("[%s] DISRUPTION: Pack compaction completed in %v: %s",
+					time.Now().Format("15:04:05"),
+					time.Since(compactStart).Round(time.Millisecond),
+					summarizeCompactPacksOutput(compactOutput),
+				)
+				nextPackCompaction = time.Now().Add(packCompactionInterval)
+				continue
 			}
 
 			// Disruption 4: Object store outage (fakes3 503).
