@@ -111,36 +111,36 @@ func ReadSegmentFromBackend(ctx context.Context, backend objectstore.Backend, se
 	return records, err
 }
 
-func readSegmentFromBackend(ctx context.Context, backend objectstore.Backend, segmentPath string, opts ...wal.ScanOption) ([]*wal.LogRecord, int64, error) {
-	var segmentBuffer bytes.Buffer
-	if err := backend.GetObject(ctx, "", segmentPath, 0, 0, &segmentBuffer); err != nil {
-		return nil, 0, fmt.Errorf("failed to fetch segment %s: %w", segmentPath, err)
+func readSegmentFromBackend(ctx context.Context, backend objectstore.Backend, segPath string, opts ...wal.ScanOption) ([]*wal.LogRecord, int64, error) {
+	var buf bytes.Buffer
+	if err := backend.GetObject(ctx, "", segPath, 0, 0, &buf); err != nil {
+		return nil, 0, fmt.Errorf("failed to fetch segment %s: %w", segPath, err)
 	}
-	bytesRead := int64(segmentBuffer.Len())
+	bytesRead := int64(buf.Len())
 
-	var options wal.ScanOptions
-	for _, option := range opts {
-		option(&options)
+	var opt wal.ScanOptions
+	for _, o := range opts {
+		o(&opt)
 	}
 
 	var records []*wal.LogRecord
-	reader := bytes.NewReader(segmentBuffer.Bytes())
-	if _, _, err := wal.ReadSegmentHeader(reader, options.AcceptUnversioned); err != nil {
-		return nil, bytesRead, fmt.Errorf("failed to read segment header in %s: %w", segmentPath, err)
+	r := bytes.NewReader(buf.Bytes())
+	if _, _, err := wal.ReadSegmentHeader(r, opt.AcceptUnversioned); err != nil {
+		return nil, bytesRead, fmt.Errorf("failed to read segment header in %s: %w", segPath, err)
 	}
 
 	for {
-		record, err := wal.DecodeLogRecord(reader)
+		rec, err := wal.DecodeLogRecord(r)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				break
 			}
-			return nil, bytesRead, fmt.Errorf("failed to decode record in segment %s: %w", segmentPath, err)
+			return nil, bytesRead, fmt.Errorf("failed to decode record in segment %s: %w", segPath, err)
 		}
-		records = append(records, record)
+		records = append(records, rec)
 	}
-	if !strings.HasPrefix(segmentPath, SegmentsPrefix) {
-		if err := validateSealedStreamRecords(segmentPath, records); err != nil {
+	if !strings.HasPrefix(segPath, SegmentsPrefix) {
+		if err := validateSealedStreamRecords(segPath, records); err != nil {
 			return nil, bytesRead, err
 		}
 	}

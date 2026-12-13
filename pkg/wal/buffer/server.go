@@ -2113,27 +2113,21 @@ func (s *Server) Tail(req *pb.TailRequest, stream pb.WalBuffer_TailServer) error
 
 func (s *Server) startupGCSegments(ctx context.Context) {
 	ctx, span := scoped.StartSpan(ctx, spanStartupGCSegments)
-	s.runAggregatedSegmentGC(ctx, span)
+	checked, deleted, err := s.streamStore.checkSegmentGC(ctx)
+	s.finishAggregatedSegmentGC(deleted, err)
+	span.SetAttributes(
+		attribute.Int64(attributeGCSegmentsChecked, int64(checked)),
+		attribute.Int64(attributeGCSegmentsDeleted, int64(len(deleted))),
+	)
+	scoped.EndSpan(span, &err)
 }
 
 func (s *Server) checkAggregatedSegmentGC(ctx context.Context) {
-	s.runAggregatedSegmentGC(ctx, nil)
+	deleted, err := s.streamStore.CheckSegmentGC(ctx)
+	s.finishAggregatedSegmentGC(deleted, err)
 }
 
-func (s *Server) runAggregatedSegmentGC(ctx context.Context, span trace.Span) {
-	var checked int
-	var deleted []string
-	var err error
-	if span != nil {
-		defer func() {
-			span.SetAttributes(
-				attribute.Int64(attributeGCSegmentsChecked, int64(checked)),
-				attribute.Int64(attributeGCSegmentsDeleted, int64(len(deleted))),
-			)
-			scoped.EndSpan(span, &err)
-		}()
-	}
-	checked, deleted, err = s.streamStore.checkSegmentGC(ctx)
+func (s *Server) finishAggregatedSegmentGC(deleted []string, err error) {
 	if err != nil {
 		klog.Warningf("Aggregated segment GC error: %v", err)
 	}
