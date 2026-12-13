@@ -35,12 +35,21 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal"
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/attribute"
 	"k8s.io/klog/v2"
 )
 
 const (
 	DefaultStreamSealInterval = 1 * time.Hour
 	DefaultStreamSealBytes    = 64 * 1024 * 1024
+
+	attributeStreamRecoverStreams             = "wal.startup.stream_recover.streams"
+	attributeStreamRecoverAggregatedRecords   = "wal.startup.stream_recover.aggregated_records"
+	attributeStreamRecoverOpenFilesScanned    = "wal.startup.stream_recover.open_files_scanned"
+	attributeStreamRecoverBytesRead           = "wal.startup.stream_recover.bytes_read"
+	attributeStreamRecoverRemoteObjectsListed = "wal.startup.stream_recover.remote_objects_listed"
+	attributeStreamRecoverSealedFilesUploaded = "wal.startup.stream_recover.sealed_files_uploaded"
+	attributeStreamRecoverRecordsReplayed     = "wal.startup.stream_recover.records_replayed"
 )
 
 // StreamMeta describes a sealed per-stream WAL file.
@@ -211,19 +220,19 @@ func (w *streamWriter) flushPendingLocked() error {
 	return nil
 }
 
-func (w *streamWriter) uploadSealedMetaLocked(ctx context.Context, backend objectstore.Backend, m *StreamMeta) error {
+func (w *streamWriter) uploadSealedMetaLocked(ctx context.Context, backend objectstore.Backend, m *StreamMeta) (bool, error) {
 	if backend == nil || m.Key != "" || m.Path == "" {
-		return nil
+		return false, nil
 	}
 	data, err := os.ReadFile(m.Path)
 	if err != nil {
-		return err
+		return false, err
 	}
 	stream := blob.NewByteStreamFromBytes(data)
 	defer errutil.CloseAndLog(stream, fmt.Sprintf("sealed stream %s", m.Path))
 	objKey := wal.FormatStreamObjectKey(w.streamID, m.FromSeq, m.ToSeq)
 	if _, err := backend.PutObject(ctx, "", objKey, stream); err != nil {
-		return fmt.Errorf("failed to upload sealed stream file %s: %w", objKey, err)
+		return false, fmt.Errorf("failed to upload sealed stream file %s: %w", objKey, err)
 	}
 	m.Key = objKey
 	if w.listing != nil {
@@ -233,7 +242,7 @@ func (w *streamWriter) uploadSealedMetaLocked(ctx context.Context, backend objec
 		w.uploadedTo = m.ToSeq
 		w.uploadedPos = m.ToPos
 	}
-	return nil
+	return true, nil
 }
 
 func (w *streamWriter) sealLocked(ctx context.Context, backend objectstore.Backend) (*StreamMeta, error) {
@@ -279,7 +288,7 @@ func (w *streamWriter) sealLocked(ctx context.Context, backend objectstore.Backe
 	w.sealedSinceLastPass = true
 
 	// Upload is an idempotent follow-up; if it fails, meta remains in w.sealed to retry.
-	if err := w.uploadSealedMetaLocked(ctx, backend, meta); err != nil {
+	if _, err := w.uploadSealedMetaLocked(ctx, backend, meta); err != nil {
 		klog.Warningf("Failed to upload sealed stream file %s: %v", sealedPath, err)
 		return meta, err
 	}
@@ -296,14 +305,19 @@ func (w *streamWriter) hasPendingSealedUploadsLocked() bool {
 	return false
 }
 
-func (w *streamWriter) uploadPendingSealedLocked(ctx context.Context, backend objectstore.Backend) error {
+func (w *streamWriter) uploadPendingSealedLocked(ctx context.Context, backend objectstore.Backend) (int, error) {
+	var uploaded int
 	var firstErr error
 	for _, m := range w.sealed {
-		if err := w.uploadSealedMetaLocked(ctx, backend, m); err != nil && firstErr == nil {
+		didUpload, err := w.uploadSealedMetaLocked(ctx, backend, m)
+		if didUpload {
+			uploaded++
+		}
+		if err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
-	return firstErr
+	return uploaded, firstErr
 }
 
 // loadSealedLocked merges the stream's local sealed files and its remote
@@ -312,10 +326,10 @@ func (w *streamWriter) uploadPendingSealedLocked(ctx context.Context, backend ob
 // asks, and reused afterwards. Local sealed files may already have been merged
 // into w.sealed if loading then fails on the remote listing, but w.listing
 // remains nil so the next call tries again. w.mu must be held.
-func (w *streamWriter) loadSealedLocked(ctx context.Context, store *StreamStore) error {
+func (w *streamWriter) loadSealedLocked(ctx context.Context, store *StreamStore) (int, error) {
 	entries, err := os.ReadDir(w.dir)
 	if err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("failed to read stream directory %s: %w", w.dir, err)
+		return 0, fmt.Errorf("failed to read stream directory %s: %w", w.dir, err)
 	}
 	for _, entry := range entries {
 		if entry.IsDir() {
@@ -328,9 +342,9 @@ func (w *streamWriter) loadSealedLocked(ctx context.Context, store *StreamStore)
 		w.mergeSealedLocked(from, to, filepath.Join(w.dir, entry.Name()), "")
 	}
 
-	listing, err := store.remoteListingFor(ctx, w.streamID)
+	listing, remoteObjectsListed, err := store.remoteListingFor(ctx, w.streamID)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	objects, uploadedTo := listing.snapshot()
 	for _, object := range objects {
@@ -346,7 +360,7 @@ func (w *streamWriter) loadSealedLocked(ctx context.Context, store *StreamStore)
 	sort.Slice(w.sealed, func(i, j int) bool {
 		return w.sealed[i].FromSeq < w.sealed[j].FromSeq
 	})
-	return nil
+	return remoteObjectsListed, nil
 }
 
 // mergeSealedLocked adds a sealed file covering from..to to w.sealed, or fills
@@ -375,7 +389,7 @@ func (w *streamWriter) getSealedMetas(ctx context.Context, store *StreamStore) (
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.listing == nil {
-		if err := w.loadSealedLocked(ctx, store); err != nil {
+		if _, err := w.loadSealedLocked(ctx, store); err != nil {
 			return nil, err
 		}
 	}
@@ -384,14 +398,24 @@ func (w *streamWriter) getSealedMetas(ctx context.Context, store *StreamStore) (
 	return res, nil
 }
 
-func (w *streamWriter) recoverStream(ctx context.Context, store *StreamStore, aggRecords []*wal.LogRecord, opts ...wal.ScanOption) error {
+type streamRecoverStats struct {
+	openFilesScanned    int64
+	bytesRead           int64
+	remoteObjectsListed int64
+	sealedFilesUploaded int64
+	recordsReplayed     int64
+}
+
+func (w *streamWriter) recoverStream(ctx context.Context, store *StreamStore, aggRecords []*wal.LogRecord, opts ...wal.ScanOption) (streamRecoverStats, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+
+	var stats streamRecoverStats
 
 	// 1. Scan local directory for sealed and open files
 	entries, err := os.ReadDir(w.dir)
 	if err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("failed to read stream directory %s: %w", w.dir, err)
+		return stats, fmt.Errorf("failed to read stream directory %s: %w", w.dir, err)
 	}
 	for _, e := range entries {
 		if e.IsDir() {
@@ -410,9 +434,11 @@ func (w *streamWriter) recoverStream(ctx context.Context, store *StreamStore, ag
 		} else {
 			recs, meta, err := wal.ScanLogSegmentFile(filePath, opts...)
 			if err != nil {
-				return fmt.Errorf("failed to scan open segment file %s: %w", filePath, err)
+				return stats, fmt.Errorf("failed to scan open segment file %s: %w", filePath, err)
 			}
 			if meta != nil {
+				stats.openFilesScanned++
+				stats.bytesRead += meta.Size
 				w.openFrom = from
 				w.recCount = meta.RecordCount
 				w.fileSize = meta.Size
@@ -434,10 +460,15 @@ func (w *streamWriter) recoverStream(ctx context.Context, store *StreamStore, ag
 	// 2. Load remote sealed files. Start-up continues without them: the stream
 	// stays unlisted, so the first call that needs it lists again.
 	// 3. Upload any local sealed files that were not uploaded, only once loaded.
-	if err := w.loadSealedLocked(ctx, store); err != nil {
+	if remoteObjectsListed, err := w.loadSealedLocked(ctx, store); err != nil {
 		scoped.Log(ctx).Error(err, "failed to load sealed files during recovery", "stream", w.streamID)
-	} else if err := w.uploadPendingSealedLocked(ctx, store.backend); err != nil {
-		klog.Warningf("Failed to upload pending sealed files during recovery for stream %s: %v", w.streamID, err)
+	} else {
+		stats.remoteObjectsListed += int64(remoteObjectsListed)
+		uploaded, uploadErr := w.uploadPendingSealedLocked(ctx, store.backend)
+		stats.sealedFilesUploaded += int64(uploaded)
+		if uploadErr != nil {
+			klog.Warningf("Failed to upload pending sealed files during recovery for stream %s: %v", w.streamID, uploadErr)
+		}
 	}
 
 	// 4. Catch up missing records from aggregated log, keeping the first
@@ -458,7 +489,11 @@ func (w *streamWriter) recoverStream(ctx context.Context, store *StreamStore, ag
 		return missingRecords[i].StreamSeq < missingRecords[j].StreamSeq
 	})
 	w.pending = append(w.pending, missingRecords...)
-	return w.flushPendingLocked()
+	if err := w.flushPendingLocked(); err != nil {
+		return stats, err
+	}
+	stats.recordsReplayed += int64(len(missingRecords))
+	return stats, nil
 }
 
 // ReadRecordsFromOffset reads valid LogRecords from path starting at startOffset, returning records and nextOffset.
@@ -627,7 +662,7 @@ func (s *StreamStore) checkSealsAndGC(ctx context.Context) {
 	for _, w := range s.allWriters() {
 		w.mu.Lock()
 		if w.listing == nil {
-			if err := w.loadSealedLocked(ctx, s); err != nil {
+			if _, err := w.loadSealedLocked(ctx, s); err != nil {
 				scoped.Log(ctx).Error(err, "failed to load sealed files", "stream", w.streamID)
 				w.mu.Unlock()
 				continue
@@ -636,7 +671,7 @@ func (s *StreamStore) checkSealsAndGC(ctx context.Context) {
 		if err := w.flushPendingLocked(); err != nil {
 			klog.Warningf("Failed to flush pending records for stream %s: %v", w.streamID, err)
 		}
-		if err := w.uploadPendingSealedLocked(ctx, s.backend); err != nil {
+		if _, err := w.uploadPendingSealedLocked(ctx, s.backend); err != nil {
 			klog.Warningf("Failed to upload pending sealed files for stream %s: %v", w.streamID, err)
 		}
 		if (w.recCount > 0) && (w.fileSize >= s.sealBytes || (!w.openTime.IsZero() && time.Since(w.openTime) >= s.sealInterval)) {
@@ -699,21 +734,23 @@ func (s *StreamStore) evictIdleWritersLocked() {
 // store the first time the stream is asked for. This is the only place that
 // lists a stream's sealed objects. A failed listing is returned and nothing is
 // kept, so the stream stays unlisted and the next call lists again.
-func (s *StreamStore) remoteListingFor(ctx context.Context, streamID uuid.UUID) (*remoteListing, error) {
+func (s *StreamStore) remoteListingFor(ctx context.Context, streamID uuid.UUID) (*remoteListing, int, error) {
 	streamKey := streamID.String()
 	s.listingsMu.Lock()
 	listing := s.listings[streamKey]
 	s.listingsMu.Unlock()
 	if listing != nil {
-		return listing, nil
+		return listing, 0, nil
 	}
 
 	listing = &remoteListing{}
+	var objectsListed int
 	if s.backend != nil {
 		entries, err := s.backend.ListObjects(ctx, "", fmt.Sprintf("streams/%s/", streamKey))
 		if err != nil {
-			return nil, fmt.Errorf("failed to list remote sealed objects for stream %s: %w", streamKey, err)
+			return nil, 0, fmt.Errorf("failed to list remote sealed objects for stream %s: %w", streamKey, err)
 		}
+		objectsListed = len(entries)
 		for _, entry := range entries {
 			from, to, sealed, err := wal.ParseStreamPath(entry.Key)
 			if err != nil || !sealed {
@@ -726,10 +763,10 @@ func (s *StreamStore) remoteListingFor(ctx context.Context, streamID uuid.UUID) 
 	s.listingsMu.Lock()
 	defer s.listingsMu.Unlock()
 	if existing := s.listings[streamKey]; existing != nil {
-		return existing, nil
+		return existing, objectsListed, nil
 	}
 	s.listings[streamKey] = listing
-	return listing, nil
+	return listing, objectsListed, nil
 }
 
 // EnsureDiscovered loads the stream's sealed files if its writer has not yet,
@@ -740,7 +777,7 @@ func (s *StreamStore) EnsureDiscovered(ctx context.Context, streamID uuid.UUID) 
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.listing == nil {
-		if err := w.loadSealedLocked(ctx, s); err != nil {
+		if _, err := w.loadSealedLocked(ctx, s); err != nil {
 			return 0, err
 		}
 	}
@@ -799,13 +836,13 @@ func (s *StreamStore) SealStream(ctx context.Context, streamID uuid.UUID) (*Stre
 	w := s.getOrCreateStream(streamID)
 	w.mu.Lock()
 	if w.listing == nil {
-		if err := w.loadSealedLocked(ctx, s); err != nil {
+		if _, err := w.loadSealedLocked(ctx, s); err != nil {
 			w.mu.Unlock()
 			scoped.Log(ctx).Error(err, "failed to load sealed files", "stream", streamID)
 			return nil, err
 		}
 	}
-	if err := w.uploadPendingSealedLocked(ctx, s.backend); err != nil {
+	if _, err := w.uploadPendingSealedLocked(ctx, s.backend); err != nil {
 		klog.Warningf("Failed to upload pending sealed files for stream %s: %v", streamID, err)
 	}
 	meta, err := w.sealLocked(ctx, s.backend)
@@ -821,14 +858,14 @@ func (s *StreamStore) SealAll(ctx context.Context) ([]*StreamMeta, error) {
 	for _, w := range s.allWriters() {
 		w.mu.Lock()
 		if w.listing == nil {
-			if err := w.loadSealedLocked(ctx, s); err != nil {
+			if _, err := w.loadSealedLocked(ctx, s); err != nil {
 				w.mu.Unlock()
 				scoped.Log(ctx).Error(err, "failed to load sealed files", "stream", w.streamID)
 				errs = append(errs, err)
 				continue
 			}
 		}
-		if err := w.uploadPendingSealedLocked(ctx, s.backend); err != nil {
+		if _, err := w.uploadPendingSealedLocked(ctx, s.backend); err != nil {
 			errs = append(errs, err)
 		}
 		meta, err := w.sealLocked(ctx, s.backend)
@@ -934,9 +971,15 @@ func (s *StreamStore) TrackSegmentCoverage(segPath string, records []*wal.LogRec
 // CheckSegmentGC deletes aggregated segments from object storage once all streams
 // in the segment have sealed and uploaded files past their respective sequences in that segment.
 func (s *StreamStore) CheckSegmentGC(ctx context.Context) ([]string, error) {
+	_, deleted, err := s.checkSegmentGC(ctx)
+	return deleted, err
+}
+
+func (s *StreamStore) checkSegmentGC(ctx context.Context) (int, []string, error) {
 	s.coverageMu.Lock()
 	defer s.coverageMu.Unlock()
 
+	checked := len(s.segmentReqs)
 	var deleted []string
 	var errs []error
 	for segPath, reqs := range s.segmentReqs {
@@ -973,14 +1016,27 @@ func (s *StreamStore) CheckSegmentGC(ctx context.Context) ([]string, error) {
 			klog.Infof("Deleted aggregated WAL segment %s covered by per-stream files", segPath)
 		}
 	}
-	return deleted, errors.Join(errs...)
+	return checked, deleted, errors.Join(errs...)
 }
 
 // Recover scans local per-stream directories, recovers torn records, discovers
 // remote sealed objects, and replays missing records from the aggregated log.
 func (s *StreamStore) Recover(ctx context.Context, aggRecords []*wal.LogRecord) (err error) {
 	ctx, span := scoped.StartSpan(ctx, spanStartupStreamRecover)
-	defer scoped.EndSpan(span, &err)
+	var streamsCount int64
+	var totals streamRecoverStats
+	defer func() {
+		span.SetAttributes(
+			attribute.Int64(attributeStreamRecoverStreams, streamsCount),
+			attribute.Int64(attributeStreamRecoverAggregatedRecords, int64(len(aggRecords))),
+			attribute.Int64(attributeStreamRecoverOpenFilesScanned, totals.openFilesScanned),
+			attribute.Int64(attributeStreamRecoverBytesRead, totals.bytesRead),
+			attribute.Int64(attributeStreamRecoverRemoteObjectsListed, totals.remoteObjectsListed),
+			attribute.Int64(attributeStreamRecoverSealedFilesUploaded, totals.sealedFilesUploaded),
+			attribute.Int64(attributeStreamRecoverRecordsReplayed, totals.recordsReplayed),
+		)
+		scoped.EndSpan(span, &err)
+	}()
 
 	streamIDs := make(map[uuid.UUID]struct{})
 	streamsDir := filepath.Join(s.dataDir, "streams")
@@ -1012,11 +1068,18 @@ func (s *StreamStore) Recover(ctx context.Context, aggRecords []*wal.LogRecord) 
 	}
 	s.mu.RUnlock()
 
+	streamsCount = int64(len(streamIDs))
 	var errs []error
 	for id := range streamIDs {
 		w := s.getOrCreateStream(id)
-		if err := w.recoverStream(ctx, s, aggRecords, wal.WithAcceptUnversioned(s.acceptUnversioned)); err != nil {
-			errs = append(errs, err)
+		stats, recoverErr := w.recoverStream(ctx, s, aggRecords, wal.WithAcceptUnversioned(s.acceptUnversioned))
+		totals.openFilesScanned += stats.openFilesScanned
+		totals.bytesRead += stats.bytesRead
+		totals.remoteObjectsListed += stats.remoteObjectsListed
+		totals.sealedFilesUploaded += stats.sealedFilesUploaded
+		totals.recordsReplayed += stats.recordsReplayed
+		if recoverErr != nil {
+			errs = append(errs, recoverErr)
 		}
 	}
 	return errors.Join(errs...)

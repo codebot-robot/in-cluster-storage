@@ -514,6 +514,14 @@ type LogSegmentStore struct {
 	activeFile *os.File
 	activeMeta *SegmentMeta
 	segments   []*SegmentMeta
+
+	initialFilesScanned int
+	initialBytesRead    int64
+}
+
+// ScanStats returns the number of local segment files and bytes scanned when the store was opened.
+func (s *LogSegmentStore) ScanStats() (files int, bytes int64) {
+	return s.initialFilesScanned, s.initialBytesRead
 }
 
 // NewLogSegmentStore initializes or reopens a log segment store with a fixed prefix.
@@ -561,6 +569,8 @@ func NewLogSegmentStore(dir string, filePrefix string, maxSegmentSize int64, opt
 		if err != nil {
 			return nil, nil, err
 		}
+		store.initialFilesScanned++
+		store.initialBytesRead += meta.Size
 		if meta.RecordCount > 0 {
 			store.segments = append(store.segments, meta)
 			allRecords = append(allRecords, records...)
