@@ -112,6 +112,13 @@ func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (
 	if len(candidates) < 2 {
 		return CompactPacksResult{}, candidateCount, nil
 	}
+	// Order candidates by the listing's LastModified timestamp because that
+	// is upload order, and upload order is what preserves locality of a
+	// file's chunks (chunks uploaded together stay next to each other in the
+	// compacted pack). Anything that rewrites objects in place or copies a
+	// bucket without preserving LastModified times loses that locality.
+	// Ordering is also limited by the store's timestamp granularity: packs
+	// uploaded within one timestamp tick are ordered by key.
 	sort.Slice(candidates, func(i, j int) bool {
 		if !candidates[i].LastModified.Equal(candidates[j].LastModified) {
 			return candidates[i].LastModified.Before(candidates[j].LastModified)

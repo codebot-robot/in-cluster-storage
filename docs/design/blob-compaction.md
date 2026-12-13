@@ -37,6 +37,8 @@ Filling packs in upload order keeps a file's chunks together and never rewrites 
 
 Take a set of small packs, in upload order, and write one large pack containing their blobs in the same order, with a table sized to its entries (the version-2 header already carries the slot count). The output is an ordinary pack under `blobs/`: every existing reader finds it by listing and reads its table exactly as it does today.
 
+Upload order comes from the object listing's last-modified time (`LastModified`), with key order as a tie-breaker. That field is what preserves locality: a file's chunks were uploaded together, so sorting input packs by last-modified time keeps them next to each other in the compacted pack. Anything that rewrites pack objects in place or copies a bucket without preserving last-modified times loses that locality. Ordering is also bounded by the store's timestamp granularity: packs uploaded within one timestamp tick are ordered by key.
+
 ### 4.2 Write order and crashes
 
 1. Choose input packs that this controller wrote.
