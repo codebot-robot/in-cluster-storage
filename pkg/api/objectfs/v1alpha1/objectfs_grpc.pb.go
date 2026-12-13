@@ -74,6 +74,7 @@ const (
 	ObjectFSController_GetExclusiveHold_FullMethodName = "/objectfs.v1alpha1.ObjectFSController/GetExclusiveHold"
 	ObjectFSController_RepairVolume_FullMethodName     = "/objectfs.v1alpha1.ObjectFSController/RepairVolume"
 	ObjectFSController_DeleteVolume_FullMethodName     = "/objectfs.v1alpha1.ObjectFSController/DeleteVolume"
+	ObjectFSController_CompactPacks_FullMethodName     = "/objectfs.v1alpha1.ObjectFSController/CompactPacks"
 )
 
 // ObjectFSControllerClient is the client API for ObjectFSController service.
@@ -134,6 +135,8 @@ type ObjectFSControllerClient interface {
 	// DeleteVolume deletes a volume, removing its snapshots, per-volume metadata objects,
 	// and local controller state.
 	DeleteVolume(ctx context.Context, in *DeleteVolumeRequest, opts ...grpc.CallOption) (*DeleteVolumeResponse, error)
+	// CompactPacks merges small blob packs under blobs/ into one larger pack, leaving inputs in place.
+	CompactPacks(ctx context.Context, in *CompactPacksRequest, opts ...grpc.CallOption) (*CompactPacksResponse, error)
 }
 
 type objectFSControllerClient struct {
@@ -572,6 +575,16 @@ func (c *objectFSControllerClient) DeleteVolume(ctx context.Context, in *DeleteV
 	return out, nil
 }
 
+func (c *objectFSControllerClient) CompactPacks(ctx context.Context, in *CompactPacksRequest, opts ...grpc.CallOption) (*CompactPacksResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CompactPacksResponse)
+	err := c.cc.Invoke(ctx, ObjectFSController_CompactPacks_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ObjectFSControllerServer is the server API for ObjectFSController service.
 // All implementations must embed UnimplementedObjectFSControllerServer
 // for forward compatibility.
@@ -630,6 +643,8 @@ type ObjectFSControllerServer interface {
 	// DeleteVolume deletes a volume, removing its snapshots, per-volume metadata objects,
 	// and local controller state.
 	DeleteVolume(context.Context, *DeleteVolumeRequest) (*DeleteVolumeResponse, error)
+	// CompactPacks merges small blob packs under blobs/ into one larger pack, leaving inputs in place.
+	CompactPacks(context.Context, *CompactPacksRequest) (*CompactPacksResponse, error)
 	mustEmbedUnimplementedObjectFSControllerServer()
 }
 
@@ -762,6 +777,9 @@ func (UnimplementedObjectFSControllerServer) RepairVolume(context.Context, *Repa
 }
 func (UnimplementedObjectFSControllerServer) DeleteVolume(context.Context, *DeleteVolumeRequest) (*DeleteVolumeResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method DeleteVolume not implemented")
+}
+func (UnimplementedObjectFSControllerServer) CompactPacks(context.Context, *CompactPacksRequest) (*CompactPacksResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CompactPacks not implemented")
 }
 func (UnimplementedObjectFSControllerServer) mustEmbedUnimplementedObjectFSControllerServer() {}
 func (UnimplementedObjectFSControllerServer) testEmbeddedByValue()                            {}
@@ -1508,6 +1526,24 @@ func _ObjectFSController_DeleteVolume_Handler(srv interface{}, ctx context.Conte
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ObjectFSController_CompactPacks_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CompactPacksRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ObjectFSControllerServer).CompactPacks(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ObjectFSController_CompactPacks_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ObjectFSControllerServer).CompactPacks(ctx, req.(*CompactPacksRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // ObjectFSController_ServiceDesc is the grpc.ServiceDesc for ObjectFSController service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -1670,6 +1706,10 @@ var ObjectFSController_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "DeleteVolume",
 			Handler:    _ObjectFSController_DeleteVolume_Handler,
+		},
+		{
+			MethodName: "CompactPacks",
+			Handler:    _ObjectFSController_CompactPacks_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{
