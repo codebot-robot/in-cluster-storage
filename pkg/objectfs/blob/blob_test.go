@@ -1933,3 +1933,52 @@ func TestRefreshIndexes_WaiterCancelLeavesOthersServed(t *testing.T) {
 		}
 	})
 }
+
+func TestStore_ZeroLengthBlobInMiddleOfPack(t *testing.T) {
+	ctx := t.Context()
+	backend := newTestMemoryBackend()
+
+	payloads := [][]byte{
+		[]byte("first-blob-before-empty"),
+		{},
+		[]byte("last-blob-after-empty"),
+	}
+
+	encoded := make([]*EncodedBlob, len(payloads))
+	for i, payload := range payloads {
+		blob, err := EncodeBlob(ctx, NewByteStreamFromBytes(payload), true)
+		if err != nil {
+			t.Fatalf("EncodeBlob(%d) failed: %v", i, err)
+		}
+		t.Cleanup(func() {
+			if closeErr := blob.Close(); closeErr != nil {
+				t.Errorf("Close(%d) failed: %v", i, closeErr)
+			}
+		})
+		encoded[i] = blob
+	}
+
+	packBytes, _, err := writePackfileForTest(t, encoded)
+	if err != nil {
+		t.Fatalf("writePackfileForTest failed: %v", err)
+	}
+	if _, err := backend.PutObject(ctx, "", "blobs/empty-middle-3.pack", NewByteStreamFromBytes(packBytes)); err != nil {
+		t.Fatalf("PutObject failed: %v", err)
+	}
+
+	store := NewStore(backend, DefaultLargeBlobThreshold)
+	for i, payload := range payloads {
+		stream, err := store.GetBlob(ctx, encoded[i].SHA256Hex())
+		if err != nil {
+			t.Fatalf("GetBlob(%d) failed: %v", i, err)
+		}
+		got, readErr := io.ReadAll(stream)
+		closeErr := stream.Close()
+		if readErr != nil || closeErr != nil {
+			t.Fatalf("reading blob %d failed: readErr=%v, closeErr=%v", i, readErr, closeErr)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("blob %d content mismatch: got %q, want %q", i, got, payload)
+		}
+	}
+}
