@@ -27,10 +27,19 @@ import (
 
 	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
+	"go.opentelemetry.io/otel/attribute"
 	"golang.org/x/sys/unix"
 )
 
-const lockFileName = "lock"
+const (
+	lockFileName  = "lock"
+	lockWaitNone  = "none"
+	lockWaitFlock = "flock"
+
+	attributeStartupLockPath      = "wal.startup.lock.path"
+	attributeStartupLockWaitedFor = "wal.startup.lock.waited_for"
+	attributeStartupLockAttempts  = "wal.startup.lock.attempts"
+)
 
 // ErrDataDirectoryInUse indicates that another stream server process holds the directory lock.
 var ErrDataDirectoryInUse = errors.New("data directory is in use by another stream server process")
@@ -54,19 +63,28 @@ type directoryLock struct {
 // passes, or the context is cancelled. If wait is zero, it fails immediately.
 // The lock file itself is never deleted.
 func acquireDirectoryLock(ctx context.Context, dataDirectory string, wait time.Duration) (lock *directoryLock, err error) {
-	ctx, span := scoped.StartSpan(ctx, spanStartupLock)
-	defer scoped.EndSpan(span, &err)
+	lockPath := filepath.Join(dataDirectory, lockFileName)
+	ctx, span := scoped.StartSpan(ctx, spanStartupLock, attribute.String(attributeStartupLockPath, lockPath))
+	var attempts int64
+	waitedFor := lockWaitNone
+	defer func() {
+		span.SetAttributes(
+			attribute.String(attributeStartupLockWaitedFor, waitedFor),
+			attribute.Int64(attributeStartupLockAttempts, attempts),
+		)
+		scoped.EndSpan(span, &err)
+	}()
 
 	if err := os.MkdirAll(dataDirectory, 0o755); err != nil {
 		return nil, fmt.Errorf("failed to create data directory %s: %w", dataDirectory, err)
 	}
 
-	lockPath := filepath.Join(dataDirectory, lockFileName)
 	file, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open lock file %s: %w", lockPath, err)
 	}
 
+	attempts++
 	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB); err == nil {
 		return &directoryLock{file: file}, nil
 	} else if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EAGAIN) {
@@ -84,6 +102,7 @@ func acquireDirectoryLock(ctx context.Context, dataDirectory string, wait time.D
 		return nil, err
 	}
 
+	waitedFor = lockWaitFlock
 	scoped.Log(ctx).Info("Data directory is held by another process; waiting for lock", "directory", dataDirectory, "wait", wait)
 
 	ticker := time.NewTicker(50 * time.Millisecond)
@@ -101,6 +120,7 @@ func acquireDirectoryLock(ctx context.Context, dataDirectory string, wait time.D
 			errutil.CloseAndLog(file, "directory lock file")
 			return nil, fmt.Errorf("%s: %w", dataDirectory, ErrDataDirectoryInUse)
 		case <-ticker.C:
+			attempts++
 			if err := unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 				if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
 					continue

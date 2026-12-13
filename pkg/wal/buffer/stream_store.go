@@ -35,12 +35,16 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal"
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/attribute"
 	"k8s.io/klog/v2"
 )
 
 const (
 	DefaultStreamSealInterval = 1 * time.Hour
 	DefaultStreamSealBytes    = 64 * 1024 * 1024
+
+	attributeStreamRecoverStreams           = "wal.startup.stream_recover.streams"
+	attributeStreamRecoverAggregatedRecords = "wal.startup.stream_recover.aggregated_records"
 )
 
 // StreamMeta describes a sealed per-stream WAL file.
@@ -934,9 +938,15 @@ func (s *StreamStore) TrackSegmentCoverage(segPath string, records []*wal.LogRec
 // CheckSegmentGC deletes aggregated segments from object storage once all streams
 // in the segment have sealed and uploaded files past their respective sequences in that segment.
 func (s *StreamStore) CheckSegmentGC(ctx context.Context) ([]string, error) {
+	_, deleted, err := s.checkSegmentGC(ctx)
+	return deleted, err
+}
+
+func (s *StreamStore) checkSegmentGC(ctx context.Context) (int, []string, error) {
 	s.coverageMu.Lock()
 	defer s.coverageMu.Unlock()
 
+	checked := len(s.segmentReqs)
 	var deleted []string
 	var errs []error
 	for segPath, reqs := range s.segmentReqs {
@@ -973,14 +983,21 @@ func (s *StreamStore) CheckSegmentGC(ctx context.Context) ([]string, error) {
 			klog.Infof("Deleted aggregated WAL segment %s covered by per-stream files", segPath)
 		}
 	}
-	return deleted, errors.Join(errs...)
+	return checked, deleted, errors.Join(errs...)
 }
 
 // Recover scans local per-stream directories, recovers torn records, discovers
 // remote sealed objects, and replays missing records from the aggregated log.
 func (s *StreamStore) Recover(ctx context.Context, aggRecords []*wal.LogRecord) (err error) {
 	ctx, span := scoped.StartSpan(ctx, spanStartupStreamRecover)
-	defer scoped.EndSpan(span, &err)
+	var streamsCount int64
+	defer func() {
+		span.SetAttributes(
+			attribute.Int64(attributeStreamRecoverStreams, streamsCount),
+			attribute.Int64(attributeStreamRecoverAggregatedRecords, int64(len(aggRecords))),
+		)
+		scoped.EndSpan(span, &err)
+	}()
 
 	streamIDs := make(map[uuid.UUID]struct{})
 	streamsDir := filepath.Join(s.dataDir, "streams")
@@ -1012,6 +1029,7 @@ func (s *StreamStore) Recover(ctx context.Context, aggRecords []*wal.LogRecord) 
 	}
 	s.mu.RUnlock()
 
+	streamsCount = int64(len(streamIDs))
 	var errs []error
 	for id := range streamIDs {
 		w := s.getOrCreateStream(id)

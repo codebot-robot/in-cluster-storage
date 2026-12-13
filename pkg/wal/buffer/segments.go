@@ -28,11 +28,15 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
 	// SegmentsPrefix is the object storage key prefix where segment files are stored.
 	SegmentsPrefix = "streams/wal/segments/"
+
+	attributeStartupListObjectsListed = "wal.startup.list_segments.objects_listed"
+	attributeStartupListSegments      = "wal.startup.list_segments.segments"
 )
 
 // ListSegmentsFromBackend lists all segment objects in permanent storage under streams/wal/segments/,
@@ -40,12 +44,20 @@ const (
 // and the highest last_position across all discovered segments (0 if no segments exist).
 func ListSegmentsFromBackend(ctx context.Context, backend objectstore.Backend) (keys []string, lastPos uint64, err error) {
 	ctx, span := scoped.StartSpan(ctx, spanStartupListSegments)
-	defer scoped.EndSpan(span, &err)
+	var objectsListed int64
+	defer func() {
+		span.SetAttributes(
+			attribute.Int64(attributeStartupListObjectsListed, objectsListed),
+			attribute.Int64(attributeStartupListSegments, int64(len(keys))),
+		)
+		scoped.EndSpan(span, &err)
+	}()
 
 	entries, err := backend.ListObjects(ctx, "", SegmentsPrefix)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to list segments under %s: %w", SegmentsPrefix, err)
 	}
+	objectsListed = int64(len(entries))
 
 	type segEntry struct {
 		key      string
@@ -95,10 +107,16 @@ func ListSegmentsFromBackend(ctx context.Context, backend objectstore.Backend) (
 // (paths outside SegmentsPrefix), it also fails unless the object contains at least one record
 // whose first and last StreamSeq values match the inclusive [from, to] range encoded in its name.
 func ReadSegmentFromBackend(ctx context.Context, backend objectstore.Backend, segPath string, opts ...wal.ScanOption) ([]*wal.LogRecord, error) {
+	records, _, err := readSegmentFromBackend(ctx, backend, segPath, opts...)
+	return records, err
+}
+
+func readSegmentFromBackend(ctx context.Context, backend objectstore.Backend, segPath string, opts ...wal.ScanOption) ([]*wal.LogRecord, int64, error) {
 	var buf bytes.Buffer
 	if err := backend.GetObject(ctx, "", segPath, 0, 0, &buf); err != nil {
-		return nil, fmt.Errorf("failed to fetch segment %s: %w", segPath, err)
+		return nil, 0, fmt.Errorf("failed to fetch segment %s: %w", segPath, err)
 	}
+	bytesRead := int64(buf.Len())
 
 	var opt wal.ScanOptions
 	for _, o := range opts {
@@ -108,7 +126,7 @@ func ReadSegmentFromBackend(ctx context.Context, backend objectstore.Backend, se
 	var records []*wal.LogRecord
 	r := bytes.NewReader(buf.Bytes())
 	if _, _, err := wal.ReadSegmentHeader(r, opt.AcceptUnversioned); err != nil {
-		return nil, fmt.Errorf("failed to read segment header in %s: %w", segPath, err)
+		return nil, bytesRead, fmt.Errorf("failed to read segment header in %s: %w", segPath, err)
 	}
 
 	for {
@@ -117,16 +135,16 @@ func ReadSegmentFromBackend(ctx context.Context, backend objectstore.Backend, se
 			if errors.Is(err, io.EOF) {
 				break
 			}
-			return nil, fmt.Errorf("failed to decode record in segment %s: %w", segPath, err)
+			return nil, bytesRead, fmt.Errorf("failed to decode record in segment %s: %w", segPath, err)
 		}
 		records = append(records, rec)
 	}
 	if !strings.HasPrefix(segPath, SegmentsPrefix) {
 		if err := validateSealedStreamRecords(segPath, records); err != nil {
-			return nil, err
+			return nil, bytesRead, err
 		}
 	}
-	return records, nil
+	return records, bytesRead, nil
 }
 
 // validateSealedStreamRecords checks that a sealed per-stream object yielded at
