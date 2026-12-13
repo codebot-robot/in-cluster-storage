@@ -22,6 +22,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -111,27 +112,59 @@ func (p *IncrementalPack) appendBlob(blob *EncodedBlob) (BlobEntry, error) {
 	if existing, ok := p.lookupLocked(blob.SHA256); ok {
 		return existing, nil
 	}
-	if uint32(len(p.entries)) >= p.slots {
-		return BlobEntry{}, ErrPackSlotsFull
-	}
 	if err := blob.Stream.Rewind(); err != nil {
 		return BlobEntry{}, err
 	}
+	return p.appendItemLocked(blob.SHA256, blob.Encoding, uint32(blob.StoredLength), uint32(blob.FinalLength), true, func(destination io.Writer) error {
+		_, err := io.Copy(destination, blob.Stream)
+		return err
+	})
+}
+
+func (p *IncrementalPack) appendStream(sha [32]byte, encoding, storedLength, finalLength uint32, writePayload func(io.Writer) error) (BlobEntry, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.verifyOpenLocked(); err != nil {
+		return BlobEntry{}, err
+	}
+	if p.sealed {
+		return BlobEntry{}, errors.New("incremental pack is sealed")
+	}
+	return p.appendItemLocked(sha, encoding, storedLength, finalLength, false, writePayload)
+}
+
+func (p *IncrementalPack) appendItemLocked(sha [32]byte, encoding, storedLength, finalLength uint32, writeSlot bool, writePayload func(io.Writer) error) (BlobEntry, error) {
+	if uint32(len(p.entries)) >= p.slots {
+		return BlobEntry{}, ErrPackSlotsFull
+	}
 	payloadStart := p.offset + int64(BlobItemHeaderSize)
-	itemHdr := buildItemHeader(blob.Encoding, uint32(blob.FinalLength))
+	if payloadStart+int64(storedLength) > math.MaxUint32 {
+		return BlobEntry{}, errors.New("incremental pack exceeds uint32 offset limit")
+	}
 	if _, err := p.file.Seek(p.offset, io.SeekStart); err != nil {
 		return BlobEntry{}, err
 	}
-	if _, err := io.Copy(p.file, io.MultiReader(bytes.NewReader(itemHdr), blob.Stream)); err != nil {
+	if _, err := p.file.Write(buildItemHeader(encoding, finalLength)); err != nil {
 		return BlobEntry{}, err
 	}
-	p.offset = payloadStart + int64(blob.StoredLength)
-	ent := BlobEntry{blob.SHA256, uint32(payloadStart), uint32(blob.StoredLength), uint32(blob.FinalLength), blob.Encoding}
-	if _, err := p.file.WriteAt(buildSlot(ent), int64(PackV2HeaderSize+len(p.entries)*PackV2SlotSize)); err != nil {
+	if err := writePayload(p.file); err != nil {
 		return BlobEntry{}, err
 	}
-	p.entries = append(p.entries, ent)
-	return ent, nil
+	p.offset = payloadStart + int64(storedLength)
+	entry := BlobEntry{
+		SHA256:       sha,
+		DataOffset:   uint32(payloadStart),
+		StoredLength: storedLength,
+		FinalLength:  finalLength,
+		Encoding:     encoding,
+	}
+	if writeSlot {
+		if _, err := p.file.WriteAt(buildSlot(entry), int64(PackV2HeaderSize+len(p.entries)*PackV2SlotSize)); err != nil {
+			return BlobEntry{}, err
+		}
+	}
+	p.entries = append(p.entries, entry)
+	return entry, nil
 }
 
 func (p *IncrementalPack) lookupLocked(target [32]byte) (BlobEntry, bool) {
@@ -180,6 +213,10 @@ func buildSlot(e BlobEntry) []byte {
 
 // Seal marks the pack sealed without syncing; caller syncs if durability is needed.
 func (p *IncrementalPack) Seal(ctx context.Context) error {
+	return p.seal(ctx, true)
+}
+
+func (p *IncrementalPack) seal(ctx context.Context, recordSlotsFull bool) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.sealed {
@@ -188,7 +225,7 @@ func (p *IncrementalPack) Seal(ctx context.Context) error {
 	if err := p.verifyOpenLocked(); err != nil {
 		return err
 	}
-	if uint32(len(p.entries)) == p.slots {
+	if recordSlotsFull && uint32(len(p.entries)) == p.slots {
 		packSlotsFullMu.Lock()
 		packSlotsFullCount++
 		count := packSlotsFullCount

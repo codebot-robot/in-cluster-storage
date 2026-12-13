@@ -21,7 +21,6 @@ import (
 	"compress/zlib"
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -40,7 +39,9 @@ const (
 
 	attributeCompactMaxInputPackBytes = "blob.compact.max_input_pack_bytes"
 	attributeCompactTargetPackBytes   = "blob.compact.target_pack_bytes"
+	attributeCompactCandidates        = "blob.compact.candidates"
 	attributeCompactInputPacks        = "blob.compact.input_packs"
+	attributeCompactOutputPackKey     = "blob.compact.output_pack_key"
 	attributeCompactBlobs             = "blob.compact.blobs"
 	attributeCompactBytesRead         = "blob.compact.bytes_read"
 	attributeCompactBytesWritten      = "blob.compact.bytes_written"
@@ -63,20 +64,22 @@ type CompactPacksResult struct {
 
 type compactInputPack struct {
 	key     string
-	version uint8
 	entries []BlobEntry
 }
 
-// CompactPacks merges small packs under blobs/ into one sealed version-2 pack
-// with as many slots as unique entries. Input packs are left in place.
+// CompactPacks merges small version-2 packs under blobs/ into one sealed
+// version-2 pack with as many slots as unique entries. Input packs are left in
+// place and the store's in-memory index is not updated for the output pack.
 func (s *Store) CompactPacks(ctx context.Context, options CompactPacksOptions) (CompactPacksResult, error) {
 	ctx, span := scoped.StartSpan(ctx, spanCompactPacks,
 		attribute.Int64(attributeCompactMaxInputPackBytes, options.MaxInputPackBytes),
 		attribute.Int64(attributeCompactTargetPackBytes, options.TargetPackBytes),
 	)
-	result, err := s.compactPacks(ctx, options)
+	result, candidates, err := s.compactPacks(ctx, options)
 	span.SetAttributes(
+		attribute.Int64(attributeCompactCandidates, candidates),
 		attribute.Int64(attributeCompactInputPacks, int64(len(result.InputPackKeys))),
+		attribute.String(attributeCompactOutputPackKey, result.OutputPackKey),
 		attribute.Int64(attributeCompactBlobs, result.BlobsCopied),
 		attribute.Int64(attributeCompactBytesRead, result.BytesRead),
 		attribute.Int64(attributeCompactBytesWritten, result.BytesWritten),
@@ -85,19 +88,29 @@ func (s *Store) CompactPacks(ctx context.Context, options CompactPacksOptions) (
 	return result, err
 }
 
-func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (CompactPacksResult, error) {
+func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (CompactPacksResult, int64, error) {
 	if options.MaxInputPackBytes <= 0 || options.TargetPackBytes <= 0 {
-		return CompactPacksResult{}, fmt.Errorf("max input pack bytes (%d) and target pack bytes (%d) must be positive", options.MaxInputPackBytes, options.TargetPackBytes)
+		return CompactPacksResult{}, 0, fmt.Errorf("max input pack bytes (%d) and target pack bytes (%d) must be positive", options.MaxInputPackBytes, options.TargetPackBytes)
+	}
+	if options.TargetPackBytes <= options.MaxInputPackBytes {
+		return CompactPacksResult{}, 0, fmt.Errorf("target pack bytes (%d) must exceed max input pack bytes (%d)", options.TargetPackBytes, options.MaxInputPackBytes)
+	}
+	if options.TargetPackBytes > int64(math.MaxUint32)-options.MaxInputPackBytes {
+		return CompactPacksResult{}, 0, fmt.Errorf("target pack bytes (%d) plus max input pack bytes (%d) exceeds uint32 pack offset limit", options.TargetPackBytes, options.MaxInputPackBytes)
 	}
 	objects, err := s.backend.ListObjects(ctx, "", "blobs/")
 	if err != nil {
-		return CompactPacksResult{}, fmt.Errorf("list blobs: %w", err)
+		return CompactPacksResult{}, 0, fmt.Errorf("list blobs: %w", err)
 	}
 	var candidates []ObjectEntry
 	for _, object := range objects {
 		if strings.HasSuffix(object.Key, ".pack") && object.Size < options.MaxInputPackBytes {
 			candidates = append(candidates, object)
 		}
+	}
+	candidateCount := int64(len(candidates))
+	if len(candidates) < 2 {
+		return CompactPacksResult{}, candidateCount, nil
 	}
 	sort.Slice(candidates, func(i, j int) bool {
 		if !candidates[i].LastModified.Equal(candidates[j].LastModified) {
@@ -106,110 +119,91 @@ func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (
 		return candidates[i].Key < candidates[j].Key
 	})
 
-	var selected []ObjectEntry
+	var result CompactPacksResult
+	var inputs []compactInputPack
 	var selectedBytes int64
+	written := make(map[[32]byte]bool)
 	for _, candidate := range candidates {
-		selected = append(selected, candidate)
+		packFile, rawTable, loadErr := s.loadPackTable(ctx, candidate.Key)
+		if loadErr != nil {
+			return result, candidateCount, fmt.Errorf("load pack table %s: %w", candidate.Key, loadErr)
+		}
+		result.BytesRead += int64(len(rawTable))
+		if packFile.Version == VersionV1 {
+			continue
+		}
+
+		entries := append([]BlobEntry(nil), packFile.Entries...)
+		sort.Slice(entries, func(i, j int) bool { return entries[i].DataOffset < entries[j].DataOffset })
+		for _, entry := range entries {
+			written[entry.SHA256] = false
+		}
+		inputs = append(inputs, compactInputPack{key: candidate.Key, entries: entries})
+		result.InputPackKeys = append(result.InputPackKeys, candidate.Key)
 		selectedBytes += candidate.Size
 		if selectedBytes >= options.TargetPackBytes {
 			break
 		}
 	}
-	if len(selected) < 2 {
-		return CompactPacksResult{}, nil
-	}
-
-	result := CompactPacksResult{InputPackKeys: make([]string, 0, len(selected))}
-	inputs := make([]compactInputPack, 0, len(selected))
-	uniqueSHAs := make(map[[32]byte]struct{})
-	for _, candidate := range selected {
-		packFile, rawTable, loadErr := s.loadPackTable(ctx, candidate.Key)
-		if loadErr != nil {
-			return result, fmt.Errorf("load pack table %s: %w", candidate.Key, loadErr)
-		}
-		result.BytesRead += int64(len(rawTable))
-		result.InputPackKeys = append(result.InputPackKeys, candidate.Key)
-
-		entries := append([]BlobEntry(nil), packFile.Entries...)
-		sort.Slice(entries, func(i, j int) bool { return entries[i].DataOffset < entries[j].DataOffset })
-		for _, entry := range entries {
-			uniqueSHAs[entry.SHA256] = struct{}{}
-		}
-		inputs = append(inputs, compactInputPack{key: candidate.Key, version: packFile.Version, entries: entries})
-	}
-	if len(uniqueSHAs) == 0 {
-		return CompactPacksResult{}, nil
-	}
-	if uint64(len(uniqueSHAs)) > math.MaxUint32 {
-		return result, fmt.Errorf("unique blob count %d exceeds uint32", len(uniqueSHAs))
+	if len(inputs) < 2 || len(written) == 0 {
+		return CompactPacksResult{BytesRead: result.BytesRead}, candidateCount, nil
 	}
 
 	tempPackFile, err := tempfile.Create("", "objectfs-pack-compact-*")
 	if err != nil {
-		return result, fmt.Errorf("create temp packfile: %w", err)
+		return result, candidateCount, fmt.Errorf("create temp packfile: %w", err)
 	}
 	defer tempPackFile.CloseAndLog(ctx)
 
-	outputPack, err := NewIncrementalPackFromFile(tempPackFile.File, uint32(len(uniqueSHAs)))
+	outputPack, err := NewIncrementalPackFromFile(tempPackFile.File, uint32(len(written)))
 	if err != nil {
-		return result, fmt.Errorf("initialize output pack: %w", err)
-	}
-	if _, err := tempPackFile.Seek(outputPack.offset, io.SeekStart); err != nil {
-		return result, fmt.Errorf("seek temp packfile: %w", err)
+		return result, candidateCount, fmt.Errorf("initialize output pack: %w", err)
 	}
 
-	written := make(map[[32]byte]int64, len(uniqueSHAs))
 	for _, input := range inputs {
 		bytesRead, copyErr := s.copyInputPack(ctx, input, outputPack, written)
 		result.BytesRead += bytesRead
 		if copyErr != nil {
-			return result, copyErr
+			return result, candidateCount, copyErr
 		}
 	}
-	if err := outputPack.Seal(ctx); err != nil {
-		return result, fmt.Errorf("seal output pack: %w", err)
+	if err := outputPack.seal(ctx, false); err != nil {
+		return result, candidateCount, fmt.Errorf("seal output pack: %w", err)
 	}
 	if _, err := tempPackFile.Seek(0, io.SeekStart); err != nil {
-		return result, fmt.Errorf("seek sealed packfile: %w", err)
+		return result, candidateCount, fmt.Errorf("seek sealed packfile: %w", err)
 	}
 	packHasher := sha256.New()
 	bytesWritten, err := io.Copy(packHasher, tempPackFile.File)
 	if err != nil {
-		return result, fmt.Errorf("hash sealed packfile: %w", err)
+		return result, candidateCount, fmt.Errorf("hash sealed packfile: %w", err)
 	}
 	if _, err := tempPackFile.Seek(0, io.SeekStart); err != nil {
-		return result, fmt.Errorf("rewind sealed packfile: %w", err)
+		return result, candidateCount, fmt.Errorf("rewind sealed packfile: %w", err)
 	}
 
 	outputPackKey := s.packKey(hex.EncodeToString(packHasher.Sum(nil)), outputPack.Count())
 	packStream := NewByteStreamFromReadSeekCloser(tempPackFile, bytesWritten)
-	if err := s.PutPackFile(ctx, outputPackKey, packStream, outputPack.Entries(), nil); err != nil {
-		return result, err
+	if _, err := s.backend.PutObject(ctx, "", outputPackKey, packStream); err != nil {
+		return result, candidateCount, fmt.Errorf("write output packfile %s: %w", outputPackKey, err)
 	}
 	if err := packStream.Close(); err != nil {
-		return result, fmt.Errorf("close packfile stream %s: %w", outputPackKey, err)
+		return result, candidateCount, fmt.Errorf("close packfile stream %s: %w", outputPackKey, err)
 	}
 
 	result.OutputPackKey = outputPackKey
 	result.BlobsCopied = int64(outputPack.Count())
 	result.BytesWritten = bytesWritten
-	return result, nil
+	return result, candidateCount, nil
 }
 
-func (s *Store) copyInputPack(ctx context.Context, pack compactInputPack, outputPack *IncrementalPack, written map[[32]byte]int64) (int64, error) {
+func (s *Store) copyInputPack(ctx context.Context, pack compactInputPack, outputPack *IncrementalPack, written map[[32]byte]bool) (int64, error) {
 	if len(pack.entries) == 0 {
 		return 0, nil
 	}
 	firstOffset := int64(pack.entries[0].DataOffset)
-	var lastEndOffset int64
-	for i, entry := range pack.entries {
-		entryStart := int64(entry.DataOffset)
-		if i > 0 && entryStart < lastEndOffset {
-			return 0, fmt.Errorf("pack %s has overlapping entries at offset %d", pack.key, entryStart)
-		}
-		lastEndOffset = entryStart + int64(entry.StoredLength)
-	}
-	rangeLength := lastEndOffset - firstOffset
+	lastEntry := pack.entries[len(pack.entries)-1]
+	rangeLength := int64(lastEntry.DataOffset) + int64(lastEntry.StoredLength) - firstOffset
 
 	var reader io.Reader = bytes.NewReader(nil)
 	finishStream := func(readErr error) error { return readErr }
@@ -252,68 +246,39 @@ func (s *Store) copyInputPack(ctx context.Context, pack compactInputPack, output
 			streamOffset += gap
 		}
 
-		encoding, finalLength, payloadLength := entry.Encoding, int64(entry.FinalLength), int64(entry.StoredLength)
-		if pack.version == VersionV1 {
-			if payloadLength < BlobItemHeaderSize {
-				return bytesRead, finishStream(fmt.Errorf("pack %s v1 entry too short: %d", pack.key, payloadLength))
-			}
-			var itemHeaderBytes [BlobItemHeaderSize]byte
-			headerRead, err := io.ReadFull(reader, itemHeaderBytes[:])
-			bytesRead += int64(headerRead)
+		if written[entry.SHA256] {
+			readPayload, err := verifyAndCopyBlob(reader, io.Discard, entry)
+			bytesRead += readPayload
 			if err != nil {
-				return bytesRead, finishStream(fmt.Errorf("read v1 item header in pack %s: %w", pack.key, err))
-			}
-			encoding = binary.BigEndian.Uint32(itemHeaderBytes[0:4])
-			finalLength = int64(binary.BigEndian.Uint32(itemHeaderBytes[4:8]))
-			payloadLength -= BlobItemHeaderSize
-		}
-
-		seenFinalLength, duplicate := written[entry.SHA256]
-		var destination io.Writer = io.Discard
-		var payloadStart int64
-		if !duplicate {
-			payloadStart = outputPack.offset + int64(BlobItemHeaderSize)
-			if payloadStart+payloadLength > math.MaxUint32 || finalLength > math.MaxUint32 {
-				return bytesRead, finishStream(fmt.Errorf("output pack exceeds uint32 offset limit"))
-			}
-			if _, err := outputPack.file.Write(buildItemHeader(encoding, uint32(finalLength))); err != nil {
-				return bytesRead, finishStream(fmt.Errorf("write item header: %w", err))
-			}
-			destination = outputPack.file
-		}
-
-		readPayload, err := verifyAndCopyBlob(reader, destination, entry.SHA256, encoding, payloadLength, finalLength)
-		bytesRead += readPayload
-		if err != nil {
-			return bytesRead, finishStream(fmt.Errorf("pack %s: %w", pack.key, err))
-		}
-		if duplicate {
-			if finalLength != seenFinalLength {
-				return bytesRead, finishStream(fmt.Errorf("pack %s: blob %x length mismatch: got %d, want %d", pack.key, entry.SHA256, finalLength, seenFinalLength))
+				return bytesRead, finishStream(fmt.Errorf("pack %s: %w", pack.key, err))
 			}
 		} else {
-			outputPack.offset = payloadStart + payloadLength
-			outputPack.entries = append(outputPack.entries, BlobEntry{
-				SHA256:       entry.SHA256,
-				DataOffset:   uint32(payloadStart),
-				StoredLength: uint32(payloadLength),
-				FinalLength:  uint32(finalLength),
-				Encoding:     encoding,
+			var readPayload int64
+			_, err := outputPack.appendStream(entry.SHA256, entry.Encoding, entry.StoredLength, entry.FinalLength, func(destination io.Writer) error {
+				var verifyErr error
+				readPayload, verifyErr = verifyAndCopyBlob(reader, destination, entry)
+				return verifyErr
 			})
-			written[entry.SHA256] = finalLength
+			bytesRead += readPayload
+			if err != nil {
+				return bytesRead, finishStream(fmt.Errorf("pack %s: %w", pack.key, err))
+			}
+			written[entry.SHA256] = true
 		}
 		streamOffset = entryOffset + int64(entry.StoredLength)
 	}
 	return bytesRead, finishStream(nil)
 }
 
-func verifyAndCopyBlob(source io.Reader, destination io.Writer, expectedSHA [32]byte, encoding uint32, payloadLength, finalLength int64) (int64, error) {
+func verifyAndCopyBlob(source io.Reader, destination io.Writer, entry BlobEntry) (int64, error) {
+	payloadLength := int64(entry.StoredLength)
+	finalLength := int64(entry.FinalLength)
 	limited := &io.LimitedReader{R: source, N: payloadLength}
 	hasher := sha256.New()
 	var decodedBytes int64
 	var err error
 
-	switch encoding {
+	switch entry.Encoding {
 	case EncodingRaw, EncodingChunked:
 		decodedBytes, err = io.Copy(io.MultiWriter(destination, hasher), limited)
 	case EncodingCompressed:
@@ -324,22 +289,22 @@ func verifyAndCopyBlob(source io.Reader, destination io.Writer, expectedSHA [32]
 			err = errors.Join(err, zlibReader.Close())
 		}
 	default:
-		return 0, fmt.Errorf("blob %x unsupported encoding %d", expectedSHA, encoding)
+		return 0, fmt.Errorf("blob %x unsupported encoding %d", entry.SHA256, entry.Encoding)
 	}
 	readBytes := payloadLength - limited.N
 	if err != nil {
-		return readBytes, fmt.Errorf("verify blob %x: %w", expectedSHA, err)
+		return readBytes, fmt.Errorf("verify blob %x: %w", entry.SHA256, err)
 	}
 	if limited.N != 0 {
-		return readBytes, fmt.Errorf("blob %x has %d unread payload bytes", expectedSHA, limited.N)
+		return readBytes, fmt.Errorf("blob %x has %d unread payload bytes", entry.SHA256, limited.N)
 	}
 	if decodedBytes != finalLength {
-		return readBytes, fmt.Errorf("blob %x length mismatch: got %d, want %d", expectedSHA, decodedBytes, finalLength)
+		return readBytes, fmt.Errorf("blob %x length mismatch: got %d, want %d", entry.SHA256, decodedBytes, finalLength)
 	}
 	var actualSHA [32]byte
 	copy(actualSHA[:], hasher.Sum(nil))
-	if actualSHA != expectedSHA {
-		return readBytes, fmt.Errorf("blob %x checksum mismatch: got %x", expectedSHA, actualSHA)
+	if actualSHA != entry.SHA256 {
+		return readBytes, fmt.Errorf("blob %x checksum mismatch: got %x", entry.SHA256, actualSHA)
 	}
 	return readBytes, nil
 }

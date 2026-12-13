@@ -21,6 +21,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
+	"maps"
+	"math"
 	"reflect"
 	"sort"
 	"strings"
@@ -33,11 +35,23 @@ func TestCompactPacks(t *testing.T) {
 	backend := newTestMemoryBackend()
 	store := NewStore(backend, DefaultLargeBlobThreshold)
 
+	for _, invalid := range []CompactPacksOptions{
+		{MaxInputPackBytes: 100 * 1024, TargetPackBytes: 100 * 1024},
+		{MaxInputPackBytes: 100 * 1024, TargetPackBytes: 50 * 1024},
+		{MaxInputPackBytes: 1, TargetPackBytes: math.MaxUint32},
+		{MaxInputPackBytes: 1 << 31, TargetPackBytes: (1 << 31) + 1},
+	} {
+		if _, err := store.CompactPacks(ctx, invalid); err == nil {
+			t.Fatalf("CompactPacks(%+v) succeeded, want error", invalid)
+		}
+	}
+
 	payloadA := []byte("alpha-payload")
 	payloadB := bytes.Repeat([]byte("compressible-bravo-"), 64)
 	payloadC := []byte("charlie-payload")
 	payloadD := []byte("delta-payload")
 	payloadLarge := bytes.Repeat([]byte("oversized-"), 256)
+	payloadV1 := []byte("v1-only-payload")
 
 	putPack := func(key string, modified time.Time, slots uint32, payloads ...[]byte) {
 		t.Helper()
@@ -59,10 +73,31 @@ func TestCompactPacks(t *testing.T) {
 	}
 
 	baseTime := time.Date(2026, 12, 13, 1, 0, 0, 0, time.UTC)
+	encodedV1, err := EncodeBlob(ctx, NewByteStreamFromBytes(payloadV1), true)
+	if err != nil {
+		t.Fatalf("EncodeBlob v1: %v", err)
+	}
+	var v1Buffer bytes.Buffer
+	if _, err := WritePackfileV1(&v1Buffer, []*EncodedBlob{encodedV1}); err != nil {
+		t.Fatalf("WritePackfileV1: %v", err)
+	}
+	backend.mu.Lock()
+	backend.objects["blobs/v1-oldest-1.pack"] = testMemoryObject{data: v1Buffer.Bytes(), modTime: baseTime.Add(-2 * time.Second)}
+	backend.mu.Unlock()
+
 	putPack("blobs/z-first-2.pack", baseTime, DefaultPackSlots, payloadA, payloadB)
 	putPack("blobs/m-second-2.pack", baseTime.Add(time.Second), DefaultPackSlots, payloadB, payloadC)
 	putPack("blobs/a-third-1.pack", baseTime.Add(time.Second), DefaultPackSlots, payloadD)
 	putPack("blobs/large-1.pack", baseTime.Add(-time.Second), DefaultPackSlots*4, payloadLarge)
+
+	if err := store.RefreshIndexes(ctx); err != nil {
+		t.Fatalf("RefreshIndexes: %v", err)
+	}
+	store.mu.RLock()
+	wantPackIndexes := maps.Clone(store.packIndexes)
+	wantSHAToLocation := maps.Clone(store.shaToLocation)
+	wantLocalPacks := maps.Clone(store.localPacks)
+	store.mu.RUnlock()
 
 	result, err := store.CompactPacks(ctx, CompactPacksOptions{
 		MaxInputPackBytes: 100 * 1024,
@@ -70,6 +105,17 @@ func TestCompactPacks(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("CompactPacks: %v", err)
+	}
+
+	store.mu.RLock()
+	gotPackIndexes := maps.Clone(store.packIndexes)
+	gotSHAToLocation := maps.Clone(store.shaToLocation)
+	gotLocalPacks := maps.Clone(store.localPacks)
+	store.mu.RUnlock()
+	if !reflect.DeepEqual(gotPackIndexes, wantPackIndexes) ||
+		!reflect.DeepEqual(gotSHAToLocation, wantSHAToLocation) ||
+		!reflect.DeepEqual(gotLocalPacks, wantLocalPacks) {
+		t.Fatalf("CompactPacks modified Store in-memory index")
 	}
 
 	wantInputs := []string{"blobs/z-first-2.pack", "blobs/a-third-1.pack", "blobs/m-second-2.pack"}
