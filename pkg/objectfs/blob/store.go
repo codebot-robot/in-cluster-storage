@@ -18,9 +18,11 @@ package blob
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -28,7 +30,9 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -38,6 +42,7 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/tempfile"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
 )
@@ -61,6 +66,12 @@ const (
 	attributeRefreshPackTablesFromStore = "blob.refresh.pack_tables_from_store"
 	attributeRefreshPacksIndexed        = "blob.refresh.packs_indexed"
 	attributeRefreshBlobsIndexed        = "blob.refresh.blobs_indexed"
+
+	attributeLookupOutcome = "blob.lookup.outcome"
+
+	lookupOutcomeRange    = "range"
+	lookupOutcomeRelist   = "relist"
+	lookupOutcomeFallback = "fallback"
 )
 
 // ErrNotFound is returned when a requested blob does not exist in the store.
@@ -118,6 +129,7 @@ type Store struct {
 	packIndexes   map[string][]BlobEntry      // packKey -> sorted entries
 	shaToLocation map[string]BlobLocation     // sha256Hex -> location
 	localPacks    map[string]*IncrementalPack // packKey -> local open or sealed pack
+	volumePacks   map[string][]packRange      // volumeID -> sorted by first, last, key
 	tableCache    *packTableCache
 
 	refreshGroup singleflight.Group
@@ -135,6 +147,7 @@ func NewStore(backend ObjectStorageBackend, largeThreshold int64) *Store {
 		packIndexes:    make(map[string][]BlobEntry),
 		shaToLocation:  make(map[string]BlobLocation),
 		localPacks:     make(map[string]*IncrementalPack),
+		volumePacks:    make(map[string][]packRange),
 	}
 }
 
@@ -210,6 +223,7 @@ func (s *Store) PutPackFile(ctx context.Context, packKey string, stream ByteStre
 	}
 	s.mu.Lock()
 	s.packIndexes[packKey] = entries
+	s.recordPackRangeLocked(packKey)
 	if localPack != nil {
 		localPack.RecordRead(s.now())
 		s.localPacks[packKey] = localPack
@@ -311,6 +325,7 @@ func (s *Store) PutBlobs(ctx context.Context, volumeID string, packTime time.Tim
 
 	s.mu.Lock()
 	s.packIndexes[packFileKey] = packFile.Entries
+	s.recordPackRangeLocked(packFileKey)
 	for _, entry := range packFile.Entries {
 		s.shaToLocation[entry.SHA256Hex()] = BlobLocation{
 			IsStandalone: false,
@@ -409,6 +424,7 @@ func (s *Store) refreshIndexes(ctx context.Context) (err error) {
 	for _, objectEntry := range packObjects {
 		if strings.HasSuffix(objectEntry.Key, ".pack") {
 			recordPack(objectEntry.Key)
+			s.recordPackRangeLocked(objectEntry.Key)
 		}
 	}
 	s.mu.Unlock()
@@ -641,16 +657,175 @@ func (s *Store) readLocatedBlob(ctx context.Context, sha256Hex string, loc BlobL
 
 // GetBlob retrieves a blob as a ByteStream directly.
 func (s *Store) GetBlob(ctx context.Context, sha256Hex string) (ByteStream, error) {
-	s.mu.RLock()
-	loc, found := s.shaToLocation[sha256Hex]
-	var localPack *IncrementalPack
-	if found && loc.PackKey != "" {
-		localPack = s.localPacks[loc.PackKey]
-	}
-	s.mu.RUnlock()
+	return s.GetBlobByPackTime(ctx, "", sha256Hex, 0)
+}
 
-	if found {
-		return s.readLocatedBlob(ctx, sha256Hex, loc, localPack)
+// GetBlobByPackTime retrieves a blob, first searching packs under
+// packs/<volumeID>/ whose key range contains packTimeUnixNano. On a miss it
+// checks the in-memory SHA-256 map before re-listing packs/<volumeID>/ once;
+// otherwise it falls back to today's path.
+func (s *Store) GetBlobByPackTime(ctx context.Context, volumeID, sha256Hex string, packTimeUnixNano int64) (ByteStream, error) {
+	outcome := lookupOutcomeFallback
+	defer func() {
+		if span := trace.SpanFromContext(ctx); span.IsRecording() {
+			span.SetAttributes(attribute.String(attributeLookupOutcome, outcome))
+		}
+	}()
+	if volumeID != "" && packTimeUnixNano > 0 {
+		if stream, rangeOutcome := s.getBlobByPackRange(ctx, volumeID, sha256Hex, packTimeUnixNano); stream != nil {
+			outcome = rangeOutcome
+			return stream, nil
+		}
+	}
+	return s.getBlobFallback(ctx, sha256Hex)
+}
+
+type packRange struct {
+	first, last int64
+	key         string
+}
+
+func parsePackKey(key string) (string, packRange, bool) {
+	rest, ok := strings.CutPrefix(key, "packs/")
+	volumeID, fileName, hasSlash := strings.Cut(rest, "/")
+	stem, hasSuffix := strings.CutSuffix(fileName, ".pack")
+	parts := strings.SplitN(stem, "-", 3)
+	if !ok || !hasSlash || !hasSuffix || volumeID == "" || strings.Contains(fileName, "/") || len(parts) != 3 || parts[2] == "" {
+		return "", packRange{}, false
+	}
+	first, firstErr := strconv.ParseInt(parts[0], 10, 64)
+	last, lastErr := strconv.ParseInt(parts[1], 10, 64)
+	if firstErr != nil || lastErr != nil || first < 0 || last < first {
+		return "", packRange{}, false
+	}
+	return volumeID, packRange{first: first, last: last, key: key}, true
+}
+
+func comparePackRanges(left, right packRange) int {
+	return cmp.Or(cmp.Compare(left.first, right.first), cmp.Compare(left.last, right.last), strings.Compare(left.key, right.key))
+}
+
+func (s *Store) recordPackRangeLocked(packKey string) {
+	volumeID, item, ok := parsePackKey(packKey)
+	if !ok {
+		return
+	}
+	ranges := s.volumePacks[volumeID]
+	if index, found := slices.BinarySearchFunc(ranges, item, comparePackRanges); !found {
+		s.volumePacks[volumeID] = slices.Insert(ranges, index, item)
+	}
+}
+
+func (s *Store) candidatePackKeys(volumeID string, packTimeUnixNano int64) []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var candidates []string
+	for _, item := range s.volumePacks[volumeID] {
+		if item.first > packTimeUnixNano {
+			break
+		}
+		if item.last >= packTimeUnixNano {
+			candidates = append(candidates, item.key)
+		}
+	}
+	return candidates
+}
+
+func (s *Store) listVolumePacks(ctx context.Context, volumeID string) error {
+	objects, err := s.backend.ListObjects(ctx, "", "packs/"+volumeID+"/")
+	if err != nil {
+		return fmt.Errorf("list packs for volume %s: %w", volumeID, err)
+	}
+	ranges := make([]packRange, 0, len(objects))
+	for _, objectEntry := range objects {
+		if parsedVolume, item, ok := parsePackKey(objectEntry.Key); ok && parsedVolume == volumeID {
+			ranges = append(ranges, item)
+		}
+	}
+	slices.SortFunc(ranges, comparePackRanges)
+	s.mu.Lock()
+	s.volumePacks[volumeID] = ranges
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *Store) loadCandidatePackTable(ctx context.Context, packKey string) (*PackFile, *IncrementalPack, error) {
+	s.mu.RLock()
+	entries, indexed := s.packIndexes[packKey]
+	localPack := s.localPacks[packKey]
+	cache := s.tableCache
+	s.mu.RUnlock()
+	if indexed {
+		return &PackFile{Version: VersionV2, Entries: entries}, localPack, nil
+	}
+	if cache != nil {
+		if cachedPack, err := cache.load(path.Base(packKey)); err == nil {
+			return cachedPack, localPack, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			scoped.Log(ctx).Info("cached pack table unreadable; refetching", "path", packKey, "err", err)
+		}
+	}
+	packFile, rawTable, err := s.loadPackTable(ctx, packKey)
+	if err == nil && cache != nil {
+		cache.store(ctx, path.Base(packKey), rawTable)
+	}
+	return packFile, localPack, err
+}
+
+func (s *Store) lookupLocation(sha256Hex string) (BlobLocation, *IncrementalPack, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	location, found := s.shaToLocation[sha256Hex]
+	if !found {
+		return BlobLocation{}, nil, false
+	}
+	return location, s.localPacks[location.PackKey], true
+}
+
+func (s *Store) getBlobByPackRange(ctx context.Context, volumeID, sha256Hex string, packTimeUnixNano int64) (ByteStream, string) {
+	shaBytes, err := hex.DecodeString(sha256Hex)
+	if err != nil || len(shaBytes) != sha256.Size {
+		return nil, ""
+	}
+	var targetSHA [32]byte
+	copy(targetSHA[:], shaBytes)
+
+	for _, outcome := range []string{lookupOutcomeRange, lookupOutcomeRelist} {
+		for _, packKey := range s.candidatePackKeys(volumeID, packTimeUnixNano) {
+			packFile, localPack, err := s.loadCandidatePackTable(ctx, packKey)
+			if err != nil {
+				continue
+			}
+			entry, found := packFile.Lookup(targetSHA)
+			if !found {
+				continue
+			}
+			stream, err := s.readLocatedBlob(ctx, sha256Hex, BlobLocation{PackKey: packKey, PackVersion: packFile.Version, Entry: entry}, localPack)
+			if err != nil {
+				continue
+			}
+			return stream, outcome
+		}
+		if outcome == lookupOutcomeRelist {
+			break
+		}
+		if location, localPack, found := s.lookupLocation(sha256Hex); found {
+			stream, err := s.readLocatedBlob(ctx, sha256Hex, location, localPack)
+			if err == nil {
+				return stream, lookupOutcomeFallback
+			}
+			scoped.Log(ctx).V(2).Info("in-memory blob location unreadable; relisting volume packs", "blob", sha256Hex, "pack", location.PackKey, "err", err)
+		}
+		if err := s.listVolumePacks(ctx, volumeID); err != nil {
+			return nil, ""
+		}
+	}
+	return nil, ""
+}
+
+func (s *Store) getBlobFallback(ctx context.Context, sha256Hex string) (ByteStream, error) {
+	if location, localPack, found := s.lookupLocation(sha256Hex); found {
+		return s.readLocatedBlob(ctx, sha256Hex, location, localPack)
 	}
 
 	// 1. Try standalone loose blob directly
@@ -678,18 +853,11 @@ func (s *Store) GetBlob(ctx context.Context, sha256Hex string) (ByteStream, erro
 	// TODO: cache miss rate limiting to avoid refreshing on every unknown blob
 	refreshErr := s.RefreshIndexes(ctx)
 
-	s.mu.RLock()
-	loc, found = s.shaToLocation[sha256Hex]
-	if found && loc.PackKey != "" {
-		localPack = s.localPacks[loc.PackKey]
-	}
-	s.mu.RUnlock()
-
-	if found {
-		if loc.IsStandalone && looseDecodeErr != nil {
+	if location, localPack, found := s.lookupLocation(sha256Hex); found {
+		if location.IsStandalone && looseDecodeErr != nil {
 			return nil, looseDecodeErr
 		}
-		return s.readLocatedBlob(ctx, sha256Hex, loc, localPack)
+		return s.readLocatedBlob(ctx, sha256Hex, location, localPack)
 	}
 
 	if refreshErr != nil {
