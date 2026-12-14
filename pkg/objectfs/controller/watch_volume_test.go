@@ -440,6 +440,20 @@ func TestCheckpoint_DeliveredToLateWatcher(t *testing.T) {
 	default:
 	}
 
+	if _, err := client.AckCheckpoint(ctx, &pb.AckCheckpointRequest{
+		VolumeId:       "other-volume",
+		RequestId:      event.GetCheckpointRequestId(),
+		StreamPosition: 9999,
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("AckCheckpoint for wrong volume status = %v, want %v (err: %v)", status.Code(err), codes.InvalidArgument, err)
+	}
+
+	select {
+	case result := <-done:
+		t.Fatalf("Checkpoint completed after wrong-volume AckCheckpoint: %+v", result)
+	default:
+	}
+
 	const expectedPosition uint64 = 4242
 	if _, err := client.AckCheckpoint(ctx, &pb.AckCheckpointRequest{
 		VolumeId:       volumeID,
