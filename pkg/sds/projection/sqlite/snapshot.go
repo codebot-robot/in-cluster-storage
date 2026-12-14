@@ -147,7 +147,7 @@ func RestoreSnapshotKey(ctx context.Context, backend objectstore.Backend, stream
 		}
 	}()
 
-	if err := backend.GetObject(ctx, "", key, 0, 0, outFile); err != nil {
+	if _, err := backend.GetObject(ctx, "", key, 0, 0, outFile); err != nil {
 		removeAndLog(targetPath, "incomplete restore file")
 		return nil, 0, fmt.Errorf("failed to download snapshot %q: %w", key, err)
 	}
@@ -293,7 +293,7 @@ func BuildSnapshot(ctx context.Context, streamID string, payloads [][]byte, back
 // DownloadSnapshotBytes retrieves raw snapshot SQLite file bytes from the object store.
 func DownloadSnapshotBytes(ctx context.Context, backend objectstore.Backend, key string) ([]byte, error) {
 	var buf bytes.Buffer
-	if err := backend.GetObject(ctx, "", key, 0, 0, &buf); err != nil {
+	if _, err := backend.GetObject(ctx, "", key, 0, 0, &buf); err != nil {
 		return nil, fmt.Errorf("failed to get snapshot bytes for %q: %w", key, err)
 	}
 	return buf.Bytes(), nil

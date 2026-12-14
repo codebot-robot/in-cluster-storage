@@ -110,29 +110,29 @@ func (b *Backend) PutObject(ctx context.Context, volumeID, key string, stream bl
 	return etag, nil
 }
 
-func (b *Backend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) error {
+func (b *Backend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) (string, error) {
 	targetPath := b.objectPath(volumeID, key)
 	f, err := os.Open(targetPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return fmt.Errorf("object %s not found in volume %s: %w: %w", key, volumeID, storeerrors.ErrNotFound, err)
+			return "", fmt.Errorf("object %s not found in volume %s: %w: %w", key, volumeID, storeerrors.ErrNotFound, err)
 		}
-		return err
+		return "", err
 	}
 	defer errutil.CloseAndLog(f, "backend object file")
 
 	st, err := f.Stat()
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	total := st.Size()
 	if offset >= total {
-		return nil
+		return "", nil
 	}
 	if offset > 0 {
 		if _, err := f.Seek(offset, io.SeekStart); err != nil {
-			return err
+			return "", err
 		}
 	}
 
@@ -142,7 +142,7 @@ func (b *Backend) GetObject(ctx context.Context, volumeID, key string, offset, l
 	}
 
 	_, err = io.CopyN(w, f, length)
-	return err
+	return "", err
 }
 
 func (b *Backend) DeleteObject(ctx context.Context, volumeID, key string) error {

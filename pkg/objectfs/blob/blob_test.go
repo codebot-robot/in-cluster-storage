@@ -84,19 +84,19 @@ func (backend *testMemoryBackend) PutObject(ctx context.Context, volumeID, key s
 	return fmt.Sprintf("%x", h), nil
 }
 
-func (backend *testMemoryBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) error {
+func (backend *testMemoryBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) (string, error) {
 	backend.mu.RLock()
 	defer backend.mu.RUnlock()
 
 	storageKey := backend.storageKey(volumeID, key)
 	obj, ok := backend.objects[storageKey]
 	if !ok {
-		return fmt.Errorf("object %s not found in volume %s: %w", key, volumeID, ErrObjectNotFound)
+		return "", fmt.Errorf("object %s not found in volume %s: %w", key, volumeID, ErrObjectNotFound)
 	}
 
 	total := int64(len(obj.data))
 	if offset >= total {
-		return nil
+		return "", nil
 	}
 	end := offset + length
 	if length <= 0 || end > total {
@@ -104,7 +104,7 @@ func (backend *testMemoryBackend) GetObject(ctx context.Context, volumeID, key s
 	}
 
 	_, err := w.Write(obj.data[offset:end])
-	return err
+	return "", err
 }
 
 func (backend *testMemoryBackend) DeleteObject(ctx context.Context, volumeID, key string) error {
@@ -1827,7 +1827,7 @@ func (b *refreshCountingBackend) ListObjects(ctx context.Context, volumeID, pref
 	return b.ObjectStorageBackend.ListObjects(ctx, volumeID, prefix)
 }
 
-func (b *refreshCountingBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) error {
+func (b *refreshCountingBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) (string, error) {
 	if strings.HasSuffix(key, ".pack") && offset == 0 {
 		b.packTableGets.Add(1)
 	}

@@ -25,8 +25,16 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 )
 
+// Options configures backend-specific expectations in RunBackendTests.
+type Options struct {
+	// ExpectVersion requires ListObjects entries and GetObject to report a
+	// non-empty version matching PutObject and changing across same-size
+	// overwrites. When false, both must leave the version empty ("unknown").
+	ExpectVersion bool
+}
+
 // RunBackendTests executes the full conformance suite against a Backend implementation.
-func RunBackendTests(t *testing.T, b objectstore.Backend) {
+func RunBackendTests(t *testing.T, b objectstore.Backend, options Options) {
 	ctx := t.Context()
 
 	t.Run("PutAndGet", func(t *testing.T) {
@@ -43,7 +51,7 @@ func RunBackendTests(t *testing.T, b objectstore.Backend) {
 		}
 
 		var buf bytes.Buffer
-		if err := b.GetObject(ctx, "", key, 0, 0, &buf); err != nil {
+		if _, err := b.GetObject(ctx, "", key, 0, 0, &buf); err != nil {
 			t.Fatalf("GetObject failed: %v", err)
 		}
 		if !bytes.Equal(buf.Bytes(), content) {
@@ -62,7 +70,7 @@ func RunBackendTests(t *testing.T, b objectstore.Backend) {
 
 		// 1. Prefix range
 		var buf1 bytes.Buffer
-		if err := b.GetObject(ctx, "", key, 0, 10, &buf1); err != nil {
+		if _, err := b.GetObject(ctx, "", key, 0, 10, &buf1); err != nil {
 			t.Fatalf("GetObject [0:10] failed: %v", err)
 		}
 		if buf1.String() != "0123456789" {
@@ -71,7 +79,7 @@ func RunBackendTests(t *testing.T, b objectstore.Backend) {
 
 		// 2. Middle range
 		var buf2 bytes.Buffer
-		if err := b.GetObject(ctx, "", key, 10, 5, &buf2); err != nil {
+		if _, err := b.GetObject(ctx, "", key, 10, 5, &buf2); err != nil {
 			t.Fatalf("GetObject [10:15] failed: %v", err)
 		}
 		if buf2.String() != "ABCDE" {
@@ -80,7 +88,7 @@ func RunBackendTests(t *testing.T, b objectstore.Backend) {
 
 		// 3. Tail range (offset to EOF)
 		var buf3 bytes.Buffer
-		if err := b.GetObject(ctx, "", key, 26, 0, &buf3); err != nil {
+		if _, err := b.GetObject(ctx, "", key, 26, 0, &buf3); err != nil {
 			t.Fatalf("GetObject [26:] failed: %v", err)
 		}
 		if buf3.String() != "QRSTUVWXYZ" {
@@ -89,7 +97,7 @@ func RunBackendTests(t *testing.T, b objectstore.Backend) {
 
 		// 4. Past EOF range
 		var buf4 bytes.Buffer
-		if err := b.GetObject(ctx, "", key, int64(len(content)+50), 10, &buf4); err != nil {
+		if _, err := b.GetObject(ctx, "", key, int64(len(content)+50), 10, &buf4); err != nil {
 			t.Fatalf("GetObject past EOF failed: %v", err)
 		}
 		if buf4.Len() != 0 {
@@ -107,7 +115,7 @@ func RunBackendTests(t *testing.T, b objectstore.Backend) {
 		}
 
 		var buf1 bytes.Buffer
-		if err := b.GetObject(ctx, "", key, 0, 0, &buf1); err != nil {
+		if _, err := b.GetObject(ctx, "", key, 0, 0, &buf1); err != nil {
 			t.Fatalf("GetObject initial failed: %v", err)
 		}
 		if !bytes.Equal(buf1.Bytes(), data1) {
@@ -119,7 +127,7 @@ func RunBackendTests(t *testing.T, b objectstore.Backend) {
 		}
 
 		var buf2 bytes.Buffer
-		if err := b.GetObject(ctx, "", key, 0, 0, &buf2); err != nil {
+		if _, err := b.GetObject(ctx, "", key, 0, 0, &buf2); err != nil {
 			t.Fatalf("GetObject overwrite failed: %v", err)
 		}
 		if !bytes.Equal(buf2.Bytes(), data2) {
@@ -140,7 +148,7 @@ func RunBackendTests(t *testing.T, b objectstore.Backend) {
 		}
 
 		var buf bytes.Buffer
-		if err := b.GetObject(ctx, "", key, 0, 0, &buf); err == nil {
+		if _, err := b.GetObject(ctx, "", key, 0, 0, &buf); err == nil {
 			t.Fatalf("Expected GetObject after DeleteObject to fail, got success with %d bytes", buf.Len())
 		} else {
 			t.Logf("GetObject after DeleteObject returned expected error: %v", err)
@@ -154,7 +162,7 @@ func RunBackendTests(t *testing.T, b objectstore.Backend) {
 
 	t.Run("NotFound", func(t *testing.T) {
 		var buf bytes.Buffer
-		if err := b.GetObject(ctx, "", "conformance/definitely-not-found.dat", 0, 0, &buf); err == nil {
+		if _, err := b.GetObject(ctx, "", "conformance/definitely-not-found.dat", 0, 0, &buf); err == nil {
 			t.Fatalf("Expected GetObject on non-existent object to return error, got nil")
 		} else {
 			t.Logf("GetObject on non-existent object returned expected error: %v", err)
@@ -209,11 +217,13 @@ func RunBackendTests(t *testing.T, b objectstore.Backend) {
 		firstContent := []byte("first object content")
 		secondContent := []byte("second object longer content")
 
-		if _, err := b.PutObject(ctx, "", firstKey, blob.NewByteStreamFromBytes(firstContent)); err != nil {
+		firstVersion, err := b.PutObject(ctx, "", firstKey, blob.NewByteStreamFromBytes(firstContent))
+		if err != nil {
 			t.Fatalf("PutObject %s failed: %v", firstKey, err)
 		}
 
-		if _, err := b.PutObject(ctx, "", secondKey, blob.NewByteStreamFromBytes(secondContent)); err != nil {
+		secondVersion, err := b.PutObject(ctx, "", secondKey, blob.NewByteStreamFromBytes(secondContent))
+		if err != nil {
 			t.Fatalf("PutObject %s failed: %v", secondKey, err)
 		}
 
@@ -241,6 +251,26 @@ func RunBackendTests(t *testing.T, b objectstore.Backend) {
 		if firstEntry.LastModified.IsZero() {
 			t.Errorf("expected non-zero LastModified for first entry")
 		}
+		if options.ExpectVersion {
+			if firstEntry.Version == "" || firstEntry.Version != firstVersion {
+				t.Errorf("first entry Version = %q, want non-empty %q", firstEntry.Version, firstVersion)
+			}
+		} else if firstEntry.Version != "" {
+			t.Errorf("first entry Version = %q, want empty", firstEntry.Version)
+		}
+
+		var readBuf bytes.Buffer
+		firstReadVersion, err := b.GetObject(ctx, "", firstKey, 0, 0, &readBuf)
+		if err != nil {
+			t.Fatalf("GetObject %s failed: %v", firstKey, err)
+		}
+		if options.ExpectVersion {
+			if firstReadVersion == "" || firstReadVersion != firstVersion || firstReadVersion != firstEntry.Version {
+				t.Errorf("GetObject(%s) version = %q, want %q (list=%q)", firstKey, firstReadVersion, firstVersion, firstEntry.Version)
+			}
+		} else if firstReadVersion != "" {
+			t.Errorf("GetObject(%s) version = %q, want empty", firstKey, firstReadVersion)
+		}
 
 		if secondEntry.Key != secondKey {
 			t.Errorf("expected second key %s, got %s", secondKey, secondEntry.Key)
@@ -251,9 +281,40 @@ func RunBackendTests(t *testing.T, b objectstore.Backend) {
 		if secondEntry.LastModified.IsZero() {
 			t.Errorf("expected non-zero LastModified for second entry")
 		}
+		if options.ExpectVersion {
+			if secondEntry.Version == "" || secondEntry.Version != secondVersion {
+				t.Errorf("second entry Version = %q, want non-empty %q", secondEntry.Version, secondVersion)
+			}
+		} else if secondEntry.Version != "" {
+			t.Errorf("second entry Version = %q, want empty", secondEntry.Version)
+		}
 
 		if firstEntry.LastModified.After(secondEntry.LastModified) {
 			t.Errorf("expected LastModified ordered: first (%v) after second (%v)", firstEntry.LastModified, secondEntry.LastModified)
+		}
+
+		if options.ExpectVersion {
+			// Rewriting with same-length different content must yield a new version in listings and reads.
+			updatedContent := []byte("FIRST object content")
+			updatedVersion, err := b.PutObject(ctx, "", firstKey, blob.NewByteStreamFromBytes(updatedContent))
+			if err != nil {
+				t.Fatalf("overwrite PutObject %s failed: %v", firstKey, err)
+			}
+			entriesAfter, err := b.ListObjects(ctx, "", firstKey)
+			if err != nil || len(entriesAfter) != 1 {
+				t.Fatalf("ListObjects(%s) after overwrite: entries=%v err=%v", firstKey, entriesAfter, err)
+			}
+			if entriesAfter[0].Version == "" || entriesAfter[0].Version != updatedVersion || entriesAfter[0].Version == firstVersion {
+				t.Errorf("overwritten entry Version = %q (put=%q), want distinct from %q", entriesAfter[0].Version, updatedVersion, firstVersion)
+			}
+			readBuf.Reset()
+			updatedReadVersion, err := b.GetObject(ctx, "", firstKey, 0, 0, &readBuf)
+			if err != nil {
+				t.Fatalf("GetObject(%s) after overwrite failed: %v", firstKey, err)
+			}
+			if updatedReadVersion == "" || updatedReadVersion != updatedVersion || updatedReadVersion != entriesAfter[0].Version || updatedReadVersion == firstReadVersion {
+				t.Errorf("GetObject(%s) after overwrite version = %q (put=%q, list=%q), want distinct from %q", firstKey, updatedReadVersion, updatedVersion, entriesAfter[0].Version, firstReadVersion)
+			}
 		}
 	})
 
@@ -272,7 +333,7 @@ func RunBackendTests(t *testing.T, b objectstore.Backend) {
 		}
 
 		var buf1 bytes.Buffer
-		if err := b.GetObject(ctx, vol1, key, 0, 0, &buf1); err != nil {
+		if _, err := b.GetObject(ctx, vol1, key, 0, 0, &buf1); err != nil {
 			t.Fatalf("GetObject vol1 failed: %v", err)
 		}
 		if !bytes.Equal(buf1.Bytes(), data1) {
@@ -280,7 +341,7 @@ func RunBackendTests(t *testing.T, b objectstore.Backend) {
 		}
 
 		var buf2 bytes.Buffer
-		if err := b.GetObject(ctx, vol2, key, 0, 0, &buf2); err != nil {
+		if _, err := b.GetObject(ctx, vol2, key, 0, 0, &buf2); err != nil {
 			t.Fatalf("GetObject vol2 failed: %v", err)
 		}
 		if !bytes.Equal(buf2.Bytes(), data2) {

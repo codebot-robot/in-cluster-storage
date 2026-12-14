@@ -60,7 +60,7 @@ func (b *countingRefreshBackend) ListObjects(ctx context.Context, volumeID, pref
 	return b.ObjectStorageBackend.ListObjects(ctx, volumeID, prefix)
 }
 
-func (b *countingRefreshBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) error {
+func (b *countingRefreshBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) (string, error) {
 	current := b.inFlight.Add(1)
 	for {
 		previous := b.maxInFlight.Load()
@@ -78,7 +78,7 @@ func (b *countingRefreshBackend) GetObject(ctx context.Context, volumeID, key st
 
 	if hook != nil {
 		if err := hook(ctx, key); err != nil {
-			return err
+			return "", err
 		}
 	}
 	return b.ObjectStorageBackend.GetObject(ctx, volumeID, key, offset, length, writer)

@@ -160,7 +160,7 @@ func RestoreSnapshotKey(ctx context.Context, backend objectstore.Backend, stream
 		}
 	}()
 
-	if err := backend.GetObject(ctx, "", key, 0, 0, tmpFile); err != nil {
+	if _, err := backend.GetObject(ctx, "", key, 0, 0, tmpFile); err != nil {
 		removeAndLog(ctx, tmpSST, "incomplete snapshot download")
 		return nil, 0, fmt.Errorf("failed to get snapshot object %q: %w", key, err)
 	}

@@ -7881,7 +7881,7 @@ func (v *Volume) putSnapshotCatalogEntryLocked(ctx context.Context, pointer *sds
 func (v *Volume) getSnapshotCatalogEntryLocked(ctx context.Context, name string) (*sdsv1.SnapshotPointer, error) {
 	key := v.snapshotCatalogKeyLocked(name)
 	var encoded bytes.Buffer
-	if err := v.backend.GetObject(ctx, "", key, 0, 0, &encoded); err != nil {
+	if _, err := v.backend.GetObject(ctx, "", key, 0, 0, &encoded); err != nil {
 		return nil, fmt.Errorf("failed to read snapshot catalogue entry %s: %w", key, err)
 	}
 	pointer := &sdsv1.SnapshotPointer{}
@@ -8057,7 +8057,7 @@ func (v *Volume) lookupSnapshotLocked(ctx context.Context, snapshotName string, 
 		return nil, fmt.Errorf("%w: %q", ErrSnapshotNotFound, snapshotName)
 	}
 	if requireObject && v.backend != nil && pointer.GetLocation() != "" {
-		if err := v.backend.GetObject(ctx, "", pointer.GetLocation(), 0, 1, io.Discard); err != nil {
+		if _, err := v.backend.GetObject(ctx, "", pointer.GetLocation(), 0, 1, io.Discard); err != nil {
 			if errors.Is(err, objectstore.ErrNotFound) {
 				return nil, fmt.Errorf("%w: snapshot %q object %q is missing", ErrSnapshotObjectMissing, snapshotName, pointer.GetLocation())
 			}

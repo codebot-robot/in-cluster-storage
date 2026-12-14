@@ -18,10 +18,10 @@ package inmemorystorage
 
 import (
 	"context"
-	"crypto/sha256"
 	"fmt"
 	"io"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,12 +33,14 @@ import (
 type memoryObject struct {
 	data    []byte
 	modTime time.Time
+	version string
 }
 
 // Backend is an in-memory implementation of ObjectStorageBackend.
 type Backend struct {
-	mu      sync.RWMutex
-	objects map[string]memoryObject // key: volumeID + "/" + key
+	mu          sync.RWMutex
+	nextVersion uint64
+	objects     map[string]memoryObject // key: volumeID + "/" + key
 }
 
 // New creates a new in-memory object storage backend.
@@ -72,36 +74,40 @@ func (backend *Backend) PutObject(ctx context.Context, volumeID, key string, str
 	if err != nil {
 		return "", err
 	}
+	backend.nextVersion++
+	version := strconv.FormatUint(backend.nextVersion, 10)
 	backend.objects[storageKey] = memoryObject{
 		data:    buf,
 		modTime: time.Now().UTC(),
+		version: version,
 	}
 
-	h := sha256.Sum256(buf)
-	return fmt.Sprintf("%x", h), nil
+	return version, nil
 }
 
-func (backend *Backend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) error {
+func (backend *Backend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) (string, error) {
 	backend.mu.RLock()
 	defer backend.mu.RUnlock()
 
 	storageKey := backend.storageKey(volumeID, key)
 	obj, ok := backend.objects[storageKey]
 	if !ok {
-		return fmt.Errorf("object %s not found in volume %s: %w", key, volumeID, storeerrors.ErrNotFound)
+		return "", fmt.Errorf("object %s not found in volume %s: %w", key, volumeID, storeerrors.ErrNotFound)
 	}
 
 	total := int64(len(obj.data))
 	if offset >= total {
-		return nil
+		return obj.version, nil
 	}
 	end := offset + length
 	if length <= 0 || end > total {
 		end = total
 	}
 
-	_, err := w.Write(obj.data[offset:end])
-	return err
+	if _, err := w.Write(obj.data[offset:end]); err != nil {
+		return "", err
+	}
+	return obj.version, nil
 }
 
 func (backend *Backend) DeleteObject(ctx context.Context, volumeID, key string) error {
@@ -130,6 +136,7 @@ func (backend *Backend) ListObjects(ctx context.Context, volumeID, prefix string
 				Key:          storageKey,
 				Size:         int64(len(obj.data)),
 				LastModified: obj.modTime,
+				Version:      obj.version,
 			})
 		}
 	}

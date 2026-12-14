@@ -38,10 +38,10 @@ type hookGetBackend struct {
 
 func (b *hookGetBackend) setOnGet(hook func(context.Context) error) { b.onGet.Store(&hook) }
 
-func (b *hookGetBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) error {
+func (b *hookGetBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) (string, error) {
 	if hook := b.onGet.Load(); hook != nil && *hook != nil {
 		if err := (*hook)(ctx); err != nil {
-			return err
+			return "", err
 		}
 	}
 	return b.ObjectStorageBackend.GetObject(ctx, volumeID, key, offset, length, writer)

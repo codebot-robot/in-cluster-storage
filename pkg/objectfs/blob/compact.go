@@ -215,7 +215,7 @@ func (s *Store) copyInputPack(ctx context.Context, pack compactInputPack, output
 		getCtx, cancelGet := context.WithCancel(ctx)
 		getErrorChannel := make(chan error, 1)
 		go func() {
-			getErr := s.backend.GetObject(getCtx, "", pack.key, firstOffset, rangeLength, pipeWriter)
+			_, getErr := s.backend.GetObject(getCtx, "", pack.key, firstOffset, rangeLength, pipeWriter)
 			getErrorChannel <- errors.Join(getErr, pipeWriter.CloseWithError(getErr))
 		}()
 		reader = pipeReader

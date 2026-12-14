@@ -48,7 +48,7 @@ func TestTableSnapshot_Golden(t *testing.T) {
 	}
 
 	var snapBuf bytes.Buffer
-	if err := backend.GetObject(ctx, "", key, 0, 0, &snapBuf); err != nil {
+	if _, err := backend.GetObject(ctx, "", key, 0, 0, &snapBuf); err != nil {
 		t.Fatalf("GetObject failed: %v", err)
 	}
 

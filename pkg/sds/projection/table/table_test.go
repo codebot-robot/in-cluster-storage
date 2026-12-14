@@ -356,7 +356,7 @@ func TestTableSnapshotPublishRestoreAndReader(t *testing.T) {
 
 	// 1. Standalone SnapshotReader from Object Storage byte stream
 	var buf bytes.Buffer
-	if err := backend.GetObject(ctx, "", snapKey, 0, 0, &buf); err != nil {
+	if _, err := backend.GetObject(ctx, "", snapKey, 0, 0, &buf); err != nil {
 		t.Fatalf("GetObject failed: %v", err)
 	}
 
@@ -616,7 +616,7 @@ func TestPublishedSnapshotCompactedTableInvariant(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	if err := backend.GetObject(ctx, "", snapKey, 0, 0, &buf); err != nil {
+	if _, err := backend.GetObject(ctx, "", snapKey, 0, 0, &buf); err != nil {
 		t.Fatalf("GetObject failed: %v", err)
 	}
 

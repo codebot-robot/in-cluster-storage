@@ -125,7 +125,7 @@ func TestRestoreSnapshotKey_CorruptRow(t *testing.T) {
 
 	// Read snapshot JSON, corrupt the row value, and write back
 	var buf bytes.Buffer
-	if err := backend.GetObject(ctx, "", snapKey, 0, 0, &buf); err != nil {
+	if _, err := backend.GetObject(ctx, "", snapKey, 0, 0, &buf); err != nil {
 		t.Fatalf("GetObject failed: %v", err)
 	}
 

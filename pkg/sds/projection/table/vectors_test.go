@@ -255,7 +255,7 @@ func generateGoldenVector(t *testing.T, ctx context.Context, vectorDir string) {
 
 	var buf []byte
 	wBuf := &byteSliceWriter{buf: &buf}
-	if err := backend.GetObject(ctx, "", snapKey, 0, 0, wBuf); err != nil {
+	if _, err := backend.GetObject(ctx, "", snapKey, 0, 0, wBuf); err != nil {
 		t.Fatalf("GetObject failed: %v", err)
 	}
 

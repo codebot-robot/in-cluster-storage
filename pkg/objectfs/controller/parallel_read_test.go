@@ -40,7 +40,7 @@ func newSleepingBackend(base ObjectStorageBackend, sleepDuration time.Duration) 
 	}
 }
 
-func (b *sleepingBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) error {
+func (b *sleepingBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) (string, error) {
 	b.getCalls.Add(1)
 	if b.sleepDuration > 0 {
 		time.Sleep(b.sleepDuration)
@@ -63,7 +63,7 @@ func newGatedGetBackend(base ObjectStorageBackend, entered, release chan struct{
 	}
 }
 
-func (b *gatedGetBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) error {
+func (b *gatedGetBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) (string, error) {
 	if strings.HasPrefix(key, "volumes/") {
 		return b.ObjectStorageBackend.GetObject(ctx, volumeID, key, offset, length, writer)
 	}
@@ -76,7 +76,7 @@ func (b *gatedGetBackend) GetObject(ctx context.Context, volumeID, key string, o
 		select {
 		case <-b.release:
 		case <-ctx.Done():
-			return ctx.Err()
+			return "", ctx.Err()
 		}
 	}
 	return b.ObjectStorageBackend.GetObject(ctx, volumeID, key, offset, length, writer)

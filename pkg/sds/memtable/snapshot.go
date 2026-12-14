@@ -212,7 +212,7 @@ func RestoreSnapshot(ctx context.Context, backend objectstore.Backend, streamID 
 // RestoreSnapshotKey downloads a MemStore snapshot by object key and returns a new populated MemStore.
 func RestoreSnapshotKey(ctx context.Context, backend objectstore.Backend, streamID string, key string, targetPath string, opts ...Option) (*MemStore, uint64, error) {
 	var buf bytes.Buffer
-	if err := backend.GetObject(ctx, "", key, 0, 0, &buf); err != nil {
+	if _, err := backend.GetObject(ctx, "", key, 0, 0, &buf); err != nil {
 		return nil, 0, fmt.Errorf("failed to download snapshot %q: %w", key, err)
 	}
 

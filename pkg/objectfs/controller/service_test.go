@@ -658,7 +658,7 @@ func TestBackendPeriodicAndIncrementalFlush(t *testing.T) {
 
 	// Before flush, backend should not have the raw objects
 	var dummyBuf bytes.Buffer
-	if err := backend.GetObject(ctx, volumeID, "file1.txt", 0, 0, &dummyBuf); err == nil {
+	if _, err := backend.GetObject(ctx, volumeID, "file1.txt", 0, 0, &dummyBuf); err == nil {
 		t.Fatalf("Expected backend to not have file1 before flush")
 	}
 
@@ -677,7 +677,7 @@ func TestBackendPeriodicAndIncrementalFlush(t *testing.T) {
 
 	// Verify metadata JSON file is NOT uploaded
 	var metaBuf bytes.Buffer
-	if err := backend.GetObject(ctx, volumeID, ".objectfs-metadata.json", 0, 0, &metaBuf); err == nil {
+	if _, err := backend.GetObject(ctx, volumeID, ".objectfs-metadata.json", 0, 0, &metaBuf); err == nil {
 		t.Fatalf("Expected no .objectfs-metadata.json in backend, but found one")
 	}
 
@@ -5347,14 +5347,14 @@ func (b *chunkFaultBackend) setFailAll(fail bool) {
 	b.failAll = fail
 }
 
-func (b *chunkFaultBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) error {
+func (b *chunkFaultBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) (string, error) {
 	b.mu.Lock()
 	failAll := b.failAll
 	failPack := b.failPacks[key]
 	b.mu.Unlock()
 
 	if failAll || failPack {
-		return fmt.Errorf("simulated object get failure for key: %s", key)
+		return "", fmt.Errorf("simulated object get failure for key: %s", key)
 	}
 	return b.ObjectStorageBackend.GetObject(ctx, volumeID, key, offset, length, w)
 }
@@ -7944,7 +7944,7 @@ func TestDeleteVolume_RPCAndCSI(t *testing.T) {
 	assertCatalogueListed(t, backend, "vol-delete-csi")
 	assertCatalogueListed(t, backend, "vol-unflushed")
 	var rawInfo bytes.Buffer
-	if err := backend.GetObject(ctx, "", volumeCatalogInfoKey("vol-delete-csi"), 0, 0, &rawInfo); err != nil {
+	if _, err := backend.GetObject(ctx, "", volumeCatalogInfoKey("vol-delete-csi"), 0, 0, &rawInfo); err != nil {
 		t.Fatalf("GetObject volumeinfo.json failed: %v", err)
 	}
 	var fields map[string]any
