@@ -70,8 +70,9 @@ var (
 )
 
 const (
-	spanStartup  = "objectfs.node_daemon.startup"
-	spanReattach = "objectfs.node_daemon.reattach"
+	spanStartup               = "objectfs.node_daemon.startup"
+	spanReattach              = "objectfs.node_daemon.reattach"
+	spanReadoptExclusiveLocal = "objectfs.node_daemon.readopt_exclusive_local"
 )
 
 func main() {
@@ -118,6 +119,11 @@ func startup(ctx context.Context) (listener net.Listener, server *grpc.Server, d
 		return nil, nil, nil, fmt.Errorf("failed to re-attach held mounts: %w", err)
 	}
 	scoped.Log(startupCtx).Info("startup step complete", "step", "reattach", "elapsed", time.Since(scoped.ProcessStartTime()))
+
+	if err := driver.readoptExclusiveLocalMounts(startupCtx); err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to re-adopt exclusive-local mounts: %w", err)
+	}
+	scoped.Log(startupCtx).Info("startup step complete", "step", "readopt_exclusive_local", "elapsed", time.Since(scoped.ProcessStartTime()))
 
 	if proto == "unix" {
 		addr = filepath.FromSlash(addr)

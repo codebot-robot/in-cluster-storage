@@ -3748,6 +3748,41 @@ spec:
 	}
 	t.Logf("FUSE reader on Node 2 successfully observed file written by running exclusive-local pod via interval checkpoint!")
 
+	// Step 5: Restart the node-daemon pod on Node 1 while Pod A keeps using the exclusive-local mount.
+	daemonArgs := []string{"get", "pods", "-n", "default", "-l", "app=objectfs-node-daemon", "--field-selector", fmt.Sprintf("spec.nodeName=%s", node1), "-o", "jsonpath={.items[*].metadata.name}"}
+	oldDaemonPod, ok := h.kubectlOutput("find node-daemon pod", daemonArgs...)
+	if !ok || oldDaemonPod == "" {
+		t.Fatalf("Failed to find objectfs-node-daemon pod on %s", node1)
+	}
+	h.RunCommand("kubectl", "delete", "pod", oldDaemonPod, "-n", "default")
+
+	var newDaemonPod string
+	for deadline := time.Now().Add(2 * time.Minute); time.Now().Before(deadline) && newDaemonPod == ""; time.Sleep(500 * time.Millisecond) {
+		if out, ok := h.kubectlOutput("list node-daemon pods", daemonArgs...); ok {
+			for _, name := range strings.Fields(out) {
+				if name != oldDaemonPod {
+					newDaemonPod = name
+					break
+				}
+			}
+		}
+	}
+	if newDaemonPod == "" {
+		t.Fatalf("Replacement objectfs-node-daemon pod did not appear on %s", node1)
+	}
+	if err := h.WaitForPodReady(newDaemonPod, "default", 2*time.Minute); err != nil {
+		t.Fatalf("Replacement node-daemon pod %s failed to become ready: %v", newDaemonPod, err)
+	}
+
+	// Step 6: Verify periodic checkpointing resumed on the re-adopted mount.
+	if _, err := h.RunInPod(podAName, "default", "/bin/sh", "-c", "echo 'after-restart-periodic' > /data/after_restart.txt && sync"); err != nil {
+		t.Fatalf("Failed to write after_restart.txt in Pod A: %v", err)
+	}
+	outAfterRestart, err := retryCatInPod(h, fusePodName, "/data/after_restart.txt", 15*time.Second)
+	if err != nil || !strings.Contains(outAfterRestart, "after-restart-periodic") {
+		t.Fatalf("FUSE reader pod on Node 2 did not observe periodic checkpoint after daemon restart: err=%v, out=%s", err, outAfterRestart)
+	}
+
 	deletePodBounded(t, h, fusePodName, "default", 3*time.Minute)
 	deletePodBounded(t, h, podAName, "default", 3*time.Minute)
 	h.DeletePVC(fmt.Sprintf("%s-pvc", volumeID), "default")
