@@ -17,11 +17,13 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"context"
 	"strings"
 	"testing"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
 )
 
@@ -106,7 +108,6 @@ func TestWALDurability_WaitsUseEffectiveLevel(t *testing.T) {
 	if err := volume.PersistWalDurability(ctx, pb.WalDurability_WITNESS); err != nil {
 		t.Fatalf("PersistWalDurability: %v", err)
 	}
-	assertWaitAdvanced(walclient.Witness)
 	if volume.StoredWalDurability() != pb.WalDurability_WITNESS {
 		t.Fatalf("expected StoredWalDurability WITNESS, got %v", volume.StoredWalDurability())
 	}
@@ -131,7 +132,6 @@ func TestWALDurability_WaitsUseEffectiveLevel(t *testing.T) {
 	if err := volume.PersistWalDurability(ctx, pb.WalDurability_PERMANENT); err != nil {
 		t.Fatalf("PersistWalDurability: %v", err)
 	}
-	assertWaitAdvanced(walclient.Permanent)
 	if volume.StoredWalDurability() != pb.WalDurability_PERMANENT {
 		t.Fatalf("expected StoredWalDurability PERMANENT, got %v", volume.StoredWalDurability())
 	}
@@ -206,81 +206,38 @@ func TestWALDurability_SurvivesRestartAndControllerDefault(t *testing.T) {
 	assertVolumeWALDurability(ctx, t, server2, "vol-unstored", pb.WalDurability_PERMANENT)
 }
 
-// TestWALDurability_LoadVolumeInfoPath verifies that loadVolumeInfoLocked restores the stored WAL durability level.
-func TestWALDurability_LoadVolumeInfoPath(t *testing.T) {
-	ctx := t.Context()
-	environment := newDurabilityTestEnvironment(t, ctx)
-	server := newServerWithWALDurability(t, environment, walclient.Local)
-	defer func() {
-		if err := server.Close(); err != nil {
-			t.Errorf("server.Close: %v", err)
-		}
-	}()
-	volume, err := server.getOrCreateVolume(t.Context(), "vol-load-info")
-	if err != nil {
-		t.Fatalf("getOrCreateVolume: %v", err)
-	}
-	if err := volume.PersistWalDurability(ctx, pb.WalDurability_WITNESS); err != nil {
-		t.Fatalf("PersistWalDurability: %v", err)
-	}
-
-	volume.mu.Lock()
-	volume.configured.walDurability = pb.WalDurability_WAL_DURABILITY_UNSPECIFIED
-	volume.recomputeEffectiveLocked()
-	if err := volume.loadVolumeInfoLocked(ctx); err != nil {
-		volume.mu.Unlock()
-		t.Fatalf("loadVolumeInfoLocked: %v", err)
-	}
-	volume.mu.Unlock()
-	assertVolumeDurabilitySettings(t, volume, pb.WalDurability_WITNESS, pb.WalDurability_WITNESS)
-}
-
-// TestWALDurability_UnknownStoredValueFailsLoad verifies that a VolumeInfo row with an unknown
-// wal_durability value fails the volume's load with an error naming the value, and does not
-// fall back to the controller default.
 func TestWALDurability_UnknownStoredValueFailsLoad(t *testing.T) {
 	ctx := t.Context()
-	environment := newDurabilityTestEnvironment(t, ctx)
-	server1 := newServerWithWALDurability(t, environment, walclient.Local)
-	volume, err := server1.getOrCreateVolume(t.Context(), "vol-unknown-durability")
-	if err != nil {
-		t.Fatalf("getOrCreateVolume: %v", err)
-	}
-
-	if _, err := volume.persistVolumeInfo(ctx, func(volumeInfo *pb.VolumeInfo) {
-		volumeInfo.WalDurability = pb.WalDurability(999)
-	}); err != nil {
-		t.Fatalf("persistVolumeInfo: %v", err)
-	}
-
-	// 1. Direct loadVolumeInfoLocked fails with an error naming the value.
-	volume.mu.Lock()
-	loadErr := volume.loadVolumeInfoLocked(ctx)
-	volume.mu.Unlock()
-	if loadErr == nil {
-		t.Fatalf("expected loadVolumeInfoLocked to fail for unknown WAL durability, got nil")
-	}
-	if !strings.Contains(loadErr.Error(), "999") {
-		t.Fatalf("expected error to name unknown value 999, got: %v", loadErr)
-	}
-
-	if err := server1.Close(); err != nil {
-		t.Fatalf("server1.Close: %v", err)
-	}
-
-	// 2. Volume load on restart fails and does not fall back to controller default.
-	server2 := newServerWithWALDurability(t, environment, walclient.Permanent)
-	defer func() {
-		if err := server2.Close(); err != nil {
-			t.Errorf("server2.Close: %v", err)
+	backend := NewMemoryBackend()
+	server := NewTestServer(t, backend, WithServerDurability(walclient.Permanent),
+		WithServerStreamFactory(func(volumeID string) (walclient.Stream, error) {
+			t.Fatalf("stream opened for invalid volumeinfo.json on %s", volumeID)
+			return nil, nil
+		}),
+	)
+	for _, tc := range []struct{ id, doc, want string }{
+		{"vol-unknown-wal-num", `{"walDurability":999}`, "999"},
+		{"vol-unknown-consistency-num", `{"consistencyMode":999}`, "999"},
+		{"vol-unknown-metadata-num", `{"metadataDurability":999}`, "999"},
+		{"vol-unknown-name", `{"walDurability":"FUTURE_LEVEL"}`, "FUTURE_LEVEL"},
+		{"vol-bad-value", `{"walDurability":{}}`, "walDurability"},
+		{"vol-unknown-key", `{"unknownField":"v"}`, "unknownField"},
+	} {
+		if _, err := backend.PutObject(ctx, "", volumeInfoObjectKey(tc.id), blob.NewByteStreamFromBytes([]byte(tc.doc))); err != nil {
+			t.Fatalf("PutObject(%s): %v", tc.id, err)
 		}
-	}()
-
-	restartedVolume, err := server2.getOrCreateVolume(t.Context(), "vol-unknown-durability")
-	if err == nil {
-		t.Fatalf("expected getOrCreateVolume to fail on restart for unknown WAL durability, got volume with effective=%v", restartedVolume.WalDurability())
+		if _, err := server.getOrCreateVolume(ctx, tc.id); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("getOrCreateVolume(%s): got %v, want %q", tc.id, err, tc.want)
+		}
 	}
-	if !strings.Contains(err.Error(), "999") {
-		t.Fatalf("expected restart error to name unknown value 999, got: %v", err)
+	if _, err := server.DeleteVolume(ctx, &pb.DeleteVolumeRequest{VolumeId: "vol-unknown-key"}); err == nil {
+		t.Fatalf("DeleteVolume(vol-unknown-key): expected error, got nil")
+	}
+	var raw bytes.Buffer
+	if _, err := backend.GetObject(ctx, "", volumeInfoObjectKey("vol-unknown-key"), 0, 0, &raw); err != nil {
+		t.Fatalf("GetObject(vol-unknown-key): %v", err)
+	}
+	if raw.String() != `{"unknownField":"v"}` {
+		t.Fatalf("unknown-key document was modified: got %s", raw.String())
 	}
 }

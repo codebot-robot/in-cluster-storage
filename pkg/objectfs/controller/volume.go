@@ -314,7 +314,7 @@ func (v *Volume) recomputeEffectiveLocked() {
 type Volume struct {
 	server *Server
 
-	// configured holds settings explicitly persisted in the volume's VolumeInfo row.
+	// configured holds settings explicitly persisted in volumes/<id>/volumeinfo.json.
 	// A zero or UNSPECIFIED field means nothing was stored; use controller defaults.
 	// Guarded by mu.
 	configured volumeSettings
@@ -332,6 +332,8 @@ type Volume struct {
 	// Immutable after construction; safe to read without holding mu.
 	limits volumeLimits
 
+	// settingsMu serializes volumeinfo.json writes and their in-memory apply (lock order: settingsMu -> mu / volumeInfoMu).
+	settingsMu sync.Mutex
 	// Lock order: mu must be acquired before stagingMu. Nothing may acquire mu (for reading or writing) while holding stagingMu.
 	mu           sync.RWMutex
 	volumeID     string
@@ -535,6 +537,16 @@ func WithWalDurability(durability pb.WalDurability) VolumeOption {
 	return func(v *Volume) {
 		if durability != pb.WalDurability_WAL_DURABILITY_UNSPECIFIED {
 			v.defaults.walDurability = durability
+		}
+	}
+}
+
+func withConfiguredVolumeInfo(info *pb.VolumeInfo) VolumeOption {
+	return func(v *Volume) {
+		v.configured = volumeSettings{
+			consistencyMode:    info.GetConsistencyMode(),
+			metadataDurability: info.GetMetadataDurability(),
+			walDurability:      info.GetWalDurability(),
 		}
 	}
 }
@@ -2227,133 +2239,34 @@ func (v *Volume) StoredMetadataDurability() pb.MetadataDurability {
 	return v.configured.metadataDurability
 }
 
-// PersistConsistencyMode updates the volume's consistency mode and persists it to the metadata store,
-// waiting until the persisted VolumeInfo record reaches the volume's durability level.
+// PersistConsistencyMode updates the volume's consistency mode in volumeinfo.json and in memory.
 func (v *Volume) PersistConsistencyMode(ctx context.Context, mode pb.ConsistencyMode) error {
-	commitSequence, err := v.persistVolumeInfo(ctx, func(volumeInfo *pb.VolumeInfo) {
-		v.configured.consistencyMode = mode
-		v.recomputeEffectiveLocked()
-		volumeInfo.ConsistencyMode = mode
-	})
-	if err != nil {
-		return err
-	}
-	// Wait for the VolumeInfo record's sequence to reach the volume's durability level
-	// with no locks held. On wait failure, the record is already sequenced and applied
-	// in memory, so the updated consistency mode is visible although the caller gets an error.
-	if err := v.waitForSequence(ctx, commitSequence); err != nil {
-		return fmt.Errorf("failed to wait for consistency mode durability: %w", err)
-	}
-	return nil
+	return v.updateVolumeInfoSetting(ctx, func(info *pb.VolumeInfo) bool {
+		changed := info.ConsistencyMode != mode
+		info.ConsistencyMode = mode
+		return changed
+	}, func() { v.configured.consistencyMode = mode })
 }
 
-// PersistMetadataDurability updates the volume's metadata durability mode and persists it to the metadata store,
-// waiting until the persisted VolumeInfo record reaches the volume's durability level.
+// PersistMetadataDurability updates the volume's metadata durability mode in volumeinfo.json and in memory.
 func (v *Volume) PersistMetadataDurability(ctx context.Context, mode pb.MetadataDurability) error {
-	commitSequence, err := v.persistVolumeInfo(ctx, func(volumeInfo *pb.VolumeInfo) {
-		v.configured.metadataDurability = mode
-		v.recomputeEffectiveLocked()
-		volumeInfo.MetadataDurability = mode
-	})
-	if err != nil {
-		return err
-	}
-	// Wait for the VolumeInfo record's sequence to reach the volume's durability level
-	// with no locks held. On wait failure, the record is already sequenced and applied
-	// in memory, so the updated metadata durability is visible although the caller gets an error.
-	if err := v.waitForSequence(ctx, commitSequence); err != nil {
-		return fmt.Errorf("failed to wait for metadata durability mode durability: %w", err)
-	}
-	return nil
+	return v.updateVolumeInfoSetting(ctx, func(info *pb.VolumeInfo) bool {
+		changed := info.MetadataDurability != mode
+		info.MetadataDurability = mode
+		return changed
+	}, func() { v.configured.metadataDurability = mode })
 }
 
-// PersistWalDurability updates the volume's WAL durability level and persists it to the metadata store.
-// Takes Volume.mu in persistVolumeInfo, then waits for the VolumeInfo record with no locks held.
-//
-// The in-memory durability level changes even when the persist returns an error (such as a
-// cancelled context): the caller gets an error, the level and row have changed in memory and on the
-// WAL stream, and no durability wait completed.
-//
-// The VolumeInfo record that stores the new level is itself waited for at the new level, so lowering
-// Permanent to Local waits for that record at Local. Paths that read the level at wait time (empty fsync,
-// Stop, snapshot, restore) use whatever level is current when they wait.
+// PersistWalDurability validates and updates the volume's WAL durability level in volumeinfo.json and in memory.
 func (v *Volume) PersistWalDurability(ctx context.Context, durability pb.WalDurability) error {
 	if _, err := waldurability.ToLevel(durability); err != nil {
 		return err
 	}
-	commitSequence, err := v.persistVolumeInfo(ctx, func(volumeInfo *pb.VolumeInfo) {
-		v.configured.walDurability = durability
-		v.recomputeEffectiveLocked()
-		volumeInfo.WalDurability = durability
-	})
-	if err != nil {
-		return err
-	}
-	// Wait for the VolumeInfo record's sequence to reach the volume's durability level
-	// with no locks held. On wait failure, the record is already sequenced and applied
-	// in memory, so the updated WAL durability is visible although the caller gets an error.
-	if err := v.waitForSequence(ctx, commitSequence); err != nil {
-		return fmt.Errorf("failed to wait for WAL durability level durability: %w", err)
-	}
-	return nil
-}
-
-// persistVolumeInfo updates volume configuration in memory and commits the VolumeInfo row to the metadata stream
-// using a read-modify-write pattern that preserves any pre-existing fields in the row.
-// Takes v.mu.
-func (v *Volume) persistVolumeInfo(ctx context.Context, mutate func(*pb.VolumeInfo)) (uint64, error) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-
-	volumeInfoKey := pb.VolumeInfoKey(v.volumeID)
-
-	var beforeMessage proto.Message
-	exists := false
-	var volumeInfo *pb.VolumeInfo
-	if v.metadataView != nil {
-		storedMessage, ok, err := v.metadataView.Get(ctx, VolumeInfoTypeName, volumeInfoKey)
-		if err != nil {
-			return 0, fmt.Errorf("failed to get VolumeInfo: %w", err)
-		}
-		if ok && storedMessage != nil {
-			beforeMessage = storedMessage
-			exists = true
-			if existing, ok := storedMessage.(*pb.VolumeInfo); ok && existing != nil {
-				volumeInfo = proto.CloneOf(existing)
-			}
-		}
-	}
-	if volumeInfo == nil {
-		volumeInfo = &pb.VolumeInfo{
-			VolumeId: v.volumeID,
-		}
-	}
-
-	mutate(volumeInfo)
-
-	var commitSequence uint64
-	tx := v.beginTxLocked("persistVolumeInfo")
-	if tx != nil {
-		v.recordReadLocked(tx, VolumeInfoTypeName, volumeInfoKey, beforeMessage)
-		if exists {
-			if _, err := tx.Update(ctx, volumeInfo); err != nil {
-				return 0, fmt.Errorf("failed to update VolumeInfo: %w", err)
-			}
-		} else {
-			if _, err := tx.Insert(ctx, volumeInfo); err != nil {
-				return 0, fmt.Errorf("failed to insert VolumeInfo: %w", err)
-			}
-		}
-		sequence, err := v.commitTxLocked(ctx, tx)
-		if err != nil {
-			return 0, fmt.Errorf("failed to commit VolumeInfo transaction: %w", err)
-		}
-		commitSequence = sequence
-		if err := v.flushOverlayLocked(ctx); err != nil {
-			return 0, fmt.Errorf("failed to flush overlay for VolumeInfo: %w", err)
-		}
-	}
-	return commitSequence, nil
+	return v.updateVolumeInfoSetting(ctx, func(info *pb.VolumeInfo) bool {
+		changed := info.WalDurability != durability
+		info.WalDurability = durability
+		return changed
+	}, func() { v.configured.walDurability = durability })
 }
 
 func (v *Volume) commitTxLocked(ctx context.Context, tx *sds.Tx) (uint64, error) {
@@ -2415,7 +2328,7 @@ func (v *Volume) Stop(ctx context.Context) error {
 	// waits track watermarks (witnessSeq/s3Seq >= sequence).
 	//
 	// Operations that were already past rejectMutation() before stopping was marked, or
-	// committers that do not check stopping (such as persistVolumeInfo, Release, or
+	// committers that do not check stopping (such as Release or
 	// cleanOrphanInodesLocked), may commit later with a higher sequence and are not
 	// covered by this wait. In per-operation mode, the operation's own wait covers it.
 	// In barrier mode, operations do not wait on WAL durability, so an operation that was
@@ -7531,17 +7444,6 @@ func (v *Volume) loadFromBackendMetadataLocked(ctx context.Context) error {
 					highestReplayedIno = in.GetIno()
 				}
 			}
-			if ch.TypeName == VolumeInfoTypeName {
-				if volumeInfo, ok := ch.Row.(*pb.VolumeInfo); ok && volumeInfo != nil {
-					if volumeInfo.GetConsistencyMode() != pb.ConsistencyMode_CONSISTENCY_MODE_UNSPECIFIED {
-						v.configured.consistencyMode = volumeInfo.GetConsistencyMode()
-					}
-					if volumeInfo.GetMetadataDurability() != pb.MetadataDurability_METADATA_DURABILITY_UNSPECIFIED {
-						v.configured.metadataDurability = volumeInfo.GetMetadataDurability()
-					}
-					v.recomputeEffectiveLocked()
-				}
-			}
 		}
 		return nil
 	}
@@ -7712,9 +7614,6 @@ func (v *Volume) loadFromBackendMetadataLocked(ctx context.Context) error {
 
 	if v.metadataView != nil {
 		v.metadataView.ClearCache()
-		if err := v.loadVolumeInfoLocked(ctx); err != nil {
-			return err
-		}
 	}
 
 	if err := v.initNextInodeFromStatsLocked(ctx, highestReplayedIno); err != nil {
@@ -7729,37 +7628,6 @@ func (v *Volume) LoadFromBackend(ctx context.Context) error {
 	defer v.mu.Unlock()
 
 	return v.loadFromBackendMetadataLocked(ctx)
-}
-
-// loadVolumeInfoLocked refreshes the volume's consistency mode, metadata durability, and WAL durability from its stored VolumeInfo row.
-// Requires v.mu held.
-func (v *Volume) loadVolumeInfoLocked(ctx context.Context) error {
-	if v.metadataView == nil {
-		return nil
-	}
-	volumeInfoKey := pb.VolumeInfoKey(v.volumeID)
-	storedMessage, ok, err := v.metadataView.Get(ctx, VolumeInfoTypeName, volumeInfoKey)
-	if err != nil {
-		return fmt.Errorf("failed to get VolumeInfo: %w", err)
-	}
-	if ok && storedMessage != nil {
-		if volumeInfo, ok := storedMessage.(*pb.VolumeInfo); ok && volumeInfo != nil {
-			if volumeInfo.GetConsistencyMode() != pb.ConsistencyMode_CONSISTENCY_MODE_UNSPECIFIED {
-				v.configured.consistencyMode = volumeInfo.GetConsistencyMode()
-			}
-			if volumeInfo.GetMetadataDurability() != pb.MetadataDurability_METADATA_DURABILITY_UNSPECIFIED {
-				v.configured.metadataDurability = volumeInfo.GetMetadataDurability()
-			}
-			if volumeInfo.GetWalDurability() != pb.WalDurability_WAL_DURABILITY_UNSPECIFIED {
-				if _, err := waldurability.ToLevel(volumeInfo.GetWalDurability()); err != nil {
-					return fmt.Errorf("invalid WAL durability %v in VolumeInfo: %w", volumeInfo.GetWalDurability(), err)
-				}
-				v.configured.walDurability = volumeInfo.GetWalDurability()
-			}
-			v.recomputeEffectiveLocked()
-		}
-	}
-	return nil
 }
 
 // CreateSnapshot creates and returns a new index snapshot of the current volume state,

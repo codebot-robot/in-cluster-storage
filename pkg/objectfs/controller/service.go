@@ -19,7 +19,6 @@ package controller
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -695,7 +694,7 @@ func (s *Server) openStreamForVolume(volumeID string, dir string) (walclient.Str
 	return walclient.Open(context.Background(), dir, streamID, s.wal.target, walOpts...)
 }
 
-func (s *Server) createVolumeInstanceLocked(volumeID string) (*Volume, error) {
+func (s *Server) createVolumeInstanceLocked(volumeID string, volumeInfo *pb.VolumeInfo) (*Volume, error) {
 	var volumeOptions []VolumeOption
 	stream, err := s.openStreamForVolume(volumeID, s.wal.dir)
 	if err != nil {
@@ -706,6 +705,7 @@ func (s *Server) createVolumeInstanceLocked(volumeID string) (*Volume, error) {
 	}
 	volumeOptions = append(volumeOptions, WithWalDurability(waldurability.FromLevel(s.wal.defaultDurability)))
 	volumeOptions = append(volumeOptions, WithMetadataDurability(s.metadata.defaultDurability))
+	volumeOptions = append(volumeOptions, withConfiguredVolumeInfo(volumeInfo))
 	if s.metadata.index != "" {
 		volumeOptions = append(volumeOptions, WithMetadataIndex(s.metadata.index))
 	}
@@ -769,15 +769,12 @@ func (s *Server) openVolumeLocked(ctx context.Context, volumeID string) (volume 
 		span.End()
 	}()
 
-	deleted, err := s.isVolumeDeleted(openCtx, volumeID)
+	volumeInfo, err := s.readVolumeInfoForOpen(openCtx, volumeID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to check volume catalogue info for %s: %w", volumeID, err)
-	}
-	if deleted {
-		return nil, status.Errorf(codes.NotFound, "volume %s has been deleted", volumeID)
+		return nil, err
 	}
 
-	volume, err = s.createVolumeInstanceLocked(volumeID)
+	volume, err = s.createVolumeInstanceLocked(volumeID, volumeInfo)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create volume %s: %w", volumeID, err)
 	}
@@ -1108,15 +1105,12 @@ func (s *Server) CreateVolumeFromSnapshot(ctx context.Context, newVolumeID, sour
 	if _, exists := s.volumes[newVolumeID]; exists {
 		return status.Errorf(codes.AlreadyExists, "volume %s already exists", newVolumeID)
 	}
-	deleted, err := s.isVolumeDeleted(ctx, newVolumeID)
+	volumeInfo, err := s.readVolumeInfoForOpen(ctx, newVolumeID)
 	if err != nil {
-		return fmt.Errorf("failed to check volume catalogue info for %s: %w", newVolumeID, err)
-	}
-	if deleted {
-		return status.Errorf(codes.NotFound, "volume %s has been deleted", newVolumeID)
+		return err
 	}
 
-	newVolume, err := s.createVolumeInstanceLocked(newVolumeID)
+	newVolume, err := s.createVolumeInstanceLocked(newVolumeID, volumeInfo)
 	if err != nil {
 		return fmt.Errorf("failed to create volume %s: %w", newVolumeID, err)
 	}
@@ -2000,31 +1994,74 @@ func volumeInfoObjectKey(volumeID string) string {
 	return fmt.Sprintf("volumes/%s/volumeinfo.json", volumeID)
 }
 
-func (s *Server) readVolumeInfo(ctx context.Context, volumeID string) (*pb.VolumeInfo, []byte, error) {
+func (s *Server) readVolumeInfo(ctx context.Context, volumeID string) (*pb.VolumeInfo, error) {
 	if s.backend == nil {
-		return &pb.VolumeInfo{}, nil, nil
+		return &pb.VolumeInfo{}, nil
 	}
 	var encoded bytes.Buffer
 	_, err := s.backend.GetObject(ctx, "", volumeInfoObjectKey(volumeID), 0, 0, &encoded)
 	if err != nil {
 		if errors.Is(err, objectstore.ErrNotFound) {
-			return &pb.VolumeInfo{}, nil, nil
+			return &pb.VolumeInfo{}, nil
 		}
-		return nil, nil, err
+		return nil, err
 	}
 	info := &pb.VolumeInfo{}
-	if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(encoded.Bytes(), info); err != nil {
-		return nil, nil, fmt.Errorf("failed to decode volume catalogue info %s: %w", volumeInfoObjectKey(volumeID), err)
+	if err := protojson.Unmarshal(encoded.Bytes(), info); err != nil {
+		return nil, fmt.Errorf("failed to decode volume catalogue info %s: %w", volumeInfoObjectKey(volumeID), err)
 	}
-	return info, encoded.Bytes(), nil
+	return info, nil
 }
 
 func (s *Server) isVolumeDeleted(ctx context.Context, volumeID string) (bool, error) {
-	info, _, err := s.readVolumeInfo(ctx, volumeID)
+	info, err := s.readVolumeInfo(ctx, volumeID)
 	if err != nil {
 		return false, err
 	}
 	return info.GetDeletedAt() != nil, nil
+}
+
+func (s *Server) readVolumeInfoForOpen(ctx context.Context, volumeID string) (*pb.VolumeInfo, error) {
+	info, err := s.readVolumeInfo(ctx, volumeID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to check volume catalogue info for %s: %w", volumeID, err)
+	}
+	if info.GetDeletedAt() != nil {
+		return nil, status.Errorf(codes.NotFound, "volume %s has been deleted", volumeID)
+	}
+	if mode := info.GetConsistencyMode(); mode != pb.ConsistencyMode_CONSISTENCY_MODE_UNSPECIFIED && mode != pb.ConsistencyMode_STANDARD && mode != pb.ConsistencyMode_CLOSE_TO_OPEN {
+		return nil, fmt.Errorf("unsupported consistency mode %v for volume %s", mode, volumeID)
+	}
+	if mode := info.GetMetadataDurability(); mode != pb.MetadataDurability_METADATA_DURABILITY_UNSPECIFIED && mode != pb.MetadataDurability_BARRIER && mode != pb.MetadataDurability_OPERATION {
+		return nil, fmt.Errorf("unsupported metadata durability %v for volume %s", mode, volumeID)
+	}
+	if durability := info.GetWalDurability(); durability != pb.WalDurability_WAL_DURABILITY_UNSPECIFIED {
+		if _, err := waldurability.ToLevel(durability); err != nil {
+			return nil, fmt.Errorf("unsupported WAL durability for volume %s: %w", volumeID, err)
+		}
+	}
+	return info, nil
+}
+
+func (v *Volume) updateVolumeInfoSetting(ctx context.Context, mutate func(*pb.VolumeInfo) bool, applyLocked func()) error {
+	if v.server == nil {
+		return errors.New("volume has no server configured")
+	}
+	v.settingsMu.Lock()
+	defer v.settingsMu.Unlock()
+	if err := v.server.updateVolumeInfo(ctx, v.volumeID, func(info *pb.VolumeInfo) (bool, error) {
+		if info.GetDeletedAt() != nil {
+			return false, status.Errorf(codes.NotFound, "volume %s has been deleted", v.volumeID)
+		}
+		return mutate(info), nil
+	}); err != nil {
+		return err
+	}
+	v.mu.Lock()
+	applyLocked()
+	v.recomputeEffectiveLocked()
+	v.mu.Unlock()
+	return nil
 }
 
 // updateVolumeInfo performs a serialized read-modify-write of volumes/<id>/volumeinfo.json.
@@ -2039,7 +2076,7 @@ func (s *Server) updateVolumeInfo(ctx context.Context, volumeID string, mutate f
 	s.volumeInfoMu.Lock()
 	defer s.volumeInfoMu.Unlock()
 
-	info, existingRaw, err := s.readVolumeInfo(ctx, volumeID)
+	info, err := s.readVolumeInfo(ctx, volumeID)
 	if err != nil {
 		return err
 	}
@@ -2052,7 +2089,7 @@ func (s *Server) updateVolumeInfo(ctx context.Context, volumeID string, mutate f
 	}
 	// Degraded is an RPC-only transient field; clear it here so it is never persisted.
 	info.Degraded = nil
-	encoded, err := marshalVolumeInfoPreservingUnknown(existingRaw, info)
+	encoded, err := protojson.Marshal(info)
 	if err != nil {
 		return fmt.Errorf("failed to encode volume catalogue info for %s: %w", volumeID, err)
 	}
@@ -2062,40 +2099,6 @@ func (s *Server) updateVolumeInfo(ctx context.Context, volumeID string, mutate f
 		return fmt.Errorf("failed to write volume catalogue info for %s: %w", volumeID, err)
 	}
 	return nil
-}
-
-func marshalVolumeInfoPreservingUnknown(existingRaw []byte, info *pb.VolumeInfo) ([]byte, error) {
-	protoEncoded, err := protojson.Marshal(info)
-	if err != nil {
-		return nil, err
-	}
-	if len(existingRaw) == 0 {
-		return protoEncoded, nil
-	}
-	var merged map[string]json.RawMessage
-	if err := json.Unmarshal(existingRaw, &merged); err != nil {
-		return nil, err
-	}
-	if merged == nil {
-		merged = make(map[string]json.RawMessage)
-	}
-	var updated map[string]json.RawMessage
-	if err := json.Unmarshal(protoEncoded, &updated); err != nil {
-		return nil, err
-	}
-	// Drop known VolumeInfo fields (both camelCase and snake_case) before setting
-	// updated fields so protojson never sees duplicate aliases and cleared fields
-	// (such as RPC-only degraded) do not linger from existingRaw.
-	fields := info.ProtoReflect().Descriptor().Fields()
-	for i := range fields.Len() {
-		field := fields.Get(i)
-		delete(merged, field.JSONName())
-		delete(merged, string(field.Name()))
-	}
-	for key, value := range updated {
-		merged[key] = value
-	}
-	return json.Marshal(merged)
 }
 
 // DeleteVolume records deletion in the volume's catalogue document

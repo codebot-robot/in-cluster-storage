@@ -22,10 +22,9 @@ import (
 	"testing"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
-	"github.com/gke-labs/in-cluster-storage/pkg/sds"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
-	"google.golang.org/protobuf/proto"
 )
 
 // durabilityTestEnvironment manages shared backend, metadata, and buffer state across controller restarts.
@@ -77,18 +76,11 @@ func assertVolumeDurabilityInList(ctx context.Context, t *testing.T, server *Ser
 	t.Fatalf("volume %s not found in ListVolumes", volumeID)
 }
 
-// assertStoredVolumeFields verifies that VolumeInfo has the expected consistency and durability modes,
-// and confirms that pre-existing fields (retention policy) survived read-modify-write.
-// Requires no volume locks held; queries volume.metadataView directly under its internal synchronization.
-func assertStoredVolumeFields(ctx context.Context, t *testing.T, volume *Volume, volumeInfoKey sds.Key, expectedConsistency pb.ConsistencyMode, expectedDurability pb.MetadataDurability) {
+func assertStoredVolumeFields(ctx context.Context, t *testing.T, server *Server, volumeID string, expectedConsistency pb.ConsistencyMode, expectedDurability pb.MetadataDurability) {
 	t.Helper()
-	storedMessage, ok, err := volume.metadataView.Get(ctx, VolumeInfoTypeName, volumeInfoKey)
-	if err != nil || !ok || storedMessage == nil {
-		t.Fatalf("failed to retrieve VolumeInfo: ok=%v, err=%v", ok, err)
-	}
-	storedVolumeInfo, ok := storedMessage.(*pb.VolumeInfo)
-	if !ok {
-		t.Fatalf("stored message is not *pb.VolumeInfo: %T", storedMessage)
+	storedVolumeInfo, err := server.readVolumeInfo(ctx, volumeID)
+	if err != nil {
+		t.Fatalf("readVolumeInfo failed: %v", err)
 	}
 	if storedVolumeInfo.GetConsistencyMode() != expectedConsistency {
 		t.Fatalf("expected ConsistencyMode %v, got %v", expectedConsistency, storedVolumeInfo.GetConsistencyMode())
@@ -181,24 +173,21 @@ func TestMetadataDurability_PreExistingFieldsSurviveReadModifyWrite(t *testing.T
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
 
-	// Seed VolumeInfo with pre-existing field Retention=42.
-	if _, err := volume.persistVolumeInfo(ctx, func(volumeInfo *pb.VolumeInfo) {
-		volumeInfo.Retention = proto.Int32(42)
-	}); err != nil {
-		t.Fatalf("persistVolumeInfo seed failed: %v", err)
+	// Seed volumeinfo.json with pre-existing field Retention=42.
+	if _, err := environment.backend.PutObject(ctx, "", volumeInfoObjectKey(volumeID),
+		blob.NewByteStreamFromBytes([]byte(`{"retention":42}`))); err != nil {
+		t.Fatalf("PutObject seed failed: %v", err)
 	}
-
-	volumeInfoKey := pb.VolumeInfoKey(volumeID)
 
 	// 1. Update metadata durability and verify pre-existing fields survive.
 	if err := volume.PersistMetadataDurability(ctx, pb.MetadataDurability_BARRIER); err != nil {
 		t.Fatalf("PersistMetadataDurability failed: %v", err)
 	}
-	assertStoredVolumeFields(ctx, t, volume, volumeInfoKey, pb.ConsistencyMode_CONSISTENCY_MODE_UNSPECIFIED, pb.MetadataDurability_BARRIER)
+	assertStoredVolumeFields(ctx, t, server, volumeID, pb.ConsistencyMode_CONSISTENCY_MODE_UNSPECIFIED, pb.MetadataDurability_BARRIER)
 
 	// 2. Update consistency mode and verify durability mode, deletion marker, and retention all survive.
 	if err := volume.PersistConsistencyMode(ctx, pb.ConsistencyMode_CLOSE_TO_OPEN); err != nil {
 		t.Fatalf("PersistConsistencyMode failed: %v", err)
 	}
-	assertStoredVolumeFields(ctx, t, volume, volumeInfoKey, pb.ConsistencyMode_CLOSE_TO_OPEN, pb.MetadataDurability_BARRIER)
+	assertStoredVolumeFields(ctx, t, server, volumeID, pb.ConsistencyMode_CLOSE_TO_OPEN, pb.MetadataDurability_BARRIER)
 }

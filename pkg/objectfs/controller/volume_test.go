@@ -34,6 +34,17 @@ import (
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
 )
 
+func insertLegacyVolumeInfoRow(t *testing.T, vol *Volume, volumeID string) {
+	t.Helper()
+	tx := vol.metadataStream.Begin()
+	if _, err := tx.Insert(t.Context(), &pb.VolumeInfo{VolumeId: volumeID, ConsistencyMode: pb.ConsistencyMode_CLOSE_TO_OPEN}); err != nil {
+		t.Fatalf("insert legacy VolumeInfo failed: %v", err)
+	}
+	if _, err := tx.Commit(t.Context()); err != nil {
+		t.Fatalf("commit legacy VolumeInfo failed: %v", err)
+	}
+}
+
 func TestMetadataStreamTypeResolution_ReversedTableOrder(t *testing.T) {
 	broadcaster := NewEventBroadcaster()
 	volumeID := "vol-reversed-table-test"
@@ -43,9 +54,7 @@ func TestMetadataStreamTypeResolution_ReversedTableOrder(t *testing.T) {
 	if _, err := vol1.CreateFile(ctx, &pb.CreateFileRequest{ParentInode: 1, Name: "test.txt", Mode: 0644, InitialContent: []byte("data")}); err != nil {
 		t.Fatalf("CreateFile failed: %v", err)
 	}
-	if err := vol1.PersistConsistencyMode(ctx, pb.ConsistencyMode_CLOSE_TO_OPEN); err != nil {
-		t.Fatalf("PersistConsistencyMode failed: %v", err)
-	}
+	insertLegacyVolumeInfoRow(t, vol1, volumeID)
 	if err := vol1.SetXAttr(ctx, &pb.SetXAttrRequest{Inode: 1, Name: "user.tag", Value: []byte("val")}); err != nil {
 		t.Fatalf("SetXAttr failed: %v", err)
 	}
@@ -105,8 +114,8 @@ func TestMetadataStreamTypeResolution_ReversedTableOrder(t *testing.T) {
 	if err != nil || string(xattrValue) != "val" {
 		t.Fatalf("GetXAttr failed or mismatch: val=%q, err=%v", string(xattrValue), err)
 	}
-	if vol2.ConsistencyMode() != pb.ConsistencyMode_CLOSE_TO_OPEN {
-		t.Errorf("got consistency mode %v, want CLOSE_TO_OPEN", vol2.ConsistencyMode())
+	if vol2.ConsistencyMode() != pb.ConsistencyMode_STANDARD {
+		t.Errorf("got consistency mode %v, want STANDARD (legacy stream row ignored)", vol2.ConsistencyMode())
 	}
 }
 
@@ -123,9 +132,7 @@ func TestMetadataStreamTypeResolution_SecondWriterRegistersOnlyVolumeInfo(t *tes
 	if _, err := vol.CreateFile(ctx, &pb.CreateFileRequest{ParentInode: 1, Name: "test.txt", Mode: 0644, InitialContent: []byte("data")}); err != nil {
 		t.Fatalf("CreateFile failed: %v", err)
 	}
-	if err := vol.PersistConsistencyMode(ctx, pb.ConsistencyMode_CLOSE_TO_OPEN); err != nil {
-		t.Fatalf("PersistConsistencyMode failed: %v", err)
-	}
+	insertLegacyVolumeInfoRow(t, vol, "vol-second-writer-test")
 	if err := vol.stream.Flush(ctx); err != nil {
 		t.Fatalf("stream.Flush failed: %v", err)
 	}
@@ -661,16 +668,13 @@ func TestRename_DirectoryMovedColdVolume_LookupDotDotReturnsNewParent(t *testing
 
 func TestVolumeSettings_ConfiguredAndEffective(t *testing.T) {
 	ctx := t.Context()
-	broadcaster := NewEventBroadcaster()
-	volume := MustNewVolume(t, "vol-settings-test", nil, broadcaster,
-		WithWalDurability(pb.WalDurability_WITNESS),
-		WithMetadataDurability(pb.MetadataDurability_BARRIER),
-	)
-	t.Cleanup(func() {
-		if err := volume.Close(); err != nil {
-			t.Errorf("volume.Close failed: %v", err)
-		}
-	})
+	volume, err := NewTestServer(t, NewMemoryBackend(),
+		WithServerDurability(walclient.Witness),
+		WithServerMetadataDurability(pb.MetadataDurability_BARRIER),
+	).getOrCreateVolume(ctx, "vol-settings-test")
+	if err != nil {
+		t.Fatalf("getOrCreateVolume failed: %v", err)
+	}
 
 	// Before explicit configuration, configured is zero/unspecified while effective resolves defaults.
 	if mode := volume.StoredConsistencyMode(); mode != pb.ConsistencyMode_CONSISTENCY_MODE_UNSPECIFIED {
@@ -743,13 +747,10 @@ func TestVolumeSettings_MakeWaitFn_UnspecifiedOrUnknownFails(t *testing.T) {
 
 func TestVolumeSettings_ConcurrentFsyncAndSettingsMutation_NoRace(t *testing.T) {
 	ctx := t.Context()
-	broadcaster := NewEventBroadcaster()
-	volume := MustNewVolume(t, "vol-race-test", nil, broadcaster)
-	t.Cleanup(func() {
-		if err := volume.Close(); err != nil {
-			t.Errorf("volume.Close failed: %v", err)
-		}
-	})
+	volume, err := NewTestServer(t, NewMemoryBackend()).getOrCreateVolume(ctx, "vol-race-test")
+	if err != nil {
+		t.Fatalf("getOrCreateVolume failed: %v", err)
+	}
 
 	var wg sync.WaitGroup
 	stop := make(chan struct{})
