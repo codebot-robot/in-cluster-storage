@@ -20,7 +20,6 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/pem"
-	"errors"
 	"flag"
 	"fmt"
 	"net"
@@ -37,6 +36,7 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/healthz"
 	"github.com/gke-labs/in-cluster-storage/pkg/lifecycle"
+	"github.com/gke-labs/in-cluster-storage/pkg/lifecycle/grpcrunnable"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/metadatadurability"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/waldurability"
@@ -468,54 +468,6 @@ func newGRPCServer(options ...grpc.ServerOption) *grpc.Server {
 	return grpc.NewServer(append([]grpc.ServerOption{grpc.WaitForHandlers(true)}, options...)...)
 }
 
-// stopGRPCServer attempts a graceful stop of server and falls back to Stop if
-// graceful shutdown does not finish within timeout.
-func stopGRPCServer(ctx context.Context, server *grpc.Server, name string, timeout time.Duration) {
-	stopped := make(chan struct{})
-	go func() {
-		server.GracefulStop()
-		close(stopped)
-	}()
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case <-stopped:
-	case <-timer.C:
-		scoped.Log(ctx).Info("gRPC GracefulStop timed out; forcing Stop", "server", name, "timeout", timeout)
-		server.Stop()
-		<-stopped
-	}
-}
-
-// grpcServerRunnable adapts a gRPC server and its listener to lifecycle.Runnable.
-// It serves until ctx is cancelled, then runs GracefulStop with a deadline before
-// falling back to Stop, returning once Serve has returned.
-type grpcServerRunnable struct {
-	name     string
-	server   *grpc.Server
-	listener net.Listener
-	timeout  time.Duration
-}
-
-func (r *grpcServerRunnable) Run(ctx context.Context) error {
-	serveDone := make(chan error, 1)
-	go func() {
-		serveDone <- r.server.Serve(r.listener)
-	}()
-
-	select {
-	case err := <-serveDone:
-		return err
-	case <-ctx.Done():
-		stopGRPCServer(ctx, r.server, r.name, r.timeout)
-		err := <-serveDone
-		if errors.Is(err, grpc.ErrServerStopped) {
-			return nil
-		}
-		return err
-	}
-}
-
 func run(ctx context.Context, options Options) error {
 	healthServer, err := healthz.Start(ctx, options.HealthAddress)
 	if err != nil {
@@ -548,19 +500,9 @@ func run(ctx context.Context, options Options) error {
 	var servers lifecycle.Group
 	if started.csiServer != nil {
 		scoped.Log(ctx).Info("ObjectFS CSI controller listening", "endpoint", options.CSIEndpoint)
-		servers.Add("csi", &grpcServerRunnable{
-			name:     "csi",
-			server:   started.csiServer,
-			listener: started.csiListener,
-			timeout:  grpcGracefulStopTimeout,
-		})
+		servers.Add("csi", grpcrunnable.New(started.csiServer, started.csiListener, grpcGracefulStopTimeout))
 	}
-	servers.Add("objectfs", &grpcServerRunnable{
-		name:     "objectfs",
-		server:   started.grpcServer,
-		listener: started.listener,
-		timeout:  grpcGracefulStopTimeout,
-	})
+	servers.Add("objectfs", grpcrunnable.New(started.grpcServer, started.listener, grpcGracefulStopTimeout))
 
 	signalCtx, stopSignals := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()

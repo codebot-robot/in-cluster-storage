@@ -18,7 +18,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"net"
@@ -30,6 +29,7 @@ import (
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/healthz"
 	"github.com/gke-labs/in-cluster-storage/pkg/lifecycle"
+	"github.com/gke-labs/in-cluster-storage/pkg/lifecycle/grpcrunnable"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped/otlp"
@@ -139,23 +139,8 @@ func run(ctx context.Context) error {
 
 	var group lifecycle.Group
 	group.Add("buffer", srv)
-	group.Add("grpc", lifecycle.RunnableFunc(func(runCtx context.Context) error {
-		serveDone := make(chan error, 1)
-		go func() {
-			serveDone <- grpcServer.Serve(listener)
-		}()
-		select {
-		case err := <-serveDone:
-			return err
-		case <-runCtx.Done():
-			grpcServer.GracefulStop()
-			err := <-serveDone
-			if errors.Is(err, grpc.ErrServerStopped) {
-				return nil
-			}
-			return err
-		}
-	}))
+	// Zero timeout means GracefulStop waits without a bound.
+	group.Add("grpc", grpcrunnable.New(grpcServer, listener, 0))
 
 	signalCtx, stopSignals := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
