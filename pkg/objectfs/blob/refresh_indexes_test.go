@@ -26,7 +26,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	otelcodes "go.opentelemetry.io/otel/codes"
@@ -364,4 +366,113 @@ func TestRefreshIndexes_Span(t *testing.T) {
 		t.Fatalf("error span status = %v (%q), want Error (%q)",
 			errorSpans[0].Status.Code, errorSpans[0].Status.Description, err.Error())
 	}
+}
+
+func TestGetBlobByPackTime(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter))
+	previous := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previous)
+		if err := provider.Shutdown(context.WithoutCancel(t.Context())); err != nil {
+			t.Errorf("shutdown tracer provider: %v", err)
+		}
+	})
+
+	ctx := t.Context()
+	backend := newTestMemoryBackend()
+	const volumeID = "vol-range"
+	shaHex := func(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
+	putPack := func(first, last time.Time, payloads ...[]byte) {
+		t.Helper()
+		var encoded []*EncodedBlob
+		for _, payload := range payloads {
+			item, err := EncodeBlob(ctx, NewByteStreamFromBytes(payload), true)
+			if err != nil {
+				t.Fatalf("EncodeBlob: %v", err)
+			}
+			t.Cleanup(func() {
+				if err := item.Close(); err != nil {
+					t.Errorf("close encoded blob: %v", err)
+				}
+			})
+			encoded = append(encoded, item)
+		}
+		packBytes, _, err := writePackfileForTest(t, encoded)
+		if err != nil {
+			t.Fatalf("writePackfileForTest: %v", err)
+		}
+		if _, err := backend.PutObject(ctx, "", PackKey(volumeID, first, last, shaHex(packBytes)), NewByteStreamFromBytes(packBytes)); err != nil {
+			t.Fatalf("PutObject: %v", err)
+		}
+	}
+	assertRead := func(store *Store, sha string, packTime int64, want []byte, wantOutcome string) {
+		t.Helper()
+		exporter.Reset()
+		spanCtx, span := scoped.StartSpan(ctx, "test.read")
+		stream, err := store.GetBlobByPackTime(spanCtx, volumeID, sha, packTime)
+		scoped.EndSpan(span, &err)
+		if err != nil {
+			t.Fatalf("GetBlobByPackTime(%s, %d): %v", sha, packTime, err)
+		}
+		got, readErr := io.ReadAll(stream)
+		if closeErr := stream.Close(); readErr != nil || closeErr != nil || !bytes.Equal(got, want) {
+			t.Fatalf("read=%v close=%v got=%q want=%q", readErr, closeErr, got, want)
+		}
+		attributes := attribute.NewSet(exporter.GetSpans()[len(exporter.GetSpans())-1].Attributes...)
+		if gotOutcome, ok := attributes.Value(attribute.Key(attributeLookupOutcome)); !ok || gotOutcome.AsString() != wantOutcome {
+			t.Fatalf("lookup outcome = %q (present=%v), want %q", gotOutcome.AsString(), ok, wantOutcome)
+		}
+	}
+
+	t1 := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	t2, t3 := t1.Add(time.Minute), t1.Add(2*time.Minute)
+	payload1, payload2, payload3 := []byte("blob-1"), []byte("blob-2"), []byte("blob-3")
+	loose := bytes.Repeat([]byte("L"), 128)
+
+	store := NewStore(backend, 64)
+	store.SetPackTableCacheDirectory(t.TempDir())
+	if err := store.PutBlobs(ctx, volumeID, t1, map[string]ByteStream{shaHex(payload1): NewByteStreamFromBytes(payload1)}); err != nil {
+		t.Fatalf("PutBlobs t1: %v", err)
+	}
+	if err := store.PutBlobs(ctx, volumeID, t2, map[string]ByteStream{
+		shaHex(payload2): NewByteStreamFromBytes(payload2),
+		shaHex(loose):    NewByteStreamFromBytes(loose),
+	}); err != nil {
+		t.Fatalf("PutBlobs t2: %v", err)
+	}
+
+	// Range hit with in-memory map emptied for payload1's pack.
+	store.mu.Lock()
+	pack1Key := store.shaToLocation[shaHex(payload1)].PackKey
+	delete(store.shaToLocation, shaHex(payload1))
+	delete(store.packIndexes, pack1Key)
+	store.mu.Unlock()
+	assertRead(store, shaHex(payload1), t1.UnixNano(), payload1, lookupOutcomeRange)
+
+	// Stale time, large loose blob with non-zero time, and zero time fall back.
+	assertRead(store, shaHex(payload2), t1.UnixNano(), payload2, lookupOutcomeFallback)
+	assertRead(store, shaHex(loose), t2.UnixNano(), loose, lookupOutcomeFallback)
+	assertRead(store, shaHex(payload2), 0, payload2, lookupOutcomeFallback)
+
+	// Re-list after compaction replaces pack1 with a wider range [t1-10s, t2].
+	if err := store.RefreshIndexes(ctx); err != nil {
+		t.Fatalf("RefreshIndexes: %v", err)
+	}
+	putPack(t1.Add(-10*time.Second), t2, payload1, payload2)
+	if err := backend.DeleteObject(ctx, "", pack1Key); err != nil {
+		t.Fatalf("DeleteObject: %v", err)
+	}
+	store.mu.Lock()
+	clear(store.shaToLocation)
+	clear(store.packIndexes)
+	store.mu.Unlock()
+	assertRead(store, shaHex(payload1), t1.UnixNano(), payload1, lookupOutcomeRelist)
+
+	// Overlapping ranges: all packs containing t2 are checked on a cold store.
+	putPack(t2, t3, payload3)
+	coldStore := NewStore(backend, DefaultLargeBlobThreshold)
+	assertRead(coldStore, shaHex(payload2), t2.UnixNano(), payload2, lookupOutcomeRelist)
+	assertRead(coldStore, shaHex(payload3), t2.UnixNano(), payload3, lookupOutcomeRange)
 }
