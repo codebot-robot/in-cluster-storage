@@ -5175,13 +5175,13 @@ func (v *Volume) WriteFileWithEpoch(ctx context.Context, inodeID uint64, offset 
 	}
 
 	dataLength := int64(len(data))
-	startChunk := int(offset / chunkSize)
-	endChunk := int((offset + dataLength - 1) / chunkSize)
 
 	if err := v.rejectMutation(); err != nil {
 		return 0, 0, time.Time{}, 0, err
 	}
 	if v.server != nil && dataLength > 0 {
+		startChunk := int(offset / chunkSize)
+		endChunk := int((offset + dataLength - 1) / chunkSize)
 		numChunks := int64(endChunk - startChunk + 1)
 		stagingBytesNeeded := numChunks * chunkSize
 		if err := v.server.diskLimits.wait(ctx, v.volumeID, stagingBytesNeeded, v.server.triggerStagedVolumesSync); err != nil {
@@ -5226,8 +5226,6 @@ func (v *Volume) writeFileAttempt(ctx context.Context, inodeID uint64, offset in
 
 	dataLength := int64(len(data))
 	chunkSize := v.effectiveChunkSizeLocked(inodeRow)
-	startChunk := int(offset / chunkSize)
-	endChunk := int((offset + dataLength - 1) / chunkSize)
 
 	v.stagingMu.Lock()
 	defer v.stagingMu.Unlock()
@@ -5235,14 +5233,24 @@ func (v *Volume) writeFileAttempt(ctx context.Context, inodeID uint64, offset in
 	if err := v.rejectMutationLocked(); err != nil {
 		return 0, 0, time.Time{}, 0, nil, err
 	}
-	if v.stagedBytes+dataLength > v.limits.maxStagingBytes {
-		return 0, 0, time.Time{}, 0, nil, syscall.ENOSPC
-	}
 
 	currentSize := inodeRow.GetSize()
 	if stagedSize, ok := v.stagedSizes[inodeID]; ok && stagedSize > currentSize {
 		currentSize = stagedSize
 	}
+	if dataLength == 0 {
+		modifiedTime := inodeRow.GetMtime().AsTime()
+		if stagedMtime, ok := v.stagedMtimes[inodeID]; ok && !stagedMtime.IsZero() {
+			modifiedTime = stagedMtime
+		}
+		return 0, currentSize, modifiedTime, v.stagingEpoch, nil, nil
+	}
+	if v.stagedBytes+dataLength > v.limits.maxStagingBytes {
+		return 0, 0, time.Time{}, 0, nil, syscall.ENOSPC
+	}
+
+	startChunk := int(offset / chunkSize)
+	endChunk := int((offset + dataLength - 1) / chunkSize)
 	calculatedSize := offset + dataLength
 	if calculatedSize < currentSize {
 		calculatedSize = currentSize
