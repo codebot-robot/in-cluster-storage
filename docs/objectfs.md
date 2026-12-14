@@ -75,7 +75,7 @@ For deployment and installation instructions with real object storage (GCS/S3) a
 |                                                                                         |
 |  Data Blobs:                                                                            |
 |    blobs/<sha256>                                (Standalone loose blob for > 64MB)     |
-|    blobs/<packID>-<count>.pack                   (Packed small/medium blobs + index)    |
+|    packs/<volume>/<time>-<time>-<hash>.pack      (Packed small/medium blobs + index)    |
 +-----------------------------------------------------------------------------------------+
 ```
 
@@ -284,7 +284,7 @@ In cloud object storage, storing millions of individual small objects introduces
                                  /                  \
                                 v                    v
                     [ Standalone Loose Blob ]   [ Aggregate into Packfile ]
-                    blobs/<sha256>              blobs/<packID>-<N>.pack
+                    blobs/<sha256>              packs/<volume>/<time>-<time>-<hash>.pack
 ```
 
 1. **Standalone Loose Blobs (Large Files > 64MB):**
@@ -292,7 +292,8 @@ In cloud object storage, storing millions of individual small objects introduces
    - Allows direct streaming, HTTP range queries, and signed cloud redirect URLs for high-throughput parallel reads.
 2. **Packfiles (Small & Medium Files <= 64MB):**
    - Batched into a consolidated `.pack` file containing multiple blobs.
-   - Named `blobs/<packID>-<count>.pack` (where `count` indicates the number of blobs).
+   - Named `packs/<volume>/<time>-<time>-<hash>.pack`, where `<time>` is the zero-padded Unix-nanosecond seal timestamp (repeated as start and end of the pack's time range) and `<hash>` is the SHA-256 hex digest of the packfile contents.
+   - Older packfiles written under `blobs/` remain readable because index refresh lists both `packs/` and `blobs/`.
    - Contains a sorted index table enabling $O(\log N)$ binary search lookup without reading data payloads.
 
 ### Binary Wire & File Formats (`OBJB`)
@@ -626,7 +627,7 @@ Artefacts in ObjectFS are categorized as either **Derived** or **Only Copy**:
 
 | Artefact | Category | Storage Location | Recovery / Resilience Guarantee |
 |---|---|---|---|
-| **Data Blobs** (Loose & Packfiles) | **Only Copy** | Cloud Object Storage (`blobs/`) | Authoritative content-addressable file payload data. Cannot be re-derived if deleted. Versioned with `OBJB` magic and format versions `1` and `2`. |
+| **Data Blobs** (Loose & Packfiles) | **Only Copy** | Cloud Object Storage (`blobs/`, `packs/`) | Authoritative content-addressable file payload data. Cannot be re-derived if deleted. Versioned with `OBJB` magic and format versions `1` and `2`. |
 | **Streams** (Log segments & sealed files) | **Only Copy** | Cloud Object Storage & Local WAL (`streams/`) | Authoritative change-log of metadata mutations and transaction events. Cannot be re-derived if deleted. Versioned with `OFWL` magic, format version `1`, and `StreamHeader` record. |
 | **Snapshots past trim point** | **Only Copy** | Cloud Object Storage (`snapshots/`) | When change-log stream history has been trimmed or garbage-collected past the snapshot position, the snapshot is the sole authoritative copy of the base filesystem state. Format-versioned (`_meta` table in SQLite, `\x00format_version` in table snapshots). |
 | **Snapshots with stream retained** | **Derived** | Cloud Object Storage (`snapshots/`) | Point-in-time index images that can be regenerated from scratch by replaying the change-log stream from sequence 1 (or a prior retained snapshot). |

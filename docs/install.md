@@ -39,7 +39,8 @@ ObjectFS is self-contained: because it acts as the cluster's storage provider, i
                                                                    v
 +-----------------------------------------------------------------------------------------+
 |                       Cloud Object Storage (GCS / S3 / MinIO)                           |
-|  - Content-addressable data blobs: blobs/<sha256>, blobs/<packID>-<count>.pack          |
+|  - Loose data blobs: blobs/<sha256>                                                     |
+|  - Packed data blobs: packs/<volume>/<time>-<time>-<hash>.pack                          |
 |  - Metadata snapshots: volumes/<volID>/meta/<stream_seq>.erofs                          |
 |  - Durable WAL segment logs: streams/wal/segments/<first_pos>-<last_pos>.wal            |
 +-----------------------------------------------------------------------------------------+
@@ -50,7 +51,7 @@ ObjectFS is self-contained: because it acts as the cluster's storage provider, i
 1. **`objectfs-node-daemon` (`DaemonSet`):** Runs on every node, mounting volumes via FUSE (`go-fuse`) and caching read/write data blocks.
 2. **`objectfs-controller` (`StatefulSet`):** Central metadata server storing SQLite database files (`/var/lib/objectfs/controller/metadata/<volID>/metadata.sqlite`) and local WAL segment cache (`/var/lib/objectfs/controller/wal`). On startup, the controller replays local WAL segments and restores published snapshots from object storage. If the controller moves to a new node without local WAL history, it loads published metadata snapshots from cloud object storage; uncommitted remote WAL tailing across node moves will be completed in [#185](https://github.com/gke-labs/in-cluster-storage/issues/185).
 3. **`wal-buffer` (`StatefulSet`):** Central high-throughput stream buffer service with local caching on `hostPath` (`/var/lib/objectfs/wal-buffer`) and background flushing to cloud object storage. Runs as a single replica (or 1 replica per node).
-4. **Cloud Object Storage Backend:** Google Cloud Storage (`gs://...`) or Amazon S3 / S3-compatible store (`s3://...`).
+4. **Cloud Object Storage Backend:** Google Cloud Storage (`gs://...`) or Amazon S3 / S3-compatible store (`s3://...`). New packfiles are written as `packs/<volume>/<time>-<time>-<hash>.pack` (zero-padded Unix-nanosecond seal timestamp and content SHA-256); older packs written under `blobs/` are still read when indexing the store.
 
 ---
 
