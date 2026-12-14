@@ -2549,7 +2549,8 @@ func (v *Volume) closeStagingLocked() bool {
 // and check its error. Close does not call Stop itself so it can still complete
 // when the object store or stream server is unreachable, though closing an
 // established WAL stream may wait up to the client's 2 s release timeout
-// against a silent stream server.
+// against a silent stream server. Any unapplied metadata view backlog is also
+// discarded without waiting for the applier to drain.
 func (v *Volume) Close() error {
 	v.mu.Lock()
 	if v.closed {

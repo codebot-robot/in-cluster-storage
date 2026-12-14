@@ -1125,7 +1125,10 @@ func (v *View) ClearCache() {
 	}
 }
 
-// Close stops the applier worker and closes the underlying index.
+// Close stops the applier worker without waiting for queued changes to drain,
+// clears the cache, and closes the underlying index. Any unapplied backlog is
+// discarded from the local index; callers that want a bounded drain should call
+// Flush(ctx) first.
 func (v *View) Close() error {
 	v.mu.Lock()
 	if v.closed {
@@ -1140,12 +1143,15 @@ func (v *View) Close() error {
 		v.backpressureCond.Broadcast()
 	}
 	applier := v.applier
-	idx := v.index
 	v.mu.Unlock()
 
 	if applier != nil {
 		applier.stop()
 	}
+
+	v.mu.Lock()
+	index := v.index
+	v.mu.Unlock()
 
 	if v.cache != nil {
 		v.cache.Clear()
@@ -1155,8 +1161,8 @@ func (v *View) Close() error {
 		v.checker.CheckAll()
 	}
 
-	if idx != nil {
-		return idx.Close()
+	if index != nil {
+		return index.Close()
 	}
 	return nil
 }

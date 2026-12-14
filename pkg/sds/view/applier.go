@@ -41,6 +41,8 @@ type applier struct {
 	stopCh    chan struct{}
 	doneCh    chan struct{}
 	stopped   bool
+	ctx       context.Context
+	cancel    context.CancelFunc
 
 	failures       atomic.Uint64
 	consecutiveErr atomic.Uint32
@@ -54,12 +56,15 @@ func newApplier(v *View, batchSize int, faultHook func() error) *applier {
 	if batchSize <= 0 {
 		batchSize = defaultApplierBatchSize
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &applier{
 		v:         v,
 		batchSize: batchSize,
 		wakeCh:    make(chan struct{}, 1),
 		stopCh:    make(chan struct{}),
 		doneCh:    make(chan struct{}),
+		ctx:       ctx,
+		cancel:    cancel,
 		faultHook: faultHook,
 	}
 }
@@ -73,6 +78,7 @@ func (a *applier) stop() {
 	if !a.stopped {
 		a.stopped = true
 		close(a.stopCh)
+		a.cancel()
 		a.wakeLocked()
 	}
 	a.v.mu.Unlock()
@@ -98,8 +104,7 @@ func (a *applier) enqueueLocked(changes []sds.Change) {
 func (a *applier) loop() {
 	defer close(a.doneCh)
 
-	// Background worker loop without a request context; derive logger from the root context.
-	ctx := context.Background()
+	ctx := a.ctx
 	log := scoped.Log(ctx)
 
 	for {
@@ -114,7 +119,7 @@ func (a *applier) loop() {
 			a.v.mu.Lock()
 		}
 
-		if len(a.v.queue) == 0 && a.stopped {
+		if a.stopped {
 			a.v.mu.Unlock()
 			return
 		}
@@ -190,6 +195,10 @@ func (a *applier) loop() {
 		}
 		if applyErr == nil && a.v.index != nil && len(coalescedChanges) > 0 {
 			a.v.indexMu.Lock()
+			if a.ctx.Err() != nil {
+				a.v.indexMu.Unlock()
+				return
+			}
 			a.v.mu.RLock()
 			currentStats := a.v.statsRow
 			a.v.mu.RUnlock()
@@ -213,6 +222,9 @@ func (a *applier) loop() {
 		}
 
 		if applyErr != nil {
+			if a.ctx.Err() != nil {
+				return
+			}
 			a.failures.Add(1)
 			fails := a.consecutiveErr.Add(1)
 			if fails >= defaultDegradedThreshold && !a.isDegraded.Load() {
