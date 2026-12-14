@@ -30,6 +30,10 @@ import (
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
+	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
+	"go.opentelemetry.io/otel/attribute"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func waitForPackState(t *testing.T, vol *Volume, packID uint64, want packState) {
@@ -496,9 +500,11 @@ func TestFileChunk_RecordsPackTime(t *testing.T) {
 }
 
 func TestManifestAndGetBlob_CarryPackTime(t *testing.T) {
+	watcher := watchSpans(t)
 	ctx := t.Context()
+	backend := NewMemoryBackend()
 	clock := &testClock{now: time.Date(2026, 12, 14, 17, 0, 0, 123456789, time.UTC), step: time.Second}
-	server := NewTestServer(t, NewMemoryBackend(), WithServerClock(clock), WithServerMutationCheck())
+	server := NewTestServer(t, backend, WithServerClock(clock), WithServerMutationCheck())
 	defer func() {
 		if err := server.Close(); err != nil {
 			t.Errorf("server.Close failed: %v", err)
@@ -535,11 +541,20 @@ func TestManifestAndGetBlob_CarryPackTime(t *testing.T) {
 		t.Fatalf("manifest chunk counts = (%d, %d), want %d", len(manifest.GetChunkSha256()), len(manifest.GetChunkPackTimeUnixNano()), len(chunks))
 	}
 
-	fetchBlob := func(sha256Hex string, packTimeUnixNano int64) []byte {
+	spanOutcome := func(name string) string {
+		spans := watcher.spansNamed(name)
+		attributes := attribute.NewSet(spans[len(spans)-1].Attributes()...)
+		value, _ := attributes.Value(attribute.Key("blob.lookup.outcome"))
+		return value.AsString()
+	}
+	fetchBlob := func(spanName, requestVolumeID, sha256Hex string, packTimeUnixNano int64) []byte {
 		t.Helper()
-		stream := &testGetBlobServer{ctx: ctx}
-		if err := server.GetBlob(&pb.GetBlobRequest{Sha256: sha256Hex, PackTimeUnixNano: packTimeUnixNano}, stream); err != nil {
-			t.Fatalf("GetBlob(%s, %d) failed: %v", sha256Hex, packTimeUnixNano, err)
+		spanCtx, span := scoped.StartSpan(ctx, spanName)
+		stream := &testGetBlobServer{ctx: spanCtx}
+		err := server.GetBlob(&pb.GetBlobRequest{VolumeId: requestVolumeID, Sha256: sha256Hex, PackTimeUnixNano: packTimeUnixNano}, stream)
+		scoped.EndSpan(span, &err)
+		if err != nil {
+			t.Fatalf("GetBlob(%s, %s, %d) failed: %v", requestVolumeID, sha256Hex, packTimeUnixNano, err)
 		}
 		return bytes.Join(stream.chunks, nil)
 	}
@@ -555,11 +570,45 @@ func TestManifestAndGetBlob_CarryPackTime(t *testing.T) {
 			t.Fatalf("chunk %d manifest pack time = %d, row = %d", i, gotPackTime, rowPackTime)
 		}
 		sha256Hex := manifest.GetChunkSha256()[i]
-		if !bytes.Equal(fetchBlob(sha256Hex, gotPackTime), wantBytes) || !bytes.Equal(fetchBlob(sha256Hex, 0), wantBytes) {
+		if !bytes.Equal(fetchBlob("test.getblob.warm", "", sha256Hex, gotPackTime), wantBytes) || !bytes.Equal(fetchBlob("test.getblob.zero", "", sha256Hex, 0), wantBytes) {
 			t.Fatalf("chunk %d GetBlob payload mismatch", i)
 		}
 	}
 	if manifest.GetChunkPackTimeUnixNano()[0] == manifest.GetChunkPackTimeUnixNano()[1] {
 		t.Fatalf("expected distinct pack times across separate packs, both = %d", manifest.GetChunkPackTimeUnixNano()[0])
+	}
+
+	// Swap in a cold blob store (empty SHA-256 map) and prime its per-volume range list.
+	coldStore := blob.NewStore(backend, 0)
+	server.blobStore = coldStore
+	volume.blobStore = coldStore
+	chunk0SHA, chunk0Time := manifest.GetChunkSha256()[0], manifest.GetChunkPackTimeUnixNano()[0]
+	chunk1SHA, chunk1Time := manifest.GetChunkSha256()[1], manifest.GetChunkPackTimeUnixNano()[1]
+	if !bytes.Equal(fetchBlob("test.getblob.prime", volumeID, chunk0SHA, chunk0Time), chunks[0]) {
+		t.Fatalf("prime GetBlob chunk 0 mismatch")
+	}
+
+	// ReadFile and partial-chunk WriteFile (fetchChunkBlobs) hit the range path with empty SHA-256 map.
+	readCtx, readSpan := scoped.StartSpan(ctx, "test.readfile")
+	readResponse, err := server.ReadFile(readCtx, &pb.ReadFileRequest{VolumeId: volumeID, Inode: ino, Offset: 0, Size: int64(2 * chunkSize)})
+	scoped.EndSpan(readSpan, &err)
+	if err != nil || readResponse.GetError() != 0 || !bytes.Equal(readResponse.GetData(), bytes.Join(chunks, nil)) || spanOutcome("test.readfile") != "range" {
+		t.Fatalf("ReadFile err=%v code=%d outcome=%q", err, readResponse.GetError(), spanOutcome("test.readfile"))
+	}
+	writeCtx, writeSpan := scoped.StartSpan(ctx, "test.partialwrite")
+	writeResponse, err := server.WriteFile(writeCtx, &pb.WriteFileRequest{VolumeId: volumeID, Inode: ino, Offset: chunkSize, Data: []byte("patch"), WriteMode: pb.WriteMode_LAZY})
+	scoped.EndSpan(writeSpan, &err)
+	if err != nil || writeResponse.GetError() != 0 || spanOutcome("test.partialwrite") != "range" {
+		t.Fatalf("partial WriteFile err=%v code=%d outcome=%q", err, writeResponse.GetError(), spanOutcome("test.partialwrite"))
+	}
+
+	// GetBlob with and without volume_id returns the same bytes; invalid volume_id fails.
+	withVolume := fetchBlob("test.getblob.withvol", volumeID, chunk1SHA, chunk1Time)
+	withoutVolume := fetchBlob("test.getblob.novol", "", chunk1SHA, chunk1Time)
+	if spanOutcome("test.getblob.withvol") != "range" || !bytes.Equal(withVolume, chunks[1]) || !bytes.Equal(withoutVolume, chunks[1]) {
+		t.Fatalf("GetBlob with/without volume mismatch (outcome=%q)", spanOutcome("test.getblob.withvol"))
+	}
+	if err := server.GetBlob(&pb.GetBlobRequest{VolumeId: "../bad", Sha256: chunk1SHA}, &testGetBlobServer{ctx: ctx}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("GetBlob invalid volume code = %v, want InvalidArgument", status.Code(err))
 	}
 }

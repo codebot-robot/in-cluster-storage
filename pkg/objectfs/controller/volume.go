@@ -1940,30 +1940,30 @@ func (v *Volume) ensureInodeChunksLoadedLocked(ctx context.Context, tx *sds.Tx, 
 }
 
 // resolveChunkSourceLocked: called with v.mu held; never does backend I/O.
-// Returns in-memory bytes (inline/dirty/node.Data) OR a sha to fetch, OR neither (hole).
+// Returns in-memory bytes (inline/dirty/node.Data) OR a chunk reference to fetch, OR neither (hole).
 // Staged (unsynced) chunks in v.stagedChunks are deliberately not consulted:
 // uncommitted staged data is only visible to the writing client's local cache until fsync (#245 contract).
-func (v *Volume) resolveChunkSourceLocked(ctx context.Context, tx *sds.Tx, node *CachedInode, chunkIdx int) ([]byte, string, error) {
+func (v *Volume) resolveChunkSourceLocked(ctx context.Context, tx *sds.Tx, node *CachedInode, chunkIdx int) ([]byte, CachedChunk, error) {
 	if chunkIdx == 0 && len(node.InlineData) > 0 {
 		res := make([]byte, len(node.InlineData))
 		copy(res, node.InlineData)
-		return res, "", nil
+		return res, CachedChunk{}, nil
 	}
 
 	if node.DirtyChunks != nil {
 		if data, ok := node.DirtyChunks[chunkIdx]; ok {
 			res := make([]byte, len(data))
 			copy(res, data)
-			return res, "", nil
+			return res, CachedChunk{}, nil
 		}
 	}
 
 	if err := v.ensureInodeChunksLoadedLocked(ctx, tx, node); err != nil {
-		return nil, "", fmt.Errorf("read chunk: inode %d chunks load: %w", node.Row.GetIno(), err)
+		return nil, CachedChunk{}, fmt.Errorf("read chunk: inode %d chunks load: %w", node.Row.GetIno(), err)
 	}
 
 	if chunk, ok := node.Chunks[uint32(chunkIdx)]; ok && chunk.Sha256 != "" {
-		return nil, chunk.Sha256, nil
+		return nil, chunk, nil
 	}
 
 	if chunkIdx == 0 && (node.Row.GetSha256() != "" || node.Row.GetContentSha256() != "") && len(node.Chunks) == 0 {
@@ -1971,7 +1971,7 @@ func (v *Volume) resolveChunkSourceLocked(ctx context.Context, tx *sds.Tx, node 
 		if sha == "" {
 			sha = node.Row.GetContentSha256()
 		}
-		return nil, sha, nil
+		return nil, CachedChunk{Sha256: sha}, nil
 	}
 
 	if node.Data != nil && node.Row.GetChunkSize() > 0 {
@@ -1983,20 +1983,20 @@ func (v *Volume) resolveChunkSourceLocked(ctx context.Context, tx *sds.Tx, node 
 			}
 			buf := make([]byte, readLen)
 			if err := node.Data.Rewind(); err != nil {
-				return nil, "", fmt.Errorf("read chunk: inode %d chunk %d rewind: %w", node.Row.GetIno(), chunkIdx, err)
+				return nil, CachedChunk{}, fmt.Errorf("read chunk: inode %d chunk %d rewind: %w", node.Row.GetIno(), chunkIdx, err)
 			}
 			if _, err := node.Data.Seek(off, io.SeekStart); err != nil {
-				return nil, "", fmt.Errorf("read chunk: inode %d chunk %d seek: %w", node.Row.GetIno(), chunkIdx, err)
+				return nil, CachedChunk{}, fmt.Errorf("read chunk: inode %d chunk %d seek: %w", node.Row.GetIno(), chunkIdx, err)
 			}
 			n, err := io.ReadFull(node.Data, buf)
 			if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-				return nil, "", fmt.Errorf("read chunk: inode %d chunk %d read: %w", node.Row.GetIno(), chunkIdx, err)
+				return nil, CachedChunk{}, fmt.Errorf("read chunk: inode %d chunk %d read: %w", node.Row.GetIno(), chunkIdx, err)
 			}
-			return buf[:n], "", nil
+			return buf[:n], CachedChunk{}, nil
 		}
 	}
 
-	return nil, "", nil
+	return nil, CachedChunk{}, nil
 }
 
 // maxChunkBlobFetches bounds the number of blob fetch rounds performed by
@@ -2007,9 +2007,10 @@ const maxChunkBlobFetches = 5
 
 // chunkBlobRequest identifies a chunk blob to fetch outside v.mu and v.stagingMu.
 type chunkBlobRequest struct {
-	inodeID    uint64
-	chunkIndex int
-	sha256     string
+	inodeID          uint64
+	chunkIndex       int
+	sha256           string
+	packTimeUnixNano int64
 }
 
 // retryWithChunkBlobs runs attempt with blobs fetched so far, fetching any
@@ -2043,7 +2044,7 @@ func (v *Volume) fetchChunkBlobs(ctx context.Context, requests []chunkBlobReques
 		if v.blobStore == nil {
 			return fmt.Errorf("read chunk: inode %d chunk %d: blob store not configured", request.inodeID, request.chunkIndex)
 		}
-		stream, err := v.blobStore.GetBlob(ctx, request.sha256)
+		stream, err := v.blobStore.GetBlobByPackTime(ctx, v.volumeID, request.sha256, request.packTimeUnixNano)
 		if err != nil {
 			return fmt.Errorf("read chunk: inode %d chunk %d sha %s: %w", request.inodeID, request.chunkIndex, request.sha256, err)
 		}
@@ -2060,21 +2061,21 @@ func (v *Volume) fetchChunkBlobs(ctx context.Context, requests []chunkBlobReques
 // resolveChunkRowLocked resolves a single committed chunk for inodeRow using
 // point lookups instead of scanning every FileChunk row of the file.
 // Callers hold v.mu for reading or writing; never performs backend I/O.
-// Returns in-memory inline bytes OR a blob SHA-256 to fetch, OR neither (hole).
-func (v *Volume) resolveChunkRowLocked(ctx context.Context, tx *sds.Tx, inodeRow *pb.Inode, chunkIndex int) ([]byte, string, error) {
+// Returns in-memory inline bytes OR a chunk reference to fetch, OR neither (hole).
+func (v *Volume) resolveChunkRowLocked(ctx context.Context, tx *sds.Tx, inodeRow *pb.Inode, chunkIndex int) ([]byte, CachedChunk, error) {
 	if inodeRow.GetSize() > 0 {
 		chunk, ok, err := v.getFileChunkLocked(ctx, tx, inodeRow.GetIno(), uint32(chunkIndex))
 		if err != nil {
-			return nil, "", fmt.Errorf("read chunk: inode %d chunk %d: %w", inodeRow.GetIno(), chunkIndex, err)
+			return nil, CachedChunk{}, fmt.Errorf("read chunk: inode %d chunk %d: %w", inodeRow.GetIno(), chunkIndex, err)
 		}
 		if ok {
 			if chunkIndex == 0 && len(chunk.GetInlineData()) > 0 {
 				result := make([]byte, len(chunk.GetInlineData()))
 				copy(result, chunk.GetInlineData())
-				return result, "", nil
+				return result, CachedChunk{}, nil
 			}
 			if chunk.GetSha256() != "" {
-				return nil, chunk.GetSha256(), nil
+				return nil, CachedChunk{Sha256: chunk.GetSha256(), PackTimeUnixNano: chunk.GetPackTimeUnixNano()}, nil
 			}
 		}
 	}
@@ -2084,19 +2085,24 @@ func (v *Volume) resolveChunkRowLocked(ctx context.Context, tx *sds.Tx, inodeRow
 		if sha == "" {
 			sha = inodeRow.GetContentSha256()
 		}
-		return nil, sha, nil
+		return nil, CachedChunk{Sha256: sha}, nil
 	}
 
-	return nil, "", nil
+	return nil, CachedChunk{}, nil
 }
 
-func lookupPrefetchedBlob(inodeID uint64, chunkIndex int, data []byte, sha256Hex string, prefetchedBlobs map[string][]byte) ([]byte, chunkBlobRequest) {
-	if len(data) > 0 || sha256Hex == "" {
+func lookupPrefetchedBlob(inodeID uint64, chunkIndex int, data []byte, chunk CachedChunk, prefetchedBlobs map[string][]byte) ([]byte, chunkBlobRequest) {
+	if len(data) > 0 || chunk.Sha256 == "" {
 		return data, chunkBlobRequest{}
 	}
-	cached, ok := prefetchedBlobs[sha256Hex]
+	cached, ok := prefetchedBlobs[chunk.Sha256]
 	if !ok {
-		return nil, chunkBlobRequest{inodeID: inodeID, chunkIndex: chunkIndex, sha256: sha256Hex}
+		return nil, chunkBlobRequest{
+			inodeID:          inodeID,
+			chunkIndex:       chunkIndex,
+			sha256:           chunk.Sha256,
+			packTimeUnixNano: chunk.PackTimeUnixNano,
+		}
 	}
 	return append([]byte(nil), cached...), chunkBlobRequest{}
 }
@@ -2105,11 +2111,11 @@ func lookupPrefetchedBlob(inodeID uint64, chunkIndex int, data []byte, sha256Hex
 // returning a chunkBlobRequest if its blob digest is not yet in prefetchedBlobs.
 // Cached slices are cloned so callers can mutate them without aliasing shared digests.
 func (v *Volume) readPrefetchedChunkLocked(ctx context.Context, tx *sds.Tx, node *CachedInode, chunkIndex int, prefetchedBlobs map[string][]byte) ([]byte, chunkBlobRequest, error) {
-	data, sha256Hex, err := v.resolveChunkSourceLocked(ctx, tx, node, chunkIndex)
+	data, chunk, err := v.resolveChunkSourceLocked(ctx, tx, node, chunkIndex)
 	if err != nil {
 		return nil, chunkBlobRequest{}, err
 	}
-	resolved, request := lookupPrefetchedBlob(node.Row.GetIno(), chunkIndex, data, sha256Hex, prefetchedBlobs)
+	resolved, request := lookupPrefetchedBlob(node.Row.GetIno(), chunkIndex, data, chunk, prefetchedBlobs)
 	return resolved, request, nil
 }
 
@@ -2117,11 +2123,11 @@ func (v *Volume) readPrefetchedChunkLocked(ctx context.Context, tx *sds.Tx, node
 // without blob I/O, returning a chunkBlobRequest if its blob digest is not yet
 // in prefetchedBlobs. Cached slices are cloned so callers can mutate them.
 func (v *Volume) readPrefetchedChunkRowLocked(ctx context.Context, tx *sds.Tx, inodeRow *pb.Inode, chunkIndex int, prefetchedBlobs map[string][]byte) ([]byte, chunkBlobRequest, error) {
-	data, sha256Hex, err := v.resolveChunkRowLocked(ctx, tx, inodeRow, chunkIndex)
+	data, chunk, err := v.resolveChunkRowLocked(ctx, tx, inodeRow, chunkIndex)
 	if err != nil {
 		return nil, chunkBlobRequest{}, err
 	}
-	resolved, request := lookupPrefetchedBlob(inodeRow.GetIno(), chunkIndex, data, sha256Hex, prefetchedBlobs)
+	resolved, request := lookupPrefetchedBlob(inodeRow.GetIno(), chunkIndex, data, chunk, prefetchedBlobs)
 	return resolved, request, nil
 }
 
@@ -4600,9 +4606,9 @@ func (v *Volume) ReadFile(ctx context.Context, inodeID uint64, offset, length in
 		numChunks := endChunk - startChunk + 1
 
 		type chunkPlan struct {
-			idx  int
-			data []byte
-			sha  string
+			idx   int
+			data  []byte
+			chunk CachedChunk
 		}
 		plans := make([]chunkPlan, numChunks)
 
@@ -4612,13 +4618,13 @@ func (v *Volume) ReadFile(ctx context.Context, inodeID uint64, offset, length in
 			pIdx := i - startChunk
 			plans[pIdx].idx = i
 
-			data, sha, err := v.resolveChunkSourceLocked(ctx, nil, node, i)
+			data, chunk, err := v.resolveChunkSourceLocked(ctx, nil, node, i)
 			if err != nil {
 				v.mu.Unlock()
 				return nil, 0, "", err
 			}
 			plans[pIdx].data = data
-			plans[pIdx].sha = sha
+			plans[pIdx].chunk = chunk
 		}
 
 		ino := node.Row.GetIno()
@@ -4626,14 +4632,14 @@ func (v *Volume) ReadFile(ctx context.Context, inodeID uint64, offset, length in
 		v.mu.Unlock()
 
 		for _, p := range plans {
-			if p.sha != "" && blobStore == nil {
+			if p.chunk.Sha256 != "" && blobStore == nil {
 				return nil, 0, "", fmt.Errorf("read chunk: inode %d chunk %d: blob store not configured", ino, p.idx)
 			}
 		}
 
 		var missingCount int
 		for _, p := range plans {
-			if p.sha != "" && p.data == nil {
+			if p.chunk.Sha256 != "" && p.data == nil {
 				missingCount++
 			}
 		}
@@ -4650,7 +4656,7 @@ func (v *Volume) ReadFile(ctx context.Context, inodeID uint64, offset, length in
 			// Goroutines write to disjoint indices (plan.data) and plans is read only after wg.Wait(); safe without a mutex.
 			for pIdx := range plans {
 				plan := &plans[pIdx]
-				if plan.sha == "" || plan.data != nil {
+				if plan.chunk.Sha256 == "" || plan.data != nil {
 					continue
 				}
 
@@ -4670,10 +4676,10 @@ func (v *Volume) ReadFile(ctx context.Context, inodeID uint64, offset, length in
 						return
 					}
 
-					stream, err := blobStore.GetBlob(fetchCtx, p.sha)
+					stream, err := blobStore.GetBlobByPackTime(fetchCtx, v.volumeID, p.chunk.Sha256, p.chunk.PackTimeUnixNano)
 					if err != nil {
 						errOnce.Do(func() {
-							firstErr = fmt.Errorf("read chunk: inode %d chunk %d sha %s: %w", ino, p.idx, p.sha, err)
+							firstErr = fmt.Errorf("read chunk: inode %d chunk %d sha %s: %w", ino, p.idx, p.chunk.Sha256, err)
 							fetchCancel()
 						})
 						return
@@ -4685,7 +4691,7 @@ func (v *Volume) ReadFile(ctx context.Context, inodeID uint64, offset, length in
 					}
 					if err != nil {
 						errOnce.Do(func() {
-							firstErr = fmt.Errorf("read chunk: inode %d chunk %d sha %s read: %w", ino, p.idx, p.sha, err)
+							firstErr = fmt.Errorf("read chunk: inode %d chunk %d sha %s read: %w", ino, p.idx, p.chunk.Sha256, err)
 							fetchCancel()
 						})
 						return

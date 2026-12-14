@@ -521,6 +521,9 @@ message GetBlobRequest {
   // Pack seal time (Unix nanoseconds) from the chunk reference; 0 means no
   // pack time. The time is a hint and never changes which bytes are returned.
   int64 pack_time_unix_nano = 4;
+  // Volume ID owning the chunk reference; empty means unknown (fall back to
+  // SHA-256 lookup). Used with pack_time_unix_nano as a lookup hint.
+  string volume_id = 5;
 }
 
 message GetBlobResponse {

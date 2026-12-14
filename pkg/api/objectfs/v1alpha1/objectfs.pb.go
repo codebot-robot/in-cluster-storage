@@ -3925,8 +3925,11 @@ type GetBlobRequest struct {
 	// Pack seal time (Unix nanoseconds) from the chunk reference; 0 means no
 	// pack time. The time is a hint and never changes which bytes are returned.
 	PackTimeUnixNano int64 `protobuf:"varint,4,opt,name=pack_time_unix_nano,json=packTimeUnixNano,proto3" json:"pack_time_unix_nano,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// Volume ID owning the chunk reference; empty means unknown (fall back to
+	// SHA-256 lookup). Used with pack_time_unix_nano as a lookup hint.
+	VolumeId      string `protobuf:"bytes,5,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *GetBlobRequest) Reset() {
@@ -3985,6 +3988,13 @@ func (x *GetBlobRequest) GetPackTimeUnixNano() int64 {
 		return x.PackTimeUnixNano
 	}
 	return 0
+}
+
+func (x *GetBlobRequest) GetVolumeId() string {
+	if x != nil {
+		return x.VolumeId
+	}
+	return ""
 }
 
 type GetBlobResponse struct {
@@ -6953,12 +6963,13 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"sha_prefix\x18\x03 \x01(\tR\tshaPrefix\"K\n" +
 	"\x11ListBlobsResponse\x12\x16\n" +
 	"\x06sha256\x18\x01 \x03(\tR\x06sha256\x12\x1e\n" +
-	"\vend_of_data\x18\x02 \x01(\bR\tendOfData\"\x85\x01\n" +
+	"\vend_of_data\x18\x02 \x01(\bR\tendOfData\"\xa2\x01\n" +
 	"\x0eGetBlobRequest\x12\x16\n" +
 	"\x06sha256\x18\x01 \x01(\tR\x06sha256\x12\x16\n" +
 	"\x06offset\x18\x02 \x01(\x03R\x06offset\x12\x14\n" +
 	"\x05limit\x18\x03 \x01(\x03R\x05limit\x12-\n" +
-	"\x13pack_time_unix_nano\x18\x04 \x01(\x03R\x10packTimeUnixNano\"%\n" +
+	"\x13pack_time_unix_nano\x18\x04 \x01(\x03R\x10packTimeUnixNano\x12\x1b\n" +
+	"\tvolume_id\x18\x05 \x01(\tR\bvolumeId\"%\n" +
 	"\x0fGetBlobResponse\x12\x12\n" +
 	"\x04data\x18\x01 \x01(\fR\x04data\"G\n" +
 	"\x12GetManifestRequest\x12\x1b\n" +

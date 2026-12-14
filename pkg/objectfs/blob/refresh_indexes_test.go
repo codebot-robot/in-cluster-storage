@@ -384,7 +384,7 @@ func TestGetBlobByPackTime(t *testing.T) {
 	backend := newTestMemoryBackend()
 	const volumeID = "vol-range"
 	shaHex := func(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
-	putPack := func(first, last time.Time, payloads ...[]byte) {
+	putPack := func(first, last time.Time, payloads ...[]byte) string {
 		t.Helper()
 		var encoded []*EncodedBlob
 		for _, payload := range payloads {
@@ -403,9 +403,11 @@ func TestGetBlobByPackTime(t *testing.T) {
 		if err != nil {
 			t.Fatalf("writePackfileForTest: %v", err)
 		}
-		if _, err := backend.PutObject(ctx, "", PackKey(volumeID, first, last, shaHex(packBytes)), NewByteStreamFromBytes(packBytes)); err != nil {
+		key := PackKey(volumeID, first, last, shaHex(packBytes))
+		if _, err := backend.PutObject(ctx, "", key, NewByteStreamFromBytes(packBytes)); err != nil {
 			t.Fatalf("PutObject: %v", err)
 		}
+		return key
 	}
 	assertRead := func(store *Store, sha string, packTime int64, want []byte, wantOutcome string) {
 		t.Helper()
@@ -470,9 +472,44 @@ func TestGetBlobByPackTime(t *testing.T) {
 	store.mu.Unlock()
 	assertRead(store, shaHex(payload1), t1.UnixNano(), payload1, lookupOutcomeRelist)
 
-	// Overlapping ranges: all packs containing t2 are checked on a cold store.
+	// Overlapping ranges: all packs containing t2 are checked on a cold store,
+	// and tables loaded via per-volume listing stay in packIndexes.
 	putPack(t2, t3, payload3)
-	coldStore := NewStore(backend, DefaultLargeBlobThreshold)
+	countingBackend := newCountingRefreshBackend(backend)
+	coldStore := NewStore(countingBackend, DefaultLargeBlobThreshold)
 	assertRead(coldStore, shaHex(payload2), t2.UnixNano(), payload2, lookupOutcomeRelist)
 	assertRead(coldStore, shaHex(payload3), t2.UnixNano(), payload3, lookupOutcomeRange)
+	readsBeforeRepeat := countingBackend.totalReads.Load()
+	assertRead(coldStore, shaHex(payload3), t2.UnixNano(), payload3, lookupOutcomeRange)
+	if got := countingBackend.totalReads.Load() - readsBeforeRepeat; got != 1 {
+		t.Fatalf("repeat range read GetObject count = %d, want 1", got)
+	}
+	assertRead(coldStore, shaHex(payload1), 0, payload1, lookupOutcomeFallback)
+
+	// Corrupt candidate packs record span error events naming their pack keys
+	// while another valid candidate serves the blob.
+	badTableKey := PackKey(volumeID, t2.Add(-time.Second), t3, "badtable")
+	if _, err := backend.PutObject(ctx, "", badTableKey, NewByteStreamFromBytes([]byte("not-a-pack"))); err != nil {
+		t.Fatalf("PutObject bad table: %v", err)
+	}
+	badBlobKey := putPack(t2.Add(-time.Second), t3, payload3)
+	backend.mu.Lock()
+	corrupt := append([]byte(nil), backend.objects[badBlobKey].data...)
+	corrupt[len(corrupt)-1] ^= 0xff
+	backend.objects[badBlobKey] = testMemoryObject{data: corrupt, modTime: backend.objects[badBlobKey].modTime}
+	backend.mu.Unlock()
+	if err := coldStore.listVolumePacks(ctx, volumeID); err != nil {
+		t.Fatalf("listVolumePacks: %v", err)
+	}
+	assertRead(coldStore, shaHex(payload3), t3.UnixNano(), payload3, lookupOutcomeRange)
+	eventPacks := make(map[string]bool)
+	for _, event := range exporter.GetSpans()[len(exporter.GetSpans())-1].Events {
+		attributes := attribute.NewSet(event.Attributes...)
+		if packValue, ok := attributes.Value(attribute.Key("pack")); ok {
+			eventPacks[packValue.AsString()] = true
+		}
+	}
+	if !eventPacks[badTableKey] || !eventPacks[badBlobKey] {
+		t.Fatalf("span error events recorded packs %v, want %s and %s", eventPacks, badTableKey, badBlobKey)
+	}
 }

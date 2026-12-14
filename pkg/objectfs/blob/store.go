@@ -747,7 +747,11 @@ func (s *Store) listVolumePacks(ctx context.Context, volumeID string) error {
 	}
 	slices.SortFunc(ranges, comparePackRanges)
 	s.mu.Lock()
-	s.volumePacks[volumeID] = ranges
+	if len(ranges) == 0 {
+		delete(s.volumePacks, volumeID)
+	} else {
+		s.volumePacks[volumeID] = ranges
+	}
 	s.mu.Unlock()
 	return nil
 }
@@ -761,18 +765,26 @@ func (s *Store) loadCandidatePackTable(ctx context.Context, packKey string) (*Pa
 	if indexed {
 		return &PackFile{Version: VersionV2, Entries: entries}, localPack, nil
 	}
+	var packFile *PackFile
 	if cache != nil {
 		if cachedPack, err := cache.load(path.Base(packKey)); err == nil {
-			return cachedPack, localPack, nil
+			packFile = cachedPack
 		} else if !errors.Is(err, os.ErrNotExist) {
 			scoped.Log(ctx).Info("cached pack table unreadable; refetching", "path", packKey, "err", err)
 		}
 	}
-	packFile, rawTable, err := s.loadPackTable(ctx, packKey)
-	if err == nil && cache != nil {
-		cache.store(ctx, path.Base(packKey), rawTable)
+	if packFile == nil {
+		var rawTable []byte
+		var err error
+		if packFile, rawTable, err = s.loadPackTable(ctx, packKey); err != nil {
+			return nil, localPack, err
+		}
+		if cache != nil {
+			cache.store(ctx, path.Base(packKey), rawTable)
+		}
 	}
-	return packFile, localPack, err
+	s.installPackTable(packKey, packFile)
+	return packFile, localPack, nil
 }
 
 func (s *Store) lookupLocation(sha256Hex string) (BlobLocation, *IncrementalPack, bool) {
@@ -797,6 +809,7 @@ func (s *Store) getBlobByPackRange(ctx context.Context, volumeID, sha256Hex stri
 		for _, packKey := range s.candidatePackKeys(volumeID, packTimeUnixNano) {
 			packFile, localPack, err := s.loadCandidatePackTable(ctx, packKey)
 			if err != nil {
+				scoped.Error(ctx, err, "candidate pack table unreadable", "pack", packKey, "blob", sha256Hex)
 				continue
 			}
 			entry, found := packFile.Lookup(targetSHA)
@@ -805,6 +818,7 @@ func (s *Store) getBlobByPackRange(ctx context.Context, volumeID, sha256Hex stri
 			}
 			stream, err := s.readLocatedBlob(ctx, sha256Hex, BlobLocation{PackKey: packKey, PackVersion: packFile.Version, Entry: entry}, localPack)
 			if err != nil {
+				scoped.Error(ctx, err, "candidate pack blob unreadable", "pack", packKey, "blob", sha256Hex)
 				continue
 			}
 			return stream, outcome
