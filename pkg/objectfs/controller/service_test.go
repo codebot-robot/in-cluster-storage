@@ -7925,6 +7925,96 @@ func TestVolume_DeletionMarker_LoadedRejectsOperations(t *testing.T) {
 	}
 }
 
+func TestDeleteVolume_RPCAndCSI(t *testing.T) {
+	ctx := t.Context()
+	backend := NewMemoryBackend()
+	bufferTest, _ := buffertest.Start(ctx, t, buffertest.WithBackend(backend))
+	newServer := func(t *testing.T) *Server {
+		t.Helper()
+		server := NewServer(backend,
+			WithServerWAL(t.TempDir(), bufferTest.Target, walclient.Witness),
+			WithServerWALClient(bufferTest.Client),
+			WithServerWALDialOptions(bufferTest.DialOpts...),
+			WithServerMetadataDir(t.TempDir()),
+			WithServerWithoutFsync(),
+		)
+		t.Cleanup(func() {
+			if err := server.Close(); err != nil {
+				t.Errorf("server.Close failed: %v", err)
+			}
+		})
+		return server
+	}
+	assertDeleted := func(t *testing.T, server *Server, volumeID string) {
+		t.Helper()
+		if _, err := server.ReadDir(ctx, &pb.ReadDirRequest{VolumeId: volumeID, Inode: 1}); status.Code(err) != codes.NotFound || !strings.Contains(err.Error(), "has been deleted") {
+			t.Fatalf("expected NotFound with 'has been deleted' for %s, got: %v", volumeID, err)
+		}
+	}
+
+	// 1. Delete via RPC: preserves object store, idempotent on repeat, shows deleted on reload.
+	server1 := newServer(t)
+	if _, err := testCreateFile(ctx, server1, "vol-delete-rpc", "/data.txt", 0644, []byte("payload"), 0, 0); err != nil {
+		t.Fatalf("testCreateFile failed: %v", err)
+	}
+	if _, err := testCreateFile(ctx, server1, "vol-delete-csi", "/file.txt", 0644, []byte("hello"), 0, 0); err != nil {
+		t.Fatalf("testCreateFile failed: %v", err)
+	}
+	if err := server1.FlushAll(ctx); err != nil {
+		t.Fatalf("FlushAll failed: %v", err)
+	}
+	objectsBefore, err := backend.ListObjects(ctx, "", "")
+	if err != nil {
+		t.Fatalf("ListObjects before delete failed: %v", err)
+	}
+	if _, err := server1.DeleteVolume(ctx, &pb.DeleteVolumeRequest{VolumeId: "vol-delete-rpc"}); err != nil {
+		t.Fatalf("first DeleteVolume failed: %v", err)
+	}
+	objectsAfter, err := backend.ListObjects(ctx, "", "")
+	if err != nil {
+		t.Fatalf("ListObjects after delete failed: %v", err)
+	}
+	for _, entry := range objectsBefore {
+		if !slices.ContainsFunc(objectsAfter, func(after blob.ObjectEntry) bool { return after.Key == entry.Key }) {
+			t.Fatalf("DeleteVolume removed object %q from object store", entry.Key)
+		}
+	}
+	if _, err := server1.DeleteVolume(ctx, &pb.DeleteVolumeRequest{VolumeId: "vol-delete-rpc"}); err != nil {
+		t.Fatalf("second DeleteVolume failed: %v", err)
+	}
+	assertDeleted(t, server1, "vol-delete-rpc")
+	if err := server1.Close(); err != nil {
+		t.Fatalf("server1.Close failed: %v", err)
+	}
+
+	// 2. Delete via CSI on a controller that has not loaded the volume, then verify on a fresh controller.
+	server2 := newServer(t)
+	assertDeleted(t, server2, "vol-delete-rpc")
+	if _, err := NewCSIController(server2).DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: "vol-delete-csi"}); err != nil {
+		t.Fatalf("CSI DeleteVolume failed: %v", err)
+	}
+	assertDeleted(t, newServer(t), "vol-delete-csi")
+
+	// 3. Unknown volumes (both loaded with no history and never touched) succeed without creating objects.
+	emptyBackend := NewMemoryBackend()
+	emptyServer := NewTestServer(t, emptyBackend)
+	if _, err := emptyServer.ReadDir(ctx, &pb.ReadDirRequest{VolumeId: "loaded-unknown", Inode: 1}); err != nil {
+		t.Fatalf("ReadDir on loaded-unknown failed: %v", err)
+	}
+	if _, err := emptyServer.DeleteVolume(ctx, &pb.DeleteVolumeRequest{VolumeId: "loaded-unknown"}); err != nil {
+		t.Fatalf("DeleteVolume on loaded-unknown failed: %v", err)
+	}
+	if _, err := NewCSIController(emptyServer).DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: "never-created-csi"}); err != nil {
+		t.Fatalf("CSI DeleteVolume on unknown volume failed: %v", err)
+	}
+	if objects, err := emptyBackend.ListObjects(ctx, "", ""); err != nil || len(objects) != 0 {
+		t.Fatalf("expected 0 objects for unknown volumes, got %v (err=%v)", objects, err)
+	}
+	if _, err := emptyServer.ReadDir(ctx, &pb.ReadDirRequest{VolumeId: "loaded-unknown", Inode: 1}); err != nil {
+		t.Fatalf("expected loaded-unknown to remain usable after delete, got: %v", err)
+	}
+}
+
 func TestCreateFileNoHandle_UnlinkDeletesInode(t *testing.T) {
 	ctx := t.Context()
 	server := NewTestServer(t, NewMemoryBackend())

@@ -136,14 +136,14 @@ func (c *CSIController) CreateVolume(ctx context.Context, req *csi.CreateVolumeR
 	}, nil
 }
 
-func (c *CSIController) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest) (*csi.DeleteVolumeResponse, error) {
-	if req.GetVolumeId() == "" {
+func (c *CSIController) DeleteVolume(ctx context.Context, request *csi.DeleteVolumeRequest) (*csi.DeleteVolumeResponse, error) {
+	if request.GetVolumeId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume ID is required")
 	}
 
-	c.server.mu.Lock()
-	delete(c.server.volumes, req.GetVolumeId())
-	c.server.mu.Unlock()
+	if _, err := c.server.DeleteVolume(ctx, &pb.DeleteVolumeRequest{VolumeId: request.GetVolumeId()}); err != nil {
+		return nil, err
+	}
 
 	return &csi.DeleteVolumeResponse{}, nil
 }

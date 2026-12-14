@@ -335,6 +335,8 @@ type Server struct {
 
 	restoringMu sync.Mutex
 	restoring   map[string]bool
+
+	deleteMu sync.Mutex
 }
 
 // ExclusiveHold tracks an active exclusive-local hold on a volume.
@@ -753,7 +755,7 @@ func (s *Server) createVolumeInstanceLocked(volumeID string) (*Volume, error) {
 	return NewVolume(volumeID, s.backend, s.broadcaster, volumeOptions...)
 }
 
-func (s *Server) openVolumeLocked(ctx context.Context, volumeID string) (volume *Volume, err error) {
+func (s *Server) openVolumeLocked(ctx context.Context, volumeID string, allowDeleted bool) (volume *Volume, err error) {
 	openCtx, span := scoped.StartSpan(context.WithoutCancel(ctx), spanVolumeOpen, attribute.String(attributeVolume, volumeID))
 	defer func() {
 		if err != nil {
@@ -770,7 +772,7 @@ func (s *Server) openVolumeLocked(ctx context.Context, volumeID string) (volume 
 		errutil.CloseAndLog(volume, "unloaded volume")
 		return nil, fmt.Errorf("failed to load volume %s from backend: %w", volumeID, err)
 	}
-	if volume.IsDeleted() {
+	if !allowDeleted && volume.IsDeleted() {
 		errutil.CloseAndLog(volume, "deleted volume")
 		return nil, status.Errorf(codes.NotFound, "volume %s has been deleted", volumeID)
 	}
@@ -791,7 +793,7 @@ func (s *Server) getOrCreateVolume(ctx context.Context, volumeID string) (*Volum
 	}
 	if !ok {
 		var err error
-		volume, err = s.openVolumeLocked(ctx, volumeID)
+		volume, err = s.openVolumeLocked(ctx, volumeID, false)
 		if err != nil {
 			return nil, err
 		}
@@ -1957,6 +1959,89 @@ func (s *Server) DeleteSnapshot(ctx context.Context, request *pb.DeleteSnapshotR
 		return nil, err
 	}
 	return &pb.DeleteSnapshotResponse{}, nil
+}
+
+// DeleteVolume records a deletion tombstone for the volume, waits until it is
+// durable, and unloads the volume from this controller. It is idempotent for
+// already-deleted and never-created volumes and removes nothing from the object store.
+func (s *Server) DeleteVolume(ctx context.Context, request *pb.DeleteVolumeRequest) (*pb.DeleteVolumeResponse, error) {
+	volumeID := request.GetVolumeId()
+	if volumeID == "" {
+		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
+	}
+	if !isValidVolumeID(volumeID) {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid volume ID %q (must match [A-Za-z0-9._-] and not be '.' or '..')", volumeID)
+	}
+
+	s.deleteMu.Lock()
+	defer s.deleteMu.Unlock()
+
+	volume, loaded, err := s.loadVolumeForDelete(ctx, volumeID)
+	if err != nil {
+		return nil, volInitError(err)
+	}
+
+	switch {
+	case volume.IsDeleted():
+		if stream := volume.Stream(); stream != nil {
+			err = stream.Flush(ctx)
+		}
+	case volume.hasHistory():
+		err = volume.RecordDeletion(ctx)
+	}
+	if err != nil {
+		if !loaded {
+			s.closeVolume(ctx, volumeID, volume)
+		}
+		return nil, deleteVolumeError(err)
+	}
+
+	s.unloadVolume(ctx, volumeID, volume)
+	return &pb.DeleteVolumeResponse{}, nil
+}
+
+func (s *Server) loadVolumeForDelete(ctx context.Context, volumeID string) (*Volume, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if existing, ok := s.volumes[volumeID]; ok {
+		return existing, true, nil
+	}
+
+	volume, err := s.openVolumeLocked(ctx, volumeID, true)
+	if err != nil {
+		return nil, false, err
+	}
+	if !volume.IsDeleted() && volume.hasHistory() {
+		s.volumes[volumeID] = volume
+		return volume, true, nil
+	}
+	return volume, false, nil
+}
+
+func (s *Server) unloadVolume(ctx context.Context, volumeID string, volume *Volume) {
+	s.mu.Lock()
+	if s.volumes[volumeID] == volume {
+		delete(s.volumes, volumeID)
+	}
+	s.mu.Unlock()
+	s.closeVolume(ctx, volumeID, volume)
+}
+
+func (s *Server) closeVolume(ctx context.Context, volumeID string, volume *Volume) {
+	if err := volume.Close(); err != nil {
+		scoped.Log(ctx).Error(err, "failed to close volume", "volume", volumeID)
+	}
+}
+
+func deleteVolumeError(err error) error {
+	if rpcError := checkRPCErr(err); rpcError != nil {
+		return rpcError
+	}
+	if statusError, ok := status.FromError(err); ok {
+		return statusError.Err()
+	}
+	return status.Errorf(codes.Internal, "%v", err)
 }
 
 const (
