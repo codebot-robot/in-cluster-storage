@@ -68,7 +68,7 @@ func newTestServer(t *testing.T) *Server {
 
 func newTestServerWithGrace(t *testing.T, grace time.Duration, clock Clock) *Server {
 	t.Helper()
-	server, err := NewServer(t.Context(), ServerConfig{
+	return runServer(t, t.Context(), ServerConfig{
 		Backend:         inmemorystorage.New(),
 		DataDir:         t.TempDir(),
 		FlushInterval:   10 * time.Second,
@@ -76,15 +76,6 @@ func newTestServerWithGrace(t *testing.T, grace time.Duration, clock Clock) *Ser
 		WriterLockGrace: grace,
 		Clock:           clock,
 	})
-	if err != nil {
-		t.Fatalf("NewServer: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := server.Close(); err != nil {
-			t.Errorf("server.Close failed: %v", err)
-		}
-	})
-	return server
 }
 
 func TestDecideGrant(t *testing.T) {
@@ -911,10 +902,7 @@ func startTestServerWithConfig(t *testing.T, config ServerConfig) (*Server, stri
 	if config.BatchMaxDelay <= 0 {
 		config.BatchMaxDelay = 2 * time.Millisecond
 	}
-	server, err := NewServer(ctx, config)
-	if err != nil {
-		t.Fatalf("failed to create server: %v", err)
-	}
+	server, stopServer := startServer(t, ctx, config)
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -935,8 +923,8 @@ func startTestServerWithConfig(t *testing.T, config ServerConfig) (*Server, stri
 		if closeErr := listener.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
 			t.Errorf("listener.Close: %v", closeErr)
 		}
-		if err := server.Close(); err != nil {
-			t.Errorf("server.Close: %v", err)
+		if err := stopServer(); err != nil {
+			t.Errorf("server.Run: %v", err)
 		}
 	}
 	return server, listener.Addr().String(), cleanup
@@ -1133,8 +1121,13 @@ func TestWriterLock_BlockedSave(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	// Server.Close returns promptly meanwhile.
-	closeServer := newTestServer(t)
+	// Stopping Server.Run returns promptly meanwhile.
+	closeServer, stopCloseServer := startServer(t, ctx, ServerConfig{
+		Backend:       inmemorystorage.New(),
+		DataDir:       t.TempDir(),
+		FlushInterval: 10 * time.Second,
+		BatchMaxDelay: time.Millisecond,
+	})
 	closeBlocker := &testHolderStore{
 		writerLockStore: closeServer.holderStore,
 		saveStarted:     make(chan struct{}),
@@ -1155,15 +1148,15 @@ func TestWriterLock_BlockedSave(t *testing.T) {
 
 	closeDone := make(chan error, 1)
 	go func() {
-		closeDone <- closeServer.Close()
+		closeDone <- stopCloseServer()
 	}()
 	select {
 	case err := <-closeDone:
 		if err != nil {
-			t.Fatalf("Close failed: %v", err)
+			t.Fatalf("stopCloseServer failed: %v", err)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("Server.Close blocked waiting for save in progress")
+		t.Fatal("Server.Run blocked waiting for save in progress")
 	}
 	close(closeBlocker.unblockSave)
 	<-closeAttachDone
@@ -1428,17 +1421,9 @@ func TestWriterLock_ContentionWithEviction(t *testing.T) {
 func TestWriterLock_CorruptAndUnreadableFile(t *testing.T) {
 	ctx := t.Context()
 	dataDir := t.TempDir()
-	server, err := NewServer(ctx, ServerConfig{
+	server := runServer(t, ctx, ServerConfig{
 		Backend: inmemorystorage.New(),
 		DataDir: dataDir,
-	})
-	if err != nil {
-		t.Fatalf("NewServer: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := server.Close(); err != nil {
-			t.Errorf("server.Close: %v", err)
-		}
 	})
 
 	locksDir := filepath.Join(dataDir, "writer-locks")
@@ -1453,7 +1438,7 @@ func TestWriterLock_CorruptAndUnreadableFile(t *testing.T) {
 		t.Fatalf("WriteFile: %v", err)
 	}
 
-	_, _, _, _, err = server.attachSession(ctx, corruptID, 1, "client-1")
+	_, _, _, _, err := server.attachSession(ctx, corruptID, 1, "client-1")
 	if status.Code(err) != codes.Internal {
 		t.Fatalf("expected codes.Internal for corrupt file, got %v", err)
 	}
@@ -1760,7 +1745,7 @@ func TestWriterLock_RestartGraceFromServerStart(t *testing.T) {
 	}
 
 	clock := newFakeClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
-	server, err := NewServer(ctx, ServerConfig{
+	server := runServer(t, ctx, ServerConfig{
 		Backend:         inmemorystorage.New(),
 		DataDir:         dataDirectory,
 		FlushInterval:   10 * time.Second,
@@ -1768,17 +1753,9 @@ func TestWriterLock_RestartGraceFromServerStart(t *testing.T) {
 		WriterLockGrace: 15 * time.Second,
 		Clock:           clock,
 	})
-	if err != nil {
-		t.Fatalf("NewServer: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := server.Close(); err != nil {
-			t.Errorf("server.Close: %v", err)
-		}
-	})
 
 	clock.Advance(5 * time.Second)
-	_, _, _, _, err = server.attachSession(ctx, beforeExpiryStream, 1, "client-2")
+	_, _, _, _, err := server.attachSession(ctx, beforeExpiryStream, 1, "client-2")
 	if status.Code(err) != codes.Unavailable {
 		t.Fatalf("expected codes.Unavailable before grace expiry, got %v", err)
 	}

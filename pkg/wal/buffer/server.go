@@ -30,6 +30,7 @@ import (
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
+	"github.com/gke-labs/in-cluster-storage/pkg/lifecycle"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
@@ -380,24 +381,26 @@ type Server struct {
 	// flushRetry schedules a retry flush after a failed flush and is stopped on success.
 	flushRetry *time.Timer
 
-	// stopChan is closed on Server.Close to signal background workers and sessions to terminate.
-	stopChan chan struct{}
+	// flushNotify wakes periodicFlushLoop when unflushedBytes reaches cfg.FlushBytes.
+	flushNotify chan struct{}
 
-	// stopOnce ensures stopChan is closed exactly once during Close.
-	stopOnce sync.Once
+	// stopCtx is cancelled when Run exits cleanly or fail stops the server with a fatal error.
+	stopCtx context.Context
 
-	// groupCommitWg coordinates graceful shutdown of the groupCommitLoop worker goroutine.
-	groupCommitWg sync.WaitGroup
-
-	// periodicFlushWg coordinates graceful shutdown of the periodicFlushLoop worker goroutine.
-	periodicFlushWg sync.WaitGroup
-
-	// backgroundFlushWg coordinates graceful shutdown of threshold-triggered background flush goroutines.
-	backgroundFlushWg sync.WaitGroup
-
-	// activeLoops tracks the number of running background loop goroutines atomically.
-	activeLoops atomic.Int32
+	// stopCancel cancels stopCtx; a fatalError cause indicates an internal fatal stop.
+	stopCancel context.CancelCauseFunc
 }
+
+var _ lifecycle.Runnable = (*Server)(nil)
+
+// fatalError wraps an internal fatal error passed to stopCancel so Run and
+// groupCommitLoop can distinguish a fatal stop from clean context cancellation.
+type fatalError struct {
+	err error
+}
+
+func (e fatalError) Error() string { return e.err.Error() }
+func (e fatalError) Unwrap() error { return e.err }
 
 // NewServer creates and initializes a new WAL buffer Server.
 func NewServer(ctx context.Context, cfg ServerConfig) (server *Server, err error) {
@@ -457,13 +460,6 @@ func NewServer(ctx context.Context, cfg ServerConfig) (server *Server, err error
 	}
 
 	streamStore := NewStreamStore(dataDir, cfg.Backend, cfg.StreamSealInterval, cfg.StreamSealBytes)
-	defer func() {
-		if streamStore != nil {
-			if closeError := streamStore.Close(ctx); closeError != nil {
-				scoped.Log(ctx).Error(closeError, "failed to close stream store after startup error")
-			}
-		}
-	}()
 	if cfg.AcceptUnversioned {
 		streamStore.SetAcceptUnversioned(true)
 	}
@@ -532,6 +528,8 @@ func NewServer(ctx context.Context, cfg ServerConfig) (server *Server, err error
 		}
 	}
 
+	stopCtx, stopCancel := context.WithCancelCause(context.Background())
+
 	s := &Server{
 		cfg:                 cfg,
 		backend:             cfg.Backend,
@@ -549,7 +547,9 @@ func NewServer(ctx context.Context, cfg ServerConfig) (server *Server, err error
 		incomingChan:        make(chan incomingItem, 1024),
 		tailWaiters:         make(map[chan struct{}]struct{}),
 		flushRetry:          time.NewTimer(defaultFlushRetryInterval),
-		stopChan:            make(chan struct{}),
+		flushNotify:         make(chan struct{}, 1),
+		stopCtx:             stopCtx,
+		stopCancel:          stopCancel,
 	}
 	s.flushRetry.Stop()
 	s.flushCond = sync.NewCond(&s.flushMu)
@@ -571,21 +571,8 @@ func NewServer(ctx context.Context, cfg ServerConfig) (server *Server, err error
 
 	s.startedAt = s.clock.Now()
 
-	// Start background group commit worker without inheriting any startup span.
-	s.groupCommitWg.Add(1)
-	s.activeLoops.Add(1)
-	go s.groupCommitLoop(trace.ContextWithSpanContext(ctx, trace.SpanContext{}))
-
-	// Start background flush worker
-	if cfg.FlushInterval > 0 {
-		s.periodicFlushWg.Add(1)
-		s.activeLoops.Add(1)
-		go s.periodicFlushLoop(cfg.FlushInterval)
-	}
-
 	s.dataDirectoryLock = dataDirectoryLock
 	dataDirectoryLock = nil
-	streamStore = nil
 
 	return s, nil
 }
@@ -760,36 +747,16 @@ func newServerWithRetry(ctx context.Context, config ServerConfig, initialBackoff
 	}
 }
 
-const loopShutdownTimeout = 5 * time.Second
-
-func waitWithTimeout(wg *sync.WaitGroup, timeout time.Duration, name string) error {
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case <-done:
-		return nil
-	case <-timer.C:
-		return fmt.Errorf("buffer loop %s timed out waiting to exit", name)
+// fail stops the server with a fatal error so Run returns err after stopping
+// background loops and releasing local resources. Only the first error wins.
+func (s *Server) fail(err error) {
+	if err == nil {
+		return
 	}
+	s.stopCancel(fatalError{err: err})
 }
 
-// Close gracefully stops workers, flushes to permanent storage, and closes local stores.
-func (s *Server) Close() error {
-	var closed bool
-	s.stopOnce.Do(func() {
-		close(s.stopChan)
-		closed = true
-	})
-	if !closed {
-		return nil
-	}
-	// Wake any stream Append notification forwarders waiting on st.cond so they
-	// observe s.stopChan closure and exit their goroutine.
+func (s *Server) broadcastStreams() {
 	s.mu.RLock()
 	for _, st := range s.streams {
 		st.mu.Lock()
@@ -797,38 +764,71 @@ func (s *Server) Close() error {
 		st.mu.Unlock()
 	}
 	s.mu.RUnlock()
+}
+
+// Run implements lifecycle.Runnable. It runs the server's background loops
+// until ctx is cancelled (clean stop: drains buffered commits, flushes to
+// permanent storage, and releases local resources) or fail stops the server
+// with a fatal error (returns that error after stopping loops and releasing
+// local resources).
+func (s *Server) Run(ctx context.Context) error {
+	baseCtx := trace.ContextWithSpanContext(context.WithoutCancel(ctx), trace.SpanContext{})
+	loopCtx, cancelLoops := context.WithCancelCause(baseCtx)
+	defer cancelLoops(nil)
+
+	var loops lifecycle.Group
+	loops.Add("streamStore", s.streamStore)
+	loops.Add("periodicFlush", lifecycle.RunnableFunc(s.periodicFlushLoop))
+	loops.Add("groupCommit", lifecycle.RunnableFunc(s.groupCommitLoop))
+
+	if err := loops.Start(loopCtx); err != nil {
+		return err
+	}
+
+	select {
+	case <-ctx.Done():
+	case <-s.stopCtx.Done():
+	case <-loops.Done():
+		s.fail(loops.Err())
+	}
+
+	// Signal active RPC handlers to exit and wake stream condition waiters.
+	s.stopCancel(nil)
+	s.broadcastStreams()
+
+	var fatalErr error
+	var fatal fatalError
+	if errors.As(context.Cause(s.stopCtx), &fatal) {
+		fatalErr = fatal.err
+		cancelLoops(fatalError{err: fatalErr})
+	}
+
+	// Stop background loops in reverse order: groupCommit, periodicFlush, then streamStore.
+	loops.Stop()
 
 	var errs []error
-	if err := waitWithTimeout(&s.groupCommitWg, loopShutdownTimeout, "groupCommitLoop"); err != nil {
-		errs = append(errs, err)
-	}
-	if err := waitWithTimeout(&s.periodicFlushWg, loopShutdownTimeout, "periodicFlushLoop"); err != nil {
-		errs = append(errs, err)
-	}
-	if err := waitWithTimeout(&s.backgroundFlushWg, loopShutdownTimeout, "backgroundFlush"); err != nil {
-		errs = append(errs, err)
-	}
+	if fatalErr != nil {
+		errs = append(errs, fatalErr)
+	} else {
+		if err := loops.Err(); err != nil {
+			errs = append(errs, err)
+		}
+		flushCtx, cancelFlush := context.WithTimeout(baseCtx, 10*time.Second)
+		if _, err := s.flushInternal(flushCtx, flushTriggerShutdown); err != nil {
+			errs = append(errs, err)
+		}
+		cancelFlush()
 
-	// Perform a final flush on shutdown
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if _, err := s.flushInternal(ctx, flushTriggerShutdown); err != nil {
-		klog.Warningf("Error during shutdown flush: %v", err)
-		errs = append(errs, err)
-	}
-
-	if err := s.streamStore.Close(ctx); err != nil {
-		klog.Warningf("Error closing stream store: %v", err)
-		errs = append(errs, err)
-	}
-
-	if s.localStore != nil {
-		if err := s.localStore.Close(); err != nil {
-			klog.Warningf("Error closing local store: %v", err)
+		if err := s.streamStore.flushPending(); err != nil {
 			errs = append(errs, err)
 		}
 	}
 
+	if s.localStore != nil {
+		if err := s.localStore.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if s.dataDirectoryLock != nil {
 		if err := s.dataDirectoryLock.Close(); err != nil {
 			errs = append(errs, err)
@@ -1065,7 +1065,7 @@ func (s *Server) attachSession(ctx context.Context, streamID uuid.UUID, sessionE
 		state.mu.Unlock()
 		s.mu.Unlock()
 		return nil, 0, 0, false, ctx.Err()
-	case <-s.stopChan:
+	case <-s.stopCtx.Done():
 		state.mu.Unlock()
 		s.mu.Unlock()
 		return nil, 0, 0, false, status.Errorf(codes.Unavailable, "server shutting down")
@@ -1237,7 +1237,7 @@ func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
 			select {
 			case <-ctx.Done():
 				return
-			case <-s.stopChan:
+			case <-s.stopCtx.Done():
 				return
 			case resp, ok := <-outCh:
 				if !ok {
@@ -1267,7 +1267,7 @@ func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
 	}:
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-s.stopChan:
+	case <-s.stopCtx.Done():
 		return status.Errorf(codes.Unavailable, "server shutting down")
 	}
 
@@ -1297,7 +1297,7 @@ func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
 				case <-ctx.Done():
 					st.mu.Unlock()
 					return
-				case <-s.stopChan:
+				case <-s.stopCtx.Done():
 					st.mu.Unlock()
 					return
 				default:
@@ -1346,7 +1346,7 @@ func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
 			select {
 			case <-ctx.Done():
 				return
-			case <-s.stopChan:
+			case <-s.stopCtx.Done():
 				return
 			case outCh <- &pb.AppendResponse{
 				Msg: &pb.AppendResponse_Ack{
@@ -1380,7 +1380,7 @@ func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
 				}
 			case <-ctx.Done():
 				return
-			case <-s.stopChan:
+			case <-s.stopCtx.Done():
 				return
 			}
 		}
@@ -1400,7 +1400,7 @@ func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
 		case result = <-receiveChan:
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-s.stopChan:
+		case <-s.stopCtx.Done():
 			return status.Errorf(codes.Unavailable, "server shutting down")
 		case err := <-forwarderErrChan:
 			return err
@@ -1416,7 +1416,7 @@ func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
 					case <-ctx.Done():
 						st.mu.Unlock()
 						return ctx.Err()
-					case <-s.stopChan:
+					case <-s.stopCtx.Done():
 						st.mu.Unlock()
 						return status.Errorf(codes.Unavailable, "server shutting down")
 					case err := <-sendErrCh:
@@ -1471,7 +1471,7 @@ func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
 			case <-ctx.Done():
 				st.mu.Unlock()
 				return ctx.Err()
-			case <-s.stopChan:
+			case <-s.stopCtx.Done():
 				st.mu.Unlock()
 				return status.Errorf(codes.Unavailable, "server shutting down")
 			case err := <-forwarderErrChan:
@@ -1504,7 +1504,7 @@ func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
 		case <-ctx.Done():
 			decInFlight()
 			return ctx.Err()
-		case <-s.stopChan:
+		case <-s.stopCtx.Done():
 			decInFlight()
 			return status.Errorf(codes.Unavailable, "server shutting down")
 		case err := <-forwarderErrChan:
@@ -1517,10 +1517,7 @@ func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
 	}
 }
 
-func (s *Server) groupCommitLoop(ctx context.Context) {
-	defer s.groupCommitWg.Done()
-	defer s.activeLoops.Add(-1)
-
+func (s *Server) groupCommitLoop(ctx context.Context) error {
 	ticker := time.NewTicker(s.cfg.BatchMaxDelay)
 	defer ticker.Stop()
 
@@ -1538,9 +1535,12 @@ func (s *Server) groupCommitLoop(ctx context.Context) {
 
 	for {
 		select {
-		case <-s.stopChan:
-			commitBatch()
-			return
+		case <-ctx.Done():
+			var fatal fatalError
+			if !errors.As(context.Cause(ctx), &fatal) {
+				commitBatch()
+			}
+			return nil
 		case item := <-s.incomingChan:
 			itemBytes := int64(wal.LogHeaderSize + len(item.payload))
 			batch = append(batch, item)
@@ -1814,20 +1814,10 @@ func (s *Server) commitItems(ctx context.Context, items []incomingItem) {
 	s.applyBatchLocked(ctx, plan, nil)
 
 	if triggerFlush {
-		s.backgroundFlushWg.Add(1)
-		go func() {
-			defer s.backgroundFlushWg.Done()
-			select {
-			case <-s.stopChan:
-				return
-			default:
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			if _, err := s.flushInternal(ctx, flushTriggerSizeThreshold); err != nil {
-				klog.Warningf("background flush triggered by commit failed: %v", err)
-			}
-		}()
+		select {
+		case s.flushNotify <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -1836,35 +1826,30 @@ func (s *Server) Flush(ctx context.Context, req *pb.FlushRequest) (*pb.FlushResp
 	return s.flushInternal(ctx, flushTriggerExplicit)
 }
 
-// ActiveLoops returns the number of active background loop goroutines.
-func (s *Server) ActiveLoops() int {
-	return int(s.activeLoops.Load())
-}
-
-// periodicFlushLoop flushes buffered WAL segments on the configured interval
-// and retries after defaultFlushRetryInterval whenever a flush fails.
-// s.flushRetry is created stopped, reset on flush failure, and stopped on
-// flush success, so a healthy server only wakes on the periodic ticker.
-func (s *Server) periodicFlushLoop(interval time.Duration) {
-	defer s.periodicFlushWg.Done()
-	defer s.activeLoops.Add(-1)
-
-	ticker := time.NewTicker(interval)
+// periodicFlushLoop flushes buffered WAL segments on the configured interval,
+// on size-threshold notifications, and retries after defaultFlushRetryInterval
+// whenever a flush fails. s.flushRetry is created stopped, reset on flush
+// failure, and stopped on flush success, so a healthy server only wakes on the
+// periodic ticker or size threshold.
+func (s *Server) periodicFlushLoop(ctx context.Context) error {
+	ticker := time.NewTicker(s.cfg.FlushInterval)
 	defer ticker.Stop()
 	defer s.flushRetry.Stop()
 
 	runFlush := func(trigger flushTrigger) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
-		if _, err := s.flushInternal(ctx, trigger); err != nil {
-			scoped.Log(ctx).Error(err, "background flush failed", "trigger", string(trigger))
+		if _, err := s.flushInternal(flushCtx, trigger); err != nil {
+			scoped.Log(flushCtx).Error(err, "background flush failed", "trigger", string(trigger))
 		}
 	}
 
 	for {
 		select {
-		case <-s.stopChan:
-			return
+		case <-ctx.Done():
+			return nil
+		case <-s.flushNotify:
+			runFlush(flushTriggerSizeThreshold)
 		case <-s.flushRetry.C:
 			runFlush(flushTriggerRetry)
 		case <-ticker.C:
@@ -2151,7 +2136,7 @@ func (s *Server) Tail(req *pb.TailRequest, stream pb.WalBuffer_TailServer) error
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-s.stopChan:
+		case <-s.stopCtx.Done():
 			return nil
 		case <-waitChan:
 		}
@@ -2329,7 +2314,7 @@ func (s *Server) tailPerStream(ctx context.Context, streamID uuid.UUID, req *pb.
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-s.stopChan:
+		case <-s.stopCtx.Done():
 			return nil
 		case <-waitChan:
 		}

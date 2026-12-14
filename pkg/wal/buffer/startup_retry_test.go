@@ -94,10 +94,11 @@ func TestNewServerWithRetry_UnavailableThenRecovers(t *testing.T) {
 		t.Errorf("startup attempts = (list=%d, get=%d), want (4, 2)", listCount, getCount)
 	}
 
+	stop := startRunningServer(ctx, server)
 	appendDirectRecord(t, server, uuid.New(), 1, []byte("hello"))
 	flushResponse, flushError := server.Flush(ctx, &pb.FlushRequest{})
-	if closeError := server.Close(); closeError != nil {
-		t.Fatalf("failed to close server: %v", closeError)
+	if runError := stop(); runError != nil {
+		t.Fatalf("failed to stop server: %v", runError)
 	}
 	if flushError != nil || flushResponse.GetLastPosition() != 2 {
 		t.Fatalf("Flush() = (%v, %v), want last position 2", flushResponse, flushError)
@@ -116,8 +117,8 @@ func TestNewServerWithRetry_NonUnavailableFailsImmediately(t *testing.T) {
 	backend := &faultyListBackend{Backend: inmemorystorage.New(), listError: permanentError}
 	server, err := newServerWithRetry(t.Context(), ServerConfig{Backend: backend, DataDir: t.TempDir()}, 5*time.Millisecond, 20*time.Millisecond)
 	if server != nil {
-		if closeError := server.Close(); closeError != nil {
-			t.Errorf("failed to close unexpected server: %v", closeError)
+		if runError := startRunningServer(t.Context(), server)(); runError != nil {
+			t.Errorf("failed to stop unexpected server: %v", runError)
 		}
 		t.Fatal("expected nil server on permanent error")
 	}
@@ -142,7 +143,7 @@ func TestNewServerWithRetry_ContextCanceledStopsRetrying(t *testing.T) {
 	go func() {
 		server, err := newServerWithRetry(ctx, ServerConfig{Backend: backend, DataDir: t.TempDir()}, time.Minute, time.Minute)
 		if server != nil {
-			err = errors.Join(err, errors.New("unexpected server created"), server.Close())
+			err = errors.Join(err, errors.New("unexpected server created"), startRunningServer(t.Context(), server)())
 		}
 		errorChannel <- err
 	}()

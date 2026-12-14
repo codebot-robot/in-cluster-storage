@@ -51,7 +51,7 @@ func TestPeriodicPerStreamSealing(t *testing.T) {
 	backend := inmemorystorage.New()
 	dataDir := t.TempDir()
 
-	srv, err := NewServer(ctx, ServerConfig{
+	srv := runServer(t, ctx, ServerConfig{
 		Backend:            backend,
 		DataDir:            dataDir,
 		FlushInterval:      10 * time.Second,
@@ -59,10 +59,6 @@ func TestPeriodicPerStreamSealing(t *testing.T) {
 		StreamSealInterval: 10 * time.Second,
 		StreamSealBytes:    1024,
 	})
-	if err != nil {
-		t.Fatalf("failed to create server: %v", err)
-	}
-	defer srv.Close()
 
 	streamIDA := uuid.New()
 	streamIDB := uuid.New() // idle stream
@@ -138,16 +134,12 @@ func TestAggregatedSegmentGCWhenCovered(t *testing.T) {
 	backend := inmemorystorage.New()
 	dataDir := t.TempDir()
 
-	srv, err := NewServer(ctx, ServerConfig{
+	srv := runServer(t, ctx, ServerConfig{
 		Backend:       backend,
 		DataDir:       dataDir,
 		FlushInterval: 10 * time.Second,
 		BatchMaxDelay: 1 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("failed to create server: %v", err)
-	}
-	defer srv.Close()
 
 	streamIDA := uuid.New()
 	streamIDB := uuid.New()
@@ -340,15 +332,12 @@ func TestCrashRecoveryAndSplitResumption(t *testing.T) {
 	streamID := uuid.New()
 
 	// 1. Start server, write records 1..5, flush to aggregated WAL
-	srv1, err := NewServer(ctx, ServerConfig{
+	srv1, stop1 := startServer(t, ctx, ServerConfig{
 		Backend:       backend,
 		DataDir:       dataDir,
 		FlushInterval: 10 * time.Second,
 		BatchMaxDelay: 1 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("failed to create server 1: %v", err)
-	}
 
 	for i := uint64(1); i <= 5; i++ {
 		appendDirectRecord(t, srv1, streamID, i, []byte(fmt.Sprintf("crash-rec-%d", i)))
@@ -356,7 +345,7 @@ func TestCrashRecoveryAndSplitResumption(t *testing.T) {
 	if _, err := srv1.Flush(ctx, &pb.FlushRequest{}); err != nil {
 		t.Fatalf("Flush failed: %v", err)
 	}
-	_ = srv1.Close()
+	_ = stop1()
 
 	// 2. Corrupt the open file by appending a torn partial record at the end
 	openPath := filepath.Join(dataDir, "streams", streamID.String(), wal.FormatStreamFileName(1, 0, false))
@@ -369,16 +358,12 @@ func TestCrashRecoveryAndSplitResumption(t *testing.T) {
 	_ = f.Close()
 
 	// 3. Restart server on the same dataDir: recovery must truncate the torn record and re-derive missing tail
-	srv2, err := NewServer(ctx, ServerConfig{
+	srv2 := runServer(t, ctx, ServerConfig{
 		Backend:       backend,
 		DataDir:       dataDir,
 		FlushInterval: 10 * time.Second,
 		BatchMaxDelay: 1 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("failed to restart server: %v", err)
-	}
-	defer srv2.Close()
 
 	// Verify .recover backup was created
 	dirEntries, _ := os.ReadDir(filepath.Join(dataDir, "streams", streamID.String()))
@@ -446,15 +431,12 @@ func TestBufferRestart_CatchUpDeduplicatesRecords(t *testing.T) {
 	dataDir := t.TempDir()
 	streamID := uuid.New()
 
-	server1, err := NewServer(ctx, ServerConfig{
+	server1, stop1 := startServer(t, ctx, ServerConfig{
 		Backend:       backend,
 		DataDir:       dataDir,
 		FlushInterval: 10 * time.Second,
 		BatchMaxDelay: 1 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("failed to create server 1: %v", err)
-	}
 
 	for sequence := uint64(1); sequence <= 5; sequence++ {
 		appendDirectRecord(t, server1, streamID, sequence, fmt.Appendf(nil, "record-%d", sequence))
@@ -462,8 +444,8 @@ func TestBufferRestart_CatchUpDeduplicatesRecords(t *testing.T) {
 	if _, err := server1.Flush(ctx, &pb.FlushRequest{}); err != nil {
 		t.Fatalf("Flush failed: %v", err)
 	}
-	if err := server1.Close(); err != nil {
-		t.Fatalf("server 1 close failed: %v", err)
+	if err := stop1(); err != nil {
+		t.Fatalf("server 1 stop failed: %v", err)
 	}
 
 	// Simulate an un-fsynced open per-stream file lost before restart while the
@@ -473,19 +455,11 @@ func TestBufferRestart_CatchUpDeduplicatesRecords(t *testing.T) {
 		t.Fatalf("failed to remove open stream file %s: %v", openPath, err)
 	}
 
-	server2, err := NewServer(ctx, ServerConfig{
+	server2 := runServer(t, ctx, ServerConfig{
 		Backend:       backend,
 		DataDir:       dataDir,
 		FlushInterval: 10 * time.Second,
 		BatchMaxDelay: 1 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatalf("failed to restart server: %v", err)
-	}
-	t.Cleanup(func() {
-		if closeErr := server2.Close(); closeErr != nil {
-			t.Errorf("server 2 close failed: %v", closeErr)
-		}
 	})
 
 	extractSequences := func(records []*wal.LogRecord) []uint64 {
@@ -527,11 +501,6 @@ func TestStreamStoreRecover_CatchUpOrderAndFirstWins(t *testing.T) {
 	streamID := uuid.New()
 
 	store := NewStreamStore(dataDir, inmemorystorage.New(), time.Hour, DefaultStreamSealBytes)
-	t.Cleanup(func() {
-		if err := store.Close(ctx); err != nil {
-			t.Errorf("StreamStore.Close failed: %v", err)
-		}
-	})
 
 	records := []*wal.LogRecord{
 		{Position: 1, StreamID: streamID, StreamSeq: 3, Payload: []byte("first-3")},
@@ -573,16 +542,12 @@ func TestSnapshotThenTrimRetention(t *testing.T) {
 	backend := inmemorystorage.New()
 	dataDir := t.TempDir()
 
-	srv, err := NewServer(ctx, ServerConfig{
+	srv := runServer(t, ctx, ServerConfig{
 		Backend:       backend,
 		DataDir:       dataDir,
 		FlushInterval: 10 * time.Second,
 		BatchMaxDelay: 1 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("failed to create server: %v", err)
-	}
-	defer srv.Close()
 
 	streamID := uuid.New()
 
@@ -673,16 +638,12 @@ func TestSealUploadFailurePreservesFileSequenceAndRetries(t *testing.T) {
 	backend := &faultyBackend{Backend: rawBackend, failStreamPut: true}
 	dataDir := t.TempDir()
 
-	srv, err := NewServer(ctx, ServerConfig{
+	srv := runServer(t, ctx, ServerConfig{
 		Backend:       backend,
 		DataDir:       dataDir,
 		FlushInterval: 10 * time.Second,
 		BatchMaxDelay: 1 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("failed to create server: %v", err)
-	}
-	defer srv.Close()
 
 	streamID := uuid.New()
 
@@ -787,16 +748,12 @@ func TestAggregatedSegmentGCPreservedDuringUploadFailure(t *testing.T) {
 	backend := &faultyBackend{Backend: rawBackend, failStreamPut: true}
 	dataDir := t.TempDir()
 
-	srv, err := NewServer(ctx, ServerConfig{
+	srv := runServer(t, ctx, ServerConfig{
 		Backend:       backend,
 		DataDir:       dataDir,
 		FlushInterval: 10 * time.Second,
 		BatchMaxDelay: 1 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("failed to create server: %v", err)
-	}
-	defer srv.Close()
 
 	streamID := uuid.New()
 
@@ -939,15 +896,12 @@ func TestBufferRestart_ReadsOnlyUncoveredSegments(t *testing.T) {
 	streamIDB := uuid.New()
 
 	// 1. Start server 1
-	srv1, err := NewServer(ctx, ServerConfig{
+	srv1, stop1 := startServer(t, ctx, ServerConfig{
 		Backend:       retBackend,
 		DataDir:       dataDir1,
 		FlushInterval: 10 * time.Second,
 		BatchMaxDelay: 1 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("failed to create server 1: %v", err)
-	}
 
 	// Append 8 batches of 10 records for Stream A (records 1..80, positions 1..80)
 	var currentSeqA uint64
@@ -983,22 +937,18 @@ func TestBufferRestart_ReadsOnlyUncoveredSegments(t *testing.T) {
 		}
 	}
 
-	if err := srv1.Close(); err != nil {
-		t.Fatalf("server 1 close failed: %v", err)
+	if err := stop1(); err != nil {
+		t.Fatalf("server 1 stop failed: %v", err)
 	}
 
 	// 2. Restart on the SAME dataDir: coverage.json exists, skips 8 covered segments, reads only 2 uncovered
 	counting1 := &countingSegmentBackend{Backend: retBackend}
-	srv2, err := NewServer(ctx, ServerConfig{
+	srv2 := runServer(t, ctx, ServerConfig{
 		Backend:       counting1,
 		DataDir:       dataDir1,
 		FlushInterval: 10 * time.Second,
 		BatchMaxDelay: 1 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("failed to create server 2: %v", err)
-	}
-	defer srv2.Close()
 
 	if got := counting1.readSegmentCalls.Load(); got != 2 {
 		t.Fatalf("expected exactly 2 ReadSegmentFromBackend calls for uncovered tail on same dataDir, got %d", got)
@@ -1065,16 +1015,12 @@ func TestBufferRestart_ReadsOnlyUncoveredSegments(t *testing.T) {
 
 	// 3. Restart on a FRESH dataDir (no coverage.json exists): must read EVERY segment (all 10)
 	counting2 := &countingSegmentBackend{Backend: retBackend}
-	srv3, err := NewServer(ctx, ServerConfig{
+	srv3 := runServer(t, ctx, ServerConfig{
 		Backend:       counting2,
 		DataDir:       t.TempDir(),
 		FlushInterval: 10 * time.Second,
 		BatchMaxDelay: 1 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("failed to create server 3: %v", err)
-	}
-	defer srv3.Close()
 
 	if got := counting2.readSegmentCalls.Load(); got != 10 {
 		t.Fatalf("expected exactly 10 ReadSegmentFromBackend calls on fresh dataDir, got %d", got)
@@ -1102,15 +1048,12 @@ func TestBufferRestart_InterleavedUnsealedStreamNotSkipped(t *testing.T) {
 	streamIDA := uuid.New()
 	streamIDB := uuid.New()
 
-	srv1, err := NewServer(ctx, ServerConfig{
+	srv1, stop1 := startServer(t, ctx, ServerConfig{
 		Backend:       retBackend,
 		DataDir:       dataDir,
 		FlushInterval: 10 * time.Second,
 		BatchMaxDelay: 1 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("failed to create server 1: %v", err)
-	}
 
 	// Both streams write interleaved records in segments 1..5
 	var seqA, seqB uint64
@@ -1132,23 +1075,19 @@ func TestBufferRestart_InterleavedUnsealedStreamNotSkipped(t *testing.T) {
 		t.Fatalf("SealStream A failed: %v", err)
 	}
 
-	if err := srv1.Close(); err != nil {
-		t.Fatalf("server 1 close failed: %v", err)
+	if err := stop1(); err != nil {
+		t.Fatalf("server 1 stop failed: %v", err)
 	}
 
 	// Restart on the same dataDir: because Stream B has unsealed records from pos 2,
 	// covered position must be 0 and all 5 segments must be read.
 	counting := &countingSegmentBackend{Backend: retBackend}
-	srv2, err := NewServer(ctx, ServerConfig{
+	srv2 := runServer(t, ctx, ServerConfig{
 		Backend:       counting,
 		DataDir:       dataDir,
 		FlushInterval: 10 * time.Second,
 		BatchMaxDelay: 1 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("failed to create server 2: %v", err)
-	}
-	defer srv2.Close()
 
 	if got := counting.readSegmentCalls.Load(); got != 5 {
 		t.Fatalf("expected all 5 segments read when unsealed stream has interleaved records, got %d", got)
@@ -1222,16 +1161,12 @@ func TestStartup_10kSegments(t *testing.T) {
 
 	// 3. Narrowed startup: reading only 10 uncovered segments
 	startNarrowed := time.Now()
-	srvNarrowed, err := NewServer(ctx, ServerConfig{
+	srvNarrowed := runServer(t, ctx, ServerConfig{
 		Backend:       backend,
 		DataDir:       dataDir,
 		FlushInterval: 10 * time.Second,
 	})
-	if err != nil {
-		t.Fatalf("failed to create narrowed server: %v", err)
-	}
 	durationNarrowed := time.Since(startNarrowed)
-	defer srvNarrowed.Close()
 
 	if srvNarrowed.lastFlushedPosition != uint64(totalSegments) {
 		t.Errorf("expected lastFlushedPosition %d, got %d", totalSegments, srvNarrowed.lastFlushedPosition)
@@ -1243,16 +1178,12 @@ func TestStartup_10kSegments(t *testing.T) {
 	// 4. Measure full scan startup time when OBJECTFS_BENCH is set
 	if os.Getenv("OBJECTFS_BENCH") != "" {
 		startFull := time.Now()
-		srvFull, err := NewServer(ctx, ServerConfig{
+		_ = runServer(t, ctx, ServerConfig{
 			Backend:       backend,
 			DataDir:       t.TempDir(), // fresh dir = no coverage.json
 			FlushInterval: 10 * time.Second,
 		})
-		if err != nil {
-			t.Fatalf("failed to create full server: %v", err)
-		}
 		durationFull := time.Since(startFull)
-		defer srvFull.Close()
 
 		t.Logf("Measured 10,000 aggregated segments startup: full_scan=%v vs narrowed_uncovered=%v (speedup: %.1fx)",
 			durationFull, durationNarrowed, float64(durationFull)/float64(durationNarrowed))
@@ -1299,15 +1230,12 @@ func BenchmarkStartup_10kSegments(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		srv, err := NewServer(ctx, ServerConfig{
+		_, stop := startServer(b, ctx, ServerConfig{
 			Backend:       backend,
 			DataDir:       dataDir,
 			FlushInterval: 10 * time.Second,
 		})
-		if err != nil {
-			b.Fatalf("failed to create server: %v", err)
-		}
-		_ = srv.Close()
+		_ = stop()
 	}
 }
 
@@ -1325,15 +1253,12 @@ func TestCoverage_IndependentOfStreamCount(t *testing.T) {
 		streamIDs[i] = uuid.New()
 	}
 
-	srv, err := NewServer(ctx, ServerConfig{
+	srv, stopSrv := startServer(t, ctx, ServerConfig{
 		Backend:       backend,
 		DataDir:       dataDir,
 		FlushInterval: 10 * time.Second,
 		BatchMaxDelay: 1 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("failed to create server: %v", err)
-	}
 
 	// Append records to all N streams and flush them
 	for _, sid := range streamIDs {
@@ -1386,8 +1311,8 @@ func TestCoverage_IndependentOfStreamCount(t *testing.T) {
 		t.Errorf("expected exactly 1 active stream writer in memory, got %d", len(writers))
 	}
 
-	if err := srv.Close(); err != nil {
-		t.Fatalf("server close failed: %v", err)
+	if err := stopSrv(); err != nil {
+		t.Fatalf("server stop failed: %v", err)
 	}
 
 	// Verify startup with coverage.json and N streams in backend creates no writers for covered streams
@@ -1395,16 +1320,12 @@ func TestCoverage_IndependentOfStreamCount(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dataDir2, "coverage.json"), covData, 0644); err != nil {
 		t.Fatalf("failed to write coverage.json to dataDir2: %v", err)
 	}
-	srvFresh, err := NewServer(ctx, ServerConfig{
+	srvFresh := runServer(t, ctx, ServerConfig{
 		Backend:       backend,
 		DataDir:       dataDir2,
 		FlushInterval: 10 * time.Second,
 		BatchMaxDelay: 1 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("failed to start server on dataDir2: %v", err)
-	}
-	defer srvFresh.Close()
 
 	freshWriters := srvFresh.streamStore.allWriters()
 	if len(freshWriters) != 1 {
@@ -1462,7 +1383,6 @@ func TestSegmentGC_UnknownStreamNotDeletedUntilDiscovery(t *testing.T) {
 	}
 
 	store := NewStreamStore(dataDir, backend, time.Hour, DefaultStreamSealBytes)
-	defer func() { _ = store.Close(ctx) }()
 
 	// Track the segment requirements on the store
 	store.TrackSegmentCoverage(segPath, segRecords)
@@ -1515,16 +1435,12 @@ func TestTail_SurvivesWriterEvictionAndReseal(t *testing.T) {
 	backend := inmemorystorage.New()
 	dataDir := t.TempDir()
 
-	srv, err := NewServer(ctx, ServerConfig{
+	srv := runServer(t, ctx, ServerConfig{
 		Backend:       backend,
 		DataDir:       dataDir,
 		FlushInterval: 10 * time.Second,
 		BatchMaxDelay: 1 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("failed to create server: %v", err)
-	}
-	defer srv.Close()
 
 	streamID := uuid.New()
 
@@ -1643,16 +1559,12 @@ func TestMeasurement_SealPass1kStreams(t *testing.T) {
 		streamIDs[i] = uuid.New()
 	}
 
-	srv, err := NewServer(ctx, ServerConfig{
+	srv := runServer(t, ctx, ServerConfig{
 		Backend:       backend,
 		DataDir:       dataDir,
 		FlushInterval: 10 * time.Second,
 		BatchMaxDelay: 1 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("failed to create server: %v", err)
-	}
-	defer srv.Close()
 
 	// Append and seal all 1000 streams
 	for _, sid := range streamIDs {
@@ -1700,16 +1612,12 @@ func TestServerStreams_EvictsIdleEntries(t *testing.T) {
 		streamIDs[i] = uuid.New()
 	}
 
-	srv, err := NewServer(ctx, ServerConfig{
+	srv := runServer(t, ctx, ServerConfig{
 		Backend:       backend,
 		DataDir:       dataDir,
 		FlushInterval: 10 * time.Second,
 		BatchMaxDelay: 1 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("failed to create server: %v", err)
-	}
-	defer srv.Close()
 
 	// Append and seal all 20 streams
 	for _, sid := range streamIDs {
@@ -1762,16 +1670,12 @@ func TestServerStreams_BlockedWaiterPinsEntry(t *testing.T) {
 	backend := inmemorystorage.New()
 	dataDir := t.TempDir()
 
-	srv, err := NewServer(ctx, ServerConfig{
+	srv := runServer(t, ctx, ServerConfig{
 		Backend:       backend,
 		DataDir:       dataDir,
 		FlushInterval: 10 * time.Second,
 		BatchMaxDelay: 1 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("failed to create server: %v", err)
-	}
-	defer srv.Close()
 
 	streamID := uuid.New()
 	appendDirectRecord(t, srv, streamID, 1, []byte("data"))
@@ -1829,16 +1733,12 @@ func TestServerStreams_AttachedHandlerPinsEntry(t *testing.T) {
 	backend := inmemorystorage.New()
 	dataDir := t.TempDir()
 
-	srv, err := NewServer(ctx, ServerConfig{
+	srv := runServer(t, ctx, ServerConfig{
 		Backend:       backend,
 		DataDir:       dataDir,
 		FlushInterval: 10 * time.Second,
 		BatchMaxDelay: 1 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("failed to create server: %v", err)
-	}
-	defer srv.Close()
 
 	streamID := uuid.New()
 	appendDirectRecord(t, srv, streamID, 1, []byte("data"))
@@ -2023,16 +1923,12 @@ func TestServerStreams_ReconnectAfterEvictionReportsWatermarks(t *testing.T) {
 	backend := inmemorystorage.New()
 	dataDir := t.TempDir()
 
-	srv, err := NewServer(ctx, ServerConfig{
+	srv := runServer(t, ctx, ServerConfig{
 		Backend:       backend,
 		DataDir:       dataDir,
 		FlushInterval: 10 * time.Second,
 		BatchMaxDelay: 1 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("failed to create server: %v", err)
-	}
-	defer srv.Close()
 
 	streamID := uuid.New()
 	for seq := uint64(1); seq <= 5; seq++ {
@@ -2089,20 +1985,12 @@ func TestServerStreams_AttachSessionDuringEvictionAttachedToMapState(t *testing.
 	backend := inmemorystorage.New()
 	dataDir := t.TempDir()
 
-	server, err := NewServer(ctx, ServerConfig{
+	server := runServer(t, ctx, ServerConfig{
 		Backend:       backend,
 		DataDir:       dataDir,
 		FlushInterval: 10 * time.Second,
 		BatchMaxDelay: 1 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("failed to create server: %v", err)
-	}
-	defer func() {
-		if err := server.Close(); err != nil {
-			t.Errorf("server.Close() error: %v", err)
-		}
-	}()
 
 	// 1. Synchronous ordering: idle stream in map, attachSession then evictIdleStreams.
 	// The attached session must pin the streamState in Server.streams against eviction.
@@ -2204,20 +2092,12 @@ func TestServerStreams_InFlightRecordPinsStateAgainstEviction(t *testing.T) {
 	backend := inmemorystorage.New()
 	dataDir := t.TempDir()
 
-	server, err := NewServer(ctx, ServerConfig{
+	server := runServer(t, ctx, ServerConfig{
 		Backend:       backend,
 		DataDir:       dataDir,
 		FlushInterval: 10 * time.Second,
 		BatchMaxDelay: 1 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("failed to create server: %v", err)
-	}
-	defer func() {
-		if err := server.Close(); err != nil {
-			t.Errorf("server.Close() error: %v", err)
-		}
-	}()
 
 	streamID := uuid.New()
 	_ = mustGetOrCreateStream(t, ctx, server, streamID)

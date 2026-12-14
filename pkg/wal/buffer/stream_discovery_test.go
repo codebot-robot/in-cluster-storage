@@ -76,15 +76,12 @@ func (b *streamListingFaultBackend) GetObject(ctx context.Context, volumeID, key
 func seedRemoteSealedStream(t *testing.T, ctx context.Context, backend objectstore.Backend, streamID uuid.UUID, recordCount uint64) string {
 	t.Helper()
 	dataDir := t.TempDir()
-	seedServer, err := NewServer(ctx, ServerConfig{
+	seedServer, stopSeed := startServer(t, ctx, ServerConfig{
 		Backend:       backend,
 		DataDir:       dataDir,
 		FlushInterval: 10 * time.Second,
 		BatchMaxDelay: 2 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("NewServer (seed) failed: %v", err)
-	}
 	for sequence := uint64(1); sequence <= recordCount; sequence++ {
 		appendDirectRecord(t, seedServer, streamID, sequence, fmt.Appendf(nil, "record-%d", sequence))
 	}
@@ -94,8 +91,8 @@ func seedRemoteSealedStream(t *testing.T, ctx context.Context, backend objectsto
 	if err := seedServer.SealStream(ctx, streamID); err != nil {
 		t.Fatalf("SealStream failed: %v", err)
 	}
-	if err := seedServer.Close(); err != nil {
-		t.Fatalf("seedServer.Close failed: %v", err)
+	if err := stopSeed(); err != nil {
+		t.Fatalf("seedServer.Run failed: %v", err)
 	}
 	return dataDir
 }
