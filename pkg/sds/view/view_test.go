@@ -1363,3 +1363,70 @@ func TestMutationCheck_DetectedOnEviction(t *testing.T) {
 		t.Fatalf("expected cache eviction to panic when cached row was mutated in place")
 	}
 }
+
+type slowApplyIndex struct {
+	sds.LocalIndex
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *slowApplyIndex) ApplyBatch(ctx context.Context, changes []sds.Change) error {
+	select {
+	case s.entered <- struct{}{}:
+	default:
+	}
+	select {
+	case <-s.release:
+		return s.LocalIndex.ApplyBatch(ctx, changes)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestViewCloseDoesNotDrainSlowApplyBacklog(t *testing.T) {
+	ctx := t.Context()
+	orderDescriptor := dynamicDescriptor(t, "SlowOrder", []*descriptorpb.FieldDescriptorProto{
+		protoField("id", 1, descriptorpb.FieldDescriptorProto_TYPE_INT64, descriptorpb.FieldDescriptorProto_LABEL_REQUIRED),
+	})
+	const backlogCount = 20
+
+	store := memtable.New(memtable.WithStreamID("test-slow-apply"))
+	registry := record.NewRegistry()
+	if _, err := registry.RegisterDescriptor(orderDescriptor, 1); err != nil {
+		t.Fatalf("RegisterDescriptor failed: %v", err)
+	}
+	if err := store.SyncRegistry(ctx, registry); err != nil {
+		t.Fatalf("SyncRegistry failed: %v", err)
+	}
+	slow := &slowApplyIndex{LocalIndex: store, entered: make(chan struct{}, 1), release: make(chan struct{})}
+	v := view.New(slow, view.WithBatchSize(1), view.WithRegistry(registry))
+	for sequence := uint64(1); sequence <= backlogCount; sequence++ {
+		message := dynamicpb.NewMessage(orderDescriptor)
+		message.Set(orderDescriptor.Fields().ByName("id"), protoreflect.ValueOfInt64(int64(sequence)))
+		key, err := sds.ExtractKey(message, []int32{1})
+		if err != nil {
+			t.Fatalf("ExtractKey failed: %v", err)
+		}
+		v.ApplyChanges([]sds.Change{{Seq: sequence, TypeID: 1, TypeName: "viewtest.SlowOrder", Op: sds.OpCreate, Key: key, Row: message}})
+	}
+	select {
+	case <-slow.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for applier to enter ApplyBatch")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- v.Close() }()
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(slow.release)
+		t.Fatal("Close waited for slow applier to drain backlog")
+	}
+	if applied := v.AppliedPosition(); applied != 0 {
+		t.Fatalf("Close drained backlog: appliedPos=%d, want 0", applied)
+	}
+}

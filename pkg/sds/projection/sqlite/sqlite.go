@@ -771,6 +771,9 @@ func (d *DB) ApplyBatch(ctx context.Context, changes []sds.Change) error {
 	if len(changes) == 0 {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -802,6 +805,9 @@ func (d *DB) ApplyBatch(ctx context.Context, changes []sds.Change) error {
 
 	var maxSeq uint64 = d.position
 	for _, ch := range changes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := d.applyChangeInTx(cctx, tx, ch); err != nil {
 			return err
 		}
