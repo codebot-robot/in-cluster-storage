@@ -29,6 +29,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -904,12 +905,12 @@ func TestTailOnEmptyStreamReceivesSubsequentAppends(t *testing.T) {
 
 type countingSegmentBackend struct {
 	objectstore.Backend
-	readSegmentCalls int
+	readSegmentCalls atomic.Int64
 }
 
 func (c *countingSegmentBackend) GetObject(ctx context.Context, bucket, key string, offset, count int64, w io.Writer) error {
 	if strings.HasPrefix(key, SegmentsPrefix) {
-		c.readSegmentCalls++
+		c.readSegmentCalls.Add(1)
 	}
 	return c.Backend.GetObject(ctx, bucket, key, offset, count, w)
 }
@@ -999,8 +1000,8 @@ func TestBufferRestart_ReadsOnlyUncoveredSegments(t *testing.T) {
 	}
 	defer srv2.Close()
 
-	if counting1.readSegmentCalls != 2 {
-		t.Fatalf("expected exactly 2 ReadSegmentFromBackend calls for uncovered tail on same dataDir, got %d", counting1.readSegmentCalls)
+	if got := counting1.readSegmentCalls.Load(); got != 2 {
+		t.Fatalf("expected exactly 2 ReadSegmentFromBackend calls for uncovered tail on same dataDir, got %d", got)
 	}
 	if srv2.lastFlushedPosition != 120 {
 		t.Errorf("expected lastFlushedPosition 120, got %d", srv2.lastFlushedPosition)
@@ -1075,8 +1076,8 @@ func TestBufferRestart_ReadsOnlyUncoveredSegments(t *testing.T) {
 	}
 	defer srv3.Close()
 
-	if counting2.readSegmentCalls != 10 {
-		t.Fatalf("expected exactly 10 ReadSegmentFromBackend calls on fresh dataDir, got %d", counting2.readSegmentCalls)
+	if got := counting2.readSegmentCalls.Load(); got != 10 {
+		t.Fatalf("expected exactly 10 ReadSegmentFromBackend calls on fresh dataDir, got %d", got)
 	}
 	if srv3.lastFlushedPosition != 120 {
 		t.Errorf("expected lastFlushedPosition 120 on fresh dataDir, got %d", srv3.lastFlushedPosition)
@@ -1149,8 +1150,8 @@ func TestBufferRestart_InterleavedUnsealedStreamNotSkipped(t *testing.T) {
 	}
 	defer srv2.Close()
 
-	if counting.readSegmentCalls != 5 {
-		t.Fatalf("expected all 5 segments read when unsealed stream has interleaved records, got %d", counting.readSegmentCalls)
+	if got := counting.readSegmentCalls.Load(); got != 5 {
+		t.Fatalf("expected all 5 segments read when unsealed stream has interleaved records, got %d", got)
 	}
 	if srv2.streams[streamIDB.String()] == nil {
 		t.Fatalf("stream B must be known on server 2")
