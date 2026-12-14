@@ -1176,6 +1176,93 @@ spec:
 	}
 }
 
+func TestObjectFSSharedFSGroupE2E(t *testing.T) {
+	requireE2EGroup(t, "core")
+
+	h, ns := setupSharedObjectFSCluster(t)
+	pvcName := "shared-fsgroup-pvc"
+	podName := "shared-fsgroup-pod"
+
+	t.Cleanup(func() {
+		if t.Failed() {
+			h.DumpDiagnosticLogs(t)
+			t.Logf("Node Daemon Logs:\n%s\n", h.GetPodLogs("app=objectfs-node-daemon", "default"))
+		}
+	})
+
+	pvcYaml := fmt.Sprintf(`apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: %s
+  namespace: %s
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: objectfs-standard
+  resources:
+    requests:
+      storage: 1Gi`, pvcName, ns)
+	h.KubectlApplyContent(pvcName, pvcYaml)
+	defer h.DeletePVC(pvcName, ns)
+
+	podYaml := fmt.Sprintf(`apiVersion: v1
+kind: Pod
+metadata:
+  name: %s
+  namespace: %s
+spec:
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 1
+  securityContext:
+    runAsUser: 1000
+    fsGroup: 2000
+  containers:
+    - name: app
+      image: alpine
+      command: ["/bin/sh", "-c", "sleep 3600"]
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: %s`, podName, ns, pvcName)
+
+	h.KubectlApplyContent(podName, podYaml)
+	if err := h.WaitForPodReady(podName, ns, 2*time.Minute); err != nil {
+		t.Fatalf("Pod %s failed to become ready: %v", podName, err)
+	}
+	defer h.DeletePod(podName, ns)
+
+	out, err := h.RunInPod(podName, ns, "/bin/sh", "-c", "mkdir /data/testdir && echo 'fsgroup-ok' > /data/testdir/testfile.txt && cat /data/testdir/testfile.txt")
+	if err != nil || !strings.Contains(out, "fsgroup-ok") {
+		t.Fatalf("Failed to create dir/file in volume root: err=%v, out=%s", err, out)
+	}
+
+	rootStat, err := h.RunInPod(podName, ns, "stat", "-c", "%g %a", "/data")
+	if err != nil {
+		t.Fatalf("stat /data failed: %v, out=%s", err, rootStat)
+	}
+	if strings.TrimSpace(rootStat) != "2000 2775" {
+		t.Fatalf("expected /data stat '2000 2775', got %q", strings.TrimSpace(rootStat))
+	}
+
+	dirStat, err := h.RunInPod(podName, ns, "stat", "-c", "%g %a", "/data/testdir")
+	if err != nil {
+		t.Fatalf("stat /data/testdir failed: %v, out=%s", err, dirStat)
+	}
+	if !strings.HasPrefix(strings.TrimSpace(dirStat), "2000 ") {
+		t.Fatalf("expected /data/testdir group 2000, got %q", strings.TrimSpace(dirStat))
+	}
+
+	fileStat, err := h.RunInPod(podName, ns, "stat", "-c", "%g %a", "/data/testdir/testfile.txt")
+	if err != nil {
+		t.Fatalf("stat /data/testdir/testfile.txt failed: %v, out=%s", err, fileStat)
+	}
+	if !strings.HasPrefix(strings.TrimSpace(fileStat), "2000 ") {
+		t.Fatalf("expected /data/testdir/testfile.txt group 2000, got %q", strings.TrimSpace(fileStat))
+	}
+}
+
 var (
 	sharedMultiNodeClusterOnce  sync.Once
 	sharedMultiNodeErr          error
