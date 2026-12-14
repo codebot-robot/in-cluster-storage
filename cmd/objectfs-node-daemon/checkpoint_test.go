@@ -255,6 +255,38 @@ func TestScanUpperLayer_ConcurrencyToleratesDeletedFile(t *testing.T) {
 	}
 }
 
+type watchReadyClient struct {
+	pb.ObjectFSControllerClient
+	once       sync.Once
+	subscribed chan struct{}
+}
+
+func (c *watchReadyClient) WatchVolume(ctx context.Context, request *pb.WatchVolumeRequest, options ...grpc.CallOption) (grpc.ServerStreamingClient[pb.WatchVolumeResponse], error) {
+	stream, err := c.ObjectFSControllerClient.WatchVolume(ctx, request, options...)
+	if err != nil {
+		return nil, err
+	}
+	return &watchReadyStream{
+		ServerStreamingClient: stream,
+		onBookmark: func() {
+			c.once.Do(func() { close(c.subscribed) })
+		},
+	}, nil
+}
+
+type watchReadyStream struct {
+	grpc.ServerStreamingClient[pb.WatchVolumeResponse]
+	onBookmark func()
+}
+
+func (s *watchReadyStream) Recv() (*pb.WatchVolumeResponse, error) {
+	event, err := s.ServerStreamingClient.Recv()
+	if err == nil && event.GetEventType() == pb.WatchEventType_EVENT_BOOKMARK {
+		s.onBookmark()
+	}
+	return event, err
+}
+
 // TestStartExclusiveLocalSync_ExplicitTrigger verifies that the daemon's WatchVolume listener
 // receives EVENT_CHECKPOINT_REQUEST with requestID, executes the commit, and acknowledges via AckCheckpoint.
 func TestStartExclusiveLocalSync_ExplicitTrigger(t *testing.T) {
@@ -281,6 +313,10 @@ func TestStartExclusiveLocalSync_ExplicitTrigger(t *testing.T) {
 	}
 	defer conn.Close()
 	client := pb.NewObjectFSControllerClient(conn)
+	watchClient := &watchReadyClient{
+		ObjectFSControllerClient: client,
+		subscribed:               make(chan struct{}),
+	}
 
 	tempDir := t.TempDir()
 	volumeDir := filepath.Join(tempDir, "vol")
@@ -300,10 +336,10 @@ func TestStartExclusiveLocalSync_ExplicitTrigger(t *testing.T) {
 		syncWg.Wait()
 	}()
 
-	driver.startExclusiveLocalSync(watchCtx, &syncWg, nil, nil, client, volumeID, volumeDir, lowerDir, upperDir, "/mnt/test-target", 0)
+	driver.startExclusiveLocalSync(watchCtx, &syncWg, nil, nil, watchClient, volumeID, volumeDir, lowerDir, upperDir, "/mnt/test-target", 0)
 
-	// Small pause for watcher to establish connection
-	time.Sleep(30 * time.Millisecond)
+	// Wait for the initial bookmark, which the controller sends only after subscribing the watcher.
+	<-watchClient.subscribed
 
 	// Write file in upper
 	testData := []byte("content to checkpoint explicitly")
