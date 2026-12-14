@@ -23,6 +23,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -541,11 +542,19 @@ func TestManifestAndGetBlob_CarryPackTime(t *testing.T) {
 		t.Fatalf("manifest chunk counts = (%d, %d), want %d", len(manifest.GetChunkSha256()), len(manifest.GetChunkPackTimeUnixNano()), len(chunks))
 	}
 
-	spanOutcome := func(name string) string {
+	spanOutcomes := func(name string) []string {
 		spans := watcher.spansNamed(name)
-		attributes := attribute.NewSet(spans[len(spans)-1].Attributes()...)
-		value, _ := attributes.Value(attribute.Key("blob.lookup.outcome"))
-		return value.AsString()
+		var outcomes []string
+		for _, event := range spans[len(spans)-1].Events() {
+			if event.Name != "blob.lookup" {
+				continue
+			}
+			attributes := attribute.NewSet(event.Attributes...)
+			if value, ok := attributes.Value(attribute.Key("blob.lookup.outcome")); ok {
+				outcomes = append(outcomes, value.AsString())
+			}
+		}
+		return outcomes
 	}
 	fetchBlob := func(spanName, requestVolumeID, sha256Hex string, packTimeUnixNano int64) []byte {
 		t.Helper()
@@ -592,21 +601,21 @@ func TestManifestAndGetBlob_CarryPackTime(t *testing.T) {
 	readCtx, readSpan := scoped.StartSpan(ctx, "test.readfile")
 	readResponse, err := server.ReadFile(readCtx, &pb.ReadFileRequest{VolumeId: volumeID, Inode: ino, Offset: 0, Size: int64(2 * chunkSize)})
 	scoped.EndSpan(readSpan, &err)
-	if err != nil || readResponse.GetError() != 0 || !bytes.Equal(readResponse.GetData(), bytes.Join(chunks, nil)) || spanOutcome("test.readfile") != "range" {
-		t.Fatalf("ReadFile err=%v code=%d outcome=%q", err, readResponse.GetError(), spanOutcome("test.readfile"))
+	if err != nil || readResponse.GetError() != 0 || !bytes.Equal(readResponse.GetData(), bytes.Join(chunks, nil)) || !slices.Equal(spanOutcomes("test.readfile"), []string{"range", "range"}) {
+		t.Fatalf("ReadFile err=%v code=%d outcomes=%v", err, readResponse.GetError(), spanOutcomes("test.readfile"))
 	}
 	writeCtx, writeSpan := scoped.StartSpan(ctx, "test.partialwrite")
 	writeResponse, err := server.WriteFile(writeCtx, &pb.WriteFileRequest{VolumeId: volumeID, Inode: ino, Offset: chunkSize, Data: []byte("patch"), WriteMode: pb.WriteMode_LAZY})
 	scoped.EndSpan(writeSpan, &err)
-	if err != nil || writeResponse.GetError() != 0 || spanOutcome("test.partialwrite") != "range" {
-		t.Fatalf("partial WriteFile err=%v code=%d outcome=%q", err, writeResponse.GetError(), spanOutcome("test.partialwrite"))
+	if err != nil || writeResponse.GetError() != 0 || !slices.Equal(spanOutcomes("test.partialwrite"), []string{"range"}) {
+		t.Fatalf("partial WriteFile err=%v code=%d outcomes=%v", err, writeResponse.GetError(), spanOutcomes("test.partialwrite"))
 	}
 
 	// GetBlob with and without volume_id returns the same bytes; invalid volume_id fails.
 	withVolume := fetchBlob("test.getblob.withvol", volumeID, chunk1SHA, chunk1Time)
 	withoutVolume := fetchBlob("test.getblob.novol", "", chunk1SHA, chunk1Time)
-	if spanOutcome("test.getblob.withvol") != "range" || !bytes.Equal(withVolume, chunks[1]) || !bytes.Equal(withoutVolume, chunks[1]) {
-		t.Fatalf("GetBlob with/without volume mismatch (outcome=%q)", spanOutcome("test.getblob.withvol"))
+	if !slices.Equal(spanOutcomes("test.getblob.withvol"), []string{"range"}) || !bytes.Equal(withVolume, chunks[1]) || !bytes.Equal(withoutVolume, chunks[1]) {
+		t.Fatalf("GetBlob with/without volume mismatch (outcomes=%v)", spanOutcomes("test.getblob.withvol"))
 	}
 	if err := server.GetBlob(&pb.GetBlobRequest{VolumeId: "../bad", Sha256: chunk1SHA}, &testGetBlobServer{ctx: ctx}); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("GetBlob invalid volume code = %v, want InvalidArgument", status.Code(err))

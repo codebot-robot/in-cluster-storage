@@ -422,9 +422,18 @@ func TestGetBlobByPackTime(t *testing.T) {
 		if closeErr := stream.Close(); readErr != nil || closeErr != nil || !bytes.Equal(got, want) {
 			t.Fatalf("read=%v close=%v got=%q want=%q", readErr, closeErr, got, want)
 		}
-		attributes := attribute.NewSet(exporter.GetSpans()[len(exporter.GetSpans())-1].Attributes...)
-		if gotOutcome, ok := attributes.Value(attribute.Key(attributeLookupOutcome)); !ok || gotOutcome.AsString() != wantOutcome {
-			t.Fatalf("lookup outcome = %q (present=%v), want %q", gotOutcome.AsString(), ok, wantOutcome)
+		var outcomes []string
+		for _, event := range exporter.GetSpans()[len(exporter.GetSpans())-1].Events {
+			if event.Name != eventBlobLookup {
+				continue
+			}
+			attributes := attribute.NewSet(event.Attributes...)
+			if value, ok := attributes.Value(attribute.Key(attributeLookupOutcome)); ok {
+				outcomes = append(outcomes, value.AsString())
+			}
+		}
+		if len(outcomes) != 1 || outcomes[0] != wantOutcome {
+			t.Fatalf("lookup events = %v, want [%q]", outcomes, wantOutcome)
 		}
 	}
 
