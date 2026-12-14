@@ -300,6 +300,7 @@ func TestAuthMethodClassificationDriftGuard(t *testing.T) {
 		pb.ObjectFSController_Checkpoint_FullMethodName:      RoleAdmin,
 		pb.ObjectFSController_RepairVolume_FullMethodName:    RoleAdmin,
 		pb.ObjectFSController_DeleteVolume_FullMethodName:    RoleAdmin,
+		pb.ObjectFSController_CompactPacks_FullMethodName:    RoleAdmin,
 	}
 
 	service := pb.ObjectFSController_ServiceDesc

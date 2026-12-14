@@ -77,6 +77,8 @@ service ObjectFSController {
   // DeleteVolume deletes a volume, removing its snapshots, per-volume metadata objects,
   // and local controller state.
   rpc DeleteVolume(DeleteVolumeRequest) returns (DeleteVolumeResponse);
+  // CompactPacks merges small blob packs under blobs/ into one larger pack, leaving inputs in place.
+  rpc CompactPacks(CompactPacksRequest) returns (CompactPacksResponse);
 }
 
 enum WriteMode {
@@ -796,6 +798,19 @@ message RepairVolumeRequest {
 message RepairVolumeResponse {
   string old_path = 1;
   uint64 new_watermark = 2;
+}
+
+message CompactPacksRequest {
+  int64 max_input_pack_bytes = 1;
+  int64 target_pack_bytes = 2;
+}
+
+message CompactPacksResponse {
+  repeated string input_pack_keys = 1;
+  string output_pack_key = 2;
+  int64 blobs_copied = 3;
+  int64 bytes_read = 4;
+  int64 bytes_written = 5;
 }
 
 

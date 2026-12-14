@@ -47,6 +47,9 @@ const (
 	attributeCompactBytesWritten      = "blob.compact.bytes_written"
 )
 
+// ErrInvalidCompactOptions reports invalid options passed to Store.CompactPacks.
+var ErrInvalidCompactOptions = errors.New("invalid compact packs options")
+
 // CompactPacksOptions configures a single pack compaction pass.
 type CompactPacksOptions struct {
 	MaxInputPackBytes int64
@@ -90,13 +93,13 @@ func (s *Store) CompactPacks(ctx context.Context, options CompactPacksOptions) (
 
 func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (CompactPacksResult, int64, error) {
 	if options.MaxInputPackBytes <= 0 || options.TargetPackBytes <= 0 {
-		return CompactPacksResult{}, 0, fmt.Errorf("max input pack bytes (%d) and target pack bytes (%d) must be positive", options.MaxInputPackBytes, options.TargetPackBytes)
+		return CompactPacksResult{}, 0, fmt.Errorf("%w: max input pack bytes (%d) and target pack bytes (%d) must be positive", ErrInvalidCompactOptions, options.MaxInputPackBytes, options.TargetPackBytes)
 	}
 	if options.TargetPackBytes <= options.MaxInputPackBytes {
-		return CompactPacksResult{}, 0, fmt.Errorf("target pack bytes (%d) must exceed max input pack bytes (%d)", options.TargetPackBytes, options.MaxInputPackBytes)
+		return CompactPacksResult{}, 0, fmt.Errorf("%w: target pack bytes (%d) must exceed max input pack bytes (%d)", ErrInvalidCompactOptions, options.TargetPackBytes, options.MaxInputPackBytes)
 	}
 	if options.TargetPackBytes > int64(math.MaxUint32)-options.MaxInputPackBytes {
-		return CompactPacksResult{}, 0, fmt.Errorf("target pack bytes (%d) plus max input pack bytes (%d) exceeds uint32 pack offset limit", options.TargetPackBytes, options.MaxInputPackBytes)
+		return CompactPacksResult{}, 0, fmt.Errorf("%w: target pack bytes (%d) plus max input pack bytes (%d) exceeds uint32 pack offset limit", ErrInvalidCompactOptions, options.TargetPackBytes, options.MaxInputPackBytes)
 	}
 	objects, err := s.backend.ListObjects(ctx, "", "blobs/")
 	if err != nil {

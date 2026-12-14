@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"maps"
 	"math"
@@ -36,13 +37,14 @@ func TestCompactPacks(t *testing.T) {
 	store := NewStore(backend, DefaultLargeBlobThreshold)
 
 	for _, invalid := range []CompactPacksOptions{
+		{MaxInputPackBytes: 0, TargetPackBytes: 1024},
 		{MaxInputPackBytes: 100 * 1024, TargetPackBytes: 100 * 1024},
 		{MaxInputPackBytes: 100 * 1024, TargetPackBytes: 50 * 1024},
 		{MaxInputPackBytes: 1, TargetPackBytes: math.MaxUint32},
 		{MaxInputPackBytes: 1 << 31, TargetPackBytes: (1 << 31) + 1},
 	} {
-		if _, err := store.CompactPacks(ctx, invalid); err == nil {
-			t.Fatalf("CompactPacks(%+v) succeeded, want error", invalid)
+		if _, err := store.CompactPacks(ctx, invalid); !errors.Is(err, ErrInvalidCompactOptions) {
+			t.Fatalf("CompactPacks(%+v) error = %v, want ErrInvalidCompactOptions", invalid, err)
 		}
 	}
 

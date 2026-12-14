@@ -1609,6 +1609,46 @@ func (s *Server) ListBlobs(ctx context.Context, req *pb.ListBlobsRequest) (*pb.L
 	}, nil
 }
 
+// CompactPacks merges small version-2 blob packs under blobs/ into one larger
+// pack, leaving the input packs in place.
+func (s *Server) CompactPacks(ctx context.Context, request *pb.CompactPacksRequest) (*pb.CompactPacksResponse, error) {
+	if s.blobStore == nil {
+		return nil, status.Error(codes.FailedPrecondition, "blob store is not configured")
+	}
+
+	result, err := s.blobStore.CompactPacks(ctx, blob.CompactPacksOptions{
+		MaxInputPackBytes: request.GetMaxInputPackBytes(),
+		TargetPackBytes:   request.GetTargetPackBytes(),
+	})
+	if err != nil {
+		if errors.Is(err, blob.ErrInvalidCompactOptions) {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+		if errors.Is(err, context.Canceled) {
+			return nil, status.Error(codes.Canceled, err.Error())
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, status.Error(codes.DeadlineExceeded, err.Error())
+		}
+		if errors.Is(err, objectstore.ErrUnavailable) {
+			return nil, status.Errorf(codes.Unavailable, "object store unavailable: %v", err)
+		}
+		scoped.Log(ctx).Error(err, "failed to compact packs",
+			"max_input_pack_bytes", request.GetMaxInputPackBytes(),
+			"target_pack_bytes", request.GetTargetPackBytes(),
+		)
+		return nil, status.Errorf(codes.Internal, "failed to compact packs: %v", err)
+	}
+
+	return &pb.CompactPacksResponse{
+		InputPackKeys: result.InputPackKeys,
+		OutputPackKey: result.OutputPackKey,
+		BlobsCopied:   result.BlobsCopied,
+		BytesRead:     result.BytesRead,
+		BytesWritten:  result.BytesWritten,
+	}, nil
+}
+
 func (s *Server) GetBlob(req *pb.GetBlobRequest, stream pb.ObjectFSController_GetBlobServer) error {
 	sha := req.GetSha256()
 	if sha == "" {
