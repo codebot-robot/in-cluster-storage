@@ -1,4 +1,4 @@
-# Design Note: Pack Compaction
+# Design Note: Pack Compaction and the Pack Sequence Hint
 
 > **Project:** objectfs
 > **Status:** proposal, to be edited. Decisions already taken are marked "decided"; everything else is open.
@@ -9,83 +9,115 @@ Every sync that carries data seals one pack and uploads it. Measured on the nigh
 
 - 7,012 syncs with data produced 7,014 packs; a pack held 1.8 blobs and 74 KB on average.
 - Each version-2 pack carries a table of 1,024 slots of 48 bytes whatever it holds: 49,184 bytes. That was about 344 MB of the 520 MB uploaded (66%).
-- The index refresh at controller start listed and indexed 7,575 packs and 12,834 blobs. The local pack-table cache served most tables; one fetched from the object store cost about 1 ms.
+- The index refresh at controller start listed and indexed 7,575 packs and 12,834 blobs.
 
-The number of objects, the bytes spent on tables, and the cost of finding a blob all grow with the number of syncs rather than with the amount of data.
+The number of objects, the bytes spent on tables, and the cost of finding a blob all grow with the number of syncs rather than with the amount of data. And a blob is found through an in-memory map from SHA-256 to pack, built by listing `blobs/` and reading every pack's table.
 
 ## 2. Decisions so far
 
-- **Compaction is general** (decided): take a set of packs, write a smaller number of packs.
-- **A chunk row keeps only the SHA-256** (decided). Compaction moves blobs between packs; rows are never rewritten.
-- **No separate index** (decided). A pack's own table, sorted by SHA-256 with offsets, is the index. There are no index files in the object store.
-- **Packs are filled in upload order, not by SHA-256** (decided). See section 3 for why.
-- **A controller compacts the packs it wrote** (decided). No cross-volume coordinator or lease for now.
-- **Garbage collection comes later**, probably in the same pass, using an index over the hash column of the chunk table to know which blobs are live.
+- **Compaction is general** (decided): take a set of packs, write a smaller number of packs. We do not want one huge pack as a volume grows.
+- **A reference to a blob is never rewritten by compaction** (decided).
+- **No separate index of SHA-256 to pack** (decided). A pack's own table is its index.
+- **Packs are not laid out by SHA-256** (decided; section 7 records why).
+- **A reference carries a hint of when the blob was stored** (decided in principle, this revision): a logical clock value, not a wall-clock time. Packs cover ranges of that clock, and compaction merges neighbouring ranges.
+- **The order of packs does not come from the object store's last-modified time** (decided, this revision). It is meaningless for an immutable object, coarse, and lost when a bucket is copied.
+- **A controller compacts the packs it wrote** (decided).
+- **Garbage collection comes later,** possibly by reachability over clock ranges.
 
-## 3. Why not lay packs out by SHA-256 range
+## 3. The pack sequence number
 
-It is tempting to let each pack cover a range of SHA-256 values, allow ranges to overlap, and prune lookups by range, so that no index beyond the pack tables is needed. Two facts decide against it.
+Each volume has a **pack sequence number**: a counter that the volume's controller increments for every pack it seals. It is the logical clock.
 
-- **SHA-256 values are uniformly random.** A pack filled in any order other than by SHA covers nearly the whole space: n blobs span about (n-1)/(n+1) of it, a third for two blobs and effectively all of it for thousands. Ranges prune only if compaction assigns blobs to packs by SHA, which makes each compaction a sorted run of range-disjoint packs, with a lookup checking one pack per run.
-- **That layout has two costs.** A file's chunks, written together and today stored together, scatter across every pack of a run. And keeping the number of runs small means merging runs, which rewrites blob data (64 KiB a chunk), several times over a blob's life. Grouping by time first would restore locality but brings back one candidate per time group, which is overlapping packs again.
+- It must exist before the pack is uploaded, because a blob is durable before the row that references it is logged. A counter the controller owns satisfies that; a position in the stream does not, since the row is appended after the upload.
+- It must be durable and never reused across restarts and controller hand-overs. (Today's in-memory pack counter is neither.) How it is recovered is open question 1.
+- It is exact, where a timestamp has granularity and can go backwards.
 
-Filling packs in upload order keeps a file's chunks together and never rewrites data to make lookups faster. The price is that a lookup may have to consult the table of every pack; section 4.3 says why that is acceptable and what to do if it stops being so.
+### 3.1 Where the number is stored
 
-## 4. Proposal
+Every reference to a packed blob carries the sequence number of the pack the blob was uploaded in:
 
-### 4.1 What compaction does
+- the chunk row (`FileChunk`): one more integer field;
+- what the controller hands to node daemons: `ReadFile` and `GetManifest` return chunk SHA-256s today, and `GetBlob` takes only a SHA-256. The number has to travel out with each SHA and come back in the request, as an explicit field;
+- any other place that names a packed blob by SHA-256. The inode's digest fields and the `Content` table hold SHA-256s; which of them point at packed blobs still has to be traced (open question 4).
 
-Take a set of small packs, in upload order, and write one large pack containing their blobs in the same order, with a table sized to its entries (the version-2 header already carries the slot count). The output is an ordinary pack under `blobs/`: every existing reader finds it by listing and reads its table exactly as it does today.
+The number says where this reference's copy was stored. It is a hint in one sense only: a reference without one (every row written before this change) is still valid and is resolved the old way.
 
-### 4.2 Write order and crashes
+### 3.2 Pack keys
 
-1. Choose input packs that this controller wrote.
-2. Write the output pack. From this moment a blob is present in two packs; both locations are valid, and either may be used.
-3. Record the inputs as dead.
-4. Delete dead packs after a grace period, the rule #310 already sets for garbage collection.
+A pack's key carries the volume and the range of sequence numbers it covers:
 
-A crash after step 2 leaves duplicates, which cost space and nothing else; the next pass sees the output pack and finishes. Nothing is deleted until a pack containing the same blobs is durable.
+`packs/<volume>/<first>-<last>.pack` (zero-padded, so keys sort by range)
 
-A reader that holds a location in a deleted pack gets "not found" from the object store, refreshes its listing, and retries once. That is the only way a reader learns that blobs moved.
+A pack uploaded by a sync covers one number. Ranges of different packs of one volume never overlap, and compaction keeps it so.
 
-### 4.3 Lookup
+## 4. Lookup
 
-Lookup stays what it is: the listing of `blobs/`, and each pack's table cached on local disk. Compaction changes the numbers, not the mechanism. At 1 GiB per compacted pack, 1 TB is about a thousand packs: a small listing and a thousand cached tables of roughly 0.8 MB each.
+Given a reference with sequence number n in volume v:
 
-Two things then remain, both to be measured before anything is built:
+1. Find the pack of v whose range contains n. The controller holds the sorted list of ranges, obtained by listing `packs/<v>/`; this is a binary search.
+2. Search that pack's table for the SHA-256 (cached on local disk, as tables are today).
 
-- **Memory.** Today every blob has an entry in an in-memory map. Sixteen million blobs (1 TB of 64 KiB chunks) is too many for that. The alternative is to search the cached tables on disk instead of holding a map: one binary search per pack.
-- **Search cost.** A thousand binary searches per lookup is perhaps a millisecond or two when the tables are not in memory (an estimate), against an object-store request per chunk that costs at least that. If it shows up, the controller builds one merged, sorted file from its cached tables: local, derived, rebuildable, never shared.
+One candidate pack per lookup, whatever the number of packs. No map from SHA-256 to location is needed for packed blobs, so memory no longer grows with the number of blobs; the list of ranges grows with the number of packs, which compaction keeps small.
 
-### 4.4 Liveness and garbage collection (later)
+If no pack covers n, or the pack is gone, the controller re-lists and retries once: compaction may have replaced the pack by one with a wider range.
 
-Compaction as described copies every blob of its inputs. To drop dead blobs it needs to know which SHA-256s are still referenced. The proposal is a secondary index over the hash column of the chunk table, maintained with the table, so "is this SHA referenced by this volume?" is a point lookup. It would be declared in the proto the way the primary key now is.
+A reference without a number falls back to today's path (listing `blobs/` and the in-memory tables), for as long as packs written before this change exist.
 
-Because blobs are shared between volumes, one volume's index is not enough to delete a blob (open question 2).
+## 5. Compaction
 
-## 5. What this does not change
+Take a run of packs of one volume whose ranges are adjacent, and write one pack covering the union of their ranges, with their blobs in sequence order and a table sized to its entries.
 
-- The sync path: a sync still uploads one pack and logs its rows.
-- The pack format. A compacted pack is a version-2 pack with as many slots as entries.
-- How readers find blobs, apart from the retry in 4.2.
-- `#391` (dropping dead chunks from the local open pack before upload) is a different step with the same name.
-- `#475` (garbage collection rewrites packs with few live members) becomes a case of this design.
+- **Locality by construction.** Blobs stored close together in time stay together; nothing depends on the object store's timestamps.
+- **Bounded packs.** Compaction stops at a target size, so a volume ends up with many packs of bounded size, not one that grows for ever.
+- **References stay valid.** A reference's number lies in the new pack's range exactly when it lay in one of the inputs' ranges.
 
-## 6. Open questions
+### 5.1 Write order and crashes
 
-1. **How does a controller know which packs it wrote, after a restart?** Pack keys do not carry the volume today. Options: put the volume in the key of new packs; record uploaded packs in the volume's stream; or let a controller compact any pack older than some age. The first is the simplest to reason about.
-2. **Deleting shared blobs.** Two volumes can reference the same SHA-256. If each controller compacts only its own packs, a blob can end up in two compacted packs (harmless, some waste), but it can be deleted only when no volume references it. Does garbage collection stay a bucket-wide operation (as in #310) while compaction is per controller?
-3. **When to compact:** a threshold on the number of small packs, on their bytes, or on time; and whether it runs in the controller's background group or from `objectfsctl` first.
-4. **Target size of a compacted pack,** and whether compacted packs are ever merged again.
-5. **Small packs on the way up.** Separately from compaction, a sealed pack could be uploaded with a table sized to its entries, which would remove most of the 66% measured in section 1 at the source.
+1. Choose a run of adjacent packs.
+2. Write the output pack. Its range overlaps its inputs' ranges until they are removed; a lookup may use either.
+3. Delete the inputs after a grace period (the rule #310 sets for garbage collection), or record them as dead first.
 
-## 7. Suggested cut into issues
+A crash after step 2 leaves duplicates and nothing else; the next pass finds a pack whose range contains other packs' ranges and finishes the job. Nothing is deleted until a pack covering the same range is durable.
 
-Each is one pull request; later ones depend on earlier ones.
+## 6. Garbage collection (later)
 
-1. Compaction of N packs into one, as a function with the write order of 4.2 up to step 2, exercised by an `objectfsctl compact` command. The nightly torture run gains a compaction pass, so every later step is exercised there rather than by scenario tests.
-2. A reader that finds its pack gone refreshes and retries once.
-3. Marking inputs dead and deleting them after the grace period.
-4. Background compaction in the controller for the packs it wrote (needs open question 1).
-5. Lookup by searching cached tables instead of an in-memory map, when the index-size span says it is needed.
-6. Liveness: the hash-column index and dropping unreferenced blobs during compaction (needs open question 2).
+With an index over the sequence-number column of the chunk table:
+
+- "which blobs of this pack are still referenced" is one range scan over the pack's range;
+- a pack whose range contains no reference is deletable outright;
+- compaction can drop unreferenced blobs as it copies, using the same scan.
+
+Retained snapshots hold references too, and count as live.
+
+## 7. Why not lay packs out by SHA-256 range
+
+SHA-256 values are uniformly random. A pack filled in any order other than by SHA covers nearly the whole space (n blobs span about (n-1)/(n+1) of it), so ranges prune only if compaction sorts blobs into packs by SHA. That scatters a file's chunks across packs, and keeping the number of sorted runs small means rewriting blob data several times over its life. Ranges of a clock have neither problem: they are disjoint by construction, and merging neighbours preserves that.
+
+## 8. What exists today, and what changes
+
+- `Store.CompactPacks` (merged) copies and verifies blobs correctly and writes right-sized packs. It selects packs under `blobs/` by size and orders them by last-modified time; under this design it selects adjacent ranges of one volume and orders by sequence number.
+- Packs under `blobs/` are shared by all volumes and content-addressed. New packs move under `packs/<volume>/`. Large blobs stored as single objects are not affected.
+- `#391` (dropping dead chunks from the local open pack before upload) is a different step with the same name. `#475` (garbage collection rewrites packs with few live members) becomes section 6.
+
+## 9. Open questions
+
+1. **Recovering the counter.** After a restart or a hand-over to another controller, the next number must be greater than any already used. Options: the highest number among the volume's pack keys plus one (from the listing); a counter record in the volume's stream; or both, taking the larger.
+2. **Blobs shared between volumes.** Today any volume can reference any blob. With per-volume packs, two volumes that store the same content store it twice. Creating a volume from a snapshot (planned, not built) would produce references whose numbers belong to the source volume: either a reference names the volume its number belongs to, or the new volume shares its source's pack prefix.
+3. **Deduplication within a volume.** To reuse an earlier copy of a blob, the write path would have to find it by SHA-256, which is the index this design avoids. The note assumes no deduplication: a reference points at the copy uploaded with it.
+4. **Every holder of a SHA-256.** Chunk rows, the lists returned to node daemons, the inode's digest fields, the `Content` table, chunked-blob manifests, `objectfsctl blobs get`. Each either carries the number or is shown not to need it.
+5. **Old data.** Rows without a number and packs under `blobs/` stay readable through today's path. Do they stay for ever, or does a one-time pass move them?
+6. **Small packs on the way up.** A sealed pack could be uploaded with a table sized to its entries, removing most of the 66% of section 1 at the source, independently of everything above.
+7. **When to compact, and the target size.**
+
+## 10. Suggested cut into issues
+
+Each is one pull request; later ones depend on earlier ones. The nightly torture run already performs compactions, so each step is exercised there.
+
+1. A durable pack sequence number per volume (open question 1), with new packs uploaded under `packs/<volume>/<n>-<n>.pack`. Readers find them by listing both prefixes; nothing else changes.
+2. The number in the chunk row, written for new chunks.
+3. The number in `ReadFile` / `GetManifest` responses and in the `GetBlob` request.
+4. Lookup by range for references that carry a number; fallback for those that do not.
+5. Compaction of adjacent ranges of one volume (changing `Store.CompactPacks`' selection and order), with the re-list-and-retry rule.
+6. Deleting inputs after the grace period.
+7. Background compaction in the controller.
+8. The index over the sequence-number column, and garbage collection by range.
