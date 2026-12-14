@@ -337,6 +337,15 @@ func TestFUSERetry_DeadlineReturnsEIOOnPersistentUnavailable(t *testing.T) {
 	deadline := 150 * time.Millisecond
 	objectFS := NewObjectFSWithTimeout(client, volumeID, pb.WriteMode_FSYNC, NewNodeCache(1024*1024), deadline)
 
+	// Establish the gRPC connection before enabling faults so the short
+	// deadline covers only the retry loop.
+	if _, err := client.ReadDir(t.Context(), &pb.ReadDirRequest{
+		VolumeId: volumeID,
+		Inode:    fuse.FUSE_ROOT_ID,
+	}); err != nil {
+		t.Fatalf("warm-up ReadDir failed: %v", err)
+	}
+
 	wrapper.setAlwaysFail("GetAttr", true)
 
 	var attrOut fuse.AttrOut
