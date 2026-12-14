@@ -565,6 +565,8 @@ message Degraded {
   google.protobuf.Timestamp since = 3;
 }
 
+// VolumeInfo holds volume-level metadata, stored as protojson at
+// volumes/<id>/volumeinfo.json and returned by ListVolumes.
 message VolumeInfo {
   option (sds.v1.primary_key) = { fields: [1] };
 
@@ -572,17 +574,13 @@ message VolumeInfo {
   reserved "degraded_reason", "deleted";
 
   string volume_id = 1;
+  // RPC-only: populated from live controller state; never persisted to volumeinfo.json.
   Degraded degraded = 3;
   ConsistencyMode consistency_mode = 4;
   optional int32 retention = 6;
   MetadataDurability metadata_durability = 7;
   WalDurability wal_durability = 8;
-}
-
-// VolumeCatalogInfo is stored as protojson at volumes/<id>/volumeinfo.json
-// for volume-level facts outside the volume's stream.
-message VolumeCatalogInfo {
-  google.protobuf.Timestamp deleted_at = 1;
+  google.protobuf.Timestamp deleted_at = 9;
 }
 
 message ListVolumesResponse {
