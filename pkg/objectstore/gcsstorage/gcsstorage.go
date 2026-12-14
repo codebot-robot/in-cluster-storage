@@ -148,11 +148,11 @@ func (b *Backend) PutObject(ctx context.Context, volumeID, key string, stream bl
 		return "", fmt.Errorf("failed to close gcs writer %s: %w", gcsKey, classifyError(ctx, err))
 	}
 
-	attrs, err := obj.Attrs(ctx)
-	if err != nil {
-		return fmt.Sprintf("%d", w.Attrs().Generation), nil
+	attributes := w.Attrs()
+	if attributes == nil {
+		return "", nil
 	}
-	return fmt.Sprintf("%d", attrs.Generation), nil
+	return fmt.Sprintf("%d", attributes.Generation), nil
 }
 
 func (b *Backend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) (string, error) {
