@@ -74,7 +74,7 @@ service ObjectFSController {
   // RepairVolume repairs a degraded volume by moving its local segment directory aside
   // and reopening its stream to resume from the buffer witness watermark.
   rpc RepairVolume(RepairVolumeRequest) returns (RepairVolumeResponse);
-  // DeleteVolume records a deletion tombstone for a volume, waits until it is durable,
+  // DeleteVolume records a deletion marker for a volume in the object store
   // and unloads the volume on this controller. Nothing is removed from the object store.
   rpc DeleteVolume(DeleteVolumeRequest) returns (DeleteVolumeResponse);
   // CompactPacks merges small blob packs under blobs/ into one larger pack, leaving inputs in place.
@@ -557,16 +557,21 @@ message Degraded {
 message VolumeInfo {
   option (sds.v1.primary_key) = { fields: [1] };
 
-  reserved 2;
-  reserved "degraded_reason";
+  reserved 2, 5;
+  reserved "degraded_reason", "deleted";
 
   string volume_id = 1;
   Degraded degraded = 3;
   ConsistencyMode consistency_mode = 4;
-  bool deleted = 5;
   optional int32 retention = 6;
   MetadataDurability metadata_durability = 7;
   WalDurability wal_durability = 8;
+}
+
+// VolumeCatalogInfo is stored as protojson at volumes/<id>/volumeinfo.json
+// for volume-level facts outside the volume's stream.
+message VolumeCatalogInfo {
+  google.protobuf.Timestamp deleted_at = 1;
 }
 
 message ListVolumesResponse {
