@@ -204,3 +204,47 @@ func TestGroup(t *testing.T) {
 		}
 	})
 }
+
+func TestGroupRun(t *testing.T) {
+	t.Run("cancellation stops all components and returns nil", func(t *testing.T) {
+		var group Group
+		started := make(chan struct{}, 2)
+		stopped := make([]bool, 2)
+		for i, name := range []string{"first", "second"} {
+			group.Add(name, RunnableFunc(func(ctx context.Context) error {
+				started <- struct{}{}
+				<-ctx.Done()
+				stopped[i] = true
+				return nil
+			}))
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- group.Run(ctx) }()
+		<-started
+		<-started
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatalf("Run() = %v, want nil", err)
+		}
+		if !stopped[0] || !stopped[1] {
+			t.Fatalf("stopped = %v, want all true", stopped)
+		}
+	})
+
+	t.Run("component error stops others and is returned with name", func(t *testing.T) {
+		var group Group
+		injected := errors.New("boom")
+		var firstStopped, thirdStopped bool
+		group.Add("first", RunnableFunc(func(ctx context.Context) error { <-ctx.Done(); firstStopped = true; return nil }))
+		group.Add("second", RunnableFunc(func(context.Context) error { return injected }))
+		group.Add("third", RunnableFunc(func(ctx context.Context) error { <-ctx.Done(); thirdStopped = true; return nil }))
+		err := group.Run(t.Context())
+		if !errors.Is(err, injected) || !strings.Contains(err.Error(), "second") {
+			t.Fatalf("Run() = %v, want wrapped %v naming second", err, injected)
+		}
+		if !firstStopped || !thirdStopped {
+			t.Fatalf("stopped = (%v, %v), want both true", firstStopped, thirdStopped)
+		}
+	})
+}

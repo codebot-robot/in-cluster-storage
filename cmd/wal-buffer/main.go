@@ -137,28 +137,23 @@ func run(ctx context.Context) error {
 		return err
 	}
 
+	signalCtx, stopSignals := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+
 	var group lifecycle.Group
 	group.Add("buffer", srv)
 	// Zero timeout means GracefulStop waits without a bound.
 	group.Add("grpc", grpcrunnable.New(grpcServer, listener, 0))
+	group.Add("readiness", lifecycle.RunnableFunc(func(runCtx context.Context) error {
+		healthServer.SetReady(true)
+		<-runCtx.Done()
+		if signalCtx.Err() != nil {
+			scoped.Log(runCtx).Info("Shutting down WAL buffer server...")
+		}
+		healthServer.SetReady(false)
+		return nil
+	}))
 
-	signalCtx, stopSignals := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
-	defer stopSignals()
-
-	if err := group.Start(ctx); err != nil {
-		return fmt.Errorf("failed to start WAL buffer: %w", err)
-	}
-
-	healthServer.SetReady(true)
 	scoped.Log(ctx).Info("WAL Buffer Service listening", "port", *port, "lastPosition", srv.LastPosition(), "backend", *backendType, "dataDir", *dataDir, "elapsed", time.Since(scoped.ProcessStartTime()))
-
-	select {
-	case <-signalCtx.Done():
-		scoped.Log(ctx).Info("Shutting down WAL buffer server...")
-	case <-group.Done():
-	}
-
-	healthServer.SetReady(false)
-	group.Stop()
-	return group.Err()
+	return group.Run(signalCtx)
 }
