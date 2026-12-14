@@ -48,6 +48,7 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"k8s.io/klog/v2"
 )
 
@@ -577,6 +578,72 @@ func (d *objectFSDriver) NodeGetCapabilities(ctx context.Context, req *csi.NodeG
 	}, nil
 }
 
+func isReadOnlyPublish(req *csi.NodePublishVolumeRequest) bool {
+	if req.GetReadonly() {
+		return true
+	}
+	accessMode := req.GetVolumeCapability().GetAccessMode().GetMode()
+	return accessMode == csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY ||
+		accessMode == csi.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY
+}
+
+// applyFUSEMountGroup sets the root directory of volumeID on the controller to
+// groupID with the group-write and setgid permission bits set, matching
+// applyMountGroup for exclusive-local volumes. Each writable publish with an
+// fsGroup sets the root's group so that with differing groups the last publish
+// wins (and an earlier pod may lose group access to the root); only the root is
+// changed, existing files are not re-owned, and read-only publishes are skipped.
+func (d *objectFSDriver) applyFUSEMountGroup(ctx context.Context, volumeID string, groupID uint32) error {
+	client, err := d.getClient(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to get ObjectFS client: %w", err)
+	}
+
+	rpcCtx, cancel := context.WithTimeout(ctx, d.rpcTimeout)
+	defer cancel()
+
+	getAttrRequest := &pb.GetAttrRequest{
+		VolumeId: volumeID,
+		Inode:    1,
+	}
+	getAttrResponse, err := grpcutil.Retry(rpcCtx, func(ctx context.Context) (*pb.GetAttrResponse, error) {
+		return client.GetAttr(ctx, getAttrRequest)
+	})
+	if err != nil {
+		return fmt.Errorf("failed to get root attributes for volume %s: %w", volumeID, err)
+	}
+	if getAttrResponse.GetError() != 0 {
+		return fmt.Errorf("GetAttr on root of volume %s returned error: %d", volumeID, getAttrResponse.GetError())
+	}
+	inode := getAttrResponse.GetAttr().GetInode()
+	if inode == nil {
+		return fmt.Errorf("GetAttr on root of volume %s returned empty inode", volumeID)
+	}
+
+	currentMode := inode.GetMode() & 07777
+	desiredMode := currentMode | 0020 | 02000
+	if inode.GetGid() == groupID && currentMode == desiredMode {
+		return nil
+	}
+
+	setAttrRequest := &pb.SetAttrRequest{
+		VolumeId: volumeID,
+		Inode:    1,
+		Gid:      proto.Uint32(groupID),
+		Mode:     proto.Uint32(desiredMode),
+	}
+	setAttrResponse, err := grpcutil.Retry(rpcCtx, func(ctx context.Context) (*pb.SetAttrResponse, error) {
+		return client.SetAttr(ctx, setAttrRequest)
+	})
+	if err != nil {
+		return fmt.Errorf("failed to apply mount group %d to root of volume %s: %w", groupID, volumeID, err)
+	}
+	if setAttrResponse.GetError() != 0 {
+		return fmt.Errorf("SetAttr on root of volume %s returned error: %d", volumeID, setAttrResponse.GetError())
+	}
+	return nil
+}
+
 func (d *objectFSDriver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolumeRequest) (*csi.NodePublishVolumeResponse, error) {
 	targetPath := req.GetTargetPath()
 	volumeID := req.GetVolumeContext()["volumeID"]
@@ -605,7 +672,12 @@ func (d *objectFSDriver) NodePublishVolume(ctx context.Context, req *csi.NodePub
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
-	log.Info("publishing ObjectFS volume", "target", targetPath, "writeMode", writeMode, "consistency", consistencyMode)
+	groupID, groupPresent, err := parseMountGroup(req.GetVolumeCapability())
+	if err != nil {
+		return nil, err
+	}
+
+	log.Info("publishing ObjectFS volume", "target", targetPath, "writeMode", writeMode, "consistency", consistencyMode, "mountGroup", req.GetVolumeCapability().GetMount().GetVolumeMountGroup())
 
 	d.mu.Lock()
 	if active, ok := d.mounts[targetPath]; ok {
@@ -632,6 +704,12 @@ func (d *objectFSDriver) NodePublishVolume(ctx context.Context, req *csi.NodePub
 			log.Info("failed to close fuse holder client", "target", targetPath, "err", closeErr)
 		}
 	}()
+
+	if groupPresent && !isReadOnlyPublish(req) {
+		if err := d.applyFUSEMountGroup(scoped.WithLog(ctx, log), volumeID, groupID); err != nil {
+			return nil, err
+		}
+	}
 
 	descriptor, heldEntry, err := holder.Get(targetPath)
 	if errors.Is(err, fuseholder.ErrNotFound) {
