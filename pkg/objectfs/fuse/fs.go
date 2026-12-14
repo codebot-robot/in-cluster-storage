@@ -391,7 +391,7 @@ func (fs *ObjectFS) prefetchChunks(ctx context.Context, manifest *fileManifest, 
 				<-sem
 				wg.Done()
 			}()
-			if err := fs.diskCache.EnsureBlob(ctx, fs.client, chunkSHA, chunkPackTime); err != nil {
+			if err := fs.diskCache.EnsureBlob(ctx, fs.client, fs.volumeID, chunkSHA, chunkPackTime); err != nil {
 				scoped.Log(ctx).V(4).Info("prefetch EnsureBlob failed", "sha", chunkSHA, "err", err)
 			}
 		}(sha, packTimeUnixNano)
@@ -1897,7 +1897,7 @@ func (fs *ObjectFS) Read(cancel <-chan struct{}, input *fuse.ReadIn, buf []byte)
 	fetchChunk := func(fCtx context.Context, uc uncachedChunk) ([]byte, int64, fuse.Status, error) {
 		// Tier 3 (disk fetch): fetch into disk cache if SHA is available
 		if fs.diskCache != nil && uc.sha != "" {
-			data, err := fs.diskCache.FetchBlob(fCtx, fs.client, uc.sha, uc.packTime)
+			data, err := fs.diskCache.FetchBlob(fCtx, fs.client, fs.volumeID, uc.sha, uc.packTime)
 			if err == nil {
 				return data, totalSize, fuse.OK, nil
 			}

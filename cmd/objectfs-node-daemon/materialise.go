@@ -435,7 +435,7 @@ func (d *objectFSDriver) downloadFile(ctx context.Context, client pb.ObjectFSCon
 					}
 				}
 				if len(chunkData) == 0 {
-					if data, fetchErr := d.diskCache.FetchBlob(ctx, client, sha, packTimeUnixNano); fetchErr == nil {
+					if data, fetchErr := d.diskCache.FetchBlob(ctx, client, volumeID, sha, packTimeUnixNano); fetchErr == nil {
 						chunkData = data
 					} else {
 						scoped.Log(ctx).V(4).Info("disk cache FetchBlob", "sha", sha, "err", fetchErr)
