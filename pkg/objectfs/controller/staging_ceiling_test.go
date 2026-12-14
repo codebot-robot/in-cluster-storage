@@ -447,13 +447,12 @@ func TestStagingCeiling_SyncsLargestStagedVolumesFirst(t *testing.T) {
 	awaitWriteResult(t, writeResponseChannel, errorChannel)
 }
 
-// TestStagingCeiling_TriggerSyncIfStaged_ZeroLengthWriteSyncs verifies that a zero-length write
-// on an empty file (which stages a zero-length chunk with stagedBytes == 0) is eligible for syncing
-// and triggers a sync when triggerSyncIfStaged is called.
-// Also verifies that when the drain declines to start a volume (stagedBytes <= 0), it leaves its
-// close timer and closeInodes untouched.
+// TestStagingCeiling_ZeroLengthWriteDoesNotStage verifies that a zero-length write
+// on an empty file does not stage a chunk, that triggerDrainSync declines to start
+// when stagedBytes == 0 while leaving closeTimer and closeInodes intact, and that
+// triggerSyncIfStaged does not start a sync.
 // Requires no locks held.
-func TestStagingCeiling_TriggerSyncIfStaged_ZeroLengthWriteSyncs(t *testing.T) {
+func TestStagingCeiling_ZeroLengthWriteDoesNotStage(t *testing.T) {
 	ctx := t.Context()
 	server := NewTestServer(t, NewMemoryBackend())
 	volumeID := "test-zero-len-vol"
@@ -463,24 +462,33 @@ func TestStagingCeiling_TriggerSyncIfStaged_ZeroLengthWriteSyncs(t *testing.T) {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
 
-	writeResponse, err := server.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId:  volumeID,
-		Inode:     inode,
-		Offset:    0,
-		Data:      []byte{},
-		WriteMode: pb.WriteMode_LAZY,
-	})
-	if err != nil || writeResponse.GetError() != 0 {
-		t.Fatalf("WriteFile failed: %v", err)
+	for _, offset := range []int64{0, 100} {
+		writeResponse, err := server.WriteFile(ctx, &pb.WriteFileRequest{
+			VolumeId:  volumeID,
+			Inode:     inode,
+			Offset:    offset,
+			Data:      []byte{},
+			WriteMode: pb.WriteMode_LAZY,
+		})
+		if err != nil || writeResponse.GetError() != 0 {
+			t.Fatalf("WriteFile(offset=%d) failed: resp=%v err=%v", offset, writeResponse, err)
+		}
+		if writeResponse.GetBytesWritten() != 0 || writeResponse.GetNewSize() != 0 {
+			t.Fatalf("WriteFile(offset=%d) = (%d, %d), want (0, 0)", offset, writeResponse.GetBytesWritten(), writeResponse.GetNewSize())
+		}
 	}
 
 	// Arm closeTimer and populate closeInodes to verify triggerDrainSync does not touch them when declined.
 	volume.stagingMu.Lock()
+	stagedCount := len(volume.stagedChunks)
 	volume.closeInodes = map[uint64]struct{}{inode: {}}
 	volume.closeTimer = time.AfterFunc(10*time.Minute, volume.triggerCloseSync)
 	volume.stagingMu.Unlock()
+	if stagedCount != 0 {
+		t.Fatalf("zero-length WriteFile staged %d inodes, want 0", stagedCount)
+	}
 
-	// Drain declines to start because stagedBytes is 0.
+	// Drain declines to start because nothing is staged.
 	if drainedBytes := volume.triggerDrainSync(); drainedBytes != 0 {
 		t.Fatalf("triggerDrainSync returned %d, want 0", drainedBytes)
 	}
@@ -494,25 +502,16 @@ func TestStagingCeiling_TriggerSyncIfStaged_ZeroLengthWriteSyncs(t *testing.T) {
 		t.Fatalf("declined drain sync modified timers/closeInodes: hasTimer=%v, closeInodes=%d", hasCloseTimer, closeInodesCount)
 	}
 
-	syncTriggered := make(chan struct{}, 1)
+	syncTriggered := false
 	volume.setSyncTriggerHook(func() {
-		select {
-		case syncTriggered <- struct{}{}:
-		default:
-		}
+		syncTriggered = true
 	})
 
 	volume.triggerSyncIfStaged()
 
-	select {
-	case <-syncTriggered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for triggerSyncIfStaged on zero-length chunk")
+	if syncTriggered {
+		t.Fatal("triggerSyncIfStaged started a sync after a zero-length write")
 	}
-
-	volume.stagingMu.Lock()
-	volume.waitForSyncIdleLocked()
-	volume.stagingMu.Unlock()
 }
 
 // TestStagingDrain_VolumeGrowingAboveHighWaterTriggersDrain verifies that when total staged bytes
