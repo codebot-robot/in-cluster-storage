@@ -19,7 +19,10 @@ import (
 	"testing"
 
 	sdsv1 "github.com/gke-labs/in-cluster-storage/pkg/api/sds/v1"
+	"google.golang.org/protobuf/encoding/prototext"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protodesc"
+	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/descriptorpb"
 )
 
@@ -299,6 +302,47 @@ func TestCheckCompatibilityTable(t *testing.T) {
 				if tt.errContains != "" && !stringContains(err.Error(), tt.errContains) {
 					t.Fatalf("error %q does not contain expected substring %q", err.Error(), tt.errContains)
 				}
+			}
+		})
+	}
+}
+
+func parseEnumMessage(t *testing.T, enumBody, messageBody string) protoreflect.MessageDescriptor {
+	t.Helper()
+	if messageBody == "" {
+		messageBody = `field:{name:"status" number:1 label:LABEL_OPTIONAL type:TYPE_ENUM type_name:".testpkg.Status"}`
+	}
+	var fileDescriptor descriptorpb.FileDescriptorProto
+	text := `name:"order.proto" package:"testpkg" syntax:"proto3" enum_type:{name:"Status" ` + enumBody + `} message_type:{name:"Order" ` + messageBody + `}`
+	if err := prototext.Unmarshal([]byte(text), &fileDescriptor); err != nil {
+		t.Fatalf("prototext.Unmarshal: %v", err)
+	}
+	file, err := protodesc.NewFile(&fileDescriptor, nil)
+	if err != nil {
+		t.Fatalf("protodesc.NewFile: %v", err)
+	}
+	return file.Messages().ByName("Order")
+}
+
+func TestCheckEnumCompatibility(t *testing.T) {
+	base := `value:{name:"UNSPECIFIED" number:0} value:{name:"ACTIVE" number:1} value:{name:"DONE" number:2}`
+	aliased := `options:{allow_alias:true} value:{name:"UNSPECIFIED" number:0} value:{name:"ACTIVE" number:1} value:{name:"RUNNING" number:1}`
+	mapField := `field:{name:"statuses" number:1 label:LABEL_REPEATED type:TYPE_MESSAGE type_name:".testpkg.Order.StatusesEntry"} nested_type:{name:"StatusesEntry" options:{map_entry:true} field:{name:"key" number:1 label:LABEL_OPTIONAL type:TYPE_STRING} field:{name:"value" number:2 label:LABEL_OPTIONAL type:TYPE_ENUM type_name:".testpkg.Status"}}`
+
+	for _, testCase := range []struct {
+		name, oldEnum, newEnum, message, errorContains string
+	}{
+		{name: "add value", oldEnum: base, newEnum: base + ` value:{name:"CANCELLED" number:3}`},
+		{name: "allow_alias", oldEnum: aliased, newEnum: aliased},
+		{name: "renumber value", oldEnum: base, newEnum: `value:{name:"UNSPECIFIED" number:0} value:{name:"ACTIVE" number:1} value:{name:"DONE" number:3}`, errorContains: "changed number"},
+		{name: "reuse number for different name", oldEnum: base, newEnum: `value:{name:"UNSPECIFIED" number:0} value:{name:"RUNNING" number:1} value:{name:"DONE" number:2}`, errorContains: "changed name"},
+		{name: "remove value", oldEnum: base, newEnum: `value:{name:"UNSPECIFIED" number:0} value:{name:"ACTIVE" number:1}`, errorContains: "was removed"},
+		{name: "map value enum renumbered", oldEnum: base, newEnum: `value:{name:"UNSPECIFIED" number:0} value:{name:"ACTIVE" number:2} value:{name:"DONE" number:1}`, message: mapField, errorContains: "changed number"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			err := CheckMessageCompatibility(parseEnumMessage(t, testCase.oldEnum, testCase.message), parseEnumMessage(t, testCase.newEnum, testCase.message))
+			if (err == nil) != (testCase.errorContains == "") || (err != nil && !strings.Contains(err.Error(), testCase.errorContains)) {
+				t.Fatalf("got error %v, want substring %q", err, testCase.errorContains)
 			}
 		})
 	}

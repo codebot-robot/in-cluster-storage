@@ -36,6 +36,8 @@ import (
 //   - Changing oneof membership (moving into/out of oneof, or between oneofs) is rejected.
 //   - Reusing a previously reserved field number for a new field is rejected.
 //   - Nested message and enum types referenced by fields are checked recursively.
+//   - For enums, every value present in the old definition must keep the same number and name
+//     in the new definition (new values may be added; none may be removed or renumbered).
 func CheckCompatibility(oldDef, newDef *sdsv1.TypeDefinition) error {
 	if oldDef == nil || newDef == nil {
 		return fmt.Errorf("nil TypeDefinition")
@@ -163,6 +165,15 @@ func checkMessageCompatibility(oldMD, newMD protoreflect.MessageDescriptor, visi
 					return err
 				}
 			}
+			if oldVal.Kind() == protoreflect.EnumKind {
+				if oldVal.Enum().FullName() != newVal.Enum().FullName() {
+					return fmt.Errorf("field %d (%q) map value changed enum type from %s to %s in message %q",
+						num, oldF.Name(), oldVal.Enum().FullName(), newVal.Enum().FullName(), oldMD.FullName())
+				}
+				if err := checkEnumCompatibility(oldVal.Enum(), newVal.Enum(), visited); err != nil {
+					return err
+				}
+			}
 		}
 
 		// Check oneof membership (excluding synthetic oneofs created for proto3 optional).
@@ -200,6 +211,9 @@ func checkMessageCompatibility(oldMD, newMD protoreflect.MessageDescriptor, visi
 				return fmt.Errorf("field %d (%q) changed enum type from %s to %s in message %q",
 					num, oldF.Name(), oldF.Enum().FullName(), newF.Enum().FullName(), oldMD.FullName())
 			}
+			if err := checkEnumCompatibility(oldF.Enum(), newF.Enum(), visited); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -215,6 +229,37 @@ func checkMessageCompatibility(oldMD, newMD protoreflect.MessageDescriptor, visi
 				return fmt.Errorf("new field %d (%q) reuses a field number reserved in older schema in message %q",
 					num, newF.Name(), oldMD.FullName())
 			}
+		}
+	}
+
+	return nil
+}
+
+func checkEnumCompatibility(oldEnum, newEnum protoreflect.EnumDescriptor, visited map[string]bool) error {
+	fullName := string(oldEnum.FullName())
+	if visited[fullName] {
+		return nil
+	}
+	visited[fullName] = true
+
+	oldValues := oldEnum.Values()
+	newValues := newEnum.Values()
+
+	for i := 0; i < oldValues.Len(); i++ {
+		oldValue := oldValues.Get(i)
+		number := oldValue.Number()
+		newValue := newValues.ByName(oldValue.Name())
+		if newValue == nil {
+			if conflict := newValues.ByNumber(number); conflict != nil {
+				return fmt.Errorf("enum %q value %d changed name from %q to %q",
+					oldEnum.FullName(), number, oldValue.Name(), conflict.Name())
+			}
+			return fmt.Errorf("enum %q value %d (%q) was removed",
+				oldEnum.FullName(), number, oldValue.Name())
+		}
+		if newValue.Number() != number {
+			return fmt.Errorf("enum %q value %q changed number from %d to %d",
+				oldEnum.FullName(), oldValue.Name(), number, newValue.Number())
 		}
 	}
 
