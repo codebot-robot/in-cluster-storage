@@ -38,7 +38,7 @@ When a controller seals a pack it takes the time from its clock: the **pack time
 Every reference to a packed blob carries the pack time of the pack the blob was uploaded in:
 
 - the chunk row (`FileChunk`): one more integer field (Unix nanoseconds);
-- what the controller hands to node daemons: `ReadFile` and `GetManifest` return chunk SHA-256s today, and `GetBlob` takes only a SHA-256. The time has to travel out with each SHA and come back in the request, as an explicit field;
+- what the controller hands to node daemons: `GetManifest` returns chunk SHA-256s today (`ReadFile` returns bytes), and `GetBlob` takes only a SHA-256. The time has to travel out with each SHA and come back in the request, as an explicit field;
 - any other place that names a packed blob by SHA-256. The inode's digest fields and the `Content` table hold SHA-256s; which of them point at packed blobs still has to be traced (open question 3).
 
 The time says where this reference's copy was stored. It is a hint in one sense only: a reference without one (every row written before this change) is still valid and is resolved the old way.
@@ -115,8 +115,8 @@ Each is one pull request; later ones depend on earlier ones. The nightly torture
 
 1. New packs are uploaded under `packs/<volume>/<t>-<t>-<hash>.pack`, with t the controller's clock at sealing. Readers find them by listing both prefixes; nothing else changes.
 2. The pack time in the chunk row, written for new chunks.
-3. The pack time in `ReadFile` / `GetManifest` responses and in the `GetBlob` request.
-4. Lookup by range for references that carry a pack time; fallback for those that do not.
+3. The pack time in `GetManifest` responses and in the `GetBlob` request.
+4. Lookup by range for references that carry a pack time; fallback for those that do not. `GetBlob` has no volume today and will need one to look under a volume's pack prefix.
 5. Compaction of neighbouring ranges of one volume (changing `Store.CompactPacks`' selection and order), with the re-list-and-retry rule.
 6. Deleting inputs after the grace period.
 7. Background compaction in the controller.
