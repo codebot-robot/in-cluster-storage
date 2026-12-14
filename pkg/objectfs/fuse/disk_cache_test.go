@@ -41,6 +41,7 @@ type mockBlobControllerClient struct {
 	blobs    map[string][]byte
 	getCalls atomic.Int64
 	packTime atomic.Int64
+	volumeID string
 	manifest *pb.GetManifestResponse
 }
 
@@ -68,6 +69,7 @@ func (m *mockBlobControllerClient) GetBlob(ctx context.Context, in *pb.GetBlobRe
 	m.packTime.Store(in.GetPackTimeUnixNano())
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.volumeID = in.GetVolumeId()
 	data, ok := m.blobs[in.GetSha256()]
 	if !ok {
 		return nil, fmt.Errorf("blob not found: %s", in.GetSha256())
@@ -308,13 +310,14 @@ func TestDiskBlobCacheFetchAndSingleflight(t *testing.T) {
 	defer cache.Close()
 
 	// Launch 10 concurrent fetches for the same blob
+	const wantVolumeID = "vol-fetch-test"
 	const wantPackTime int64 = 1765728000987654321
 	var wg sync.WaitGroup
 	for i := 0; i < 10; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			fetched, err := cache.FetchBlob(ctx, mockClient, sha, wantPackTime)
+			fetched, err := cache.FetchBlob(ctx, mockClient, wantVolumeID, sha, wantPackTime)
 			if err != nil {
 				t.Errorf("FetchBlob failed: %v", err)
 			}
@@ -332,10 +335,23 @@ func TestDiskBlobCacheFetchAndSingleflight(t *testing.T) {
 	if got := mockClient.packTime.Load(); got != wantPackTime {
 		t.Fatalf("GetBlob PackTimeUnixNano = %d, want %d", got, wantPackTime)
 	}
+	mockClient.mu.Lock()
+	gotVolumeID := mockClient.volumeID
+	mockClient.mu.Unlock()
+	if gotVolumeID != wantVolumeID {
+		t.Fatalf("GetBlob VolumeId = %q, want %q", gotVolumeID, wantVolumeID)
+	}
 
-	// Verify on-disk presence
+	// Verify on-disk presence and that the cache stays keyed by SHA-256 alone.
 	if !cache.HasBlob(sha) {
 		t.Fatalf("expected blob to be cached on disk")
+	}
+	cached, err := cache.FetchBlob(ctx, mockClient, "other-volume", sha, 0)
+	if err != nil || !bytes.Equal(cached, data) {
+		t.Fatalf("cached FetchBlob under another volume failed: err=%v, matched=%v", err, bytes.Equal(cached, data))
+	}
+	if calls := mockClient.getCalls.Load(); calls != 1 {
+		t.Fatalf("expected cache hit for same sha under another volume, got %d GetBlob calls", calls)
 	}
 }
 
@@ -385,7 +401,7 @@ func TestDiskBlobCacheFetchCloseError(t *testing.T) {
 		return &failCloseWriter{WriteCloser: wc, closeErr: injectedErr}
 	}
 
-	_, err = cache.FetchBlob(ctx, mockClient, sha, 0)
+	_, err = cache.FetchBlob(ctx, mockClient, "", sha, 0)
 	if err == nil {
 		t.Fatal("expected FetchBlob to return error on failing Close(), got nil")
 	}
@@ -414,7 +430,7 @@ func TestDiskBlobCacheFetchCloseError(t *testing.T) {
 
 	// Verify subsequent fetch without failing Close succeeds and retries
 	cache.wrapWriter = nil
-	fetched, err := cache.FetchBlob(ctx, mockClient, sha, 0)
+	fetched, err := cache.FetchBlob(ctx, mockClient, "", sha, 0)
 	if err != nil {
 		t.Fatalf("expected subsequent FetchBlob to succeed, got: %v", err)
 	}
