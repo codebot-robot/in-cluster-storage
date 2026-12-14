@@ -588,15 +588,15 @@ func TestAppend_FailedWriteLeavesHeadUnchangedAndRefusesNext(t *testing.T) {
 	dataDir := t.TempDir()
 	streamID := uuid.New()
 
-	serverOne, addressOne, cleanupOne := startTestServer(t, backend, dataDir)
-	firstSession, _ := openClientSession(ctx, t, addressOne, streamID, "")
+	handleOne := startTestServerHandle(t, backend, dataDir)
+	firstSession, _ := openClientSession(ctx, t, handleOne.addr, streamID, "")
 	ack, err := firstSession.appendRecord(1, []byte("record-1"))
 	if err != nil || ack == nil || ack.WitnessAckedStreamSeq != 1 {
 		t.Fatalf("append 1 failed: ack=%v, err=%v", ack, err)
 	}
 
 	// Force the next localStore write (position 2) to fail while keeping segment 1 intact.
-	if err := serverOne.localStore.Close(); err != nil {
+	if err := handleOne.srv.localStore.Close(); err != nil {
 		t.Fatalf("localStore.Close failed: %v", err)
 	}
 	blockingPath := filepath.Join(dataDir, "log-0000000000000000002.wal")
@@ -606,31 +606,32 @@ func TestAppend_FailedWriteLeavesHeadUnchangedAndRefusesNext(t *testing.T) {
 
 	_, writeErr := firstSession.appendRecord(2, []byte("record-2"))
 	firstSession.close(t)
-	if status.Code(writeErr) != codes.Internal {
-		t.Fatalf("expected codes.Internal when write of 2 fails, got %v: %v", status.Code(writeErr), writeErr)
+	if status.Code(writeErr) != codes.Unavailable {
+		t.Fatalf("expected codes.Unavailable when write of 2 stops the server, got %v: %v", status.Code(writeErr), writeErr)
 	}
+	select {
+	case runErr := <-handleOne.runDone:
+		if runErr == nil {
+			t.Fatal("expected server Run to return an error after failed local write")
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for server Run to exit after failed local write")
+	}
+	handleOne.stopOnce.Do(func() {
+		handleOne.grpcServer.Stop()
+		handleOne.cancelRun()
+		_ = handleOne.listener.Close()
+	})
 
-	streamState := mustGetOrCreateStream(t, ctx, serverOne, streamID)
+	streamState := mustGetOrCreateStream(t, ctx, handleOne.srv, streamID)
 	streamState.mu.Lock()
 	if streamState.witnessSeq != 1 {
 		witnessSeq := streamState.witnessSeq
 		streamState.mu.Unlock()
 		t.Fatalf("expected witnessSeq to remain 1 after failed write of 2, got %d", witnessSeq)
 	}
-	streamState.inFlight++
 	streamState.mu.Unlock()
 
-	var laterSessionError atomic.Pointer[error]
-	serverOne.commitItems(ctx, []incomingItem{
-		{streamID: streamID, streamSeq: 3, payload: []byte("record-3"), sessionError: &laterSessionError},
-	})
-	if rejectedError := laterSessionError.Load(); rejectedError == nil {
-		t.Fatal("expected sequence 3 to be refused after sequence 2 failed to write")
-	} else {
-		assertInvalidArgumentNoResend(t, *rejectedError)
-	}
-
-	cleanupOne()
 	if err := os.Remove(blockingPath); err != nil {
 		t.Fatalf("os.Remove(%s) failed: %v", blockingPath, err)
 	}

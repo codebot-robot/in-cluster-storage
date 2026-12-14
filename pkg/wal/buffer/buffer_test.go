@@ -150,11 +150,11 @@ func appendDirectRecord(t *testing.T, server *Server, streamID uuid.UUID, stream
 
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	for st.witnessSeq < streamSeq && st.commitErr == nil && sessionError.Load() == nil {
+	for st.witnessSeq < streamSeq && server.stopCtx.Err() == nil && sessionError.Load() == nil {
 		st.cond.Wait()
 	}
-	if st.commitErr != nil {
-		t.Fatalf("commit failed for stream %s at %d: %v", streamID, streamSeq, st.commitErr)
+	if err := context.Cause(server.stopCtx); err != nil {
+		t.Fatalf("commit failed for stream %s at %d: %v", streamID, streamSeq, err)
 	}
 	if rejectedError := sessionError.Load(); rejectedError != nil {
 		t.Fatalf("append refused for stream %s at %d: %v", streamID, streamSeq, *rejectedError)
