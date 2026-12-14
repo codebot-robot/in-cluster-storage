@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"os"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -290,23 +291,35 @@ func TestPackCacheEviction_TargetZeroEvictsNothing(t *testing.T) {
 // TestPackCacheEviction_CloseAndShutdownDoNotDeadlockWithPendingWake verifies that Close and Shutdown
 // return without deadlock even while another goroutine continuously keeps an evictor wake signal pending.
 func TestPackCacheEviction_CloseAndShutdownDoNotDeadlockWithPendingWake(t *testing.T) {
-	t.Run("Close", func(t *testing.T) {
+	run := func(t *testing.T, volumeID string, stop func(*Server) error) {
 		server := NewTestServer(t, NewMemoryBackend())
-		volume, err := server.getOrCreateVolume(t.Context(), "test-deadlock-close-vol")
+		volume, err := server.getOrCreateVolume(t.Context(), volumeID)
 		if err != nil {
 			t.Fatalf("getOrCreateVolume failed: %v", err)
 		}
 		_ = createAndUploadPack(t, server, volume, "/file1.bin", 0, 1)
 		_ = createAndUploadPack(t, server, volume, "/file2.bin", 1000000, 2)
+		// Drain the async SQLite metadata applier before teardown so Close/Shutdown exercises
+		// evictor cancellation rather than writing setup backlog to disk under CPU contention.
+		if err := volume.FlushOverlay(t.Context()); err != nil {
+			t.Fatalf("FlushOverlay failed: %v", err)
+		}
 		volume.stagingMu.Lock()
 		volume.packs[2].liveReferences = 1
 		volume.stagingMu.Unlock()
 		setLocalPackCacheTargetBytesForTest(server, 1)
 
-		closeDone := make(chan error, 1)
+		// Queue a wake synchronously so a pending wake is present before stop starts, then
+		// keep waking concurrently while yielding so the loop does not starve other goroutines.
+		server.evictor.wakeEvictor()
+
 		stopWake := make(chan struct{})
 		var wakeWaitGroup sync.WaitGroup
 		wakeWaitGroup.Add(1)
+		defer func() {
+			close(stopWake)
+			wakeWaitGroup.Wait()
+		}()
 		go func() {
 			defer wakeWaitGroup.Done()
 			for {
@@ -315,71 +328,26 @@ func TestPackCacheEviction_CloseAndShutdownDoNotDeadlockWithPendingWake(t *testi
 					return
 				default:
 					server.evictor.wakeEvictor()
+					runtime.Gosched()
 				}
 			}
 		}()
 
-		go func() {
-			closeDone <- server.Close()
-		}()
-
-		select {
-		case err := <-closeDone:
-			if err != nil {
-				t.Fatalf("server.Close failed: %v", err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("server.Close deadlocked while evictor wake pending")
+		if err := stop(server); err != nil {
+			t.Fatalf("stop failed: %v", err)
 		}
+	}
 
-		close(stopWake)
-		wakeWaitGroup.Wait()
+	t.Run("Close", func(t *testing.T) {
+		run(t, "test-deadlock-close-vol", func(server *Server) error {
+			return server.Close()
+		})
 	})
 
 	t.Run("Shutdown", func(t *testing.T) {
-		server := NewTestServer(t, NewMemoryBackend())
-		volume, err := server.getOrCreateVolume(t.Context(), "test-deadlock-shutdown-vol")
-		if err != nil {
-			t.Fatalf("getOrCreateVolume failed: %v", err)
-		}
-		_ = createAndUploadPack(t, server, volume, "/file1.bin", 0, 1)
-		_ = createAndUploadPack(t, server, volume, "/file2.bin", 1000000, 2)
-		volume.stagingMu.Lock()
-		volume.packs[2].liveReferences = 1
-		volume.stagingMu.Unlock()
-		setLocalPackCacheTargetBytesForTest(server, 1)
-
-		stopWake := make(chan struct{})
-		var wakeWaitGroup sync.WaitGroup
-		wakeWaitGroup.Add(1)
-		go func() {
-			defer wakeWaitGroup.Done()
-			for {
-				select {
-				case <-stopWake:
-					return
-				default:
-					server.evictor.wakeEvictor()
-				}
-			}
-		}()
-
-		shutdownDone := make(chan error, 1)
-		go func() {
-			shutdownDone <- server.Shutdown(t.Context(), 5*time.Second, time.Second)
-		}()
-
-		select {
-		case err := <-shutdownDone:
-			if err != nil {
-				t.Fatalf("server.Shutdown failed: %v", err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("server.Shutdown deadlocked while evictor wake pending")
-		}
-
-		close(stopWake)
-		wakeWaitGroup.Wait()
+		run(t, "test-deadlock-shutdown-vol", func(server *Server) error {
+			return server.Shutdown(t.Context(), 5*time.Second, time.Second)
+		})
 	})
 }
 
