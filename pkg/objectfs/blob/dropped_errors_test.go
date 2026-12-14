@@ -240,9 +240,9 @@ func (b *faultyReadBackend) ListObjects(ctx context.Context, volumeID, prefix st
 	return b.ObjectStorageBackend.ListObjects(ctx, volumeID, prefix)
 }
 
-func (b *faultyReadBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) error {
+func (b *faultyReadBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) (string, error) {
 	if b.getErr != nil {
-		return b.getErr
+		return "", b.getErr
 	}
 	return b.ObjectStorageBackend.GetObject(ctx, volumeID, key, offset, length, writer)
 }

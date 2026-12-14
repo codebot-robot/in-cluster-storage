@@ -34,9 +34,9 @@ type unavailableGetBackend struct {
 	unavailable atomic.Bool
 }
 
-func (b *unavailableGetBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) error {
+func (b *unavailableGetBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) (string, error) {
 	if b.unavailable.Load() {
-		return fmt.Errorf("simulated object store outage: %w", objectstore.ErrUnavailable)
+		return "", fmt.Errorf("simulated object store outage: %w", objectstore.ErrUnavailable)
 	}
 	return b.ObjectStorageBackend.GetObject(ctx, volumeID, key, offset, length, writer)
 }

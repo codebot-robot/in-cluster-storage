@@ -59,9 +59,9 @@ func (b *faultyListBackend) ListObjects(ctx context.Context, volumeID, prefix st
 	return b.Backend.ListObjects(ctx, volumeID, prefix)
 }
 
-func (b *faultyListBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) error {
+func (b *faultyListBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) (string, error) {
 	if b.listError != nil && b.getAttempts.Add(1) <= b.failGetCalls {
-		return b.listError
+		return "", b.listError
 	}
 	return b.Backend.GetObject(ctx, volumeID, key, offset, length, writer)
 }

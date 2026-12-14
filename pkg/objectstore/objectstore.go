@@ -58,9 +58,11 @@ type Backend interface {
 	PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (etag string, err error)
 
 	// GetObject retrieves the object (or a byte range if offset/length > 0) and writes its contents to w.
+	// It returns the opaque version identifier of the object read (matching PutObject and
+	// ObjectEntry.Version), or an empty string when the backend does not report one.
 	// If the object does not exist, an error is returned. If offset is at or beyond the end of the object,
 	// zero bytes are written without error.
-	GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) error
+	GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) (version string, err error)
 
 	// DeleteObject deletes the object located at the given key scoped to volumeID.
 	// If the object does not exist, DeleteObject succeeds idempotently.

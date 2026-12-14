@@ -391,7 +391,7 @@ func TestSync_UploadsPackUnderVolumePrefix(t *testing.T) {
 	}
 
 	var packBytes bytes.Buffer
-	if err := backend.GetObject(ctx, "", entries[0].Key, 0, 0, &packBytes); err != nil {
+	if _, err := backend.GetObject(ctx, "", entries[0].Key, 0, 0, &packBytes); err != nil {
 		t.Fatalf("GetObject(%s) failed: %v", entries[0].Key, err)
 	}
 	packHash := fmt.Sprintf("%x", sha256.Sum256(packBytes.Bytes()))

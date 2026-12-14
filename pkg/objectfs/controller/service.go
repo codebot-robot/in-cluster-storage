@@ -1999,7 +1999,7 @@ func (s *Server) readVolumeCatalogInfo(ctx context.Context, volumeID string) (*p
 		return &pb.VolumeCatalogInfo{}, nil, nil
 	}
 	var encoded bytes.Buffer
-	err := s.backend.GetObject(ctx, "", volumeCatalogInfoKey(volumeID), 0, 0, &encoded)
+	_, err := s.backend.GetObject(ctx, "", volumeCatalogInfoKey(volumeID), 0, 0, &encoded)
 	if err != nil {
 		if errors.Is(err, objectstore.ErrNotFound) {
 			return &pb.VolumeCatalogInfo{}, nil, nil

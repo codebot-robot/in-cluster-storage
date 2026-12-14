@@ -167,7 +167,7 @@ func TestAggregatedSegmentGCWhenCovered(t *testing.T) {
 
 	segPath := fmt.Sprintf("%s%012d-%012d.wal", SegmentsPrefix, 1, 10)
 	var segBuf bytes.Buffer
-	if err := backend.GetObject(ctx, "", segPath, 0, 0, &segBuf); err != nil {
+	if _, err := backend.GetObject(ctx, "", segPath, 0, 0, &segBuf); err != nil {
 		t.Fatalf("expected aggregated segment %s in object storage, err: %v", segPath, err)
 	}
 
@@ -176,7 +176,7 @@ func TestAggregatedSegmentGCWhenCovered(t *testing.T) {
 		t.Fatalf("SealStream A failed: %v", err)
 	}
 	segBuf.Reset()
-	if err := backend.GetObject(ctx, "", segPath, 0, 0, &segBuf); err != nil {
+	if _, err := backend.GetObject(ctx, "", segPath, 0, 0, &segBuf); err != nil {
 		t.Fatalf("aggregated segment %s should NOT be deleted before stream B is sealed: %v", segPath, err)
 	}
 
@@ -187,7 +187,7 @@ func TestAggregatedSegmentGCWhenCovered(t *testing.T) {
 
 	// Aggregated segment MUST now be deleted from object storage.
 	segBuf.Reset()
-	err = backend.GetObject(ctx, "", segPath, 0, 0, &segBuf)
+	_, err = backend.GetObject(ctx, "", segPath, 0, 0, &segBuf)
 	if err == nil {
 		t.Fatalf("expected aggregated segment %s to be deleted after both streams sealed, but still present", segPath)
 	}
@@ -405,7 +405,7 @@ func TestCrashRecoveryAndSplitResumption(t *testing.T) {
 
 	objKey := wal.FormatStreamObjectKey(streamID, 1, 10)
 	var sealedBuf bytes.Buffer
-	if err := backend.GetObject(ctx, "", objKey, 0, 0, &sealedBuf); err != nil {
+	if _, err := backend.GetObject(ctx, "", objKey, 0, 0, &sealedBuf); err != nil {
 		t.Fatalf("sealed file not found in object storage: %v", err)
 	}
 
@@ -634,21 +634,21 @@ func TestSnapshotThenTrimRetention(t *testing.T) {
 
 	// Verify key1 and key2 are deleted from backend
 	var buf bytes.Buffer
-	if err := backend.GetObject(ctx, "", key1, 0, 0, &buf); err == nil {
+	if _, err := backend.GetObject(ctx, "", key1, 0, 0, &buf); err == nil {
 		t.Fatalf("expected key1 to be deleted from backend")
 	}
 	buf.Reset()
-	if err := backend.GetObject(ctx, "", key2, 0, 0, &buf); err == nil {
+	if _, err := backend.GetObject(ctx, "", key2, 0, 0, &buf); err == nil {
 		t.Fatalf("expected key2 to be deleted from backend")
 	}
 
 	// Verify key3 and key4 are preserved in backend
 	buf.Reset()
-	if err := backend.GetObject(ctx, "", key3, 0, 0, &buf); err != nil {
+	if _, err := backend.GetObject(ctx, "", key3, 0, 0, &buf); err != nil {
 		t.Fatalf("expected key3 to be preserved in backend, err: %v", err)
 	}
 	buf.Reset()
-	if err := backend.GetObject(ctx, "", key4, 0, 0, &buf); err != nil {
+	if _, err := backend.GetObject(ctx, "", key4, 0, 0, &buf); err != nil {
 		t.Fatalf("expected key4 to be preserved in backend, err: %v", err)
 	}
 }
@@ -731,11 +731,11 @@ func TestSealUploadFailurePreservesFileSequenceAndRetries(t *testing.T) {
 	key2 := wal.FormatStreamObjectKey(streamID, 6, 7)
 
 	var buf1 bytes.Buffer
-	if err := backend.GetObject(ctx, "", key1, 0, 0, &buf1); err != nil {
+	if _, err := backend.GetObject(ctx, "", key1, 0, 0, &buf1); err != nil {
 		t.Fatalf("expected key1 (1..5) in object storage after retry: %v", err)
 	}
 	var buf2 bytes.Buffer
-	if err := backend.GetObject(ctx, "", key2, 0, 0, &buf2); err != nil {
+	if _, err := backend.GetObject(ctx, "", key2, 0, 0, &buf2); err != nil {
 		t.Fatalf("expected key2 (6..7) in object storage: %v", err)
 	}
 
@@ -819,7 +819,7 @@ func TestAggregatedSegmentGCPreservedDuringUploadFailure(t *testing.T) {
 	srv.checkAggregatedSegmentGC(ctx)
 
 	var segBuf bytes.Buffer
-	if err := backend.GetObject(ctx, "", segPath, 0, 0, &segBuf); err != nil {
+	if _, err := backend.GetObject(ctx, "", segPath, 0, 0, &segBuf); err != nil {
 		t.Fatalf("aggregated segment %s MUST NOT be deleted while upload is failing: %v", segPath, err)
 	}
 
@@ -832,7 +832,7 @@ func TestAggregatedSegmentGCPreservedDuringUploadFailure(t *testing.T) {
 	// Now GC check must delete the aggregated segment
 	srv.checkAggregatedSegmentGC(ctx)
 	segBuf.Reset()
-	if err := backend.GetObject(ctx, "", segPath, 0, 0, &segBuf); err == nil {
+	if _, err := backend.GetObject(ctx, "", segPath, 0, 0, &segBuf); err == nil {
 		t.Fatalf("expected aggregated segment %s to be deleted once upload succeeded", segPath)
 	}
 }
@@ -908,7 +908,7 @@ type countingSegmentBackend struct {
 	readSegmentCalls atomic.Int64
 }
 
-func (c *countingSegmentBackend) GetObject(ctx context.Context, bucket, key string, offset, count int64, w io.Writer) error {
+func (c *countingSegmentBackend) GetObject(ctx context.Context, bucket, key string, offset, count int64, w io.Writer) (string, error) {
 	if strings.HasPrefix(key, SegmentsPrefix) {
 		c.readSegmentCalls.Add(1)
 	}
@@ -1480,7 +1480,7 @@ func TestSegmentGC_UnknownStreamNotDeletedUntilDiscovery(t *testing.T) {
 	if len(deleted) != 0 {
 		t.Fatalf("expected no segments deleted for unknown stream, got: %v", deleted)
 	}
-	if err := backend.GetObject(ctx, "", segPath, 0, 0, io.Discard); err != nil {
+	if _, err := backend.GetObject(ctx, "", segPath, 0, 0, io.Discard); err != nil {
 		t.Fatalf("expected aggregated segment to still exist in backend: %v", err)
 	}
 
@@ -1501,7 +1501,7 @@ func TestSegmentGC_UnknownStreamNotDeletedUntilDiscovery(t *testing.T) {
 	if len(deleted) != 1 || deleted[0] != segPath {
 		t.Fatalf("expected %s deleted after discovery, got: %v", segPath, deleted)
 	}
-	if err := backend.GetObject(ctx, "", segPath, 0, 0, io.Discard); err == nil {
+	if _, err := backend.GetObject(ctx, "", segPath, 0, 0, io.Discard); err == nil {
 		t.Fatalf("expected aggregated segment to be deleted from backend")
 	}
 }

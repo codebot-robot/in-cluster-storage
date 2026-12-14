@@ -113,7 +113,7 @@ func ReadSegmentFromBackend(ctx context.Context, backend objectstore.Backend, se
 
 func readSegmentFromBackend(ctx context.Context, backend objectstore.Backend, segPath string, opts ...wal.ScanOption) ([]*wal.LogRecord, int64, error) {
 	var buf bytes.Buffer
-	if err := backend.GetObject(ctx, "", segPath, 0, 0, &buf); err != nil {
+	if _, err := backend.GetObject(ctx, "", segPath, 0, 0, &buf); err != nil {
 		return nil, 0, fmt.Errorf("failed to fetch segment %s: %w", segPath, err)
 	}
 	bytesRead := int64(buf.Len())

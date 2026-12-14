@@ -525,9 +525,9 @@ func (b *snapshotFaultBackend) ListObjects(ctx context.Context, volumeID, prefix
 	return b.Backend.ListObjects(ctx, volumeID, prefix)
 }
 
-func (b *snapshotFaultBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) error {
+func (b *snapshotFaultBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) (string, error) {
 	if b.failGet.Load() {
-		return fmt.Errorf("injected get failure: %w", objectstore.ErrUnavailable)
+		return "", fmt.Errorf("injected get failure: %w", objectstore.ErrUnavailable)
 	}
 	return b.Backend.GetObject(ctx, volumeID, key, offset, length, writer)
 }

@@ -67,7 +67,7 @@ func (c *countWriter) Write(p []byte) (int, error) {
 
 func getObjectSize(ctx context.Context, backend *inmemorystorage.Backend, key string) int64 {
 	var cw countWriter
-	_ = backend.GetObject(ctx, "", key, 0, 0, &cw)
+	_, _ = backend.GetObject(ctx, "", key, 0, 0, &cw)
 	return cw.n
 }
 

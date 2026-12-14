@@ -84,7 +84,7 @@ type ObjectEntry struct {
 // ObjectStorageBackend is the interface required for blob persistence.
 type ObjectStorageBackend interface {
 	PutObject(ctx context.Context, volumeID, key string, stream ByteStream) (etag string, err error)
-	GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) error
+	GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) (version string, err error)
 	DeleteObject(ctx context.Context, volumeID, key string) error
 	GetRedirectURL(ctx context.Context, volumeID, key string) (string, error)
 	ListObjects(ctx context.Context, volumeID, prefix string) ([]ObjectEntry, error)
@@ -480,7 +480,7 @@ func (s *Store) refreshIndexes(ctx context.Context) (err error) {
 
 func (s *Store) loadPackTable(ctx context.Context, packKey string) (*PackFile, []byte, error) {
 	var tableBuffer bytes.Buffer
-	if err := s.backend.GetObject(ctx, "", packKey, 0, defaultPackTableReadSize, &tableBuffer); err != nil {
+	if _, err := s.backend.GetObject(ctx, "", packKey, 0, defaultPackTableReadSize, &tableBuffer); err != nil {
 		scoped.Log(ctx).Error(err, "failed reading table for packfile", "path", packKey)
 		return nil, nil, fmt.Errorf("read table for packfile %s: %w", packKey, err)
 	}
@@ -520,7 +520,7 @@ func (s *Store) loadPackTable(ctx context.Context, packKey string) (*PackFile, [
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
-		if err := s.backend.GetObject(ctx, "", packKey, readBytes, totalTableSize-readBytes, &tableBuffer); err != nil {
+		if _, err := s.backend.GetObject(ctx, "", packKey, readBytes, totalTableSize-readBytes, &tableBuffer); err != nil {
 			scoped.Log(ctx).Error(err, "failed reading tables for packfile", "path", packKey)
 			return nil, nil, fmt.Errorf("read table for packfile %s: %w", packKey, err)
 		}
@@ -599,7 +599,7 @@ func (s *Store) readLocatedBlob(ctx context.Context, sha256Hex string, loc BlobL
 
 	if loc.IsStandalone {
 		var buf bytes.Buffer
-		if err := s.backend.GetObject(ctx, "", s.blobKey(sha256Hex), 0, 0, &buf); err != nil {
+		if _, err := s.backend.GetObject(ctx, "", s.blobKey(sha256Hex), 0, 0, &buf); err != nil {
 			return nil, fmt.Errorf("failed to read standalone blob %s: %w", sha256Hex, err)
 		}
 		stream, _, err := DecodeLooseBlob(ctx, &buf)
@@ -610,7 +610,7 @@ func (s *Store) readLocatedBlob(ctx context.Context, sha256Hex string, loc BlobL
 	// backends interpret a 0 length as "read to end of object".
 	var buf bytes.Buffer
 	if loc.Entry.StoredLength > 0 {
-		if err := s.backend.GetObject(ctx, "", loc.PackKey, int64(loc.Entry.DataOffset), int64(loc.Entry.StoredLength), &buf); err != nil {
+		if _, err := s.backend.GetObject(ctx, "", loc.PackKey, int64(loc.Entry.DataOffset), int64(loc.Entry.StoredLength), &buf); err != nil {
 			return nil, fmt.Errorf("failed to read blob slice from pack %s: %w", loc.PackKey, err)
 		}
 	}
@@ -660,7 +660,7 @@ func (s *Store) GetBlob(ctx context.Context, sha256Hex string) (ByteStream, erro
 	standaloneKey := s.blobKey(sha256Hex)
 	var looseBuf bytes.Buffer
 	var looseDecodeErr error
-	if err := s.backend.GetObject(ctx, "", standaloneKey, 0, 0, &looseBuf); err != nil {
+	if _, err := s.backend.GetObject(ctx, "", standaloneKey, 0, 0, &looseBuf); err != nil {
 		if !errors.Is(err, ErrObjectNotFound) {
 			return nil, fmt.Errorf("failed to probe loose blob %s: %w", sha256Hex, err)
 		}

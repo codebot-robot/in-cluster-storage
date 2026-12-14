@@ -61,7 +61,7 @@ func newRecordingBackend(base ObjectStorageBackend) *recordingBackend {
 	}
 }
 
-func (b *recordingBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) error {
+func (b *recordingBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) (string, error) {
 	b.mu.Lock()
 	if strings.HasSuffix(key, ".pack") {
 		b.packGetCalls++
@@ -123,7 +123,7 @@ func (b *recordingBackend) getChunkCount() int {
 	for _, key := range packKeys {
 		if strings.HasSuffix(key, ".pack") {
 			var buffer bytes.Buffer
-			if err := b.ObjectStorageBackend.GetObject(context.Background(), "", key, 0, 0, &buffer); err == nil {
+			if _, err := b.ObjectStorageBackend.GetObject(context.Background(), "", key, 0, 0, &buffer); err == nil {
 				if packFile, err := blob.DecodePackTable(&buffer); err == nil {
 					totalChunks += len(packFile.Entries)
 				}

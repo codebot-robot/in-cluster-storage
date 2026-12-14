@@ -43,7 +43,7 @@ import (
 
 func TestMemoryBackendConformance(t *testing.T) {
 	b := inmemorystorage.New()
-	RunBackendTests(t, b, Options{ExpectListVersion: true})
+	RunBackendTests(t, b, Options{ExpectVersion: true})
 }
 
 func TestFSBackendConformance(t *testing.T) {
@@ -52,7 +52,7 @@ func TestFSBackendConformance(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to initialize FSBackend: %v", err)
 	}
-	RunBackendTests(t, b, Options{ExpectListVersion: false})
+	RunBackendTests(t, b, Options{ExpectVersion: false})
 }
 
 func TestS3BackendConformance(t *testing.T) {
@@ -81,7 +81,7 @@ func TestS3BackendConformance(t *testing.T) {
 		t.Fatalf("Failed to initialize S3 backend: %v", err)
 	}
 
-	RunBackendTests(t, b, Options{ExpectListVersion: true})
+	RunBackendTests(t, b, Options{ExpectVersion: true})
 }
 
 func TestGCSBackendConformance(t *testing.T) {
@@ -99,7 +99,7 @@ func TestGCSBackendConformance(t *testing.T) {
 		t.Fatalf("Failed to initialize GCS backend: %v", err)
 	}
 
-	RunBackendTests(t, b, Options{ExpectListVersion: true})
+	RunBackendTests(t, b, Options{ExpectVersion: true})
 }
 
 // startFakeS3 builds the fakes3 binary from the sibling module in this repo,
@@ -223,7 +223,7 @@ func TestS3BackendUnavailable(t *testing.T) {
 		}
 
 		var buffer bytes.Buffer
-		getErr := backend.GetObject(ctx, "vol", "key", 0, 0, &buffer)
+		_, getErr := backend.GetObject(ctx, "vol", "key", 0, 0, &buffer)
 		if !errors.Is(getErr, objectstore.ErrUnavailable) {
 			t.Fatalf("GetObject during outage: got %v, want ErrUnavailable", getErr)
 		}
@@ -235,7 +235,7 @@ func TestS3BackendUnavailable(t *testing.T) {
 
 		setFakeS3Outage(t, endpoint, "0s")
 
-		missingErr := backend.GetObject(ctx, "vol", "missing-key", 0, 0, &buffer)
+		_, missingErr := backend.GetObject(ctx, "vol", "missing-key", 0, 0, &buffer)
 		if !errors.Is(missingErr, objectstore.ErrNotFound) {
 			t.Fatalf("GetObject missing key: got %v, want ErrNotFound", missingErr)
 		}

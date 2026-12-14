@@ -75,10 +75,10 @@ func (b *catalogTestBackend) setFault(rule *faultRule, contains string, err erro
 	*rule = faultRule{contains: contains, err: err, once: once}
 }
 
-func (b *catalogTestBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) error {
+func (b *catalogTestBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) (string, error) {
 	b.getCount.Add(1)
 	if err := b.checkFault(&b.failGet, key); err != nil {
-		return err
+		return "", err
 	}
 	return b.Backend.GetObject(ctx, volumeID, key, offset, length, w)
 }

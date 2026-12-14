@@ -64,9 +64,9 @@ func (b *streamListingFaultBackend) ListObjects(ctx context.Context, volumeID, p
 }
 
 // GetObject returns ErrUnavailable for per-stream objects while failStreamGet is enabled.
-func (b *streamListingFaultBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) error {
+func (b *streamListingFaultBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) (string, error) {
 	if b.failStreamGet.Load() && isPerStreamKey(key) {
-		return fmt.Errorf("get: %w", objectstore.ErrUnavailable)
+		return "", fmt.Errorf("get: %w", objectstore.ErrUnavailable)
 	}
 	return b.Backend.GetObject(ctx, volumeID, key, offset, length, writer)
 }
@@ -456,7 +456,7 @@ func TestStreamListing_FailedLoadDoesNotUploadWithoutRecording(t *testing.T) {
 
 	object3Key := wal.FormatStreamObjectKey(streamID, 3, 3)
 	server.streamStore.checkSealsAndGC(ctx)
-	if err := backend.GetObject(ctx, "", object3Key, 0, 0, io.Discard); err == nil {
+	if _, err := backend.GetObject(ctx, "", object3Key, 0, 0, io.Discard); err == nil {
 		t.Fatal("checkSealsAndGC uploaded sealed object 3 while loadSealedLocked failed")
 	}
 	if _, err := server.streamStore.SealStream(ctx, streamID); err == nil {
@@ -465,7 +465,7 @@ func TestStreamListing_FailedLoadDoesNotUploadWithoutRecording(t *testing.T) {
 	if _, err := server.streamStore.SealAll(ctx); err == nil {
 		t.Fatal("expected SealAll to fail when loadSealedLocked fails")
 	}
-	if err := backend.GetObject(ctx, "", object3Key, 0, 0, io.Discard); err == nil {
+	if _, err := backend.GetObject(ctx, "", object3Key, 0, 0, io.Discard); err == nil {
 		t.Fatal("sealed object 3 was uploaded while loadSealedLocked failed")
 	}
 

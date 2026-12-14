@@ -161,7 +161,7 @@ func (b *Backend) PutObject(ctx context.Context, volumeID, key string, stream bl
 	return etag, nil
 }
 
-func (b *Backend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) error {
+func (b *Backend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) (string, error) {
 	s3Key := b.fullKey(volumeID, key)
 	input := &s3.GetObjectInput{
 		Bucket: aws.String(b.bucket),
@@ -182,26 +182,30 @@ func (b *Backend) GetObject(ctx context.Context, volumeID, key string, offset, l
 	if err != nil {
 		var noSuchKeyError *s3types.NoSuchKey
 		if errors.As(err, &noSuchKeyError) {
-			return fmt.Errorf("object %s not found in volume %s: %w: %w", key, volumeID, storeerrors.ErrNotFound, err)
+			return "", fmt.Errorf("object %s not found in volume %s: %w: %w", key, volumeID, storeerrors.ErrNotFound, err)
 		}
 		var apiError smithy.APIError
 		if errors.As(err, &apiError) {
 			if apiError.ErrorCode() == "NoSuchKey" || apiError.ErrorCode() == "NotFound" {
-				return fmt.Errorf("object %s not found in volume %s: %w: %w", key, volumeID, storeerrors.ErrNotFound, err)
+				return "", fmt.Errorf("object %s not found in volume %s: %w: %w", key, volumeID, storeerrors.ErrNotFound, err)
 			}
 			// HTTP 416 Requested Range Not Satisfiable: offset >= size -> 0 bytes
 			if apiError.ErrorCode() == "InvalidRange" {
-				return nil
+				return "", nil
 			}
 		}
-		return fmt.Errorf("failed to get s3 object %s: %w", s3Key, classifyError(ctx, err))
+		return "", fmt.Errorf("failed to get s3 object %s: %w", s3Key, classifyError(ctx, err))
 	}
 	defer errutil.CloseAndLog(out.Body, "s3 response body")
 
 	if _, err := io.Copy(w, out.Body); err != nil {
-		return fmt.Errorf("failed to stream s3 object %s: %w", s3Key, classifyError(ctx, err))
+		return "", fmt.Errorf("failed to stream s3 object %s: %w", s3Key, classifyError(ctx, err))
 	}
-	return nil
+	var version string
+	if out.ETag != nil {
+		version = strings.Trim(*out.ETag, "\"")
+	}
+	return version, nil
 }
 
 func (b *Backend) DeleteObject(ctx context.Context, volumeID, key string) error {

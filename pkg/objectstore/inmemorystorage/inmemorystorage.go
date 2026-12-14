@@ -85,27 +85,29 @@ func (backend *Backend) PutObject(ctx context.Context, volumeID, key string, str
 	return version, nil
 }
 
-func (backend *Backend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) error {
+func (backend *Backend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) (string, error) {
 	backend.mu.RLock()
 	defer backend.mu.RUnlock()
 
 	storageKey := backend.storageKey(volumeID, key)
 	obj, ok := backend.objects[storageKey]
 	if !ok {
-		return fmt.Errorf("object %s not found in volume %s: %w", key, volumeID, storeerrors.ErrNotFound)
+		return "", fmt.Errorf("object %s not found in volume %s: %w", key, volumeID, storeerrors.ErrNotFound)
 	}
 
 	total := int64(len(obj.data))
 	if offset >= total {
-		return nil
+		return obj.version, nil
 	}
 	end := offset + length
 	if length <= 0 || end > total {
 		end = total
 	}
 
-	_, err := w.Write(obj.data[offset:end])
-	return err
+	if _, err := w.Write(obj.data[offset:end]); err != nil {
+		return "", err
+	}
+	return obj.version, nil
 }
 
 func (backend *Backend) DeleteObject(ctx context.Context, volumeID, key string) error {

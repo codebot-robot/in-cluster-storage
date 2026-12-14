@@ -155,7 +155,7 @@ func (b *Backend) PutObject(ctx context.Context, volumeID, key string, stream bl
 	return fmt.Sprintf("%d", attrs.Generation), nil
 }
 
-func (b *Backend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) error {
+func (b *Backend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) (string, error) {
 	gcsKey := b.fullKey(volumeID, key)
 	obj := b.client.Bucket(b.bucket).Object(gcsKey)
 
@@ -173,16 +173,20 @@ func (b *Backend) GetObject(ctx context.Context, volumeID, key string, offset, l
 
 	if err != nil {
 		if errors.Is(err, storage.ErrObjectNotExist) {
-			return fmt.Errorf("object %s not found in volume %s: %w: %w", key, volumeID, storeerrors.ErrNotFound, err)
+			return "", fmt.Errorf("object %s not found in volume %s: %w: %w", key, volumeID, storeerrors.ErrNotFound, err)
 		}
-		return fmt.Errorf("failed to get gcs object %s: %w", gcsKey, classifyError(ctx, err))
+		return "", fmt.Errorf("failed to get gcs object %s: %w", gcsKey, classifyError(ctx, err))
 	}
 	defer errutil.CloseAndLog(r, "gcs reader")
 
 	if _, err := io.Copy(w, r); err != nil {
-		return fmt.Errorf("failed to stream gcs object %s: %w", gcsKey, classifyError(ctx, err))
+		return "", fmt.Errorf("failed to stream gcs object %s: %w", gcsKey, classifyError(ctx, err))
 	}
-	return nil
+	var version string
+	if r.Attrs.Generation != 0 {
+		version = fmt.Sprintf("%d", r.Attrs.Generation)
+	}
+	return version, nil
 }
 
 func (b *Backend) DeleteObject(ctx context.Context, volumeID, key string) error {

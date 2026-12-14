@@ -86,7 +86,7 @@ func TestBackend_GetObject_SuccessAndCleanup(t *testing.T) {
 	}
 
 	var buf strings.Builder
-	if err := b.GetObject(ctx, "vol-1", "read-key", 0, 0, &buf); err != nil {
+	if _, err := b.GetObject(ctx, "vol-1", "read-key", 0, 0, &buf); err != nil {
 		t.Fatalf("GetObject failed: %v", err)
 	}
 	if buf.String() != string(content) {
