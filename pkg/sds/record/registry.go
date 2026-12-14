@@ -16,6 +16,7 @@ package record
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -25,6 +26,7 @@ import (
 	"sync/atomic"
 
 	sdsv1 "github.com/gke-labs/in-cluster-storage/pkg/api/sds/v1"
+	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -419,6 +421,14 @@ func resolveMessageType(def *sdsv1.TypeDefinition, md protoreflect.MessageDescri
 		if bytes.Equal(compiledFP, def.GetFingerprint()) {
 			return globalType, nil
 		}
+		// Return the compiled Go type when the stored schema is a compatible ancestor
+		// (e.g. fields added to this message or unrelated edits in the same .proto file).
+		// Truly incompatible schemas fall through to dynamicpb so typed consumers reject them.
+		compatibilityErr := CheckMessageCompatibility(md, compiledMD)
+		if compatibilityErr == nil {
+			return globalType, nil
+		}
+		scoped.Log(context.Background()).Info("falling back to dynamic message for incompatible schema", "type", string(fullName), "err", compatibilityErr)
 	}
 
 	return dynamicpb.NewMessageType(md), nil
