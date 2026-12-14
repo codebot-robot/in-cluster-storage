@@ -72,3 +72,15 @@ func XAttrKey(ino uint64, name string) sdskey.Key {
 	encoded = protowire.AppendString(encoded, name)
 	return sdskey.NewKeyFromBytes(encoded)
 }
+
+// VolumeStartPrimaryKey is the SDS primary key definition for VolumeStart.
+var VolumeStartPrimaryKey = sdskey.NewPrimaryKey(1)
+
+// VolumeStartKey builds the canonical SDS primary key for VolumeStart.
+func VolumeStartKey(epoch uint64) sdskey.Key {
+	var buffer [11]byte
+	encoded := buffer[:0]
+	encoded = protowire.AppendTag(encoded, 1, protowire.VarintType)
+	encoded = protowire.AppendVarint(encoded, epoch)
+	return sdskey.NewKeyFromBytes(encoded)
+}

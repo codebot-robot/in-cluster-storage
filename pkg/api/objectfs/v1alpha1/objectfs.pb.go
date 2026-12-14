@@ -6417,6 +6417,62 @@ func (x *XAttr) GetValue() []byte {
 	return nil
 }
 
+// VolumeStart marks the beginning of a controller start in a volume's metadata
+// stream. position is the first stream sequence available to this start
+// (recovered_position + 1); any record from the preceding start at or after
+// position did not survive into this start.
+type VolumeStart struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Epoch         *uint64                `protobuf:"varint,1,opt,name=epoch,proto3,oneof" json:"epoch,omitempty"`
+	Position      uint64                 `protobuf:"varint,2,opt,name=position,proto3" json:"position,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *VolumeStart) Reset() {
+	*x = VolumeStart{}
+	mi := &file_proto_objectfs_proto_msgTypes[91]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *VolumeStart) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*VolumeStart) ProtoMessage() {}
+
+func (x *VolumeStart) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_objectfs_proto_msgTypes[91]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use VolumeStart.ProtoReflect.Descriptor instead.
+func (*VolumeStart) Descriptor() ([]byte, []int) {
+	return file_proto_objectfs_proto_rawDescGZIP(), []int{91}
+}
+
+func (x *VolumeStart) GetEpoch() uint64 {
+	if x != nil && x.Epoch != nil {
+		return *x.Epoch
+	}
+	return 0
+}
+
+func (x *VolumeStart) GetPosition() uint64 {
+	if x != nil {
+		return x.Position
+	}
+	return 0
+}
+
 type RepairVolumeRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	VolumeId      string                 `protobuf:"bytes,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
@@ -6427,7 +6483,7 @@ type RepairVolumeRequest struct {
 
 func (x *RepairVolumeRequest) Reset() {
 	*x = RepairVolumeRequest{}
-	mi := &file_proto_objectfs_proto_msgTypes[91]
+	mi := &file_proto_objectfs_proto_msgTypes[92]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6439,7 +6495,7 @@ func (x *RepairVolumeRequest) String() string {
 func (*RepairVolumeRequest) ProtoMessage() {}
 
 func (x *RepairVolumeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_objectfs_proto_msgTypes[91]
+	mi := &file_proto_objectfs_proto_msgTypes[92]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6452,7 +6508,7 @@ func (x *RepairVolumeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RepairVolumeRequest.ProtoReflect.Descriptor instead.
 func (*RepairVolumeRequest) Descriptor() ([]byte, []int) {
-	return file_proto_objectfs_proto_rawDescGZIP(), []int{91}
+	return file_proto_objectfs_proto_rawDescGZIP(), []int{92}
 }
 
 func (x *RepairVolumeRequest) GetVolumeId() string {
@@ -6479,7 +6535,7 @@ type RepairVolumeResponse struct {
 
 func (x *RepairVolumeResponse) Reset() {
 	*x = RepairVolumeResponse{}
-	mi := &file_proto_objectfs_proto_msgTypes[92]
+	mi := &file_proto_objectfs_proto_msgTypes[93]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6491,7 +6547,7 @@ func (x *RepairVolumeResponse) String() string {
 func (*RepairVolumeResponse) ProtoMessage() {}
 
 func (x *RepairVolumeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_objectfs_proto_msgTypes[92]
+	mi := &file_proto_objectfs_proto_msgTypes[93]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6504,7 +6560,7 @@ func (x *RepairVolumeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RepairVolumeResponse.ProtoReflect.Descriptor instead.
 func (*RepairVolumeResponse) Descriptor() ([]byte, []int) {
-	return file_proto_objectfs_proto_rawDescGZIP(), []int{92}
+	return file_proto_objectfs_proto_rawDescGZIP(), []int{93}
 }
 
 func (x *RepairVolumeResponse) GetOldPath() string {
@@ -6532,7 +6588,7 @@ type CompactPacksRequest struct {
 
 func (x *CompactPacksRequest) Reset() {
 	*x = CompactPacksRequest{}
-	mi := &file_proto_objectfs_proto_msgTypes[93]
+	mi := &file_proto_objectfs_proto_msgTypes[94]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6544,7 +6600,7 @@ func (x *CompactPacksRequest) String() string {
 func (*CompactPacksRequest) ProtoMessage() {}
 
 func (x *CompactPacksRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_objectfs_proto_msgTypes[93]
+	mi := &file_proto_objectfs_proto_msgTypes[94]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6557,7 +6613,7 @@ func (x *CompactPacksRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompactPacksRequest.ProtoReflect.Descriptor instead.
 func (*CompactPacksRequest) Descriptor() ([]byte, []int) {
-	return file_proto_objectfs_proto_rawDescGZIP(), []int{93}
+	return file_proto_objectfs_proto_rawDescGZIP(), []int{94}
 }
 
 func (x *CompactPacksRequest) GetMaxInputPackBytes() int64 {
@@ -6594,7 +6650,7 @@ type CompactPacksResponse struct {
 
 func (x *CompactPacksResponse) Reset() {
 	*x = CompactPacksResponse{}
-	mi := &file_proto_objectfs_proto_msgTypes[94]
+	mi := &file_proto_objectfs_proto_msgTypes[95]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6606,7 +6662,7 @@ func (x *CompactPacksResponse) String() string {
 func (*CompactPacksResponse) ProtoMessage() {}
 
 func (x *CompactPacksResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_objectfs_proto_msgTypes[94]
+	mi := &file_proto_objectfs_proto_msgTypes[95]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6619,7 +6675,7 @@ func (x *CompactPacksResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompactPacksResponse.ProtoReflect.Descriptor instead.
 func (*CompactPacksResponse) Descriptor() ([]byte, []int) {
-	return file_proto_objectfs_proto_rawDescGZIP(), []int{94}
+	return file_proto_objectfs_proto_rawDescGZIP(), []int{95}
 }
 
 func (x *CompactPacksResponse) GetInputPackKeys() []string {
@@ -7150,7 +7206,12 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x05value\x18\x03 \x01(\fR\x05value:\b\x82\xb5\x18\x04\n" +
 	"\x02\x01\x02B\x06\n" +
 	"\x04_inoB\a\n" +
-	"\x05_name\"H\n" +
+	"\x05_name\"W\n" +
+	"\vVolumeStart\x12\x19\n" +
+	"\x05epoch\x18\x01 \x01(\x04H\x00R\x05epoch\x88\x01\x01\x12\x1a\n" +
+	"\bposition\x18\x02 \x01(\x04R\bposition:\a\x82\xb5\x18\x03\n" +
+	"\x01\x01B\b\n" +
+	"\x06_epoch\"H\n" +
 	"\x13RepairVolumeRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x14\n" +
 	"\x05force\x18\x02 \x01(\bR\x05force\"V\n" +
@@ -7258,7 +7319,7 @@ func file_proto_objectfs_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_objectfs_proto_enumTypes = make([]protoimpl.EnumInfo, 9)
-var file_proto_objectfs_proto_msgTypes = make([]protoimpl.MessageInfo, 95)
+var file_proto_objectfs_proto_msgTypes = make([]protoimpl.MessageInfo, 96)
 var file_proto_objectfs_proto_goTypes = []any{
 	(WriteMode)(0),                   // 0: objectfs.v1alpha1.WriteMode
 	(ConsistencyMode)(0),             // 1: objectfs.v1alpha1.ConsistencyMode
@@ -7360,25 +7421,26 @@ var file_proto_objectfs_proto_goTypes = []any{
 	(*Content)(nil),                  // 97: objectfs.v1alpha1.Content
 	(*FileChunk)(nil),                // 98: objectfs.v1alpha1.FileChunk
 	(*XAttr)(nil),                    // 99: objectfs.v1alpha1.XAttr
-	(*RepairVolumeRequest)(nil),      // 100: objectfs.v1alpha1.RepairVolumeRequest
-	(*RepairVolumeResponse)(nil),     // 101: objectfs.v1alpha1.RepairVolumeResponse
-	(*CompactPacksRequest)(nil),      // 102: objectfs.v1alpha1.CompactPacksRequest
-	(*CompactPacksResponse)(nil),     // 103: objectfs.v1alpha1.CompactPacksResponse
-	(*timestamppb.Timestamp)(nil),    // 104: google.protobuf.Timestamp
+	(*VolumeStart)(nil),              // 100: objectfs.v1alpha1.VolumeStart
+	(*RepairVolumeRequest)(nil),      // 101: objectfs.v1alpha1.RepairVolumeRequest
+	(*RepairVolumeResponse)(nil),     // 102: objectfs.v1alpha1.RepairVolumeResponse
+	(*CompactPacksRequest)(nil),      // 103: objectfs.v1alpha1.CompactPacksRequest
+	(*CompactPacksResponse)(nil),     // 104: objectfs.v1alpha1.CompactPacksResponse
+	(*timestamppb.Timestamp)(nil),    // 105: google.protobuf.Timestamp
 }
 var file_proto_objectfs_proto_depIdxs = []int32{
 	95,  // 0: objectfs.v1alpha1.EntryAttr.inode:type_name -> objectfs.v1alpha1.Inode
 	9,   // 1: objectfs.v1alpha1.GetAttrResponse.attr:type_name -> objectfs.v1alpha1.EntryAttr
-	104, // 2: objectfs.v1alpha1.SetAttrRequest.atime:type_name -> google.protobuf.Timestamp
-	104, // 3: objectfs.v1alpha1.SetAttrRequest.mtime:type_name -> google.protobuf.Timestamp
-	104, // 4: objectfs.v1alpha1.SetAttrRequest.ctime:type_name -> google.protobuf.Timestamp
+	105, // 2: objectfs.v1alpha1.SetAttrRequest.atime:type_name -> google.protobuf.Timestamp
+	105, // 3: objectfs.v1alpha1.SetAttrRequest.mtime:type_name -> google.protobuf.Timestamp
+	105, // 4: objectfs.v1alpha1.SetAttrRequest.ctime:type_name -> google.protobuf.Timestamp
 	9,   // 5: objectfs.v1alpha1.SetAttrResponse.attr:type_name -> objectfs.v1alpha1.EntryAttr
 	9,   // 6: objectfs.v1alpha1.LookupResponse.attr:type_name -> objectfs.v1alpha1.EntryAttr
 	9,   // 7: objectfs.v1alpha1.ReadDirResponse.entries:type_name -> objectfs.v1alpha1.EntryAttr
 	9,   // 8: objectfs.v1alpha1.MkdirResponse.attr:type_name -> objectfs.v1alpha1.EntryAttr
 	9,   // 9: objectfs.v1alpha1.CreateFileResponse.attr:type_name -> objectfs.v1alpha1.EntryAttr
 	0,   // 10: objectfs.v1alpha1.WriteFileRequest.write_mode:type_name -> objectfs.v1alpha1.WriteMode
-	104, // 11: objectfs.v1alpha1.WriteFileResponse.mod_time:type_name -> google.protobuf.Timestamp
+	105, // 11: objectfs.v1alpha1.WriteFileResponse.mod_time:type_name -> google.protobuf.Timestamp
 	9,   // 12: objectfs.v1alpha1.TruncateFileResponse.attr:type_name -> objectfs.v1alpha1.EntryAttr
 	9,   // 13: objectfs.v1alpha1.PunchHoleResponse.attr:type_name -> objectfs.v1alpha1.EntryAttr
 	9,   // 14: objectfs.v1alpha1.RenameResponse.attr:type_name -> objectfs.v1alpha1.EntryAttr
@@ -7392,29 +7454,29 @@ var file_proto_objectfs_proto_depIdxs = []int32{
 	7,   // 22: objectfs.v1alpha1.SetXAttrRequest.flags:type_name -> objectfs.v1alpha1.SetXAttrRequest.Flags
 	99,  // 23: objectfs.v1alpha1.ListXAttrResponse.xattrs:type_name -> objectfs.v1alpha1.XAttr
 	8,   // 24: objectfs.v1alpha1.Degraded.code:type_name -> objectfs.v1alpha1.Degraded.Code
-	104, // 25: objectfs.v1alpha1.Degraded.since:type_name -> google.protobuf.Timestamp
+	105, // 25: objectfs.v1alpha1.Degraded.since:type_name -> google.protobuf.Timestamp
 	65,  // 26: objectfs.v1alpha1.VolumeInfo.degraded:type_name -> objectfs.v1alpha1.Degraded
 	1,   // 27: objectfs.v1alpha1.VolumeInfo.consistency_mode:type_name -> objectfs.v1alpha1.ConsistencyMode
 	3,   // 28: objectfs.v1alpha1.VolumeInfo.metadata_durability:type_name -> objectfs.v1alpha1.MetadataDurability
 	4,   // 29: objectfs.v1alpha1.VolumeInfo.wal_durability:type_name -> objectfs.v1alpha1.WalDurability
-	104, // 30: objectfs.v1alpha1.VolumeInfo.deleted_at:type_name -> google.protobuf.Timestamp
+	105, // 30: objectfs.v1alpha1.VolumeInfo.deleted_at:type_name -> google.protobuf.Timestamp
 	66,  // 31: objectfs.v1alpha1.ListVolumesResponse.volumes:type_name -> objectfs.v1alpha1.VolumeInfo
-	104, // 32: objectfs.v1alpha1.SnapshotInfo.created_at:type_name -> google.protobuf.Timestamp
-	104, // 33: objectfs.v1alpha1.ListSnapshotsRequest.from_time:type_name -> google.protobuf.Timestamp
-	104, // 34: objectfs.v1alpha1.ListSnapshotsRequest.to_time:type_name -> google.protobuf.Timestamp
+	105, // 32: objectfs.v1alpha1.SnapshotInfo.created_at:type_name -> google.protobuf.Timestamp
+	105, // 33: objectfs.v1alpha1.ListSnapshotsRequest.from_time:type_name -> google.protobuf.Timestamp
+	105, // 34: objectfs.v1alpha1.ListSnapshotsRequest.to_time:type_name -> google.protobuf.Timestamp
 	70,  // 35: objectfs.v1alpha1.ListSnapshotsResponse.snapshots:type_name -> objectfs.v1alpha1.SnapshotInfo
 	70,  // 36: objectfs.v1alpha1.CreateSnapshotResponse.snapshot:type_name -> objectfs.v1alpha1.SnapshotInfo
 	70,  // 37: objectfs.v1alpha1.RestoreSnapshotResponse.snapshot:type_name -> objectfs.v1alpha1.SnapshotInfo
 	80,  // 38: objectfs.v1alpha1.GetVolumeStatsResponse.stats:type_name -> objectfs.v1alpha1.VolumeStats
 	65,  // 39: objectfs.v1alpha1.GetVolumeStatsResponse.degraded:type_name -> objectfs.v1alpha1.Degraded
-	104, // 40: objectfs.v1alpha1.ExclusiveHold.acquired_at:type_name -> google.protobuf.Timestamp
-	104, // 41: objectfs.v1alpha1.ExclusiveHold.lease_expiry:type_name -> google.protobuf.Timestamp
+	105, // 40: objectfs.v1alpha1.ExclusiveHold.acquired_at:type_name -> google.protobuf.Timestamp
+	105, // 41: objectfs.v1alpha1.ExclusiveHold.lease_expiry:type_name -> google.protobuf.Timestamp
 	86,  // 42: objectfs.v1alpha1.AcquireExclusiveResponse.hold:type_name -> objectfs.v1alpha1.ExclusiveHold
 	86,  // 43: objectfs.v1alpha1.RenewExclusiveResponse.hold:type_name -> objectfs.v1alpha1.ExclusiveHold
 	86,  // 44: objectfs.v1alpha1.GetExclusiveHoldResponse.hold:type_name -> objectfs.v1alpha1.ExclusiveHold
-	104, // 45: objectfs.v1alpha1.Inode.mtime:type_name -> google.protobuf.Timestamp
-	104, // 46: objectfs.v1alpha1.Inode.atime:type_name -> google.protobuf.Timestamp
-	104, // 47: objectfs.v1alpha1.Inode.ctime:type_name -> google.protobuf.Timestamp
+	105, // 45: objectfs.v1alpha1.Inode.mtime:type_name -> google.protobuf.Timestamp
+	105, // 46: objectfs.v1alpha1.Inode.atime:type_name -> google.protobuf.Timestamp
+	105, // 47: objectfs.v1alpha1.Inode.ctime:type_name -> google.protobuf.Timestamp
 	10,  // 48: objectfs.v1alpha1.ObjectFSController.GetAttr:input_type -> objectfs.v1alpha1.GetAttrRequest
 	12,  // 49: objectfs.v1alpha1.ObjectFSController.SetAttr:input_type -> objectfs.v1alpha1.SetAttrRequest
 	14,  // 50: objectfs.v1alpha1.ObjectFSController.Lookup:input_type -> objectfs.v1alpha1.LookupRequest
@@ -7454,9 +7516,9 @@ var file_proto_objectfs_proto_depIdxs = []int32{
 	89,  // 84: objectfs.v1alpha1.ObjectFSController.RenewExclusive:input_type -> objectfs.v1alpha1.RenewExclusiveRequest
 	91,  // 85: objectfs.v1alpha1.ObjectFSController.ReleaseExclusive:input_type -> objectfs.v1alpha1.ReleaseExclusiveRequest
 	93,  // 86: objectfs.v1alpha1.ObjectFSController.GetExclusiveHold:input_type -> objectfs.v1alpha1.GetExclusiveHoldRequest
-	100, // 87: objectfs.v1alpha1.ObjectFSController.RepairVolume:input_type -> objectfs.v1alpha1.RepairVolumeRequest
+	101, // 87: objectfs.v1alpha1.ObjectFSController.RepairVolume:input_type -> objectfs.v1alpha1.RepairVolumeRequest
 	68,  // 88: objectfs.v1alpha1.ObjectFSController.DeleteVolume:input_type -> objectfs.v1alpha1.DeleteVolumeRequest
-	102, // 89: objectfs.v1alpha1.ObjectFSController.CompactPacks:input_type -> objectfs.v1alpha1.CompactPacksRequest
+	103, // 89: objectfs.v1alpha1.ObjectFSController.CompactPacks:input_type -> objectfs.v1alpha1.CompactPacksRequest
 	11,  // 90: objectfs.v1alpha1.ObjectFSController.GetAttr:output_type -> objectfs.v1alpha1.GetAttrResponse
 	13,  // 91: objectfs.v1alpha1.ObjectFSController.SetAttr:output_type -> objectfs.v1alpha1.SetAttrResponse
 	15,  // 92: objectfs.v1alpha1.ObjectFSController.Lookup:output_type -> objectfs.v1alpha1.LookupResponse
@@ -7496,9 +7558,9 @@ var file_proto_objectfs_proto_depIdxs = []int32{
 	90,  // 126: objectfs.v1alpha1.ObjectFSController.RenewExclusive:output_type -> objectfs.v1alpha1.RenewExclusiveResponse
 	92,  // 127: objectfs.v1alpha1.ObjectFSController.ReleaseExclusive:output_type -> objectfs.v1alpha1.ReleaseExclusiveResponse
 	94,  // 128: objectfs.v1alpha1.ObjectFSController.GetExclusiveHold:output_type -> objectfs.v1alpha1.GetExclusiveHoldResponse
-	101, // 129: objectfs.v1alpha1.ObjectFSController.RepairVolume:output_type -> objectfs.v1alpha1.RepairVolumeResponse
+	102, // 129: objectfs.v1alpha1.ObjectFSController.RepairVolume:output_type -> objectfs.v1alpha1.RepairVolumeResponse
 	69,  // 130: objectfs.v1alpha1.ObjectFSController.DeleteVolume:output_type -> objectfs.v1alpha1.DeleteVolumeResponse
-	103, // 131: objectfs.v1alpha1.ObjectFSController.CompactPacks:output_type -> objectfs.v1alpha1.CompactPacksResponse
+	104, // 131: objectfs.v1alpha1.ObjectFSController.CompactPacks:output_type -> objectfs.v1alpha1.CompactPacksResponse
 	90,  // [90:132] is the sub-list for method output_type
 	48,  // [48:90] is the sub-list for method input_type
 	48,  // [48:48] is the sub-list for extension type_name
@@ -7518,13 +7580,14 @@ func file_proto_objectfs_proto_init() {
 	file_proto_objectfs_proto_msgTypes[88].OneofWrappers = []any{}
 	file_proto_objectfs_proto_msgTypes[89].OneofWrappers = []any{}
 	file_proto_objectfs_proto_msgTypes[90].OneofWrappers = []any{}
+	file_proto_objectfs_proto_msgTypes[91].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_objectfs_proto_rawDesc), len(file_proto_objectfs_proto_rawDesc)),
 			NumEnums:      9,
-			NumMessages:   95,
+			NumMessages:   96,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

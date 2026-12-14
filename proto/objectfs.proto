@@ -805,6 +805,17 @@ message XAttr {
   bytes value = 3;
 }
 
+// VolumeStart marks the beginning of a controller start in a volume's metadata
+// stream. position is the first stream sequence available to this start
+// (recovered_position + 1); any record from the preceding start at or after
+// position did not survive into this start.
+message VolumeStart {
+  option (sds.v1.primary_key) = { fields: [1] };
+
+  optional uint64 epoch = 1;
+  uint64 position = 2;
+}
+
 message RepairVolumeRequest {
   string volume_id = 1;
   bool force = 2;
