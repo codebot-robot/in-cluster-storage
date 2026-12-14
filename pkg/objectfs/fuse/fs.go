@@ -84,8 +84,16 @@ type fileManifest struct {
 	chunkSize  uint32
 	totalSize  int64
 	chunkSHAs  []string
+	packTimes  []int64
 	inlineData []byte
 	loadedAt   time.Time
+}
+
+func (m *fileManifest) chunkPackTime(index int) int64 {
+	if m == nil || len(m.packTimes) == 0 {
+		return 0
+	}
+	return m.packTimes[index]
 }
 
 type prefetchHandle struct {
@@ -271,6 +279,11 @@ func (fs *ObjectFS) getOrLoadManifest(ctx context.Context, inode uint64) (*fileM
 	if resp.GetError() != 0 {
 		return nil, syscall.Errno(resp.GetError())
 	}
+	if len(resp.GetChunkPackTimeUnixNano()) != 0 && len(resp.GetChunkPackTimeUnixNano()) != len(resp.GetChunkSha256()) {
+		err := fmt.Errorf("invalid manifest for inode %d: %d chunk pack times for %d chunks", inode, len(resp.GetChunkPackTimeUnixNano()), len(resp.GetChunkSha256()))
+		scoped.Error(ctx, err, "refusing manifest", "inode", inode)
+		return nil, err
+	}
 
 	cs := resp.GetChunkSize()
 	if cs == 0 {
@@ -282,6 +295,7 @@ func (fs *ObjectFS) getOrLoadManifest(ctx context.Context, inode uint64) (*fileM
 		chunkSize:  cs,
 		totalSize:  resp.GetTotalSize(),
 		chunkSHAs:  resp.GetChunkSha256(),
+		packTimes:  resp.GetChunkPackTimeUnixNano(),
 		inlineData: resp.GetInlineData(),
 		loadedAt:   time.Now(),
 	}
@@ -363,6 +377,7 @@ func (fs *ObjectFS) prefetchChunks(ctx context.Context, manifest *fileManifest, 
 		if sha == "" || fs.diskCache.HasBlob(sha) {
 			continue
 		}
+		packTimeUnixNano := manifest.chunkPackTime(i)
 
 		select {
 		case <-ctx.Done():
@@ -371,15 +386,15 @@ func (fs *ObjectFS) prefetchChunks(ctx context.Context, manifest *fileManifest, 
 		}
 
 		wg.Add(1)
-		go func(chunkSHA string) {
+		go func(chunkSHA string, chunkPackTime int64) {
 			defer func() {
 				<-sem
 				wg.Done()
 			}()
-			if err := fs.diskCache.EnsureBlob(ctx, fs.client, chunkSHA); err != nil {
+			if err := fs.diskCache.EnsureBlob(ctx, fs.client, chunkSHA, chunkPackTime); err != nil {
 				scoped.Log(ctx).V(4).Info("prefetch EnsureBlob failed", "sha", chunkSHA, "err", err)
 			}
-		}(sha)
+		}(sha, packTimeUnixNano)
 	}
 	wg.Wait()
 }
@@ -1835,6 +1850,7 @@ func (fs *ObjectFS) Read(cancel <-chan struct{}, input *fuse.ReadIn, buf []byte)
 		chunkIdx   int
 		chunkStart int64
 		sha        string
+		packTime   int64
 	}
 	var uncached []uncachedChunk
 
@@ -1855,8 +1871,10 @@ func (fs *ObjectFS) Read(cancel <-chan struct{}, input *fuse.ReadIn, buf []byte)
 
 		// Tier 3: Check on-disk blob cache by SHA
 		var chunkSHA string
+		var chunkPackTime int64
 		if manifest != nil && i < len(manifest.chunkSHAs) {
 			chunkSHA = manifest.chunkSHAs[i]
+			chunkPackTime = manifest.chunkPackTime(i)
 		}
 		if fs.diskCache != nil && chunkSHA != "" && fs.diskCache.HasBlob(chunkSHA) {
 			data, err := fs.diskCache.ReadBlob(ctx, chunkSHA)
@@ -1872,13 +1890,14 @@ func (fs *ObjectFS) Read(cancel <-chan struct{}, input *fuse.ReadIn, buf []byte)
 			chunkIdx:   i,
 			chunkStart: int64(i) * cs,
 			sha:        chunkSHA,
+			packTime:   chunkPackTime,
 		})
 	}
 
 	fetchChunk := func(fCtx context.Context, uc uncachedChunk) ([]byte, int64, fuse.Status, error) {
 		// Tier 3 (disk fetch): fetch into disk cache if SHA is available
 		if fs.diskCache != nil && uc.sha != "" {
-			data, err := fs.diskCache.FetchBlob(fCtx, fs.client, uc.sha)
+			data, err := fs.diskCache.FetchBlob(fCtx, fs.client, uc.sha, uc.packTime)
 			if err == nil {
 				return data, totalSize, fuse.OK, nil
 			}

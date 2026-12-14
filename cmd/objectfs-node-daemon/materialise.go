@@ -388,7 +388,12 @@ func (d *objectFSDriver) downloadFile(ctx context.Context, client pb.ObjectFSCon
 			return client.GetManifest(ctx, manifestRequest)
 		})
 		if mErr == nil && mResp.GetError() == 0 {
-			manifest = mResp
+			if len(mResp.GetChunkPackTimeUnixNano()) != 0 && len(mResp.GetChunkPackTimeUnixNano()) != len(mResp.GetChunkSha256()) {
+				err := fmt.Errorf("GetManifest %s: %d chunk pack times for %d chunks", f.path, len(mResp.GetChunkPackTimeUnixNano()), len(mResp.GetChunkSha256()))
+				scoped.Error(ctx, err, "refusing manifest", "inode", f.inode, "path", f.path)
+			} else {
+				manifest = mResp
+			}
 		}
 	}
 
@@ -418,6 +423,10 @@ func (d *objectFSDriver) downloadFile(ctx context.Context, client pb.ObjectFSCon
 		if len(chunkData) == 0 && d.diskCache != nil && manifest != nil && chunkIdx < len(manifest.GetChunkSha256()) {
 			sha := manifest.GetChunkSha256()[chunkIdx]
 			if sha != "" {
+				var packTimeUnixNano int64
+				if len(manifest.GetChunkPackTimeUnixNano()) > 0 {
+					packTimeUnixNano = manifest.GetChunkPackTimeUnixNano()[chunkIdx]
+				}
 				if d.diskCache.HasBlob(sha) {
 					if data, readErr := d.diskCache.ReadBlob(ctx, sha); readErr == nil {
 						chunkData = data
@@ -426,7 +435,7 @@ func (d *objectFSDriver) downloadFile(ctx context.Context, client pb.ObjectFSCon
 					}
 				}
 				if len(chunkData) == 0 {
-					if data, fetchErr := d.diskCache.FetchBlob(ctx, client, sha); fetchErr == nil {
+					if data, fetchErr := d.diskCache.FetchBlob(ctx, client, sha, packTimeUnixNano); fetchErr == nil {
 						chunkData = data
 					} else {
 						scoped.Log(ctx).V(4).Info("disk cache FetchBlob", "sha", sha, "err", fetchErr)

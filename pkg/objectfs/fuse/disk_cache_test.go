@@ -40,6 +40,8 @@ type mockBlobControllerClient struct {
 	mu       sync.Mutex
 	blobs    map[string][]byte
 	getCalls atomic.Int64
+	packTime atomic.Int64
+	manifest *pb.GetManifestResponse
 }
 
 type mockBlobStream struct {
@@ -63,6 +65,7 @@ func (s *mockBlobStream) Recv() (*pb.GetBlobResponse, error) {
 
 func (m *mockBlobControllerClient) GetBlob(ctx context.Context, in *pb.GetBlobRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[pb.GetBlobResponse], error) {
 	m.getCalls.Add(1)
+	m.packTime.Store(in.GetPackTimeUnixNano())
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	data, ok := m.blobs[in.GetSha256()]
@@ -70,6 +73,10 @@ func (m *mockBlobControllerClient) GetBlob(ctx context.Context, in *pb.GetBlobRe
 		return nil, fmt.Errorf("blob not found: %s", in.GetSha256())
 	}
 	return &mockBlobStream{data: data}, nil
+}
+
+func (m *mockBlobControllerClient) GetManifest(ctx context.Context, in *pb.GetManifestRequest, opts ...grpc.CallOption) (*pb.GetManifestResponse, error) {
+	return m.manifest, nil
 }
 
 func (m *mockBlobControllerClient) ListBlobs(ctx context.Context, in *pb.ListBlobsRequest, opts ...grpc.CallOption) (*pb.ListBlobsResponse, error) {
@@ -301,12 +308,13 @@ func TestDiskBlobCacheFetchAndSingleflight(t *testing.T) {
 	defer cache.Close()
 
 	// Launch 10 concurrent fetches for the same blob
+	const wantPackTime int64 = 1765728000987654321
 	var wg sync.WaitGroup
 	for i := 0; i < 10; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			fetched, err := cache.FetchBlob(ctx, mockClient, sha)
+			fetched, err := cache.FetchBlob(ctx, mockClient, sha, wantPackTime)
 			if err != nil {
 				t.Errorf("FetchBlob failed: %v", err)
 			}
@@ -321,10 +329,21 @@ func TestDiskBlobCacheFetchAndSingleflight(t *testing.T) {
 	if calls := mockClient.getCalls.Load(); calls != 1 {
 		t.Fatalf("expected exactly 1 GetBlob RPC call across concurrent fetches, got %d", calls)
 	}
+	if got := mockClient.packTime.Load(); got != wantPackTime {
+		t.Fatalf("GetBlob PackTimeUnixNano = %d, want %d", got, wantPackTime)
+	}
 
 	// Verify on-disk presence
 	if !cache.HasBlob(sha) {
 		t.Fatalf("expected blob to be cached on disk")
+	}
+}
+
+func TestGetOrLoadManifest_RejectsMismatchedPackTimes(t *testing.T) {
+	client := &mockBlobControllerClient{manifest: &pb.GetManifestResponse{Inode: 1, ChunkSha256: []string{"a", "b"}, ChunkPackTimeUnixNano: []int64{1}}}
+	fs := &ObjectFS{client: client, manifests: make(map[uint64]*fileManifest)}
+	if _, err := fs.getOrLoadManifest(t.Context(), 1); err == nil {
+		t.Fatal("expected error for mismatched chunk_pack_time_unix_nano length, got nil")
 	}
 }
 
@@ -366,7 +385,7 @@ func TestDiskBlobCacheFetchCloseError(t *testing.T) {
 		return &failCloseWriter{WriteCloser: wc, closeErr: injectedErr}
 	}
 
-	_, err = cache.FetchBlob(ctx, mockClient, sha)
+	_, err = cache.FetchBlob(ctx, mockClient, sha, 0)
 	if err == nil {
 		t.Fatal("expected FetchBlob to return error on failing Close(), got nil")
 	}
@@ -395,7 +414,7 @@ func TestDiskBlobCacheFetchCloseError(t *testing.T) {
 
 	// Verify subsequent fetch without failing Close succeeds and retries
 	cache.wrapWriter = nil
-	fetched, err := cache.FetchBlob(ctx, mockClient, sha)
+	fetched, err := cache.FetchBlob(ctx, mockClient, sha, 0)
 	if err != nil {
 		t.Fatalf("expected subsequent FetchBlob to succeed, got: %v", err)
 	}
