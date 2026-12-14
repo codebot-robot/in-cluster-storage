@@ -766,62 +766,48 @@ func (s *Server) broadcastStreams() {
 	s.mu.RUnlock()
 }
 
+// runSessions is added last to the loop group so reverse-order stop signals
+// active RPC handlers and wakes waiters before groupCommit drains.
+func (s *Server) runSessions(ctx context.Context, loops *lifecycle.Group) error {
+	select {
+	case <-ctx.Done():
+	case <-s.stopCtx.Done():
+	}
+	defer s.broadcastStreams()
+	if loopErr := loops.Err(); loopErr != nil {
+		s.fail(loopErr)
+		return nil
+	}
+	s.stopCancel(nil)
+	var fatal fatalError
+	if errors.As(context.Cause(s.stopCtx), &fatal) {
+		return fatal.err
+	}
+	return nil
+}
+
 // Run implements lifecycle.Runnable. It runs the server's background loops
 // until ctx is cancelled (clean stop: drains buffered commits, flushes to
-// permanent storage, and releases local resources) or fail stops the server
+// permanent storage, and releases local resources) or fail(err) stops the server
 // with a fatal error (returns that error after stopping loops and releasing
 // local resources).
 func (s *Server) Run(ctx context.Context) error {
-	baseCtx := trace.ContextWithSpanContext(context.WithoutCancel(ctx), trace.SpanContext{})
-	loopCtx, cancelLoops := context.WithCancelCause(baseCtx)
-	defer cancelLoops(nil)
+	runCtx := trace.ContextWithSpanContext(ctx, trace.SpanContext{})
 
 	var loops lifecycle.Group
 	loops.Add("streamStore", s.streamStore)
 	loops.Add("periodicFlush", lifecycle.RunnableFunc(s.periodicFlushLoop))
 	loops.Add("groupCommit", lifecycle.RunnableFunc(s.groupCommitLoop))
+	loops.Add("sessions", lifecycle.RunnableFunc(func(ctx context.Context) error {
+		return s.runSessions(ctx, &loops)
+	}))
 
-	if err := loops.Start(loopCtx); err != nil {
-		return err
-	}
-
-	select {
-	case <-ctx.Done():
-	case <-s.stopCtx.Done():
-	case <-loops.Done():
-		s.fail(loops.Err())
-	}
-
-	// Signal active RPC handlers to exit and wake stream condition waiters.
-	s.stopCancel(nil)
-	s.broadcastStreams()
-
-	var fatalErr error
-	var fatal fatalError
-	if errors.As(context.Cause(s.stopCtx), &fatal) {
-		fatalErr = fatal.err
-		cancelLoops(fatalError{err: fatalErr})
-	}
-
-	// Stop background loops in reverse order: groupCommit, periodicFlush, then streamStore.
-	loops.Stop()
-
-	var errs []error
-	if fatalErr != nil {
-		errs = append(errs, fatalErr)
-	} else {
-		if err := loops.Err(); err != nil {
-			errs = append(errs, err)
-		}
-		flushCtx, cancelFlush := context.WithTimeout(baseCtx, 10*time.Second)
-		if _, err := s.flushInternal(flushCtx, flushTriggerShutdown); err != nil {
-			errs = append(errs, err)
-		}
+	errs := []error{loops.Run(runCtx)}
+	if errs[0] == nil {
+		flushCtx, cancelFlush := context.WithTimeout(context.WithoutCancel(runCtx), 10*time.Second)
+		_, flushErr := s.flushInternal(flushCtx, flushTriggerShutdown)
 		cancelFlush()
-
-		if err := s.streamStore.flushPending(); err != nil {
-			errs = append(errs, err)
-		}
+		errs = append(errs, flushErr, s.streamStore.flushPending())
 	}
 
 	if s.localStore != nil {
@@ -1537,7 +1523,7 @@ func (s *Server) groupCommitLoop(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			var fatal fatalError
-			if !errors.As(context.Cause(ctx), &fatal) {
+			if !errors.As(context.Cause(s.stopCtx), &fatal) {
 				commitBatch()
 			}
 			return nil
