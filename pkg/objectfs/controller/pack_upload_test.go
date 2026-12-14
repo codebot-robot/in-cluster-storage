@@ -494,3 +494,72 @@ func TestFileChunk_RecordsPackTime(t *testing.T) {
 		t.Fatalf("CreateFile packed chunk PackTimeUnixNano = %d, want %d", got, want)
 	}
 }
+
+func TestManifestAndGetBlob_CarryPackTime(t *testing.T) {
+	ctx := t.Context()
+	clock := &testClock{now: time.Date(2026, 12, 14, 17, 0, 0, 123456789, time.UTC), step: time.Second}
+	server := NewTestServer(t, NewMemoryBackend(), WithServerClock(clock), WithServerMutationCheck())
+	defer func() {
+		if err := server.Close(); err != nil {
+			t.Errorf("server.Close failed: %v", err)
+		}
+	}()
+
+	const volumeID = "manifest-pack-time-vol"
+	volume, err := server.getOrCreateVolume(ctx, volumeID)
+	if err != nil {
+		t.Fatalf("getOrCreateVolume failed: %v", err)
+	}
+
+	const chunkSize = 64 * 1024
+	chunks := [][]byte{bytes.Repeat([]byte("A"), chunkSize), bytes.Repeat([]byte("B"), chunkSize)}
+	createResponse, err := testCreateFile(ctx, server, volumeID, "/two-chunks.bin", 0644, nil, 0, 0)
+	if err != nil || createResponse.GetError() != 0 {
+		t.Fatalf("CreateFile /two-chunks.bin failed: err=%v code=%v", err, createResponse.GetError())
+	}
+	ino := createResponse.GetAttr().GetInode().GetIno()
+	for i, chunkBytes := range chunks {
+		if _, _, _, _, err := volume.WriteFileWithEpoch(ctx, ino, int64(i*chunkSize), chunkBytes, pb.WriteMode_LAZY); err != nil {
+			t.Fatalf("WriteFileWithEpoch chunk %d failed: %v", i, err)
+		}
+		if err := volume.Fsync(ctx, ino); err != nil {
+			t.Fatalf("Fsync chunk %d failed: %v", i, err)
+		}
+	}
+
+	manifest, err := server.GetManifest(ctx, &pb.GetManifestRequest{VolumeId: volumeID, Inode: ino})
+	if err != nil || manifest.GetError() != 0 {
+		t.Fatalf("GetManifest failed: err=%v code=%v", err, manifest.GetError())
+	}
+	if len(manifest.GetChunkSha256()) != len(chunks) || len(manifest.GetChunkPackTimeUnixNano()) != len(chunks) {
+		t.Fatalf("manifest chunk counts = (%d, %d), want %d", len(manifest.GetChunkSha256()), len(manifest.GetChunkPackTimeUnixNano()), len(chunks))
+	}
+
+	fetchBlob := func(sha256Hex string, packTimeUnixNano int64) []byte {
+		t.Helper()
+		stream := &testGetBlobServer{ctx: ctx}
+		if err := server.GetBlob(&pb.GetBlobRequest{Sha256: sha256Hex, PackTimeUnixNano: packTimeUnixNano}, stream); err != nil {
+			t.Fatalf("GetBlob(%s, %d) failed: %v", sha256Hex, packTimeUnixNano, err)
+		}
+		return bytes.Join(stream.chunks, nil)
+	}
+
+	for i, wantBytes := range chunks {
+		message, ok, err := volume.View().Get(ctx, "objectfs.v1alpha1.FileChunk", pb.FileChunkKey(ino, uint32(i)))
+		if err != nil || !ok {
+			t.Fatalf("View.Get(FileChunk %d/%d) ok=%v err=%v", ino, i, ok, err)
+		}
+		rowPackTime := message.(*pb.FileChunk).GetPackTimeUnixNano()
+		gotPackTime := manifest.GetChunkPackTimeUnixNano()[i]
+		if gotPackTime != rowPackTime || gotPackTime == 0 {
+			t.Fatalf("chunk %d manifest pack time = %d, row = %d", i, gotPackTime, rowPackTime)
+		}
+		sha256Hex := manifest.GetChunkSha256()[i]
+		if !bytes.Equal(fetchBlob(sha256Hex, gotPackTime), wantBytes) || !bytes.Equal(fetchBlob(sha256Hex, 0), wantBytes) {
+			t.Fatalf("chunk %d GetBlob payload mismatch", i)
+		}
+	}
+	if manifest.GetChunkPackTimeUnixNano()[0] == manifest.GetChunkPackTimeUnixNano()[1] {
+		t.Fatalf("expected distinct pack times across separate packs, both = %d", manifest.GetChunkPackTimeUnixNano()[0])
+	}
+}

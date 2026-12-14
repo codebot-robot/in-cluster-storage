@@ -337,7 +337,7 @@ func TestTruncateAndPunchHoleAttempts_NoMutationWhenBlobsMissing(t *testing.T) {
 		}},
 	}
 
-	snapshot := func(t *testing.T, volume *Volume, inode uint64) (int64, map[uint32]string, map[int]stagedChunkReference, int64, time.Time) {
+	snapshot := func(t *testing.T, volume *Volume, inode uint64) (int64, map[uint32]CachedChunk, map[int]stagedChunkReference, int64, time.Time) {
 		t.Helper()
 		volume.mu.Lock()
 		node, err := volume.getOrLoadInodeLocked(t.Context(), nil, inode)

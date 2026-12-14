@@ -327,10 +327,16 @@ func (c *LRUCache[K, V]) EvictAll() {
 	}
 }
 
+// CachedChunk holds a committed chunk reference cached on an inode.
+type CachedChunk struct {
+	Sha256           string
+	PackTimeUnixNano int64
+}
+
 // CachedInode represents an inode metadata entry held in memory.
 type CachedInode struct {
 	Row          *pb.Inode
-	Chunks       map[uint32]string
+	Chunks       map[uint32]CachedChunk
 	InlineData   []byte
 	StagedChunks map[int][]byte
 	DirtyChunks  map[int][]byte

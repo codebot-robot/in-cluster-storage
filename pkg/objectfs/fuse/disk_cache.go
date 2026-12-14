@@ -264,7 +264,7 @@ func (c *DiskBlobCache) PutBlob(ctx context.Context, sha string, data []byte) er
 // FetchBlob fetches a blob from the controller via GetBlob RPC, writes it to a
 // temp file, verifies its sha256, renames it into place, and records it in SQLite.
 // Concurrent calls for the same sha256 are coalesced via singleflight.
-func (c *DiskBlobCache) FetchBlob(ctx context.Context, client pb.ObjectFSControllerClient, sha string) ([]byte, error) {
+func (c *DiskBlobCache) FetchBlob(ctx context.Context, client pb.ObjectFSControllerClient, sha string, packTimeUnixNano int64) ([]byte, error) {
 	if sha == "" {
 		return nil, fmt.Errorf("sha256 is required")
 	}
@@ -283,7 +283,10 @@ func (c *DiskBlobCache) FetchBlob(ctx context.Context, client pb.ObjectFSControl
 			return nil, fmt.Errorf("controller client not configured")
 		}
 
-		stream, err := client.GetBlob(ctx, &pb.GetBlobRequest{Sha256: sha})
+		stream, err := client.GetBlob(ctx, &pb.GetBlobRequest{
+			Sha256:           sha,
+			PackTimeUnixNano: packTimeUnixNano,
+		})
 		if err != nil {
 			return nil, fmt.Errorf("GetBlob RPC failed for sha %s: %w", sha, err)
 		}
@@ -373,14 +376,14 @@ func (c *DiskBlobCache) FetchBlob(ctx context.Context, client pb.ObjectFSControl
 }
 
 // EnsureBlob ensures the blob is present on disk, fetching it via client if missing.
-func (c *DiskBlobCache) EnsureBlob(ctx context.Context, client pb.ObjectFSControllerClient, sha string) error {
+func (c *DiskBlobCache) EnsureBlob(ctx context.Context, client pb.ObjectFSControllerClient, sha string, packTimeUnixNano int64) error {
 	if sha == "" {
 		return nil
 	}
 	if c.HasBlob(sha) {
 		return nil
 	}
-	_, err := c.FetchBlob(ctx, client, sha)
+	_, err := c.FetchBlob(ctx, client, sha, packTimeUnixNano)
 	return err
 }
 

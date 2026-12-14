@@ -1498,16 +1498,17 @@ func (v *Volume) appendSyncRecordsLocked(
 		} else {
 			node.InlineData = nil
 			if node.Chunks == nil {
-				node.Chunks = make(map[uint32]string)
+				node.Chunks = make(map[uint32]CachedChunk)
 			}
 			for idx, reference := range chunks {
 				sha := chunkShas[ino][idx]
-				node.Chunks[uint32(idx)] = sha
+				packTimeUnixNano := packTimes[reference.PackID]
+				node.Chunks[uint32(idx)] = CachedChunk{Sha256: sha, PackTimeUnixNano: packTimeUnixNano}
 				if _, err := tx.Insert(appendCtx, &pb.FileChunk{
 					Ino:              proto.Uint64(ino),
 					Index:            proto.Uint32(uint32(idx)),
 					Sha256:           sha,
-					PackTimeUnixNano: packTimes[reference.PackID],
+					PackTimeUnixNano: packTimeUnixNano,
 				}); err != nil {
 					return 0, 0, nil, fmt.Errorf("failed to log FileChunk: %w", err)
 				}
@@ -1516,8 +1517,8 @@ func (v *Volume) appendSyncRecordsLocked(
 			numChunks := int((newSize + cs - 1) / cs)
 			manifestChunks := make([][32]byte, numChunks)
 			for i := 0; i < numChunks; i++ {
-				if cSha, ok := node.Chunks[uint32(i)]; ok && cSha != "" {
-					raw, err := hex.DecodeString(cSha)
+				if chunk, ok := node.Chunks[uint32(i)]; ok && chunk.Sha256 != "" {
+					raw, err := hex.DecodeString(chunk.Sha256)
 					if err == nil && len(raw) == 32 {
 						copy(manifestChunks[i][:], raw)
 					}
@@ -1892,11 +1893,12 @@ func (v *Volume) ensureInodeChunksLoadedLocked(ctx context.Context, tx *sds.Tx, 
 	}
 	if node.Row.GetChunkSize() > 0 && len(node.Chunks) > 0 {
 		if tx != nil && !alreadyRecorded {
-			for idx, sha := range node.Chunks {
+			for idx, cachedChunk := range node.Chunks {
 				chunk := &pb.FileChunk{
-					Ino:    proto.Uint64(ino),
-					Index:  proto.Uint32(idx),
-					Sha256: sha,
+					Ino:              proto.Uint64(ino),
+					Index:            proto.Uint32(idx),
+					Sha256:           cachedChunk.Sha256,
+					PackTimeUnixNano: cachedChunk.PackTimeUnixNano,
 				}
 				v.recordReadLocked(tx, "objectfs.v1alpha1.FileChunk", pb.FileChunkKey(ino, idx), chunk)
 			}
@@ -1927,9 +1929,9 @@ func (v *Volume) ensureInodeChunksLoadedLocked(ctx context.Context, tx *sds.Tx, 
 				node.InlineData = append([]byte(nil), chunk.GetInlineData()...)
 			} else if chunk.GetSha256() != "" {
 				if node.Chunks == nil {
-					node.Chunks = make(map[uint32]string)
+					node.Chunks = make(map[uint32]CachedChunk)
 				}
-				node.Chunks[chunk.GetIndex()] = chunk.GetSha256()
+				node.Chunks[chunk.GetIndex()] = CachedChunk{Sha256: chunk.GetSha256(), PackTimeUnixNano: chunk.GetPackTimeUnixNano()}
 			}
 		}
 		return nil
@@ -1960,8 +1962,8 @@ func (v *Volume) resolveChunkSourceLocked(ctx context.Context, tx *sds.Tx, node 
 		return nil, "", fmt.Errorf("read chunk: inode %d chunks load: %w", node.Row.GetIno(), err)
 	}
 
-	if chunkSha, ok := node.Chunks[uint32(chunkIdx)]; ok && chunkSha != "" {
-		return nil, chunkSha, nil
+	if chunk, ok := node.Chunks[uint32(chunkIdx)]; ok && chunk.Sha256 != "" {
+		return nil, chunk.Sha256, nil
 	}
 
 	if chunkIdx == 0 && (node.Row.GetSha256() != "" || node.Row.GetContentSha256() != "") && len(node.Chunks) == 0 {
@@ -4073,7 +4075,7 @@ func (v *Volume) CreateFile(ctx context.Context, request *pb.CreateFileRequest) 
 				}
 			} else {
 				childInode.InlineData = nil
-				childInode.Chunks = make(map[uint32]string)
+				childInode.Chunks = make(map[uint32]CachedChunk)
 				childInode.DirtyChunks = nil
 
 				blobsMap := make(map[string]blob.ByteStream)
@@ -4088,7 +4090,7 @@ func (v *Volume) CreateFile(ctx context.Context, request *pb.CreateFileRequest) 
 					cBytes := make([]byte, end-start)
 					copy(cBytes, dataCopy[start:end])
 					cSha := fmt.Sprintf("%x", sha256.Sum256(cBytes))
-					childInode.Chunks[uint32(i)] = cSha
+					childInode.Chunks[uint32(i)] = CachedChunk{Sha256: cSha}
 					blobsMap[cSha] = blob.NewByteStreamFromBytes(cBytes)
 				}
 
@@ -4105,11 +4107,11 @@ func (v *Volume) CreateFile(ctx context.Context, request *pb.CreateFileRequest) 
 						}
 					}
 				}
-				for i, sha := range childInode.Chunks {
+				for i, chunk := range childInode.Chunks {
 					if _, err := tx.Insert(ctx, &pb.FileChunk{
 						Ino:              proto.Uint64(childInode.Row.GetIno()),
 						Index:            proto.Uint32(i),
-						Sha256:           sha,
+						Sha256:           chunk.Sha256,
 						PackTimeUnixNano: packTimeUnixNano,
 					}); err != nil {
 						return nil, nil, fmt.Errorf("failed to log FileChunk: %w", err)
@@ -4184,7 +4186,7 @@ func (v *Volume) CreateFile(ctx context.Context, request *pb.CreateFileRequest) 
 					}
 				}
 			} else {
-				childInode.Chunks = make(map[uint32]string)
+				childInode.Chunks = make(map[uint32]CachedChunk)
 
 				blobsMap := make(map[string]blob.ByteStream)
 				cs := int(effectiveChunkSize)
@@ -4198,7 +4200,7 @@ func (v *Volume) CreateFile(ctx context.Context, request *pb.CreateFileRequest) 
 					cBytes := make([]byte, end-start)
 					copy(cBytes, dataCopy[start:end])
 					cSha := fmt.Sprintf("%x", sha256.Sum256(cBytes))
-					childInode.Chunks[uint32(i)] = cSha
+					childInode.Chunks[uint32(i)] = CachedChunk{Sha256: cSha}
 					blobsMap[cSha] = blob.NewByteStreamFromBytes(cBytes)
 				}
 
@@ -4207,11 +4209,11 @@ func (v *Volume) CreateFile(ctx context.Context, request *pb.CreateFileRequest) 
 					return nil, nil, fmt.Errorf("failed to upload blobs: %w", err)
 				}
 
-				for i, sha := range childInode.Chunks {
+				for i, chunk := range childInode.Chunks {
 					if _, err := tx.Insert(ctx, &pb.FileChunk{
 						Ino:              proto.Uint64(childInodeID),
 						Index:            proto.Uint32(i),
-						Sha256:           sha,
+						Sha256:           chunk.Sha256,
 						PackTimeUnixNano: packTimeUnixNano,
 					}); err != nil {
 						return nil, nil, fmt.Errorf("failed to log FileChunk: %w", err)
@@ -4811,12 +4813,15 @@ func (v *Volume) GetManifest(ctx context.Context, inodeID uint64) (*pb.GetManife
 	}
 
 	var chunkSHAs []string
+	var chunkPackTimes []int64
 	if total > 0 {
 		numChunks := int((total + int64(cs) - 1) / int64(cs))
 		chunkSHAs = make([]string, numChunks)
+		chunkPackTimes = make([]int64, numChunks)
 		for i := 0; i < numChunks; i++ {
-			if sha, ok := node.Chunks[uint32(i)]; ok && sha != "" {
-				chunkSHAs[i] = sha
+			if chunk, ok := node.Chunks[uint32(i)]; ok && chunk.Sha256 != "" {
+				chunkSHAs[i] = chunk.Sha256
+				chunkPackTimes[i] = chunk.PackTimeUnixNano
 			} else if i == 0 && numChunks == 1 && len(node.Chunks) == 0 {
 				sha := node.Row.GetSha256()
 				if sha == "" {
@@ -4828,11 +4833,12 @@ func (v *Volume) GetManifest(ctx context.Context, inodeID uint64) (*pb.GetManife
 	}
 
 	return &pb.GetManifestResponse{
-		Inode:       node.Row.GetIno(),
-		ChunkSize:   cs,
-		TotalSize:   total,
-		ChunkSha256: chunkSHAs,
-		InlineData:  inlineData,
+		Inode:                 node.Row.GetIno(),
+		ChunkSize:             cs,
+		TotalSize:             total,
+		ChunkSha256:           chunkSHAs,
+		ChunkPackTimeUnixNano: chunkPackTimes,
+		InlineData:            inlineData,
 	}, nil
 }
 
@@ -5562,7 +5568,7 @@ func (v *Volume) truncateFileAttempt(ctx context.Context, inodeID uint64, size i
 				return nil, nil, err
 			}
 			if node.Chunks == nil {
-				node.Chunks = make(map[uint32]string)
+				node.Chunks = make(map[uint32]CachedChunk)
 			}
 
 			for i := range node.Chunks {
@@ -5580,13 +5586,13 @@ func (v *Volume) truncateFileAttempt(ctx context.Context, inodeID uint64, size i
 				if int64(len(lastChunkData)) > lastChunkLen {
 					truncatedData := lastChunkData[:lastChunkLen]
 					chunkSha := fmt.Sprintf("%x", sha256.Sum256(truncatedData))
-					node.Chunks[uint32(lastIdx)] = chunkSha
 					packTimeUnixNano, err := v.putBlobs(ctx, map[string]blob.ByteStream{
 						chunkSha: blob.NewByteStreamFromBytes(truncatedData),
 					})
 					if err != nil {
 						return nil, nil, fmt.Errorf("failed to upload truncated chunk: %w", err)
 					}
+					node.Chunks[uint32(lastIdx)] = CachedChunk{Sha256: chunkSha, PackTimeUnixNano: packTimeUnixNano}
 					if _, err := tx.Insert(ctx, &pb.FileChunk{
 						Ino:              proto.Uint64(node.Row.GetIno()),
 						Index:            proto.Uint32(uint32(lastIdx)),
@@ -5799,9 +5805,9 @@ func (v *Volume) punchHoleAttempt(ctx context.Context, inodeID uint64, offset, l
 				}
 				node.InlineData = nil
 				if node.Chunks == nil {
-					node.Chunks = make(map[uint32]string)
+					node.Chunks = make(map[uint32]CachedChunk)
 				}
-				node.Chunks[0] = sha0
+				node.Chunks[0] = CachedChunk{Sha256: sha0, PackTimeUnixNano: packTimeUnixNano}
 				node.mutate(func(row *pb.Inode) {
 					row.Mtime = timestamppb.New(now)
 					row.Ctime = timestamppb.New(now)
@@ -5849,7 +5855,7 @@ func (v *Volume) punchHoleAttempt(ctx context.Context, inodeID uint64, offset, l
 			}
 
 			if node.Chunks == nil {
-				node.Chunks = make(map[uint32]string)
+				node.Chunks = make(map[uint32]CachedChunk)
 			}
 
 			// Writes: delete fully covered chunks; zero and re-put partially covered chunks.
@@ -5883,13 +5889,13 @@ func (v *Volume) punchHoleAttempt(ctx context.Context, inodeID uint64, offset, l
 								chunkData[b] = 0
 							}
 							chunkSha := fmt.Sprintf("%x", sha256.Sum256(chunkData))
-							node.Chunks[uint32(i)] = chunkSha
 							packTimeUnixNano, err := v.putBlobs(ctx, map[string]blob.ByteStream{
 								chunkSha: blob.NewByteStreamFromBytes(chunkData),
 							})
 							if err != nil {
 								return nil, nil, fmt.Errorf("failed to upload modified chunk %d: %w", i, err)
 							}
+							node.Chunks[uint32(i)] = CachedChunk{Sha256: chunkSha, PackTimeUnixNano: packTimeUnixNano}
 							if _, err := tx.Insert(ctx, &pb.FileChunk{
 								Ino:              proto.Uint64(node.Row.GetIno()),
 								Index:            proto.Uint32(uint32(i)),
