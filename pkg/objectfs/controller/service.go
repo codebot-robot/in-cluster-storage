@@ -1667,6 +1667,10 @@ func (s *Server) GetBlob(req *pb.GetBlobRequest, stream pb.ObjectFSController_Ge
 	if sha == "" {
 		return status.Error(codes.InvalidArgument, "sha256 is required")
 	}
+	volumeID := req.GetVolumeId()
+	if volumeID != "" && !isValidVolumeID(volumeID) {
+		return status.Errorf(codes.InvalidArgument, "invalid volume ID %q (must match [A-Za-z0-9._-] and not be '.' or '..')", volumeID)
+	}
 	if s.blobStore == nil {
 		return status.Errorf(codes.NotFound, "blob %s not found", sha)
 	}
@@ -1681,7 +1685,7 @@ func (s *Server) GetBlob(req *pb.GetBlobRequest, stream pb.ObjectFSController_Ge
 	}
 
 	ctx := stream.Context()
-	blobStream, err := s.blobStore.GetBlob(ctx, sha)
+	blobStream, err := s.blobStore.GetBlobByPackTime(ctx, volumeID, sha, req.GetPackTimeUnixNano())
 	if err != nil {
 		if errors.Is(err, blob.ErrNotFound) {
 			return status.Errorf(codes.NotFound, "blob %s not found", sha)
