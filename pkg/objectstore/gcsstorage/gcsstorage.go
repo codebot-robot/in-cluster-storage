@@ -21,17 +21,30 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"strings"
 	"time"
 
+	"cloud.google.com/go/auth/credentials"
+	"cloud.google.com/go/auth/httptransport"
 	"cloud.google.com/go/storage"
 	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/internal/storeerrors"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/iterator"
+	"google.golang.org/api/option"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+)
+
+const (
+	// HTTP/1.1 connection pool limits per host for Cloud Storage requests.
+	// Blob index refresh and stream server start-up each issue up to 16
+	// concurrent requests; 100 leaves headroom for concurrent foreground
+	// operations while bounding total open sockets per host.
+	maxIdleConnectionsPerHost = 100
+	maxConnectionsPerHost     = 100
 )
 
 var (
@@ -52,12 +65,40 @@ type Backend struct {
 	prefix string
 }
 
+func newHTTP1Transport() *http.Transport {
+	var transport *http.Transport
+	if defaultTransport, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = defaultTransport.Clone()
+	} else {
+		transport = &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+		}
+	}
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
+	transport.Protocols = &protocols
+	transport.ForceAttemptHTTP2 = false
+	transport.MaxIdleConns = maxIdleConnectionsPerHost
+	transport.MaxIdleConnsPerHost = maxIdleConnectionsPerHost
+	transport.MaxConnsPerHost = maxConnectionsPerHost
+	return transport
+}
+
 // New creates a new GCS backend with the provided configuration.
 func New(ctx context.Context, cfg Config) (*Backend, error) {
 	if cfg.Bucket == "" {
 		return nil, errors.New("gcs bucket must be specified")
 	}
-	client, err := storage.NewClient(ctx)
+	httpClient, err := httptransport.NewClient(&httptransport.Options{
+		BaseRoundTripper: newHTTP1Transport(),
+		DetectOpts: &credentials.DetectOptions{
+			Scopes: []string{storage.ScopeFullControl},
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to create GCS HTTP client: %w", err)
+	}
+	client, err := storage.NewClient(ctx, option.WithHTTPClient(httpClient))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create GCS client: %w", err)
 	}
