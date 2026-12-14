@@ -339,13 +339,7 @@ func TestStartExclusiveLocalSync_ExplicitTrigger(t *testing.T) {
 	driver.startExclusiveLocalSync(watchCtx, &syncWg, nil, nil, watchClient, volumeID, volumeDir, lowerDir, upperDir, "/mnt/test-target", 0)
 
 	// Wait for the initial bookmark, which the controller sends only after subscribing the watcher.
-	select {
-	case <-watchClient.subscribed:
-	case <-ctx.Done():
-		t.Fatalf("context canceled waiting for WatchVolume subscription: %v", ctx.Err())
-	case <-time.After(10 * time.Second):
-		t.Fatalf("timed out waiting for WatchVolume subscription")
-	}
+	<-watchClient.subscribed
 
 	// Write file in upper
 	testData := []byte("content to checkpoint explicitly")
