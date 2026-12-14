@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"net"
@@ -28,6 +29,7 @@ import (
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/healthz"
+	"github.com/gke-labs/in-cluster-storage/pkg/lifecycle"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped/otlp"
@@ -135,25 +137,43 @@ func run(ctx context.Context) error {
 		return err
 	}
 
-	// Graceful shutdown handling
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
-	go func() {
-		<-sigChan
-		scoped.Log(ctx).Info("Shutting down WAL buffer server...")
-		healthServer.SetReady(false)
-		grpcServer.GracefulStop()
-	}()
+	var group lifecycle.Group
+	group.Add("buffer", srv)
+	group.Add("grpc", lifecycle.RunnableFunc(func(runCtx context.Context) error {
+		serveDone := make(chan error, 1)
+		go func() {
+			serveDone <- grpcServer.Serve(listener)
+		}()
+		select {
+		case err := <-serveDone:
+			return err
+		case <-runCtx.Done():
+			grpcServer.GracefulStop()
+			err := <-serveDone
+			if errors.Is(err, grpc.ErrServerStopped) {
+				return nil
+			}
+			return err
+		}
+	}))
+
+	signalCtx, stopSignals := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+
+	if err := group.Start(ctx); err != nil {
+		return fmt.Errorf("failed to start WAL buffer: %w", err)
+	}
 
 	healthServer.SetReady(true)
 	scoped.Log(ctx).Info("WAL Buffer Service listening", "port", *port, "lastPosition", srv.LastPosition(), "backend", *backendType, "dataDir", *dataDir, "elapsed", time.Since(scoped.ProcessStartTime()))
-	serveErr := grpcServer.Serve(listener)
+
+	select {
+	case <-signalCtx.Done():
+		scoped.Log(ctx).Info("Shutting down WAL buffer server...")
+	case <-group.Done():
+	}
+
 	healthServer.SetReady(false)
-	if err := srv.Close(); err != nil {
-		return fmt.Errorf("failed to close server on shutdown: %w", err)
-	}
-	if serveErr != nil {
-		return fmt.Errorf("failed to serve: %w", serveErr)
-	}
-	return nil
+	group.Stop()
+	return group.Err()
 }

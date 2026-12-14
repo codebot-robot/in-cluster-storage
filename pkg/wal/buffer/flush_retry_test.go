@@ -89,19 +89,15 @@ func TestFlushRetry_OutageRecoveryLatency(t *testing.T) {
 		}
 		return triggers
 	}
-	newServer := func(t *testing.T, backend objectstore.Backend, dataDir string, interval time.Duration) *Server {
+	newServer := func(t *testing.T, backend objectstore.Backend, dataDir string, interval time.Duration) (*Server, func() error) {
 		t.Helper()
-		server, err := NewServer(t.Context(), ServerConfig{
+		return startServer(t, t.Context(), ServerConfig{
 			Backend: backend, DataDir: dataDir, FlushInterval: interval, BatchMaxSize: 1, NoFsync: true,
 		})
-		if err != nil {
-			t.Fatalf("NewServer failed: %v", err)
-		}
-		return server
 	}
-	closeServer := func(t *testing.T, server *Server) {
-		if err := server.Close(); err != nil {
-			t.Errorf("server.Close failed: %v", err)
+	stopServer := func(t *testing.T, stop func() error) {
+		if err := stop(); err != nil {
+			t.Errorf("server.Run failed: %v", err)
 		}
 	}
 	runCase := func(name string, interval time.Duration, body func(t *testing.T, server *Server, backend *flushFaultBackend)) {
@@ -110,8 +106,8 @@ func TestFlushRetry_OutageRecoveryLatency(t *testing.T) {
 			dataDir := t.TempDir()
 			synctest.Test(t, func(t *testing.T) {
 				backend := &flushFaultBackend{Backend: inmemorystorage.New()}
-				server := newServer(t, backend, dataDir, interval)
-				defer closeServer(t, server)
+				server, stop := newServer(t, backend, dataDir, interval)
+				defer stopServer(t, stop)
 				body(t, server, backend)
 			})
 		})
@@ -232,13 +228,13 @@ func TestFlushRetry_OutageRecoveryLatency(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			backend := &flushFaultBackend{Backend: inmemorystorage.New()}
 			backend.failPuts.Store(true)
-			seedServer := newServer(t, backend, dataDir, DefaultFlushInterval)
+			seedServer, stopSeed := newServer(t, backend, dataDir, DefaultFlushInterval)
 			appendDirectRecord(t, seedServer, uuid.New(), 1, []byte("record"))
-			if err := seedServer.Close(); err == nil {
+			if err := stopSeed(); err == nil {
 				t.Fatal("expected seed server shutdown flush to fail during outage")
 			}
-			server := newServer(t, backend, dataDir, DefaultFlushInterval)
-			defer closeServer(t, server)
+			server, stop := newServer(t, backend, dataDir, DefaultFlushInterval)
+			defer stopServer(t, stop)
 			time.Sleep(10 * time.Second)
 			if got := server.LastFlushedPosition(); got != 0 {
 				t.Fatalf("flushed position advanced to %d during startup outage, want 0", got)

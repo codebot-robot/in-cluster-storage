@@ -158,19 +158,11 @@ func TestAppend_LoggerHasStream(t *testing.T) {
 
 	backend := inmemorystorage.New()
 	dataDirectory := t.TempDir()
-	server, err := NewServer(baseContext, ServerConfig{
+	server := runServer(t, baseContext, ServerConfig{
 		Backend:       backend,
 		DataDir:       dataDirectory,
 		FlushInterval: 10 * time.Second,
 	})
-	if err != nil {
-		t.Fatalf("failed to create server: %v", err)
-	}
-	defer func() {
-		if closeErr := server.Close(); closeErr != nil {
-			t.Errorf("failed to close server: %v", closeErr)
-		}
-	}()
 
 	streamID := uuid.New()
 	mockStream := &mockAppendServer{

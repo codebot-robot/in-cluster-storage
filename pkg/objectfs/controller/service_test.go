@@ -2541,13 +2541,20 @@ func startTestWalBufferServerWithBackend(t *testing.T, dir string, backend Objec
 	grpcServer := grpc.NewServer()
 	walpb.RegisterWalBufferServer(grpcServer, srv)
 
+	runCtx, cancelRun := context.WithCancel(context.WithoutCancel(ctx))
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- srv.Run(runCtx)
+	}()
+
 	go func() {
 		_ = grpcServer.Serve(listener)
 	}()
 
 	cleanup := func() {
 		grpcServer.Stop()
-		_ = srv.Close()
+		cancelRun()
+		_ = <-runDone
 		_ = listener.Close()
 	}
 

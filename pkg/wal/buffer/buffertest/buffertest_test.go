@@ -23,12 +23,12 @@ import (
 
 func TestBufferTest_StartCloseNoRemainingGoroutines(t *testing.T) {
 	ctx := t.Context()
-	bt, cleanup := Start(ctx, t, WithFlushInterval(10*time.Millisecond))
-	if loops := bt.Server.ActiveLoops(); loops != 2 {
-		t.Fatalf("expected 2 active loops running, got %d", loops)
-	}
+	dataDir := t.TempDir()
+	bt, cleanup := Start(ctx, t, WithDataDir(dataDir), WithFlushInterval(10*time.Millisecond))
 	cleanup()
-	if loops := bt.Server.ActiveLoops(); loops != 0 {
-		t.Fatalf("expected 0 active loops after buffertest cleanup, got %d", loops)
-	}
+
+	// Reopening on the same data directory succeeds only after Server.Run has
+	// stopped its background loops and released the directory lock.
+	_, cleanup2 := Start(ctx, t, WithDataDir(dataDir), WithBackend(bt.Backend), WithFlushInterval(10*time.Millisecond))
+	cleanup2()
 }

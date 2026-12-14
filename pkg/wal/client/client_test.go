@@ -45,6 +45,8 @@ type testServerHandle struct {
 	addr       string
 	grpcServer *grpc.Server
 	listener   net.Listener
+	cancelRun  context.CancelFunc
+	runDone    chan error
 	closeOnce  sync.Once
 }
 
@@ -52,8 +54,9 @@ func (h *testServerHandle) StopGraceful() {
 	h.t.Helper()
 	h.closeOnce.Do(func() {
 		h.grpcServer.Stop()
-		if err := h.srv.Close(); err != nil {
-			h.t.Errorf("srv.Close failed: %v", err)
+		h.cancelRun()
+		if err := <-h.runDone; err != nil {
+			h.t.Errorf("srv.Run failed: %v", err)
 		}
 		if err := h.listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 			h.t.Errorf("listener.Close failed: %v", err)
@@ -61,7 +64,7 @@ func (h *testServerHandle) StopGraceful() {
 	})
 }
 
-// StopWithoutClose stops the gRPC listener and server WITHOUT calling srv.Close(),
+// StopWithoutClose stops the gRPC listener and server WITHOUT stopping srv.Run,
 // simulating an ungraceful crash where no final flush occurs.
 func (h *testServerHandle) StopWithoutClose() {
 	h.t.Helper()
@@ -88,6 +91,12 @@ func startBufferServer(t *testing.T, backend objectstore.Backend, dataDir string
 		t.Fatalf("failed to listen: %v", err)
 	}
 
+	runCtx, cancelRun := context.WithCancel(context.WithoutCancel(ctx))
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- srv.Run(runCtx)
+	}()
+
 	grpcServer := grpc.NewServer()
 	pb.RegisterWalBufferServer(grpcServer, srv)
 
@@ -101,6 +110,8 @@ func startBufferServer(t *testing.T, backend objectstore.Backend, dataDir string
 		addr:       listener.Addr().String(),
 		grpcServer: grpcServer,
 		listener:   listener,
+		cancelRun:  cancelRun,
+		runDone:    runDone,
 	}
 	t.Cleanup(func() {
 		handle.StopGraceful()
@@ -1421,6 +1432,12 @@ func startBufferServerOnAddr(t *testing.T, backend objectstore.Backend, dataDir 
 		t.Fatalf("failed to listen on %s: %v", addr, err)
 	}
 
+	runCtx, cancelRun := context.WithCancel(context.WithoutCancel(ctx))
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- srv.Run(runCtx)
+	}()
+
 	grpcServer := grpc.NewServer()
 	pb.RegisterWalBufferServer(grpcServer, srv)
 
@@ -1434,6 +1451,8 @@ func startBufferServerOnAddr(t *testing.T, backend objectstore.Backend, dataDir 
 		addr:       listener.Addr().String(),
 		grpcServer: grpcServer,
 		listener:   listener,
+		cancelRun:  cancelRun,
+		runDone:    runDone,
 	}
 	t.Cleanup(func() {
 		handle.StopGraceful()

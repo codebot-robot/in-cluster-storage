@@ -46,6 +46,8 @@ type BufferTest struct {
 	conn      *grpc.ClientConn
 	grpcSrv   *grpc.Server
 	listener  *bufconn.Listener
+	cancelRun context.CancelFunc
+	runDone   chan error
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -62,8 +64,9 @@ func (bt *BufferTest) Close() error {
 		if bt.grpcSrv != nil {
 			bt.grpcSrv.Stop()
 		}
-		if bt.Server != nil {
-			if err := bt.Server.Close(); err != nil {
+		if bt.cancelRun != nil {
+			bt.cancelRun()
+			if err := <-bt.runDone; err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -263,16 +266,24 @@ func Start(ctx context.Context, t testing.TB, opts ...Option) (*BufferTest, func
 
 	client := pb.NewWalBufferClient(conn)
 
+	runCtx, cancelRun := context.WithCancel(context.WithoutCancel(ctx))
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- srv.Run(runCtx)
+	}()
+
 	bt := &BufferTest{
-		Server:   srv,
-		Target:   "passthrough://bufnet",
-		DialOpts: dialOpts,
-		Client:   client,
-		Backend:  cfg.backend,
-		DataDir:  cfg.dataDir,
-		conn:     conn,
-		grpcSrv:  grpcServer,
-		listener: lis,
+		Server:    srv,
+		Target:    "passthrough://bufnet",
+		DialOpts:  dialOpts,
+		Client:    client,
+		Backend:   cfg.backend,
+		DataDir:   cfg.dataDir,
+		conn:      conn,
+		grpcSrv:   grpcServer,
+		listener:  lis,
+		cancelRun: cancelRun,
+		runDone:   runDone,
 	}
 
 	cleanup := func() {

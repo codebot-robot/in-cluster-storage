@@ -149,15 +149,12 @@ func TestArchivingToFilesystemStorage(t *testing.T) {
 		t.Fatalf("failed to create filesystem backend: %v", err)
 	}
 
-	srv, err := NewServer(ctx, ServerConfig{
+	srv, stopServer := startServer(t, ctx, ServerConfig{
 		Backend:       backend,
 		DataDir:       dataDir,
 		FlushInterval: 10 * time.Second,
 		BatchMaxDelay: 1 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("failed to create server: %v", err)
-	}
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -171,7 +168,7 @@ func TestArchivingToFilesystemStorage(t *testing.T) {
 	}()
 	defer func() {
 		grpcServer.Stop()
-		_ = srv.Close()
+		_ = stopServer()
 		_ = listener.Close()
 	}()
 

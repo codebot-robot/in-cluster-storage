@@ -529,9 +529,6 @@ type StreamStore struct {
 	coverageMu  sync.Mutex
 	segmentReqs map[string]map[string]uint64 // segPath -> streamID string -> maxSeq
 
-	stopChan chan struct{}
-	wg       sync.WaitGroup
-
 	evictHook func(context.Context)
 }
 
@@ -557,7 +554,7 @@ func NewStreamStore(dataDir string, backend objectstore.Backend, sealInterval ti
 	if sealBytes <= 0 {
 		sealBytes = DefaultStreamSealBytes
 	}
-	s := &StreamStore{
+	return &StreamStore{
 		dataDir:      dataDir,
 		backend:      backend,
 		sealInterval: sealInterval,
@@ -566,17 +563,13 @@ func NewStreamStore(dataDir string, backend objectstore.Backend, sealInterval ti
 		listings:     make(map[string]*remoteListing),
 		writeNotify:  make(chan struct{}, 1),
 		segmentReqs:  make(map[string]map[string]uint64),
-		stopChan:     make(chan struct{}),
 	}
-
-	s.wg.Add(1)
-	go s.periodicWorker()
-
-	return s
 }
 
-func (s *StreamStore) periodicWorker() {
-	defer s.wg.Done()
+// Run implements lifecycle.Runnable, periodically flushing pending per-stream
+// records, sealing open stream files, running aggregated segment GC, and
+// evicting idle stream writers until ctx is cancelled.
+func (s *StreamStore) Run(ctx context.Context) error {
 	tickInterval := s.sealInterval
 	if tickInterval > 50*time.Millisecond && tickInterval > time.Second {
 		tickInterval = time.Second
@@ -591,15 +584,15 @@ func (s *StreamStore) periodicWorker() {
 
 	for {
 		select {
-		case <-s.stopChan:
-			return
+		case <-ctx.Done():
+			return nil
 		case <-s.writeNotify:
 			s.flushAllPending()
 		case <-flushTicker.C:
 			s.flushAllPending()
 		case <-sealTicker.C:
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			s.checkSealsAndGC(ctx)
+			sealCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			s.checkSealsAndGC(sealCtx)
 			cancel()
 		}
 	}
@@ -1084,11 +1077,8 @@ func (s *StreamStore) TrimStreamHistory(ctx context.Context, streamID uuid.UUID,
 	return deleted, errors.Join(errs...)
 }
 
-// Close gracefully closes the periodic worker and flushes pending in-memory records.
-func (s *StreamStore) Close(ctx context.Context) error {
-	close(s.stopChan)
-	s.wg.Wait()
-
+// flushPending flushes pending in-memory records across all stream writers.
+func (s *StreamStore) flushPending() error {
 	var firstErr error
 	for _, w := range s.allWriters() {
 		w.mu.Lock()

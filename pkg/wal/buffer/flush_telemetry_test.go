@@ -64,19 +64,11 @@ func TestFlushTelemetry(t *testing.T) {
 	})
 
 	backend := &putErrorBackend{Backend: inmemorystorage.New()}
-	server, err := NewServer(t.Context(), ServerConfig{
+	server := runServer(t, t.Context(), ServerConfig{
 		Backend:       backend,
 		DataDir:       t.TempDir(),
 		FlushInterval: time.Hour,
 		BatchMaxDelay: time.Millisecond,
-	})
-	if err != nil {
-		t.Fatalf("NewServer failed: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := server.Close(); err != nil {
-			t.Errorf("server.Close failed: %v", err)
-		}
 	})
 
 	runFlush := func(name string) (trace.TraceID, error) {

@@ -28,6 +28,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
@@ -39,21 +40,60 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
+// startRunningServer runs server.Run in a goroutine until the returned stop
+// function is called, then waits for Run to return and returns its error.
+func startRunningServer(ctx context.Context, server *Server) func() error {
+	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	done := make(chan error, 1)
+	go func() {
+		done <- server.Run(runCtx)
+	}()
+	var stopOnce sync.Once
+	var runErr error
+	return func() error {
+		stopOnce.Do(func() {
+			cancel()
+			runErr = <-done
+		})
+		return runErr
+	}
+}
+
+// startServer constructs a Server, starts its Run loop, and returns the server
+// and a stop function that cancels its context and waits for Run to return.
+func startServer(t testing.TB, ctx context.Context, cfg ServerConfig) (*Server, func() error) {
+	t.Helper()
+	server, err := NewServer(ctx, cfg)
+	if err != nil {
+		t.Fatalf("failed to create server: %v", err)
+	}
+	return server, startRunningServer(ctx, server)
+}
+
+// runServer constructs and starts a Server and registers t.Cleanup to stop it.
+func runServer(t testing.TB, ctx context.Context, cfg ServerConfig) *Server {
+	t.Helper()
+	server, stop := startServer(t, ctx, cfg)
+	t.Cleanup(func() {
+		if err := stop(); err != nil {
+			t.Errorf("server.Run failed: %v", err)
+		}
+	})
+	return server
+}
+
 func startTestServer(t *testing.T, backend objectstore.Backend, dataDir string) (*Server, string, func()) {
 	return startTestServerWithBatchDelay(t, backend, dataDir, 2*time.Millisecond)
 }
 
 func startTestServerWithBatchDelay(t *testing.T, backend objectstore.Backend, dataDir string, batchMaxDelay time.Duration) (*Server, string, func()) {
 	ctx := t.Context()
-	server, err := NewServer(ctx, ServerConfig{
+	server, stopServer := startServer(t, ctx, ServerConfig{
 		Backend:       backend,
 		DataDir:       dataDir,
 		FlushInterval: 10 * time.Second,
 		BatchMaxDelay: batchMaxDelay,
 	})
-	if err != nil {
-		t.Fatalf("failed to create server: %v", err)
-	}
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -71,8 +111,8 @@ func startTestServerWithBatchDelay(t *testing.T, backend objectstore.Backend, da
 
 	cleanup := func() {
 		grpcServer.Stop()
-		if closeErr := server.Close(); closeErr != nil {
-			t.Errorf("server close failed: %v", closeErr)
+		if runErr := stopServer(); runErr != nil {
+			t.Errorf("server Run failed: %v", runErr)
 		}
 		if closeErr := listener.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
 			t.Errorf("listener close failed: %v", closeErr)
@@ -126,13 +166,16 @@ type testBufferHandle struct {
 	grpcServer *grpc.Server
 	listener   net.Listener
 	addr       string
+	cancelRun  context.CancelFunc
+	runDone    chan error
 	stopOnce   sync.Once
 }
 
 func (h *testBufferHandle) StopGraceful() {
 	h.stopOnce.Do(func() {
 		h.grpcServer.Stop()
-		_ = h.srv.Close()
+		h.cancelRun()
+		_ = <-h.runDone
 		_ = h.listener.Close()
 	})
 }
@@ -141,37 +184,8 @@ func (h *testBufferHandle) StopWithoutFlush() {
 	h.stopOnce.Do(func() {
 		h.grpcServer.Stop()
 		_ = h.listener.Close()
-
-		var closed bool
-		h.srv.stopOnce.Do(func() {
-			close(h.srv.stopChan)
-			closed = true
-		})
-		if closed {
-			h.srv.mu.RLock()
-			for _, st := range h.srv.streams {
-				st.mu.Lock()
-				st.cond.Broadcast()
-				st.mu.Unlock()
-			}
-			h.srv.mu.RUnlock()
-
-			_ = waitWithTimeout(&h.srv.groupCommitWg, loopShutdownTimeout, "groupCommitLoop")
-			_ = waitWithTimeout(&h.srv.periodicFlushWg, loopShutdownTimeout, "periodicFlushLoop")
-			_ = waitWithTimeout(&h.srv.backgroundFlushWg, loopShutdownTimeout, "backgroundFlush")
-		}
-
-		if h.srv.streamStore != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), loopShutdownTimeout)
-			defer cancel()
-			_ = h.srv.streamStore.Close(ctx)
-		}
-		if h.srv.localStore != nil {
-			_ = h.srv.localStore.Close()
-		}
-		if h.srv.dataDirectoryLock != nil {
-			_ = h.srv.dataDirectoryLock.Close()
-		}
+		h.srv.fail(errors.New("simulated crash"))
+		_ = <-h.runDone
 	})
 }
 
@@ -186,6 +200,12 @@ func startTestServerHandle(t *testing.T, backend objectstore.Backend, dataDir st
 	if err != nil {
 		t.Fatalf("failed to create server: %v", err)
 	}
+
+	runCtx, cancelRun := context.WithCancel(context.WithoutCancel(ctx))
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- srv.Run(runCtx)
+	}()
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -204,6 +224,8 @@ func startTestServerHandle(t *testing.T, backend objectstore.Backend, dataDir st
 		grpcServer: grpcServer,
 		listener:   listener,
 		addr:       listener.Addr().String(),
+		cancelRun:  cancelRun,
+		runDone:    runDone,
 	}
 	t.Cleanup(func() {
 		handle.StopGraceful()
@@ -600,7 +622,7 @@ func TestTailMemoryBounded(t *testing.T) {
 	dataDir := t.TempDir()
 
 	ctx := t.Context()
-	srv, err := NewServer(ctx, ServerConfig{
+	srv := runServer(t, ctx, ServerConfig{
 		Backend:        backend,
 		DataDir:        dataDir,
 		FlushInterval:  0,
@@ -609,10 +631,6 @@ func TestTailMemoryBounded(t *testing.T) {
 		BatchMaxDelay:  1 * time.Millisecond,
 		BatchMaxSize:   64 * 1024,
 	})
-	if err != nil {
-		t.Fatalf("failed to create server: %v", err)
-	}
-	defer srv.Close()
 
 	streamID := uuid.New()
 	st := mustGetOrCreateStream(t, ctx, srv, streamID)
@@ -658,7 +676,7 @@ func TestRetentionPreservesUnflushedFiles(t *testing.T) {
 	dataDir := t.TempDir()
 
 	ctx := t.Context()
-	srv, err := NewServer(ctx, ServerConfig{
+	srv := runServer(t, ctx, ServerConfig{
 		Backend:        backend,
 		DataDir:        dataDir,
 		FlushInterval:  10 * time.Second,
@@ -666,10 +684,6 @@ func TestRetentionPreservesUnflushedFiles(t *testing.T) {
 		TailCacheBytes: 0,   // prune flushed files aggressively
 		BatchMaxDelay:  1 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("failed to create server: %v", err)
-	}
-	defer srv.Close()
 
 	streamID := uuid.New()
 	// Append 10 records
@@ -719,15 +733,12 @@ func TestRestartOnPersistentDataDir(t *testing.T) {
 	ctx := t.Context()
 
 	// 1. Incarnation 1: write and flush 10 records
-	srv1, err := NewServer(ctx, ServerConfig{
+	srv1, stop1 := startServer(t, ctx, ServerConfig{
 		Backend:       backend,
 		DataDir:       dataDir,
 		FlushInterval: 10 * time.Second,
 		BatchMaxDelay: 1 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("failed to create server 1: %v", err)
-	}
 
 	streamID := uuid.New()
 	for i := uint64(1); i <= 10; i++ {
@@ -737,7 +748,9 @@ func TestRestartOnPersistentDataDir(t *testing.T) {
 	if _, err := srv1.Flush(ctx, &pb.FlushRequest{}); err != nil {
 		t.Fatalf("flush failed on srv1: %v", err)
 	}
-	_ = srv1.Close()
+	if err := stop1(); err != nil {
+		t.Fatalf("stop srv1 failed: %v", err)
+	}
 
 	// 2. Incarnation 2: reopen on the same dataDir
 	srv2, addr2, cleanup2 := startTestServer(t, backend, dataDir)
@@ -880,18 +893,8 @@ func TestRestartWithoutFlush_WitnessWatermarkNoRegression(t *testing.T) {
 		}
 	}
 
-	// Stop handle1 WITHOUT calling Flush or Close (simulate ungraceful restart with data on disk)
+	// Stop handle1 WITHOUT calling Flush or clean cancel (simulate ungraceful restart with data on disk)
 	handle1.StopWithoutFlush()
-
-	// Assert handle1 stopped background loops and stream store without writing further
-	if loops := handle1.srv.ActiveLoops(); loops != 0 {
-		t.Fatalf("expected 0 active loops on handle1 after StopWithoutFlush, got %d", loops)
-	}
-	select {
-	case <-handle1.srv.streamStore.stopChan:
-	default:
-		t.Fatalf("expected handle1 streamStore to be stopped after StopWithoutFlush")
-	}
 
 	// Verify no segments were flushed to object storage backend before restart
 	discovered, _, err := ListSegmentsFromBackend(ctx, backend)
@@ -1353,29 +1356,98 @@ func TestPerStreamTailInvalidStreamID(t *testing.T) {
 	_ = srv
 }
 
-func TestServerClose_WaitsForLoopGoroutines(t *testing.T) {
+func TestServerRun_CancelStopsAllLoops(t *testing.T) {
+	dataDir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		backend := inmemorystorage.New()
+		srv, err := NewServer(ctx, ServerConfig{
+			Backend:       backend,
+			DataDir:       dataDir,
+			FlushInterval: 10 * time.Millisecond,
+			BatchMaxDelay: 1 * time.Millisecond,
+			NoFsync:       true,
+		})
+		if err != nil {
+			t.Fatalf("failed to create server: %v", err)
+		}
+
+		runCtx, cancel := context.WithCancel(ctx)
+		runDone := make(chan error, 1)
+		go func() {
+			runDone <- srv.Run(runCtx)
+		}()
+
+		appendDirectRecord(t, srv, uuid.New(), 1, []byte("clean-stop"))
+
+		cancel()
+		if err := <-runDone; err != nil {
+			t.Fatalf("server.Run returned unexpected error: %v", err)
+		}
+
+		// Clean stop must have flushed buffered records to backend.
+		discovered, _, err := ListSegmentsFromBackend(ctx, backend)
+		if err != nil {
+			t.Fatalf("ListSegmentsFromBackend failed: %v", err)
+		}
+		if len(discovered) == 0 {
+			t.Fatalf("expected clean Run stop to flush buffered records to backend")
+		}
+	})
+}
+
+func TestServerRun_FailStopsWithoutFlush(t *testing.T) {
 	ctx := t.Context()
 	backend := inmemorystorage.New()
+	dataDir := t.TempDir()
+
 	srv, err := NewServer(ctx, ServerConfig{
 		Backend:       backend,
-		DataDir:       t.TempDir(),
-		FlushInterval: 10 * time.Millisecond,
-		BatchMaxDelay: 1 * time.Millisecond,
+		DataDir:       dataDir,
+		FlushInterval: time.Hour,
+		BatchMaxDelay: time.Millisecond,
 		NoFsync:       true,
 	})
 	if err != nil {
 		t.Fatalf("failed to create server: %v", err)
 	}
 
-	if loops := srv.ActiveLoops(); loops != 2 {
-		t.Fatalf("expected 2 active loops running, got %d", loops)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- srv.Run(runCtx)
+	}()
+
+	appendDirectRecord(t, srv, uuid.New(), 1, []byte("unflushed-before-fail"))
+
+	sentinelErr := errors.New("fatal disk failure")
+	srv.fail(sentinelErr)
+
+	select {
+	case runErr := <-runDone:
+		if !errors.Is(runErr, sentinelErr) {
+			t.Fatalf("Run error = %v, want %v", runErr, sentinelErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Run to exit after fail")
 	}
 
-	if err := srv.Close(); err != nil {
-		t.Fatalf("server Close failed: %v", err)
+	discovered, _, err := ListSegmentsFromBackend(ctx, backend)
+	if err != nil {
+		t.Fatalf("ListSegmentsFromBackend failed: %v", err)
+	}
+	if len(discovered) != 0 {
+		t.Fatalf("expected 0 flushed segments after fatal fail, got %d", len(discovered))
 	}
 
-	if loops := srv.ActiveLoops(); loops != 0 {
-		t.Fatalf("expected 0 active loops after Close, got %d", loops)
+	reopened := runServer(t, ctx, ServerConfig{
+		Backend:       backend,
+		DataDir:       dataDir,
+		FlushInterval: time.Hour,
+		NoFsync:       true,
+	})
+	if reopened.LastPosition() != 1 {
+		t.Fatalf("expected reopened server to recover position 1, got %d", reopened.LastPosition())
 	}
 }

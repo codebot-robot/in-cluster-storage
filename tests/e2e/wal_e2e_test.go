@@ -40,7 +40,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-func startBufferServerOnListener(t *testing.T, backend objectstore.Backend, dataDir string, ln net.Listener) (*buffer.Server, *grpc.Server) {
+func startBufferServerOnListener(t *testing.T, backend objectstore.Backend, dataDir string, ln net.Listener) (*buffer.Server, func()) {
 	t.Helper()
 	ctx := t.Context()
 	srv, err := buffer.NewServer(ctx, buffer.ServerConfig{
@@ -53,6 +53,12 @@ func startBufferServerOnListener(t *testing.T, backend objectstore.Backend, data
 		t.Fatalf("failed to create WAL buffer server: %v", err)
 	}
 
+	runCtx, cancelRun := context.WithCancel(context.WithoutCancel(ctx))
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- srv.Run(runCtx)
+	}()
+
 	grpcServer := grpc.NewServer()
 	pb.RegisterWalBufferServer(grpcServer, srv)
 
@@ -60,7 +66,14 @@ func startBufferServerOnListener(t *testing.T, backend objectstore.Backend, data
 		_ = grpcServer.Serve(ln)
 	}()
 
-	return srv, grpcServer
+	stop := func() {
+		grpcServer.Stop()
+		cancelRun()
+		_ = <-runDone
+		_ = ln.Close()
+	}
+
+	return srv, stop
 }
 
 func startFakeS3(t *testing.T, bucket string) string {
@@ -142,7 +155,7 @@ func TestWALE2E(t *testing.T) {
 	}
 	addr := ln.Addr().String()
 
-	srv1, grpcServer1 := startBufferServerOnListener(t, backend, dataDir, ln)
+	_, stop1 := startBufferServerOnListener(t, backend, dataDir, ln)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -169,21 +182,15 @@ func TestWALE2E(t *testing.T) {
 
 	// Step 2: Stop buffer server abruptly to test restart resilience
 	t.Logf("Stopping WAL buffer server (simulating pod crash/restart)")
-	grpcServer1.Stop()
-	_ = srv1.Close()
-	_ = ln.Close()
+	stop1()
 
 	// Rebind to the exact same TCP address
 	ln2, err := net.Listen("tcp", addr)
 	if err != nil {
 		t.Fatalf("failed to re-listen on %s: %v", addr, err)
 	}
-	srv2, grpcServer2 := startBufferServerOnListener(t, backend, dataDir, ln2)
-	defer func() {
-		grpcServer2.Stop()
-		_ = srv2.Close()
-		_ = ln2.Close()
-	}()
+	_, stop2 := startBufferServerOnListener(t, backend, dataDir, ln2)
+	defer stop2()
 
 	// Wait for stream1 to reconnect and confirm durability after restart
 	if err := stream1.Wait(ctx, 10, client.Witness, false); err != nil {
@@ -300,7 +307,7 @@ func TestWALS3E2E(t *testing.T) {
 	}
 	addr := ln.Addr().String()
 
-	srv1, grpcServer1 := startBufferServerOnListener(t, s3Backend, dataDir, ln)
+	_, stop1 := startBufferServerOnListener(t, s3Backend, dataDir, ln)
 
 	// Step 1: Open stream 1 and append 10 records
 	clientDir1 := t.TempDir()
@@ -324,20 +331,14 @@ func TestWALS3E2E(t *testing.T) {
 
 	// Step 2: Stop buffer server abruptly and restart pointing to same S3 backend and dataDir
 	t.Logf("Stopping WAL buffer server with S3 backend")
-	grpcServer1.Stop()
-	_ = srv1.Close()
-	_ = ln.Close()
+	stop1()
 
 	ln2, err := net.Listen("tcp", addr)
 	if err != nil {
 		t.Fatalf("failed to re-listen on %s: %v", addr, err)
 	}
-	srv2, grpcServer2 := startBufferServerOnListener(t, s3Backend, dataDir, ln2)
-	defer func() {
-		grpcServer2.Stop()
-		_ = srv2.Close()
-		_ = ln2.Close()
-	}()
+	_, stop2 := startBufferServerOnListener(t, s3Backend, dataDir, ln2)
+	defer stop2()
 
 	if err := stream1.Wait(ctx, 10, client.Witness, false); err != nil {
 		t.Fatalf("failed waiting for stream 1 after S3 buffer restart: %v", err)

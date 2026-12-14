@@ -39,16 +39,13 @@ func TestDataDirectoryLock(t *testing.T) {
 		DataDir: dataDirectory,
 	}
 
-	firstServer, err := NewServer(t.Context(), serverConfig)
-	if err != nil {
-		t.Fatalf("first NewServer failed: %v", err)
-	}
+	_, stopFirst := startServer(t, t.Context(), serverConfig)
 
 	// While the first server is open, a second NewServer on the same data directory must fail.
 	secondServer, err := NewServer(t.Context(), serverConfig)
 	if err == nil {
-		if closeError := secondServer.Close(); closeError != nil {
-			t.Errorf("secondServer.Close failed: %v", closeError)
+		if runErr := startRunningServer(t.Context(), secondServer)(); runErr != nil {
+			t.Errorf("secondServer.Run failed: %v", runErr)
 		}
 		t.Fatalf("second NewServer on same data directory unexpectedly succeeded")
 	}
@@ -61,9 +58,9 @@ func TestDataDirectoryLock(t *testing.T) {
 		t.Fatalf("expected errors.Is(err, ErrDataDirectoryInUse) to be true, got: %v", err)
 	}
 
-	// Close the first server to release the lock.
-	if err := firstServer.Close(); err != nil {
-		t.Fatalf("firstServer.Close failed: %v", err)
+	// Stop the first server to release the lock.
+	if err := stopFirst(); err != nil {
+		t.Fatalf("firstServer.Run failed: %v", err)
 	}
 
 	// Lock file must not be deleted.
@@ -72,13 +69,10 @@ func TestDataDirectoryLock(t *testing.T) {
 		t.Fatalf("expected lock file %s to be preserved on disk, got: %v", lockPath, err)
 	}
 
-	// After the first server is closed, a new NewServer on the same directory must succeed.
-	thirdServer, err := NewServer(t.Context(), serverConfig)
-	if err != nil {
-		t.Fatalf("NewServer on same data directory after Close failed: %v", err)
-	}
-	if err := thirdServer.Close(); err != nil {
-		t.Fatalf("thirdServer.Close failed: %v", err)
+	// After the first server is stopped, a new NewServer on the same directory must succeed.
+	_, stopThird := startServer(t, t.Context(), serverConfig)
+	if err := stopThird(); err != nil {
+		t.Fatalf("thirdServer.Run failed: %v", err)
 	}
 }
 
@@ -86,10 +80,7 @@ func TestDataDirectoryLock_WaitsUntilReleased(t *testing.T) {
 	dataDirectory := t.TempDir()
 	backend := inmemorystorage.New()
 
-	firstServer, err := NewServer(t.Context(), ServerConfig{Backend: backend, DataDir: dataDirectory})
-	if err != nil {
-		t.Fatalf("first NewServer failed: %v", err)
-	}
+	_, stopFirst := startServer(t, t.Context(), ServerConfig{Backend: backend, DataDir: dataDirectory})
 
 	sink := newLoggingTestSink()
 	ctx := scoped.WithLog(t.Context(), logr.New(sink))
@@ -112,8 +103,8 @@ func TestDataDirectoryLock_WaitsUntilReleased(t *testing.T) {
 	// Verify second NewServer is still waiting while the first server is open.
 	select {
 	case server := <-serverChan:
-		if closeError := server.Close(); closeError != nil {
-			t.Errorf("server.Close failed: %v", closeError)
+		if runErr := startRunningServer(t.Context(), server)(); runErr != nil {
+			t.Errorf("server.Run failed: %v", runErr)
 		}
 		t.Fatalf("second NewServer succeeded while first was still open")
 	case err := <-errChan:
@@ -138,17 +129,17 @@ func TestDataDirectoryLock_WaitsUntilReleased(t *testing.T) {
 		t.Fatalf("expected log entry for waiting on data directory lock, got: %v", sink.state.entries)
 	}
 
-	// Close the first server; the second NewServer must acquire the lock and succeed.
-	if err := firstServer.Close(); err != nil {
-		t.Fatalf("firstServer.Close failed: %v", err)
+	// Stop the first server; the second NewServer must acquire the lock and succeed.
+	if err := stopFirst(); err != nil {
+		t.Fatalf("firstServer.Run failed: %v", err)
 	}
 
 	select {
 	case err := <-errChan:
-		t.Fatalf("second NewServer failed after first server closed: %v", err)
+		t.Fatalf("second NewServer failed after first server stopped: %v", err)
 	case secondServer := <-serverChan:
-		if err := secondServer.Close(); err != nil {
-			t.Fatalf("secondServer.Close failed: %v", err)
+		if err := startRunningServer(t.Context(), secondServer)(); err != nil {
+			t.Fatalf("secondServer.Run failed: %v", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatalf("timed out waiting for second NewServer to acquire lock")
@@ -159,15 +150,7 @@ func TestDataDirectoryLock_WaitTimeout(t *testing.T) {
 	dataDirectory := t.TempDir()
 	backend := inmemorystorage.New()
 
-	firstServer, err := NewServer(t.Context(), ServerConfig{Backend: backend, DataDir: dataDirectory})
-	if err != nil {
-		t.Fatalf("first NewServer failed: %v", err)
-	}
-	defer func() {
-		if err := firstServer.Close(); err != nil {
-			t.Errorf("firstServer.Close failed: %v", err)
-		}
-	}()
+	runServer(t, t.Context(), ServerConfig{Backend: backend, DataDir: dataDirectory})
 
 	waitTimeout := 100 * time.Millisecond
 	startTime := time.Now()
@@ -178,8 +161,8 @@ func TestDataDirectoryLock_WaitTimeout(t *testing.T) {
 	})
 	elapsed := time.Since(startTime)
 	if err == nil {
-		if closeError := secondServer.Close(); closeError != nil {
-			t.Errorf("secondServer.Close failed: %v", closeError)
+		if runErr := startRunningServer(t.Context(), secondServer)(); runErr != nil {
+			t.Errorf("secondServer.Run failed: %v", runErr)
 		}
 		t.Fatalf("second NewServer unexpectedly succeeded while first was open")
 	}

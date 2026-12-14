@@ -51,7 +51,6 @@ func TestStreamStore_Recover_NonUUIDDirectory(t *testing.T) {
 
 	backend := inmemorystorage.New()
 	store := NewStreamStore(dataDir, backend, time.Hour, DefaultStreamSealBytes)
-	defer func() { _ = store.Close(ctx) }()
 	if err := store.Recover(ctx, nil); err != nil {
 		t.Fatalf("expected Recover to succeed while ignoring non-UUID dir, got: %v", err)
 	}
@@ -72,7 +71,6 @@ func TestStreamStore_Recover_ReadDirError(t *testing.T) {
 
 	backend := inmemorystorage.New()
 	store := NewStreamStore(dataDir, backend, time.Hour, DefaultStreamSealBytes)
-	defer func() { _ = store.Close(ctx) }()
 	err := store.Recover(ctx, nil)
 	if err == nil {
 		t.Fatalf("expected error from Recover when ReadDir fails, got nil")
@@ -98,7 +96,6 @@ func TestStreamWriter_RecoverStream_ReadDirError(t *testing.T) {
 
 	backend := inmemorystorage.New()
 	store := NewStreamStore(dataDir, backend, time.Hour, DefaultStreamSealBytes)
-	defer func() { _ = store.Close(ctx) }()
 	w := store.getOrCreateStream(streamID)
 	err := w.recoverStream(ctx, store, nil)
 	if err == nil {
@@ -127,7 +124,6 @@ func TestStreamWriter_RecoverStream_ScanOpenSegmentFailure(t *testing.T) {
 
 	backend := inmemorystorage.New()
 	store := NewStreamStore(dataDir, backend, time.Hour, DefaultStreamSealBytes)
-	defer func() { _ = store.Close(ctx) }()
 	w := store.getOrCreateStream(streamID)
 
 	err := w.recoverStream(ctx, store, nil)
@@ -174,14 +170,10 @@ func TestTailPerStream_ReadSegmentFromBackendFailure(t *testing.T) {
 	streamID := uuid.New()
 
 	backend := inmemorystorage.New()
-	server, err := NewServer(ctx, ServerConfig{
+	server := runServer(t, ctx, ServerConfig{
 		Backend: backend,
 		DataDir: dataDir,
 	})
-	if err != nil {
-		t.Fatalf("failed to create server: %v", err)
-	}
-	defer server.Close()
 
 	// Put an invalid sealed segment in backend that will fail to decode
 	badKey := wal.FormatStreamObjectKey(streamID, 1, 10)
@@ -201,7 +193,7 @@ func TestTailPerStream_ReadSegmentFromBackendFailure(t *testing.T) {
 	})
 
 	mockStream := &mockTailServer{ctx: ctx}
-	err = server.tailPerStream(ctx, streamID, &pb.TailRequest{
+	err := server.tailPerStream(ctx, streamID, &pb.TailRequest{
 		FromStreamSeq: 0,
 	}, mockStream)
 	if err == nil {

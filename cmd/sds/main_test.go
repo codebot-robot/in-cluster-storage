@@ -50,11 +50,14 @@ type testServerHandle struct {
 	addr       string
 	grpcServer *grpc.Server
 	listener   net.Listener
+	cancelRun  context.CancelFunc
+	runDone    chan error
 }
 
 func (h *testServerHandle) StopGraceful() {
 	h.grpcServer.Stop()
-	_ = h.srv.Close()
+	h.cancelRun()
+	_ = <-h.runDone
 	_ = h.listener.Close()
 }
 
@@ -76,6 +79,12 @@ func startBufferServer(t *testing.T, backend objectstore.Backend, dataDir string
 		t.Fatalf("failed to listen: %v", err)
 	}
 
+	runCtx, cancelRun := context.WithCancel(context.WithoutCancel(ctx))
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- srv.Run(runCtx)
+	}()
+
 	grpcServer := grpc.NewServer()
 	pb.RegisterWalBufferServer(grpcServer, srv)
 
@@ -88,6 +97,8 @@ func startBufferServer(t *testing.T, backend objectstore.Backend, dataDir string
 		addr:       listener.Addr().String(),
 		grpcServer: grpcServer,
 		listener:   listener,
+		cancelRun:  cancelRun,
+		runDone:    runDone,
 	}
 }
 
