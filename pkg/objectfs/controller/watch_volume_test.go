@@ -380,3 +380,84 @@ func TestWatchVolume_GracefulStopReachesShutdown(t *testing.T) {
 		t.Fatalf("ReadFile data = %q, want %q", readResponse.GetData(), stagedData)
 	}
 }
+
+// TestCheckpoint_DeliveredToLateWatcher verifies that a Checkpoint request sent
+// before any watcher subscribes is delivered once a watcher connects and
+// completes only after the watcher acknowledges it.
+func TestCheckpoint_DeliveredToLateWatcher(t *testing.T) {
+	ctx := t.Context()
+	server := NewTestServer(t, NewMemoryBackend())
+	client := newWatchTestClient(t, server)
+	volumeID := "test-checkpoint-late-watcher-vol"
+
+	checkpointCtx, cancelCheckpoint := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelCheckpoint()
+
+	type checkpointResult struct {
+		response *pb.CheckpointResponse
+		err      error
+	}
+	done := make(chan checkpointResult, 1)
+	go func() {
+		response, err := client.Checkpoint(checkpointCtx, &pb.CheckpointRequest{
+			VolumeId: volumeID,
+		})
+		done <- checkpointResult{response: response, err: err}
+	}()
+
+	time.Sleep(100 * time.Millisecond)
+
+	watchCtx, cancelWatch := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelWatch()
+
+	stream, err := client.WatchVolume(watchCtx, &pb.WatchVolumeRequest{
+		VolumeId: volumeID,
+		NodeId:   "node-1",
+	})
+	if err != nil {
+		t.Fatalf("WatchVolume failed: %v", err)
+	}
+
+	bookmark, err := stream.Recv()
+	if err != nil || bookmark.GetEventType() != pb.WatchEventType_EVENT_BOOKMARK {
+		t.Fatalf("first WatchVolume event = (%v, %v), want EVENT_BOOKMARK", bookmark, err)
+	}
+
+	event, err := stream.Recv()
+	if err != nil {
+		t.Fatalf("stream.Recv() for pending checkpoint failed: %v", err)
+	}
+	if event.GetEventType() != pb.WatchEventType_EVENT_CHECKPOINT_REQUEST {
+		t.Fatalf("second WatchVolume event = %v, want EVENT_CHECKPOINT_REQUEST", event.GetEventType())
+	}
+	if event.GetCheckpointRequestId() == "" {
+		t.Fatalf("EVENT_CHECKPOINT_REQUEST had empty CheckpointRequestId")
+	}
+
+	select {
+	case result := <-done:
+		t.Fatalf("Checkpoint completed before AckCheckpoint: %+v", result)
+	default:
+	}
+
+	const expectedPosition uint64 = 4242
+	if _, err := client.AckCheckpoint(ctx, &pb.AckCheckpointRequest{
+		VolumeId:       volumeID,
+		RequestId:      event.GetCheckpointRequestId(),
+		StreamPosition: expectedPosition,
+	}); err != nil {
+		t.Fatalf("AckCheckpoint failed: %v", err)
+	}
+
+	select {
+	case result := <-done:
+		if result.err != nil {
+			t.Fatalf("Checkpoint failed: %v", result.err)
+		}
+		if result.response.GetStreamPosition() != expectedPosition {
+			t.Fatalf("Checkpoint StreamPosition = %d, want %d", result.response.GetStreamPosition(), expectedPosition)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for Checkpoint to complete after AckCheckpoint")
+	}
+}
