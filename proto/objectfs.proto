@@ -518,6 +518,9 @@ message GetBlobRequest {
   string sha256 = 1;
   int64 offset = 2;
   int64 limit = 3;
+  // Pack seal time (Unix nanoseconds) from the chunk reference; 0 means no
+  // pack time. The time is a hint and never changes which bytes are returned.
+  int64 pack_time_unix_nano = 4;
 }
 
 message GetBlobResponse {
@@ -536,6 +539,11 @@ message GetManifestResponse {
   repeated string chunk_sha256 = 4;
   bytes inline_data = 5;
   int32 error = 6;
+  // Pack seal times (Unix nanoseconds), paired by index with chunk_sha256:
+  // must be either empty or the same length as chunk_sha256. An empty list
+  // or a zero entry means no pack time. The time is a hint and never changes
+  // which bytes are returned.
+  repeated int64 chunk_pack_time_unix_nano = 7;
 }
 
 message ListVolumesRequest {
