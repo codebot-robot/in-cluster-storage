@@ -25,8 +25,16 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 )
 
+// Options configures backend-specific expectations in RunBackendTests.
+type Options struct {
+	// ExpectListVersion requires ListObjects entries to carry a non-empty
+	// Version matching PutObject and changing across same-size overwrites.
+	// When false, ListObjects entries must leave Version empty ("unknown").
+	ExpectListVersion bool
+}
+
 // RunBackendTests executes the full conformance suite against a Backend implementation.
-func RunBackendTests(t *testing.T, b objectstore.Backend) {
+func RunBackendTests(t *testing.T, b objectstore.Backend, options Options) {
 	ctx := t.Context()
 
 	t.Run("PutAndGet", func(t *testing.T) {
@@ -209,11 +217,13 @@ func RunBackendTests(t *testing.T, b objectstore.Backend) {
 		firstContent := []byte("first object content")
 		secondContent := []byte("second object longer content")
 
-		if _, err := b.PutObject(ctx, "", firstKey, blob.NewByteStreamFromBytes(firstContent)); err != nil {
+		firstVersion, err := b.PutObject(ctx, "", firstKey, blob.NewByteStreamFromBytes(firstContent))
+		if err != nil {
 			t.Fatalf("PutObject %s failed: %v", firstKey, err)
 		}
 
-		if _, err := b.PutObject(ctx, "", secondKey, blob.NewByteStreamFromBytes(secondContent)); err != nil {
+		secondVersion, err := b.PutObject(ctx, "", secondKey, blob.NewByteStreamFromBytes(secondContent))
+		if err != nil {
 			t.Fatalf("PutObject %s failed: %v", secondKey, err)
 		}
 
@@ -241,6 +251,13 @@ func RunBackendTests(t *testing.T, b objectstore.Backend) {
 		if firstEntry.LastModified.IsZero() {
 			t.Errorf("expected non-zero LastModified for first entry")
 		}
+		if options.ExpectListVersion {
+			if firstEntry.Version == "" || firstEntry.Version != firstVersion {
+				t.Errorf("first entry Version = %q, want non-empty %q", firstEntry.Version, firstVersion)
+			}
+		} else if firstEntry.Version != "" {
+			t.Errorf("first entry Version = %q, want empty", firstEntry.Version)
+		}
 
 		if secondEntry.Key != secondKey {
 			t.Errorf("expected second key %s, got %s", secondKey, secondEntry.Key)
@@ -251,9 +268,32 @@ func RunBackendTests(t *testing.T, b objectstore.Backend) {
 		if secondEntry.LastModified.IsZero() {
 			t.Errorf("expected non-zero LastModified for second entry")
 		}
+		if options.ExpectListVersion {
+			if secondEntry.Version == "" || secondEntry.Version != secondVersion {
+				t.Errorf("second entry Version = %q, want non-empty %q", secondEntry.Version, secondVersion)
+			}
+		} else if secondEntry.Version != "" {
+			t.Errorf("second entry Version = %q, want empty", secondEntry.Version)
+		}
 
 		if firstEntry.LastModified.After(secondEntry.LastModified) {
 			t.Errorf("expected LastModified ordered: first (%v) after second (%v)", firstEntry.LastModified, secondEntry.LastModified)
+		}
+
+		if options.ExpectListVersion {
+			// Rewriting with same-length different content must yield a new version in listings.
+			updatedContent := []byte("FIRST object content")
+			updatedVersion, err := b.PutObject(ctx, "", firstKey, blob.NewByteStreamFromBytes(updatedContent))
+			if err != nil {
+				t.Fatalf("overwrite PutObject %s failed: %v", firstKey, err)
+			}
+			entriesAfter, err := b.ListObjects(ctx, "", firstKey)
+			if err != nil || len(entriesAfter) != 1 {
+				t.Fatalf("ListObjects(%s) after overwrite: entries=%v err=%v", firstKey, entriesAfter, err)
+			}
+			if entriesAfter[0].Version == "" || entriesAfter[0].Version != updatedVersion || entriesAfter[0].Version == firstVersion {
+				t.Errorf("overwritten entry Version = %q (put=%q), want distinct from %q", entriesAfter[0].Version, updatedVersion, firstVersion)
+			}
 		}
 	})
 

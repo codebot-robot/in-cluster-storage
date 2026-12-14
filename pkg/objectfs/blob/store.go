@@ -76,6 +76,9 @@ type ObjectEntry struct {
 	Key          string
 	Size         int64
 	LastModified time.Time
+	// Version is an opaque object version identifier returned by the store
+	// (S3 ETag, GCS generation, or backend equivalent). Empty means unknown.
+	Version string
 }
 
 // ObjectStorageBackend is the interface required for blob persistence.

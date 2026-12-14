@@ -253,10 +253,15 @@ func (backend *Backend) ListObjects(ctx context.Context, volumeID, prefix string
 				if objectItem.LastModified != nil {
 					lastModified = *objectItem.LastModified
 				}
+				var version string
+				if objectItem.ETag != nil {
+					version = strings.Trim(*objectItem.ETag, "\"")
+				}
 				matches = append(matches, blob.ObjectEntry{
 					Key:          backend.relativeKey(*objectItem.Key),
 					Size:         objectSize,
 					LastModified: lastModified,
+					Version:      version,
 				})
 			}
 		}

@@ -223,10 +223,15 @@ func (backend *Backend) ListObjects(ctx context.Context, volumeID, prefix string
 		if err != nil {
 			return nil, fmt.Errorf("failed to list gcs objects with prefix %s: %w", fullPrefix, classifyError(ctx, err))
 		}
+		var version string
+		if attrs.Generation != 0 {
+			version = fmt.Sprintf("%d", attrs.Generation)
+		}
 		matches = append(matches, blob.ObjectEntry{
 			Key:          backend.relativeKey(attrs.Name),
 			Size:         attrs.Size,
 			LastModified: attrs.Updated,
+			Version:      version,
 		})
 	}
 	return matches, nil

@@ -18,10 +18,10 @@ package inmemorystorage
 
 import (
 	"context"
-	"crypto/sha256"
 	"fmt"
 	"io"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,12 +33,14 @@ import (
 type memoryObject struct {
 	data    []byte
 	modTime time.Time
+	version string
 }
 
 // Backend is an in-memory implementation of ObjectStorageBackend.
 type Backend struct {
-	mu      sync.RWMutex
-	objects map[string]memoryObject // key: volumeID + "/" + key
+	mu          sync.RWMutex
+	nextVersion uint64
+	objects     map[string]memoryObject // key: volumeID + "/" + key
 }
 
 // New creates a new in-memory object storage backend.
@@ -72,13 +74,15 @@ func (backend *Backend) PutObject(ctx context.Context, volumeID, key string, str
 	if err != nil {
 		return "", err
 	}
+	backend.nextVersion++
+	version := strconv.FormatUint(backend.nextVersion, 10)
 	backend.objects[storageKey] = memoryObject{
 		data:    buf,
 		modTime: time.Now().UTC(),
+		version: version,
 	}
 
-	h := sha256.Sum256(buf)
-	return fmt.Sprintf("%x", h), nil
+	return version, nil
 }
 
 func (backend *Backend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) error {
@@ -130,6 +134,7 @@ func (backend *Backend) ListObjects(ctx context.Context, volumeID, prefix string
 				Key:          storageKey,
 				Size:         int64(len(obj.data)),
 				LastModified: obj.modTime,
+				Version:      obj.version,
 			})
 		}
 	}
