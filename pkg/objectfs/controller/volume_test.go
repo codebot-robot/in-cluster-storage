@@ -93,6 +93,7 @@ func TestMetadataStreamTypeResolution_ReversedTableOrder(t *testing.T) {
 		"objectfs.v1alpha1.FileChunk",
 		"objectfs.v1alpha1.XAttr",
 		VolumeInfoTypeName,
+		VolumeStartTypeName,
 	}
 	for _, name := range streamRecordTypes {
 		oldDefinition, _, okOld := initialRegistry.LookupByName(name)

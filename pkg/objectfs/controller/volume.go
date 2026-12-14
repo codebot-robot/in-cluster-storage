@@ -404,6 +404,9 @@ type Volume struct {
 	snapshotPointers       []*sdsv1.SnapshotPointer
 	replayStartPos         uint64
 	replaySnapshotLocation string
+	startRows              []volumeStartEntry
+	startBoundPosition     uint64
+	startRowWritten        bool
 	liveStats              *pb.VolumeStats
 	debugStatsCheck        *bool
 
@@ -1835,6 +1838,11 @@ func (v *Volume) executeSyncLocked(ctx context.Context, trigger pb.FsyncRequest_
 	return commitSeq, v.finishRealSync(operation, snapshotSeq, nil, snapshotChunks, commitSeq, inodeFilter)
 }
 
+type volumeStartEntry struct {
+	epoch    int64
+	position uint64
+}
+
 type metadataStreamType struct {
 	message   proto.Message
 	keyFields []int32
@@ -1847,6 +1855,7 @@ var metadataStreamTypes = []metadataStreamType{
 	{message: &pb.Content{}, keyFields: []int32{1}},
 	{message: &pb.VolumeStats{}, keyFields: []int32{1}},
 	{message: &pb.XAttr{}, keyFields: pb.XAttrPrimaryKey.FieldNumbers()},
+	{message: &pb.VolumeStart{}, keyFields: pb.VolumeStartPrimaryKey.FieldNumbers()},
 }
 
 func registerMetadataTypes(writer *sds.Writer) error {
@@ -2207,6 +2216,78 @@ func (v *Volume) ResetStream(stream walclient.Stream) error {
 	return v.registerMetadataTypesLocked(context.Background(), nil)
 }
 
+// MetadataPositionSurvived reports whether a barrier-mode metadata operation
+// acknowledged by epoch at stream position survived in this volume's recovered
+// linear history.
+func (v *Volume) MetadataPositionSurvived(epoch int64, position uint64) bool {
+	if epoch == 0 {
+		return true
+	}
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	if epoch == v.stagingEpoch {
+		return true
+	}
+	for i, entry := range v.startRows {
+		if entry.epoch != epoch {
+			continue
+		}
+		if i+1 < len(v.startRows) {
+			return position < v.startRows[i+1].position
+		}
+		return position <= v.startBoundPosition
+	}
+	return false
+}
+
+func (v *Volume) hasStartEpochLocked(epoch int64) bool {
+	for _, entry := range v.startRows {
+		if entry.epoch == epoch {
+			return true
+		}
+	}
+	return false
+}
+
+func (v *Volume) loadStartRowsLocked(ctx context.Context) error {
+	v.startRows = nil
+	if v.metadataView == nil {
+		return nil
+	}
+	rows, err := v.metadataView.ScanSlice(ctx, VolumeStartTypeName, nil)
+	if err != nil {
+		return fmt.Errorf("failed to scan volume starts: %w", err)
+	}
+	for _, row := range rows {
+		start, ok := row.(*pb.VolumeStart)
+		if !ok || start == nil {
+			continue
+		}
+		v.startRows = append(v.startRows, volumeStartEntry{
+			epoch:    int64(start.GetEpoch()),
+			position: start.GetPosition(),
+		})
+	}
+	sort.Slice(v.startRows, func(i, j int) bool {
+		return v.startRows[i].position < v.startRows[j].position
+	})
+	return nil
+}
+
+func (v *Volume) initStartStateLocked(recoveredPosition uint64) {
+	if v.stagingEpoch <= 0 || v.hasStartEpochLocked(v.stagingEpoch) {
+		next := max(v.stagingEpoch, int64(1))
+		for v.hasStartEpochLocked(next) {
+			next++
+		}
+		v.stagingMu.Lock()
+		v.stagingEpoch = next
+		v.stagingMu.Unlock()
+	}
+	v.startBoundPosition = recoveredPosition
+	v.startRowWritten = false
+}
+
 // ConsistencyMode returns the effective consistency mode for this volume.
 // Reads effective.consistencyMode; takes v.mu for reading.
 func (v *Volume) ConsistencyMode() pb.ConsistencyMode {
@@ -2281,9 +2362,23 @@ func (v *Volume) PersistWalDurability(ctx context.Context, durability pb.WalDura
 }
 
 func (v *Volume) commitTxLocked(ctx context.Context, tx *sds.Tx) (uint64, error) {
+	writingStartRow := !v.startRowWritten
+	if writingStartRow {
+		pendingStart := &pb.VolumeStart{
+			Epoch:    proto.Uint64(uint64(v.stagingEpoch)),
+			Position: v.startBoundPosition + 1,
+		}
+		v.recordReadLocked(tx, VolumeStartTypeName, pb.VolumeStartKey(pendingStart.GetEpoch()), nil)
+		if _, err := tx.Insert(ctx, pendingStart); err != nil {
+			return 0, fmt.Errorf("failed to insert volume start row: %w", err)
+		}
+	}
 	commitSeq, err := tx.Commit(ctx)
 	if err != nil {
 		return 0, err
+	}
+	if writingStartRow {
+		v.startRowWritten = true
 	}
 	v.applyTxChangesLocked(ctx, tx)
 	// Advance lastCommitSeq under v.mu when a transaction commits (recovery, replay,
@@ -7432,7 +7527,7 @@ func (v *Volume) restoreSnapshotLocked(ctx context.Context) (initialized bool, e
 	return initialized, nil
 }
 
-func (v *Volume) replayStreamLocked(ctx context.Context, snapPos uint64) (highestReplayedIno uint64, err error) {
+func (v *Volume) replayStreamLocked(ctx context.Context, snapPos uint64) (highestReplayedIno, recoveredCommitSeq uint64, err error) {
 	ctx, span := scoped.StartSpan(ctx, spanVolumeOpenReplay, attribute.Int64(attributeOpenReplayStartPosition, int64(snapPos)))
 	var targetHead uint64
 	var replayedRecords int64
@@ -7442,17 +7537,21 @@ func (v *Volume) replayStreamLocked(ctx context.Context, snapPos uint64) (highes
 	}()
 
 	// Replay stream from snapPos
+	recoveredCommitSeq = snapPos
 	cr := sds.NewChangeReader(record.WithDecoderRegistry(v.metadataStream.Registry()))
 	cr.SetAcceptUnversioned(v.acceptUnversioned)
 	seenSeqs := make(map[uint64]bool)
 	expectedSeq := snapPos + 1
 
-	applyChangeList := func(changes []sds.Change) error {
+	applyChangeList := func(commitSeq uint64, changes []sds.Change) error {
 		if len(changes) == 0 {
 			return nil
 		}
 		if err := v.metadataView.ApplyChangesSync(ctx, changes); err != nil {
 			return fmt.Errorf("failed to apply recovered SDS changes: %w", err)
+		}
+		if commitSeq > recoveredCommitSeq {
+			recoveredCommitSeq = commitSeq
 		}
 		for _, ch := range changes {
 			if ch.Seq > v.lastCommitSeq.Load() {
@@ -7478,14 +7577,14 @@ func (v *Volume) replayStreamLocked(ctx context.Context, snapPos uint64) (highes
 	if targetHead > snapPos {
 		tailIter, err := v.stream.Tail(ctx, snapPos)
 		if err != nil {
-			return 0, fmt.Errorf("failed to tail stream: %w", err)
+			return 0, 0, fmt.Errorf("failed to tail stream: %w", err)
 		}
 		for seq, payload := range tailIter {
 			if seq <= snapPos || seenSeqs[seq] {
 				continue
 			}
 			if seq != expectedSeq {
-				return 0, fmt.Errorf("stream contiguity violation in stream tail: expected seq %d, got %d", expectedSeq, seq)
+				return 0, 0, fmt.Errorf("stream contiguity violation in stream tail: expected seq %d, got %d", expectedSeq, seq)
 			}
 			expectedSeq++
 			seenSeqs[seq] = true
@@ -7496,14 +7595,14 @@ func (v *Volume) replayStreamLocked(ctx context.Context, snapPos uint64) (highes
 			} else if rec.TypeID == record.TypeIDTypeDefinition {
 				if v.metadataView != nil && v.metadataStream != nil {
 					if err := v.metadataView.SyncRegistry(ctx, v.metadataStream.Registry()); err != nil {
-						return 0, fmt.Errorf("failed to sync registry with metadata view during replay: %w", err)
+						return 0, 0, fmt.Errorf("failed to sync registry with metadata view during replay: %w", err)
 					}
 				}
 			} else if rec.TypeID == record.TypeIDSnapshotPointer {
 				if ptr, ok := rec.Message.(*sdsv1.SnapshotPointer); ok && ptr != nil {
 					if ptr.GetRestoredFrom() != "" {
 						if err := v.applyRestoreRecordLocked(ctx, ptr, seq, &highestReplayedIno); err != nil {
-							return 0, err
+							return 0, 0, err
 						}
 						cr.DiscardPending()
 						if seq >= targetHead {
@@ -7516,17 +7615,17 @@ func (v *Volume) replayStreamLocked(ctx context.Context, snapPos uint64) (highes
 			}
 			changes, err := cr.Feed(seq, payload)
 			if err != nil {
-				return 0, fmt.Errorf("failed to feed authoritative record at seq %d: %w", seq, err)
+				return 0, 0, fmt.Errorf("failed to feed authoritative record at seq %d: %w", seq, err)
 			}
-			if err := applyChangeList(changes); err != nil {
-				return 0, err
+			if err := applyChangeList(seq, changes); err != nil {
+				return 0, 0, err
 			}
 			if seq >= targetHead {
 				break
 			}
 		}
 		if expectedSeq-1 < targetHead {
-			return 0, fmt.Errorf("failed to recover stream: expected head %d but only reached %d", targetHead, expectedSeq-1)
+			return 0, 0, fmt.Errorf("failed to recover stream: expected head %d but only reached %d", targetHead, expectedSeq-1)
 		}
 	}
 
@@ -7537,7 +7636,7 @@ func (v *Volume) replayStreamLocked(ctx context.Context, snapPos uint64) (highes
 			continue
 		}
 		if rec.StreamSeq != expectedSeq {
-			return 0, fmt.Errorf("stream contiguity violation in local recovered records: expected seq %d, got %d", expectedSeq, rec.StreamSeq)
+			return 0, 0, fmt.Errorf("stream contiguity violation in local recovered records: expected seq %d, got %d", expectedSeq, rec.StreamSeq)
 		}
 		expectedSeq++
 		seenSeqs[rec.StreamSeq] = true
@@ -7548,14 +7647,14 @@ func (v *Volume) replayStreamLocked(ctx context.Context, snapPos uint64) (highes
 		} else if r.TypeID == record.TypeIDTypeDefinition {
 			if v.metadataView != nil && v.metadataStream != nil {
 				if err := v.metadataView.SyncRegistry(ctx, v.metadataStream.Registry()); err != nil {
-					return 0, fmt.Errorf("failed to sync registry with metadata view during replay: %w", err)
+					return 0, 0, fmt.Errorf("failed to sync registry with metadata view during replay: %w", err)
 				}
 			}
 		} else if r.TypeID == record.TypeIDSnapshotPointer {
 			if ptr, ok := r.Message.(*sdsv1.SnapshotPointer); ok && ptr != nil {
 				if ptr.GetRestoredFrom() != "" {
 					if err := v.applyRestoreRecordLocked(ctx, ptr, rec.StreamSeq, &highestReplayedIno); err != nil {
-						return 0, err
+						return 0, 0, err
 					}
 					cr.DiscardPending()
 					continue
@@ -7565,15 +7664,15 @@ func (v *Volume) replayStreamLocked(ctx context.Context, snapPos uint64) (highes
 		}
 		changes, err := cr.Feed(rec.StreamSeq, rec.Payload)
 		if err != nil {
-			return 0, fmt.Errorf("failed to feed local recovered record at seq %d: %w", rec.StreamSeq, err)
+			return 0, 0, fmt.Errorf("failed to feed local recovered record at seq %d: %w", rec.StreamSeq, err)
 		}
-		if err := applyChangeList(changes); err != nil {
-			return 0, err
+		if err := applyChangeList(rec.StreamSeq, changes); err != nil {
+			return 0, 0, err
 		}
 	}
 
 	cr.DiscardPending()
-	return highestReplayedIno, nil
+	return highestReplayedIno, recoveredCommitSeq, nil
 }
 
 func (v *Volume) loadFromBackendMetadataLocked(ctx context.Context) error {
@@ -7581,7 +7680,7 @@ func (v *Volume) loadFromBackendMetadataLocked(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	highestReplayedIno, err := v.replayStreamLocked(ctx, v.replayStartPos)
+	highestReplayedIno, recoveredCommitSeq, err := v.replayStreamLocked(ctx, v.replayStartPos)
 	if err != nil {
 		return err
 	}
@@ -7634,6 +7733,11 @@ func (v *Volume) loadFromBackendMetadataLocked(ctx context.Context) error {
 	}
 
 	v.initLiveStatsLocked()
+
+	if err := v.loadStartRowsLocked(ctx); err != nil {
+		return err
+	}
+	v.initStartStateLocked(recoveredCommitSeq)
 
 	cleanedCount, err := v.cleanOrphanInodesLocked(ctx)
 	if err != nil {

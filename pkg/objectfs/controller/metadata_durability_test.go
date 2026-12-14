@@ -242,6 +242,105 @@ func TestMetadataDurability_BarrierMode_StopCollectsDurability(t *testing.T) {
 	}
 }
 
+func TestVolumeStartHistory(t *testing.T) {
+	ctx := t.Context()
+	backend := NewMemoryBackend()
+	bufferDirectory := t.TempDir()
+	bufferServer, bufferCleanup := buffertest.Start(ctx, t, buffertest.WithBackend(backend), buffertest.WithDataDir(bufferDirectory))
+	volumeID := "vol-start-history"
+
+	openServer := func(activeBuffer *buffertest.BufferTest) (*Server, *Volume) {
+		server := NewTestServer(t, backend,
+			WithServerWAL(t.TempDir(), activeBuffer.Target, walclient.Witness),
+			WithServerWALDialOptions(activeBuffer.DialOpts...),
+			WithServerMetadataDurability(pb.MetadataDurability_BARRIER),
+		)
+		volume, err := server.getOrCreateVolume(ctx, volumeID)
+		if err != nil {
+			t.Fatalf("getOrCreateVolume: %v", err)
+		}
+		return server, volume
+	}
+	createFile := func(server *Server, name string) uint64 {
+		response, err := server.CreateFile(ctx, &pb.CreateFileRequest{VolumeId: volumeID, ParentInode: 1, Name: name, Mode: 0644})
+		if err != nil || response.GetError() != 0 {
+			t.Fatalf("CreateFile %s: err=%v errno=%d", name, err, response.GetError())
+		}
+		return response.GetStreamPosition()
+	}
+
+	// 1. Clean restart: replicated create survives on the next start.
+	server1, volume1 := openServer(bufferServer)
+	epoch1 := volume1.stagingEpoch
+	position1 := createFile(server1, "survived1.txt")
+	if err := server1.Close(); err != nil {
+		t.Fatalf("server1.Close: %v", err)
+	}
+
+	server2, volume2 := openServer(bufferServer)
+	if !volume2.MetadataPositionSurvived(epoch1, position1) {
+		t.Fatalf("clean restart: expected (epoch1=%d, position1=%d) to survive", epoch1, position1)
+	}
+	epoch2 := volume2.stagingEpoch
+	durablePosition2 := createFile(server2, "durable2.txt")
+	if response, err := server2.Fsync(ctx, &pb.FsyncRequest{VolumeId: volumeID, Inode: 1, Blocking: true}); err != nil || response.GetError() != 0 {
+		t.Fatalf("server2 Fsync: err=%v response=%v", err, response)
+	}
+
+	// 2. Cut replication by stopping the buffer, create locally, and drop server2 without flushing.
+	bufferCleanup()
+	lostPosition2 := createFile(server2, "lost2.txt")
+	if err := volume2.Stream().Close(); err != nil {
+		t.Fatalf("volume2.Stream().Close: %v", err)
+	}
+	if err := volume2.Close(); err != nil {
+		t.Fatalf("volume2.Close: %v", err)
+	}
+
+	// 3. Restart buffer and open server3 on an empty local dir: durable2 survived, lost2 did not.
+	bufferServer2, bufferCleanup2 := buffertest.Start(ctx, t, buffertest.WithBackend(backend), buffertest.WithDataDir(bufferDirectory))
+	t.Cleanup(bufferCleanup2)
+
+	server3, volume3 := openServer(bufferServer2)
+	if !volume3.MetadataPositionSurvived(epoch1, position1) {
+		t.Fatalf("after failover: expected (epoch1=%d, position1=%d) to survive", epoch1, position1)
+	}
+	if !volume3.MetadataPositionSurvived(epoch2, durablePosition2) {
+		t.Fatalf("after failover: expected (epoch2=%d, durablePosition2=%d) to survive", epoch2, durablePosition2)
+	}
+	if volume3.MetadataPositionSurvived(epoch2, lostPosition2) {
+		t.Fatalf("after failover: expected lost (epoch2=%d, lostPosition2=%d) to fail", epoch2, lostPosition2)
+	}
+	if volume3.MetadataPositionSurvived(epoch2+9999, 1) {
+		t.Fatal("expected unknown epoch to fail")
+	}
+
+	// 4. Restart from a snapshot (without trimming): server4 loads from snapshot and keeps the start table.
+	createFile(server3, "after3.txt")
+	if _, err := server3.CreateSnapshot(ctx, &pb.CreateSnapshotRequest{VolumeId: volumeID}); err != nil {
+		t.Fatalf("CreateSnapshot: %v", err)
+	}
+	if err := server3.Close(); err != nil {
+		t.Fatalf("server3.Close: %v", err)
+	}
+
+	server4, volume4 := openServer(bufferServer2)
+	t.Cleanup(func() {
+		if err := server4.Close(); err != nil {
+			t.Errorf("server4.Close: %v", err)
+		}
+	})
+	if volume4.replaySnapshotLocation == "" {
+		t.Fatal("expected server4 to load from snapshot")
+	}
+	if !volume4.MetadataPositionSurvived(epoch1, position1) || !volume4.MetadataPositionSurvived(epoch2, durablePosition2) {
+		t.Fatal("after snapshot restore: expected surviving start positions to remain valid")
+	}
+	if volume4.MetadataPositionSurvived(epoch2, lostPosition2) {
+		t.Fatal("after snapshot restore: expected lost position to remain invalid")
+	}
+}
+
 // runBenchmarkCreateFile measures CreateFile performance across b.N iterations under
 // the specified metadata durability mode. Takes no locks.
 func runBenchmarkCreateFile(b *testing.B, mode pb.MetadataDurability) {

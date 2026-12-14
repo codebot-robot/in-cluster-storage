@@ -27,6 +27,7 @@ const (
 	FileChunkTypeName   = "objectfs.v1alpha1.FileChunk"
 	VolumeStatsTypeName = "objectfs.v1alpha1.VolumeStats"
 	VolumeInfoTypeName  = "objectfs.v1alpha1.VolumeInfo"
+	VolumeStartTypeName = "objectfs.v1alpha1.VolumeStart"
 	VolumeStatsRowName  = "volume"
 )
 
@@ -155,7 +156,7 @@ func UpdateVolumeStats(stats, before, after proto.Message) error {
 
 	default:
 		typeName := string(target.ProtoReflect().Descriptor().FullName())
-		if typeName == VolumeStatsTypeName || typeName == VolumeInfoTypeName {
+		if typeName == VolumeStatsTypeName || typeName == VolumeInfoTypeName || typeName == VolumeStartTypeName {
 			return nil
 		}
 		return fmt.Errorf("unexpected message type for stats update: %T (%s)", target, typeName)
