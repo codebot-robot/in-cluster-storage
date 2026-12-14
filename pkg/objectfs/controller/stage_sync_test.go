@@ -26,7 +26,6 @@ import (
 	"iter"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -118,17 +117,15 @@ func (b *recordingBackend) getPackCount() int {
 
 func (b *recordingBackend) getChunkCount() int {
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	packKeys := append([]string(nil), b.packKeys...)
+	b.mu.Unlock()
 	totalChunks := 0
-	for _, key := range b.packKeys {
+	for _, key := range packKeys {
 		if strings.HasSuffix(key, ".pack") {
-			baseName := filepath.Base(key)
-			trimmed := strings.TrimSuffix(baseName, ".pack")
-			lastDash := strings.LastIndex(trimmed, "-")
-			if lastDash != -1 {
-				count, err := strconv.Atoi(trimmed[lastDash+1:])
-				if err == nil {
-					totalChunks += count
+			var buffer bytes.Buffer
+			if err := b.ObjectStorageBackend.GetObject(context.Background(), "", key, 0, 0, &buffer); err == nil {
+				if packFile, err := blob.DecodePackTable(&buffer); err == nil {
+					totalChunks += len(packFile.Entries)
 				}
 			}
 		} else {

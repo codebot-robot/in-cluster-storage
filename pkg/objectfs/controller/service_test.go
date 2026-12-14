@@ -1219,10 +1219,10 @@ func TestSnapshotCreationAndRecovery(t *testing.T) {
 		t.Fatalf("Expected index snapshot in backend under streams/: %v", err)
 	}
 
-	// 2. Blobs exist in blobs/ (packfiles or standalone)
-	blobObjects, err := backend.ListObjects(ctx, "", "blobs/")
-	if err != nil || len(blobObjects) == 0 {
-		t.Fatalf("Expected blobs in backend under blobs/, got: %v (err=%v)", blobObjects, err)
+	// 2. Packfiles exist in packs/<volume>/
+	packObjects, err := backend.ListObjects(ctx, "", "packs/"+volumeID+"/")
+	if err != nil || len(packObjects) == 0 {
+		t.Fatalf("Expected packs in backend under packs/%s/, got: %v (err=%v)", volumeID, packObjects, err)
 	}
 
 	// 3. List snapshots returns the snapshot
@@ -4972,7 +4972,7 @@ func TestServerMetadataDirPersistenceAcrossRestart(t *testing.T) {
 	if _, err := os.Stat(sqlitePath); err != nil {
 		t.Fatalf("Expected SQLite DB at %s, got error: %v", sqlitePath, err)
 	}
-	if err := server1.blobStore.PutBlobs(ctx, map[string]blob.ByteStream{
+	if err := server1.blobStore.PutBlobs(ctx, volumeID, server1.blobStore.Now(), map[string]blob.ByteStream{
 		"pack-table-cache": blob.NewByteStreamFromBytes([]byte("pack-table-cache")),
 	}); err != nil {
 		t.Fatalf("PutBlobs failed on server1: %v", err)
@@ -5467,7 +5467,7 @@ func TestChunkFetchFailurePropagated(t *testing.T) {
 	legacyData := []byte("legacy-whole-file-content")
 	legacySha := fmt.Sprintf("%x", sha256.Sum256(legacyData))
 	vol.mu.Lock()
-	err = vol.blobStore.PutBlobs(ctx, map[string]blob.ByteStream{
+	err = vol.blobStore.PutBlobs(ctx, vol.volumeID, vol.blobStore.Now(), map[string]blob.ByteStream{
 		legacySha: blob.NewByteStreamFromBytes(legacyData),
 	})
 	vol.mu.Unlock()

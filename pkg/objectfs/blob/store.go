@@ -169,6 +169,11 @@ func (s *Store) SetClock(clock Clock) {
 	}
 }
 
+// Now returns the current time from the store's clock.
+func (s *Store) Now() time.Time {
+	return s.now()
+}
+
 func (s *Store) now() time.Time {
 	if s.clock != nil {
 		return s.clock.Now()
@@ -184,9 +189,10 @@ func (s *Store) packKey(packID string, count int) string {
 	return path.Join("blobs", fmt.Sprintf("%s-%d.pack", packID, count))
 }
 
-// PackKey returns the object storage key for a packfile with the given ID and item count.
-func (s *Store) PackKey(packID string, count int) string {
-	return s.packKey(packID, count)
+// PackKey returns the object storage key for a volume packfile covering the
+// inclusive Unix-nanosecond range [first, last] with the given content hash.
+func PackKey(volumeID string, first, last time.Time, hash string) string {
+	return path.Join("packs", volumeID, fmt.Sprintf("%019d-%019d-%s.pack", first.UnixNano(), last.UnixNano(), hash))
 }
 
 // UnregisterLocalPack removes local pack retention for the given key.
@@ -221,9 +227,15 @@ func (s *Store) PutPackFile(ctx context.Context, packKey string, stream ByteStre
 }
 
 // PutBlobs writes a batch of blobs: large blobs are written standalone loose blobs and smaller blobs are grouped into a packfile.
-func (s *Store) PutBlobs(ctx context.Context, blobs map[string]ByteStream) error {
+func (s *Store) PutBlobs(ctx context.Context, volumeID string, packTime time.Time, blobs map[string]ByteStream) error {
 	if len(blobs) == 0 {
 		return nil
+	}
+	if volumeID == "" {
+		return errors.New("volumeID is required")
+	}
+	if packTime.UnixNano() < 0 {
+		return fmt.Errorf("pack time %v must not precede the Unix epoch", packTime)
 	}
 
 	var smallInputs []*EncodedBlob
@@ -264,7 +276,6 @@ func (s *Store) PutBlobs(ctx context.Context, blobs map[string]ByteStream) error
 		return nil
 	}
 
-	packID := fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("pack-%d-%d", len(smallInputs), time.Now().UnixNano()))))
 	tempPackFile, err := tempfile.Create("", "objectfs-pack-write-*")
 	if err != nil {
 		return fmt.Errorf("failed to create temp file for packfile: %w", err)
@@ -276,16 +287,21 @@ func (s *Store) PutBlobs(ctx context.Context, blobs map[string]ByteStream) error
 		return fmt.Errorf("failed to write packfile: %w", err)
 	}
 
-	fileInfo, err := tempPackFile.Stat()
+	if _, err := tempPackFile.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("failed to seek temp packfile: %w", err)
+	}
+	packHasher := sha256.New()
+	packSize, err := io.Copy(packHasher, tempPackFile.File)
 	if err != nil {
-		return fmt.Errorf("failed to stat temp packfile: %w", err)
+		return fmt.Errorf("failed to hash temp packfile: %w", err)
 	}
 	if _, err := tempPackFile.Seek(0, io.SeekStart); err != nil {
 		return fmt.Errorf("failed to seek temp packfile: %w", err)
 	}
 
-	packStream := NewByteStreamFromReadSeekCloser(tempPackFile, fileInfo.Size())
-	packFileKey := s.packKey(packID, len(smallInputs))
+	packHash := fmt.Sprintf("%x", packHasher.Sum(nil))
+	packStream := NewByteStreamFromReadSeekCloser(tempPackFile, packSize)
+	packFileKey := PackKey(volumeID, packTime, packTime, packHash)
 	if _, err := s.backend.PutObject(ctx, "", packFileKey, packStream); err != nil {
 		return fmt.Errorf("failed to write packfile %s to backend: %w", packFileKey, err)
 	}
@@ -346,30 +362,38 @@ func (s *Store) refreshIndexes(ctx context.Context) (err error) {
 		scoped.EndSpan(span, &err)
 	}()
 
-	objects, err := s.backend.ListObjects(ctx, "", "blobs/")
+	blobObjects, err := s.backend.ListObjects(ctx, "", "blobs/")
 	if err != nil {
 		scoped.Log(ctx).Error(err, "failed to list blobs during RefreshIndexes")
 		return fmt.Errorf("failed to list blobs: %w", err)
 	}
-	objectsListed = int64(len(objects))
+	packObjects, err := s.backend.ListObjects(ctx, "", "packs/")
+	if err != nil {
+		scoped.Log(ctx).Error(err, "failed to list packs during RefreshIndexes")
+		return fmt.Errorf("failed to list packs: %w", err)
+	}
+	objectsListed = int64(len(blobObjects) + len(packObjects))
 
 	s.mu.Lock()
 	cache := s.tableCache
 	var activeCacheKeys map[string]struct{}
 	if cache != nil {
-		activeCacheKeys = make(map[string]struct{}, len(objects))
+		activeCacheKeys = make(map[string]struct{}, objectsListed)
 	}
 	var pendingPacks []string
-	for _, objectEntry := range objects {
+	recordPack := func(objectKey string) {
+		packsListed++
+		if cache != nil {
+			activeCacheKeys[path.Base(objectKey)] = struct{}{}
+		}
+		if _, exists := s.packIndexes[objectKey]; !exists {
+			pendingPacks = append(pendingPacks, objectKey)
+		}
+	}
+	for _, objectEntry := range blobObjects {
 		objectKey := objectEntry.Key
 		if strings.HasSuffix(objectKey, ".pack") {
-			packsListed++
-			if cache != nil {
-				activeCacheKeys[path.Base(objectKey)] = struct{}{}
-			}
-			if _, exists := s.packIndexes[objectKey]; !exists {
-				pendingPacks = append(pendingPacks, objectKey)
-			}
+			recordPack(objectKey)
 			continue
 		}
 		baseName := strings.TrimPrefix(objectKey, "blobs/")
@@ -380,6 +404,11 @@ func (s *Store) refreshIndexes(ctx context.Context) (err error) {
 					IsStandalone: true,
 				}
 			}
+		}
+	}
+	for _, objectEntry := range packObjects {
+		if strings.HasSuffix(objectEntry.Key, ".pack") {
+			recordPack(objectEntry.Key)
 		}
 	}
 	s.mu.Unlock()

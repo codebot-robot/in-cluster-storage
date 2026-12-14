@@ -17,8 +17,12 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"testing"
@@ -342,4 +346,69 @@ func createAndUploadPack(t *testing.T, server *Server, volume *Volume, filePath 
 	}
 	waitForPackState(t, volume, packID, packUploaded)
 	return inodeID
+}
+
+func TestSync_UploadsPackUnderVolumePrefix(t *testing.T) {
+	ctx := t.Context()
+	sealedAt := time.Date(2026, 12, 14, 15, 0, 0, 123456789, time.UTC)
+	clock := &testClock{now: sealedAt}
+	backend := NewMemoryBackend()
+	server := NewTestServer(t, backend, WithServerClock(clock))
+	defer func() {
+		if closeError := server.Close(); closeError != nil {
+			t.Errorf("server.Close failed: %v", closeError)
+		}
+	}()
+
+	volumeID := "pack-key-vol"
+	volume, err := server.getOrCreateVolume(ctx, volumeID)
+	if err != nil {
+		t.Fatalf("getOrCreateVolume failed: %v", err)
+	}
+	createResponse, err := testCreateFile(ctx, server, volumeID, "/data.bin", 0644, nil, 0, 0)
+	if err != nil || createResponse.GetError() != 0 {
+		t.Fatalf("CreateFile failed: %v", err)
+	}
+	inodeID := createResponse.GetAttr().GetInode().GetIno()
+
+	payload := bytes.Repeat([]byte("pack-time-payload-"), 512)
+	if _, _, _, _, err := volume.WriteFileWithEpoch(ctx, inodeID, 0, payload, pb.WriteMode_LAZY); err != nil {
+		t.Fatalf("WriteFileWithEpoch failed: %v", err)
+	}
+	if err := volume.Fsync(ctx, inodeID); err != nil {
+		t.Fatalf("Fsync failed: %v", err)
+	}
+
+	entries, err := backend.ListObjects(ctx, "", "packs/"+volumeID+"/")
+	if err != nil {
+		t.Fatalf("ListObjects failed: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 pack under packs/%s/, got %v", volumeID, entries)
+	}
+
+	var packBytes bytes.Buffer
+	if err := backend.GetObject(ctx, "", entries[0].Key, 0, 0, &packBytes); err != nil {
+		t.Fatalf("GetObject(%s) failed: %v", entries[0].Key, err)
+	}
+	packHash := fmt.Sprintf("%x", sha256.Sum256(packBytes.Bytes()))
+	wantKey := fmt.Sprintf("packs/%s/%019d-%019d-%s.pack", volumeID, sealedAt.UnixNano(), sealedAt.UnixNano(), packHash)
+	if entries[0].Key != wantKey {
+		t.Fatalf("pack key = %q, want %q", entries[0].Key, wantKey)
+	}
+
+	freshStore := blob.NewStore(backend, 0)
+	chunkSHA := fmt.Sprintf("%x", sha256.Sum256(payload))
+	stream, err := freshStore.GetBlob(ctx, chunkSHA)
+	if err != nil {
+		t.Fatalf("freshStore.GetBlob(%s) failed: %v", chunkSHA, err)
+	}
+	got, readErr := io.ReadAll(stream)
+	closeErr := stream.Close()
+	if readErr != nil || closeErr != nil {
+		t.Fatalf("reading blob failed: read=%v close=%v", readErr, closeErr)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("read back %d bytes, want %d matching bytes", len(got), len(payload))
+	}
 }

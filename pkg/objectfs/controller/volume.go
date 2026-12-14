@@ -150,6 +150,7 @@ type packInfo struct {
 	liveReferences int
 	state          packState
 	key            string
+	sealedAt       time.Time
 	uploadError    error
 }
 
@@ -1274,6 +1275,13 @@ func (v *Volume) FsyncWithEpoch(ctx context.Context, inodeID uint64, blocking bo
 	}
 }
 
+func (v *Volume) now() time.Time {
+	if v.blobStore != nil {
+		return v.blobStore.Now()
+	}
+	return time.Now()
+}
+
 func (v *Volume) sealActivePackLocked(ctx context.Context) error {
 	_, span := scoped.StartSpan(ctx, spanVolumeSyncSeal)
 	defer span.End()
@@ -1281,6 +1289,9 @@ func (v *Volume) sealActivePackLocked(ctx context.Context) error {
 	if v.activePack != nil {
 		if err := v.activePack.Seal(ctx); err != nil {
 			return fmt.Errorf("failed to seal active pack: %w", err)
+		}
+		if info, ok := v.packs[v.activePackID]; ok {
+			info.sealedAt = v.now()
 		}
 		v.activePack = nil
 	}
@@ -4115,7 +4126,7 @@ func (v *Volume) CreateFile(ctx context.Context, request *pb.CreateFileRequest) 
 				}
 
 				if v.blobStore != nil && len(blobsMap) > 0 {
-					if err := v.blobStore.PutBlobs(ctx, blobsMap); err != nil {
+					if err := v.blobStore.PutBlobs(ctx, v.volumeID, v.now(), blobsMap); err != nil {
 						return nil, nil, fmt.Errorf("failed to upload blobs: %w", err)
 					}
 				}
@@ -4221,7 +4232,7 @@ func (v *Volume) CreateFile(ctx context.Context, request *pb.CreateFileRequest) 
 				}
 
 				if v.blobStore != nil && len(blobsMap) > 0 {
-					if err := v.blobStore.PutBlobs(ctx, blobsMap); err != nil {
+					if err := v.blobStore.PutBlobs(ctx, v.volumeID, v.now(), blobsMap); err != nil {
 						return nil, nil, fmt.Errorf("failed to upload blobs: %w", err)
 					}
 				}
@@ -4916,12 +4927,22 @@ func (v *Volume) uploadPackFile(ctx context.Context, packID uint64) (string, err
 	v.stagingMu.Lock()
 	info, ok := v.packs[packID]
 	closeContext := v.uploadContext
+	var sealedAt time.Time
+	if ok {
+		sealedAt = info.sealedAt
+	}
 	v.stagingMu.Unlock()
 	if !ok || info.pack == nil {
 		return "", fmt.Errorf("pack %d not found", packID)
 	}
 	if v.blobStore == nil {
 		return "", nil
+	}
+	if sealedAt.IsZero() {
+		return "", fmt.Errorf("pack %d has unset seal time", packID)
+	}
+	if sealedAt.UnixNano() < 0 {
+		return "", fmt.Errorf("pack %d seal time %v must not precede the Unix epoch", packID, sealedAt)
 	}
 	putContext, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -4943,8 +4964,8 @@ func (v *Volume) uploadPackFile(ctx context.Context, packID uint64) (string, err
 		errutil.CloseAndLog(file, "pack file")
 		return "", fmt.Errorf("failed seeking sealed pack %s: %w", packPath, seekErr)
 	}
-	packIDString := hex.EncodeToString(hasher.Sum(nil))
-	packKey := v.blobStore.PackKey(packIDString, pack.Count())
+	packHash := hex.EncodeToString(hasher.Sum(nil))
+	packKey := blob.PackKey(v.volumeID, sealedAt, sealedAt, packHash)
 	packStream := blob.NewByteStreamFromFile(file, pack.ByteSize(), false)
 
 	uploadStartTime := time.Now()
@@ -5060,6 +5081,9 @@ func (v *Volume) appendChunkLocked(ctx context.Context, data []byte) (stagedChun
 		entryCount := v.activePack.Count()
 		if sealErr := v.activePack.Seal(ctx); sealErr != nil {
 			return stagedChunkReference{}, fmt.Errorf("failed sealing full pack: %w", sealErr)
+		}
+		if info, ok := v.packs[sealedPackID]; ok {
+			info.sealedAt = v.now()
 		}
 		v.slotSeals++
 		v.activePack = nil
@@ -5575,7 +5599,7 @@ func (v *Volume) truncateFileAttempt(ctx context.Context, inodeID uint64, size i
 					chunkSha := fmt.Sprintf("%x", sha256.Sum256(truncatedData))
 					node.Chunks[uint32(lastIdx)] = chunkSha
 					if v.blobStore != nil {
-						if err := v.blobStore.PutBlobs(ctx, map[string]blob.ByteStream{
+						if err := v.blobStore.PutBlobs(ctx, v.volumeID, v.now(), map[string]blob.ByteStream{
 							chunkSha: blob.NewByteStreamFromBytes(truncatedData),
 						}); err != nil {
 							return nil, nil, fmt.Errorf("failed to upload truncated chunk: %w", err)
@@ -5785,7 +5809,7 @@ func (v *Volume) punchHoleAttempt(ctx context.Context, inodeID uint64, offset, l
 				truncatedC0 := c0[:c0Len]
 				sha0 := fmt.Sprintf("%x", sha256.Sum256(truncatedC0))
 				if v.blobStore != nil {
-					if err := v.blobStore.PutBlobs(ctx, map[string]blob.ByteStream{
+					if err := v.blobStore.PutBlobs(ctx, v.volumeID, v.now(), map[string]blob.ByteStream{
 						sha0: blob.NewByteStreamFromBytes(truncatedC0),
 					}); err != nil {
 						return nil, nil, fmt.Errorf("failed to upload chunk 0: %w", err)
@@ -5878,7 +5902,7 @@ func (v *Volume) punchHoleAttempt(ctx context.Context, inodeID uint64, offset, l
 							chunkSha := fmt.Sprintf("%x", sha256.Sum256(chunkData))
 							node.Chunks[uint32(i)] = chunkSha
 							if v.blobStore != nil {
-								if err := v.blobStore.PutBlobs(ctx, map[string]blob.ByteStream{
+								if err := v.blobStore.PutBlobs(ctx, v.volumeID, v.now(), map[string]blob.ByteStream{
 									chunkSha: blob.NewByteStreamFromBytes(chunkData),
 								}); err != nil {
 									return nil, nil, fmt.Errorf("failed to upload modified chunk %d: %w", i, err)

@@ -277,7 +277,7 @@ func TestRefreshIndexes_Span(t *testing.T) {
 
 	// Seed pack 1 (2 blobs) and warm the local pack table cache with it.
 	writerStore := NewStore(backend, 0)
-	if err := writerStore.PutBlobs(ctx, map[string]ByteStream{
+	if err := writerStore.PutBlobs(ctx, "test-volume", writerStore.Now(), map[string]ByteStream{
 		"blob-a": NewByteStreamFromBytes([]byte("pack-one-blob-a")),
 		"blob-b": NewByteStreamFromBytes([]byte("pack-one-blob-b")),
 	}); err != nil {
@@ -290,13 +290,13 @@ func TestRefreshIndexes_Span(t *testing.T) {
 	}
 
 	// Seed pack 2 (1 blob, uncached) and 1 standalone loose blob.
-	if err := writerStore.PutBlobs(ctx, map[string]ByteStream{
+	if err := writerStore.PutBlobs(ctx, "test-volume", writerStore.Now(), map[string]ByteStream{
 		"blob-c": NewByteStreamFromBytes([]byte("pack-two-blob-c")),
 	}); err != nil {
 		t.Fatalf("PutBlobs pack 2: %v", err)
 	}
 	looseStore := NewStore(backend, 1)
-	if err := looseStore.PutBlobs(ctx, map[string]ByteStream{
+	if err := looseStore.PutBlobs(ctx, "test-volume", looseStore.Now(), map[string]ByteStream{
 		"loose": NewByteStreamFromBytes([]byte("standalone-loose-blob")),
 	}); err != nil {
 		t.Fatalf("PutBlobs loose: %v", err)

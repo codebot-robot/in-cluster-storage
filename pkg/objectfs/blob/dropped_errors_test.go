@@ -122,7 +122,7 @@ func TestPutBlobs_LooseBlob_BackendFailure(t *testing.T) {
 		"large": NewByteStreamFromBytes(largeData),
 	}
 
-	err := store.PutBlobs(ctx, batch)
+	err := store.PutBlobs(ctx, "test-volume", store.Now(), batch)
 	if err == nil {
 		t.Fatal("expected PutBlobs to fail on backend PutObject error, got nil")
 	}
@@ -152,7 +152,7 @@ func TestPutBlobs_LooseBlob_CloseFailure(t *testing.T) {
 		"large": fStream,
 	}
 
-	err := store.PutBlobs(ctx, batch)
+	err := store.PutBlobs(ctx, "test-volume", store.Now(), batch)
 	if err == nil {
 		t.Fatal("expected PutBlobs to fail when looseStream.Close fails, got nil")
 	}
@@ -175,7 +175,7 @@ func TestPutBlobs_Packfile_BackendFailure(t *testing.T) {
 		"small": NewByteStreamFromBytes(smallData),
 	}
 
-	err := store.PutBlobs(ctx, batch)
+	err := store.PutBlobs(ctx, "test-volume", store.Now(), batch)
 	if err == nil {
 		t.Fatal("expected PutBlobs to fail on backend PutObject error for packfile, got nil")
 	}
@@ -193,7 +193,7 @@ func TestGetBlob_CorruptStandaloneLooseBlob_FallbackToPack(t *testing.T) {
 	blobSHA := fmt.Sprintf("%x", sha256.Sum256(blobData))
 
 	// Put blob into packfile first
-	if err := store.PutBlobs(ctx, map[string]ByteStream{
+	if err := store.PutBlobs(ctx, "test-volume", store.Now(), map[string]ByteStream{
 		blobSHA: NewByteStreamFromBytes(blobData),
 	}); err != nil {
 		t.Fatalf("PutBlobs failed: %v", err)
@@ -303,13 +303,13 @@ func TestGetBlob_IndexedPackMissingNotReportedAsNotFound(t *testing.T) {
 
 	data := []byte("blob-in-deleted-pack")
 	blobSHA := fmt.Sprintf("%x", sha256.Sum256(data))
-	if err := store.PutBlobs(ctx, map[string]ByteStream{
+	if err := store.PutBlobs(ctx, "test-volume", store.Now(), map[string]ByteStream{
 		blobSHA: NewByteStreamFromBytes(data),
 	}); err != nil {
 		t.Fatalf("PutBlobs failed: %v", err)
 	}
 
-	entries, err := backend.ListObjects(ctx, "", "blobs/")
+	entries, err := backend.ListObjects(ctx, "", "packs/")
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("ListObjects = (%v, %v), want 1 pack entry", entries, err)
 	}
@@ -335,8 +335,8 @@ func TestRefreshIndexes_UnreadablePackReturnsError(t *testing.T) {
 		corruptPackKey string
 		corruptFirst   bool
 	}{
-		{name: "CorruptBeforeValid", corruptPackKey: "blobs/-corrupt.pack", corruptFirst: true},
-		{name: "ValidBeforeCorrupt", corruptPackKey: "blobs/z-corrupt.pack", corruptFirst: false},
+		{name: "CorruptBeforeValid", corruptPackKey: "packs/test-volume/0000000000000000000-0000000000000000000-corrupt.pack", corruptFirst: true},
+		{name: "ValidBeforeCorrupt", corruptPackKey: "packs/test-volume/9999999999999999999-9999999999999999999-corrupt.pack", corruptFirst: false},
 	}
 
 	for _, testCase := range cases {
@@ -348,7 +348,7 @@ func TestRefreshIndexes_UnreadablePackReturnsError(t *testing.T) {
 			// Write a valid packfile with one blob.
 			validData := []byte("valid-blob-data")
 			validSHA := fmt.Sprintf("%x", sha256.Sum256(validData))
-			if err := store.PutBlobs(ctx, map[string]ByteStream{
+			if err := store.PutBlobs(ctx, "test-volume", store.Now(), map[string]ByteStream{
 				validSHA: NewByteStreamFromBytes(validData),
 			}); err != nil {
 				t.Fatalf("PutBlobs failed: %v", err)
@@ -360,7 +360,7 @@ func TestRefreshIndexes_UnreadablePackReturnsError(t *testing.T) {
 				t.Fatalf("PutObject corrupt pack failed: %v", err)
 			}
 
-			entries, err := backend.ListObjects(ctx, "", "blobs/")
+			entries, err := backend.ListObjects(ctx, "", "packs/")
 			if err != nil || len(entries) != 2 {
 				t.Fatalf("ListObjects = (%v, %v), want 2 entries", entries, err)
 			}
