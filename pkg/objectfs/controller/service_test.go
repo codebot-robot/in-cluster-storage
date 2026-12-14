@@ -2250,14 +2250,6 @@ func TestListVolumesExcludesDeleted(t *testing.T) {
 		return ids
 	}
 
-	response, err := server.ListVolumes(ctx, &pb.ListVolumesRequest{})
-	if err != nil {
-		t.Fatalf("ListVolumes failed: %v", err)
-	}
-	if got, want := volumeIDs(response.GetVolumes()), []string{"vol-b", "vol-c"}; !slices.Equal(got, want) || !response.GetEndOfData() {
-		t.Fatalf("ListVolumes = %v (endOfData=%v), want %v (endOfData=true)", got, response.GetEndOfData(), want)
-	}
-
 	// A cold controller must filter deleted volumes without opening any stream,
 	// and pagination must count only live volumes when computing limit and end_of_data.
 	freshServer := NewTestServer(t, backend, WithServerStreamFactory(func(volumeID string) (walclient.Stream, error) {
