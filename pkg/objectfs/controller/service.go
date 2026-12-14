@@ -2244,10 +2244,12 @@ func (s *Server) AckCheckpoint(ctx context.Context, req *pb.AckCheckpointRequest
 
 	s.checkpointMu.Lock()
 	waiter, ok := s.checkpointWaiters[req.GetRequestId()]
-	if ok && waiter.volumeID == req.GetVolumeId() {
+	if ok {
+		if waiter.volumeID != req.GetVolumeId() {
+			s.checkpointMu.Unlock()
+			return nil, status.Errorf(codes.InvalidArgument, "checkpoint request %s is for volume %s, not %s", req.GetRequestId(), waiter.volumeID, req.GetVolumeId())
+		}
 		delete(s.checkpointWaiters, req.GetRequestId())
-	} else {
-		ok = false
 	}
 	s.checkpointMu.Unlock()
 
