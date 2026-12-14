@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -7780,164 +7781,20 @@ func TestMetadataStreamRegisteredTypeIDs(t *testing.T) {
 	}
 }
 
-type trackingStream struct {
-	walclient.Stream
-	onClose func()
-}
-
-func (s *trackingStream) Close() error {
-	if s.onClose != nil {
-		s.onClose()
-	}
-	return s.Stream.Close()
-}
-
-func TestVolume_DeletionMarker_Lifecycle(t *testing.T) {
-	ctx := t.Context()
-	backend, volumeID := NewMemoryBackend(), "vol-del-lifecycle"
-	bufferTest, _ := buffertest.Start(ctx, t, buffertest.WithBackend(backend))
-	walDirectory := t.TempDir()
-	newServer := func(options ...ServerOption) *Server {
-		baseOptions := []ServerOption{
-			WithServerWAL(walDirectory, bufferTest.Target, walclient.Witness),
-			WithServerWALClient(bufferTest.Client),
-			WithServerWALDialOptions(bufferTest.DialOpts...),
-			WithServerLocalStorageDir(t.TempDir()),
-			WithServerWithoutFsync(),
-		}
-		return NewServer(backend, append(baseOptions, options...)...)
-	}
-
-	// 1. Write file
-	server1 := newServer()
-	if _, err := testCreateFile(ctx, server1, volumeID, "/old.txt", 0644, []byte("content"), 0, 0); err != nil {
-		t.Fatalf("testCreateFile failed: %v", err)
-	}
-
-	// 2. Delete: repeated deletes are idempotent; operations on deleted volume return NotFound
-	volume, err := server1.GetVolume(volumeID)
-	if err != nil {
-		t.Fatalf("GetVolume failed: %v", err)
-	}
-	if err := volume.RecordDeletion(ctx); err != nil {
-		t.Fatalf("first RecordDeletion failed: %v", err)
-	}
-	if err := volume.RecordDeletion(ctx); err != nil {
-		t.Fatalf("repeated RecordDeletion failed: %v", err)
-	}
-	if _, err := server1.ReadDir(ctx, &pb.ReadDirRequest{VolumeId: volumeID, Inode: 1}); status.Code(err) != codes.NotFound || !strings.Contains(err.Error(), "has been deleted") {
-		t.Fatalf("expected NotFound with 'has been deleted' on ReadDir after delete, got: %v", err)
-	}
-	if _, err := server1.GetAttr(ctx, &pb.GetAttrRequest{VolumeId: volumeID, Inode: 1}); status.Code(err) != codes.NotFound || !strings.Contains(err.Error(), "has been deleted") {
-		t.Fatalf("expected NotFound with 'has been deleted' on GetAttr after delete, got: %v", err)
-	}
-	if err := server1.Close(); err != nil {
-		t.Fatalf("server1.Close failed: %v", err)
-	}
-	if err := volume.RecordDeletion(ctx); err == nil {
-		t.Fatal("expected error from RecordDeletion on closed volume, got nil")
-	}
-
-	// 3. Restart keeps it deleted; multiple calls return NotFound and leak no attached streams
-	var attachedCount atomic.Int32
-	server2 := newServer(WithServerStreamFactory(func(volumeID string) (walclient.Stream, error) {
-		stream, err := walclient.Open(ctx, walDirectory, StreamIDForVolume(volumeID), bufferTest.Target, walclient.WithGRPCClient(bufferTest.Client), walclient.WithDialOptions(bufferTest.DialOpts...), walclient.WithoutFsync())
-		if err != nil {
-			return nil, err
-		}
-		attachedCount.Add(1)
-		return &trackingStream{Stream: stream, onClose: func() { attachedCount.Add(-1) }}, nil
-	}))
-	t.Cleanup(func() {
-		if err := server2.Close(); err != nil {
-			t.Errorf("server2.Close failed: %v", err)
-		}
-	})
-	for i := 0; i < 3; i++ {
-		if _, err := server2.ReadDir(ctx, &pb.ReadDirRequest{VolumeId: volumeID, Inode: 1}); status.Code(err) != codes.NotFound || !strings.Contains(err.Error(), "has been deleted") {
-			t.Fatalf("expected NotFound with 'has been deleted' on restart (attempt %d), got: %v", i+1, err)
-		}
-	}
-	if attachedCount.Load() != 0 {
-		t.Fatalf("expected 0 attached streams after NotFound, got %d", attachedCount.Load())
-	}
-}
-
-func TestVolume_DeletionMarker_LoadedRejectsOperations(t *testing.T) {
-	ctx := t.Context()
-	backend, volumeID := NewMemoryBackend(), "vol-loaded-rejects"
-	bufferTest, _ := buffertest.Start(ctx, t, buffertest.WithBackend(backend))
-	server := NewServer(backend,
-		WithServerWAL(t.TempDir(), bufferTest.Target, walclient.Witness),
-		WithServerWALClient(bufferTest.Client),
-		WithServerWALDialOptions(bufferTest.DialOpts...),
-		WithServerLocalStorageDir(t.TempDir()),
-		WithServerWithoutFsync(),
-	)
-	t.Cleanup(func() {
-		if err := server.Close(); err != nil {
-			t.Errorf("server.Close failed: %v", err)
-		}
-	})
-
-	createResponse, err := testCreateFile(ctx, server, volumeID, "/test.txt", 0644, []byte("hello"), 0, 0)
-	if err != nil {
-		t.Fatalf("testCreateFile failed: %v", err)
-	}
-
-	volume, err := server.GetVolume(volumeID)
-	if err != nil {
-		t.Fatalf("GetVolume failed: %v", err)
-	}
-
-	// RecordDeletion on volume without metadataStream returns not loaded error
-	unloadedVol := &Volume{volumeID: "unloaded-test", stream: volume.stream}
-	if err := unloadedVol.RecordDeletion(ctx); err == nil || !strings.Contains(err.Error(), "is not loaded") {
-		t.Fatalf("expected 'is not loaded' error, got: %v", err)
-	}
-
-	// Failing commit (canceled context) leaves volume alive in memory and operations succeed
-	canceledCtx, cancel := context.WithCancel(ctx)
-	cancel()
-	if err := volume.RecordDeletion(canceledCtx); err == nil {
-		t.Fatal("expected RecordDeletion to fail with canceled context, got nil")
-	}
-	if volume.IsDeleted() {
-		t.Fatal("volume marked deleted in memory after failed RecordDeletion")
-	}
-	if _, err := server.ReadDir(ctx, &pb.ReadDirRequest{VolumeId: volumeID, Inode: 1}); err != nil {
-		t.Fatalf("ReadDir failed after canceled deletion: %v", err)
-	}
-
-	if err := volume.RecordDeletion(ctx); err != nil {
-		t.Fatalf("RecordDeletion on loaded volume failed: %v", err)
-	}
-
-	ino := createResponse.GetAttr().GetInode().GetIno()
-	if _, err := server.WriteFile(ctx, &pb.WriteFileRequest{VolumeId: volumeID, Inode: ino, Data: []byte("fail")}); status.Code(err) != codes.NotFound || !strings.Contains(err.Error(), "has been deleted") {
-		t.Fatalf("expected NotFound with 'has been deleted' on WriteFile, got: %v", err)
-	}
-	if _, err := server.Open(ctx, &pb.OpenRequest{VolumeId: volumeID, Inode: ino}); status.Code(err) != codes.NotFound || !strings.Contains(err.Error(), "has been deleted") {
-		t.Fatalf("expected NotFound with 'has been deleted' on Open, got: %v", err)
-	}
-	if _, err := server.GetVolumeStats(ctx, &pb.GetVolumeStatsRequest{VolumeId: volumeID}); status.Code(err) != codes.NotFound || !strings.Contains(err.Error(), "has been deleted") {
-		t.Fatalf("expected NotFound with 'has been deleted' on GetVolumeStats, got: %v", err)
-	}
-}
-
 func TestDeleteVolume_RPCAndCSI(t *testing.T) {
 	ctx := t.Context()
 	backend := NewMemoryBackend()
 	bufferTest, _ := buffertest.Start(ctx, t, buffertest.WithBackend(backend))
-	newServer := func(t *testing.T) *Server {
+	newServer := func(t *testing.T, extraOpts ...ServerOption) *Server {
 		t.Helper()
-		server := NewServer(backend,
+		opts := []ServerOption{
 			WithServerWAL(t.TempDir(), bufferTest.Target, walclient.Witness),
 			WithServerWALClient(bufferTest.Client),
 			WithServerWALDialOptions(bufferTest.DialOpts...),
 			WithServerMetadataDir(t.TempDir()),
 			WithServerWithoutFsync(),
-		)
+		}
+		server := NewServer(backend, append(opts, extraOpts...)...)
 		t.Cleanup(func() {
 			if err := server.Close(); err != nil {
 				t.Errorf("server.Close failed: %v", err)
@@ -7951,8 +7808,23 @@ func TestDeleteVolume_RPCAndCSI(t *testing.T) {
 			t.Fatalf("expected NotFound with 'has been deleted' for %s, got: %v", volumeID, err)
 		}
 	}
+	assertCatalogueListed := func(t *testing.T, store ObjectStorageBackend, volumeID string) {
+		t.Helper()
+		entries, err := store.ListObjects(ctx, "", "volumes/")
+		if err != nil {
+			t.Fatalf("ListObjects(volumes/) failed: %v", err)
+		}
+		wantKey := volumeCatalogInfoKey(volumeID)
+		if !slices.ContainsFunc(entries, func(entry blob.ObjectEntry) bool { return entry.Key == wantKey }) {
+			t.Fatalf("expected %q in volumes/ listing, got %v", wantKey, entries)
+		}
+	}
 
-	// 1. Delete via RPC: preserves object store, idempotent on repeat, shows deleted on reload.
+	// 1. Delete via RPC: writes volumeinfo.json, preserves existing objects, idempotent, unloads volume.
+	// Seed vol-delete-csi with an unknown field to verify non-deleted volumeinfo.json opens and survives delete.
+	if _, err := backend.PutObject(ctx, "", volumeCatalogInfoKey("vol-delete-csi"), blob.NewByteStreamFromBytes([]byte(`{"owner":"alice"}`))); err != nil {
+		t.Fatalf("PutObject seed volumeinfo.json failed: %v", err)
+	}
 	server1 := newServer(t)
 	if _, err := testCreateFile(ctx, server1, "vol-delete-rpc", "/data.txt", 0644, []byte("payload"), 0, 0); err != nil {
 		t.Fatalf("testCreateFile failed: %v", err)
@@ -7962,6 +7834,9 @@ func TestDeleteVolume_RPCAndCSI(t *testing.T) {
 	}
 	if err := server1.FlushAll(ctx); err != nil {
 		t.Fatalf("FlushAll failed: %v", err)
+	}
+	if _, err := testCreateFile(ctx, server1, "vol-unflushed", "/wal-only.txt", 0644, []byte("buffered"), 0, 0); err != nil {
+		t.Fatalf("testCreateFile unflushed failed: %v", err)
 	}
 	objectsBefore, err := backend.ListObjects(ctx, "", "")
 	if err != nil {
@@ -7979,6 +7854,7 @@ func TestDeleteVolume_RPCAndCSI(t *testing.T) {
 			t.Fatalf("DeleteVolume removed object %q from object store", entry.Key)
 		}
 	}
+	assertCatalogueListed(t, backend, "vol-delete-rpc")
 	if _, err := server1.DeleteVolume(ctx, &pb.DeleteVolumeRequest{VolumeId: "vol-delete-rpc"}); err != nil {
 		t.Fatalf("second DeleteVolume failed: %v", err)
 	}
@@ -7987,32 +7863,50 @@ func TestDeleteVolume_RPCAndCSI(t *testing.T) {
 		t.Fatalf("server1.Close failed: %v", err)
 	}
 
-	// 2. Delete via CSI on a controller that has not loaded the volume, then verify on a fresh controller.
-	server2 := newServer(t)
+	// 2. Delete unloaded volumes via CSI/RPC and open deleted volumes without opening any stream.
+	var streamsOpened atomic.Int32
+	server2 := newServer(t, WithServerStreamFactory(func(volumeID string) (walclient.Stream, error) {
+		streamsOpened.Add(1)
+		return nil, fmt.Errorf("unexpected stream open for %s", volumeID)
+	}))
 	assertDeleted(t, server2, "vol-delete-rpc")
 	if _, err := NewCSIController(server2).DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: "vol-delete-csi"}); err != nil {
 		t.Fatalf("CSI DeleteVolume failed: %v", err)
 	}
-	assertDeleted(t, newServer(t), "vol-delete-csi")
+	if _, err := server2.DeleteVolume(ctx, &pb.DeleteVolumeRequest{VolumeId: "vol-unflushed"}); err != nil {
+		t.Fatalf("DeleteVolume on unflushed volume failed: %v", err)
+	}
+	if streamsOpened.Load() != 0 {
+		t.Fatalf("expected 0 streams opened on server2, got %d", streamsOpened.Load())
+	}
+	assertCatalogueListed(t, backend, "vol-delete-csi")
+	assertCatalogueListed(t, backend, "vol-unflushed")
+	var rawInfo bytes.Buffer
+	if err := backend.GetObject(ctx, "", volumeCatalogInfoKey("vol-delete-csi"), 0, 0, &rawInfo); err != nil {
+		t.Fatalf("GetObject volumeinfo.json failed: %v", err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(rawInfo.Bytes(), &fields); err != nil {
+		t.Fatalf("json.Unmarshal volumeinfo.json failed: %v", err)
+	}
+	if fields["owner"] != "alice" || fields["deletedAt"] == "" || fields["deletedAt"] == nil {
+		t.Fatalf("expected owner=alice and deletedAt in volumeinfo.json, got %s", rawInfo.String())
+	}
+	freshServer := newServer(t)
+	assertDeleted(t, freshServer, "vol-delete-csi")
+	assertDeleted(t, freshServer, "vol-unflushed")
 
-	// 3. Unknown volumes (both loaded with no history and never touched) succeed without creating objects.
+	// 3. Never-created volume ID: DeleteVolume writes its catalogue marker idempotently and rejects subsequent opens.
 	emptyBackend := NewMemoryBackend()
 	emptyServer := NewTestServer(t, emptyBackend)
-	if _, err := emptyServer.ReadDir(ctx, &pb.ReadDirRequest{VolumeId: "loaded-unknown", Inode: 1}); err != nil {
-		t.Fatalf("ReadDir on loaded-unknown failed: %v", err)
-	}
-	if _, err := emptyServer.DeleteVolume(ctx, &pb.DeleteVolumeRequest{VolumeId: "loaded-unknown"}); err != nil {
-		t.Fatalf("DeleteVolume on loaded-unknown failed: %v", err)
-	}
 	if _, err := NewCSIController(emptyServer).DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: "never-created-csi"}); err != nil {
 		t.Fatalf("CSI DeleteVolume on unknown volume failed: %v", err)
 	}
-	if objects, err := emptyBackend.ListObjects(ctx, "", ""); err != nil || len(objects) != 0 {
-		t.Fatalf("expected 0 objects for unknown volumes, got %v (err=%v)", objects, err)
+	if _, err := NewCSIController(emptyServer).DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: "never-created-csi"}); err != nil {
+		t.Fatalf("repeat CSI DeleteVolume on unknown volume failed: %v", err)
 	}
-	if _, err := emptyServer.ReadDir(ctx, &pb.ReadDirRequest{VolumeId: "loaded-unknown", Inode: 1}); err != nil {
-		t.Fatalf("expected loaded-unknown to remain usable after delete, got: %v", err)
-	}
+	assertCatalogueListed(t, emptyBackend, "never-created-csi")
+	assertDeleted(t, emptyServer, "never-created-csi")
 }
 
 func TestCreateFileNoHandle_UnlinkDeletesInode(t *testing.T) {

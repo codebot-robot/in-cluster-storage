@@ -17,7 +17,9 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -48,6 +50,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"k8s.io/klog/v2"
 )
@@ -755,7 +758,7 @@ func (s *Server) createVolumeInstanceLocked(volumeID string) (*Volume, error) {
 	return NewVolume(volumeID, s.backend, s.broadcaster, volumeOptions...)
 }
 
-func (s *Server) openVolumeLocked(ctx context.Context, volumeID string, allowDeleted bool) (volume *Volume, err error) {
+func (s *Server) openVolumeLocked(ctx context.Context, volumeID string) (volume *Volume, err error) {
 	openCtx, span := scoped.StartSpan(context.WithoutCancel(ctx), spanVolumeOpen, attribute.String(attributeVolume, volumeID))
 	defer func() {
 		if err != nil {
@@ -764,6 +767,14 @@ func (s *Server) openVolumeLocked(ctx context.Context, volumeID string, allowDel
 		span.End()
 	}()
 
+	deleted, err := s.isVolumeDeleted(openCtx, volumeID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to check volume catalogue info for %s: %w", volumeID, err)
+	}
+	if deleted {
+		return nil, status.Errorf(codes.NotFound, "volume %s has been deleted", volumeID)
+	}
+
 	volume, err = s.createVolumeInstanceLocked(volumeID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create volume %s: %w", volumeID, err)
@@ -771,10 +782,6 @@ func (s *Server) openVolumeLocked(ctx context.Context, volumeID string, allowDel
 	if err = volume.LoadFromBackend(openCtx); err != nil {
 		errutil.CloseAndLog(volume, "unloaded volume")
 		return nil, fmt.Errorf("failed to load volume %s from backend: %w", volumeID, err)
-	}
-	if !allowDeleted && volume.IsDeleted() {
-		errutil.CloseAndLog(volume, "deleted volume")
-		return nil, status.Errorf(codes.NotFound, "volume %s has been deleted", volumeID)
 	}
 	return volume, nil
 }
@@ -788,12 +795,9 @@ func (s *Server) getOrCreateVolume(ctx context.Context, volumeID string) (*Volum
 	defer s.mu.Unlock()
 
 	volume, ok := s.volumes[volumeID]
-	if ok && volume.IsDeleted() {
-		return nil, status.Errorf(codes.NotFound, "volume %s has been deleted", volumeID)
-	}
 	if !ok {
 		var err error
-		volume, err = s.openVolumeLocked(ctx, volumeID, false)
+		volume, err = s.openVolumeLocked(ctx, volumeID)
 		if err != nil {
 			return nil, err
 		}
@@ -1101,6 +1105,13 @@ func (s *Server) CreateVolumeFromSnapshot(ctx context.Context, newVolumeID, sour
 
 	if _, exists := s.volumes[newVolumeID]; exists {
 		return status.Errorf(codes.AlreadyExists, "volume %s already exists", newVolumeID)
+	}
+	deleted, err := s.isVolumeDeleted(ctx, newVolumeID)
+	if err != nil {
+		return fmt.Errorf("failed to check volume catalogue info for %s: %w", newVolumeID, err)
+	}
+	if deleted {
+		return status.Errorf(codes.NotFound, "volume %s has been deleted", newVolumeID)
 	}
 
 	newVolume, err := s.createVolumeInstanceLocked(newVolumeID)
@@ -1961,9 +1972,84 @@ func (s *Server) DeleteSnapshot(ctx context.Context, request *pb.DeleteSnapshotR
 	return &pb.DeleteSnapshotResponse{}, nil
 }
 
-// DeleteVolume records a deletion tombstone for the volume, waits until it is
-// durable, and unloads the volume from this controller. It is idempotent for
-// already-deleted and never-created volumes and removes nothing from the object store.
+func volumeCatalogInfoKey(volumeID string) string {
+	return fmt.Sprintf("volumes/%s/volumeinfo.json", volumeID)
+}
+
+func (s *Server) readVolumeCatalogInfo(ctx context.Context, volumeID string) (*pb.VolumeCatalogInfo, []byte, error) {
+	if s.backend == nil {
+		return &pb.VolumeCatalogInfo{}, nil, nil
+	}
+	var encoded bytes.Buffer
+	err := s.backend.GetObject(ctx, "", volumeCatalogInfoKey(volumeID), 0, 0, &encoded)
+	if err != nil {
+		if errors.Is(err, objectstore.ErrNotFound) {
+			return &pb.VolumeCatalogInfo{}, nil, nil
+		}
+		return nil, nil, err
+	}
+	info := &pb.VolumeCatalogInfo{}
+	if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(encoded.Bytes(), info); err != nil {
+		return nil, nil, fmt.Errorf("failed to decode volume catalogue info %s: %w", volumeCatalogInfoKey(volumeID), err)
+	}
+	return info, encoded.Bytes(), nil
+}
+
+func (s *Server) isVolumeDeleted(ctx context.Context, volumeID string) (bool, error) {
+	info, _, err := s.readVolumeCatalogInfo(ctx, volumeID)
+	if err != nil {
+		return false, err
+	}
+	return info.GetDeletedAt() != nil, nil
+}
+
+func (s *Server) writeVolumeDeletedAt(ctx context.Context, volumeID string, existingRaw []byte, info *pb.VolumeCatalogInfo) error {
+	if s.backend == nil {
+		return errors.New("no backend configured")
+	}
+	info.DeletedAt = timestamppb.New(time.Now().UTC())
+	encoded, err := marshalVolumeCatalogInfoPreservingUnknown(existingRaw, info)
+	if err != nil {
+		return fmt.Errorf("failed to encode volume catalogue info for %s: %w", volumeID, err)
+	}
+	stream := blob.NewByteStreamFromBytes(encoded)
+	defer errutil.CloseAndLog(stream, "volume catalogue info")
+	if _, err := s.backend.PutObject(ctx, "", volumeCatalogInfoKey(volumeID), stream); err != nil {
+		return fmt.Errorf("failed to write volume catalogue info for %s: %w", volumeID, err)
+	}
+	return nil
+}
+
+func marshalVolumeCatalogInfoPreservingUnknown(existingRaw []byte, info *pb.VolumeCatalogInfo) ([]byte, error) {
+	protoEncoded, err := protojson.Marshal(info)
+	if err != nil {
+		return nil, err
+	}
+	if len(existingRaw) == 0 {
+		return protoEncoded, nil
+	}
+	var merged map[string]json.RawMessage
+	if err := json.Unmarshal(existingRaw, &merged); err != nil {
+		return nil, err
+	}
+	if merged == nil {
+		merged = make(map[string]json.RawMessage)
+	}
+	var updated map[string]json.RawMessage
+	if err := json.Unmarshal(protoEncoded, &updated); err != nil {
+		return nil, err
+	}
+	// Drop any snake_case alias before setting camelCase so protojson never sees duplicate fields.
+	delete(merged, "deleted_at")
+	for k, v := range updated {
+		merged[k] = v
+	}
+	return json.Marshal(merged)
+}
+
+// DeleteVolume records deletion in the volume's catalogue document
+// (volumes/<id>/volumeinfo.json) and unloads the volume from this controller
+// if loaded. It is idempotent and removes nothing from the object store.
 func (s *Server) DeleteVolume(ctx context.Context, request *pb.DeleteVolumeRequest) (*pb.DeleteVolumeResponse, error) {
 	volumeID := request.GetVolumeId()
 	if volumeID == "" {
@@ -1976,61 +2062,31 @@ func (s *Server) DeleteVolume(ctx context.Context, request *pb.DeleteVolumeReque
 	s.deleteMu.Lock()
 	defer s.deleteMu.Unlock()
 
-	volume, loaded, err := s.loadVolumeForDelete(ctx, volumeID)
+	info, existingRaw, err := s.readVolumeCatalogInfo(ctx, volumeID)
 	if err != nil {
-		return nil, volInitError(err)
-	}
-
-	switch {
-	case volume.IsDeleted():
-		if stream := volume.Stream(); stream != nil {
-			err = stream.Flush(ctx)
-		}
-	case volume.hasHistory():
-		err = volume.RecordDeletion(ctx)
-	}
-	if err != nil {
-		if !loaded {
-			s.closeVolume(ctx, volumeID, volume)
-		}
 		return nil, deleteVolumeError(err)
 	}
+	if info.GetDeletedAt() == nil {
+		if err := s.writeVolumeDeletedAt(ctx, volumeID, existingRaw, info); err != nil {
+			return nil, deleteVolumeError(err)
+		}
+	}
 
-	s.unloadVolume(ctx, volumeID, volume)
+	s.unloadLoadedVolume(ctx, volumeID)
 	return &pb.DeleteVolumeResponse{}, nil
 }
 
-func (s *Server) loadVolumeForDelete(ctx context.Context, volumeID string) (*Volume, bool, error) {
+func (s *Server) unloadLoadedVolume(ctx context.Context, volumeID string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if existing, ok := s.volumes[volumeID]; ok {
-		return existing, true, nil
-	}
-
-	volume, err := s.openVolumeLocked(ctx, volumeID, true)
-	if err != nil {
-		return nil, false, err
-	}
-	if !volume.IsDeleted() && volume.hasHistory() {
-		s.volumes[volumeID] = volume
-		return volume, true, nil
-	}
-	return volume, false, nil
-}
-
-func (s *Server) unloadVolume(ctx context.Context, volumeID string, volume *Volume) {
-	s.mu.Lock()
-	if s.volumes[volumeID] == volume {
+	volume, loaded := s.volumes[volumeID]
+	if loaded {
 		delete(s.volumes, volumeID)
 	}
 	s.mu.Unlock()
-	s.closeVolume(ctx, volumeID, volume)
-}
-
-func (s *Server) closeVolume(ctx context.Context, volumeID string, volume *Volume) {
-	if err := volume.Close(); err != nil {
-		scoped.Log(ctx).Error(err, "failed to close volume", "volume", volumeID)
+	if loaded {
+		if err := volume.Close(); err != nil {
+			scoped.Log(ctx).Error(err, "failed to close volume", "volume", volumeID)
+		}
 	}
 }
 

@@ -47,8 +47,7 @@ import (
 //     checks v.Degraded() right after. Moving either v.Degraded() call (which
 //     takes v.mu.RLock()) under v.stagingMu inverts the lock order against (1).
 //  4. A fourth goroutine calls Lookup on an unrelated volume to verify the
-//     controller stays responsive across volumes (a deadlock on the primary
-//     volume stalls getOrCreateVolume -> IsDeleted under server.mu).
+//     controller stays responsive across volumes.
 func TestSyncAndCloseFsyncLockOrder(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

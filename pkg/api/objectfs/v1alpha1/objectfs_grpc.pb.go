@@ -132,7 +132,7 @@ type ObjectFSControllerClient interface {
 	// RepairVolume repairs a degraded volume by moving its local segment directory aside
 	// and reopening its stream to resume from the buffer witness watermark.
 	RepairVolume(ctx context.Context, in *RepairVolumeRequest, opts ...grpc.CallOption) (*RepairVolumeResponse, error)
-	// DeleteVolume records a deletion tombstone for a volume, waits until it is durable,
+	// DeleteVolume records a deletion marker for a volume in the object store
 	// and unloads the volume on this controller. Nothing is removed from the object store.
 	DeleteVolume(ctx context.Context, in *DeleteVolumeRequest, opts ...grpc.CallOption) (*DeleteVolumeResponse, error)
 	// CompactPacks merges small blob packs under blobs/ into one larger pack, leaving inputs in place.
@@ -640,7 +640,7 @@ type ObjectFSControllerServer interface {
 	// RepairVolume repairs a degraded volume by moving its local segment directory aside
 	// and reopening its stream to resume from the buffer witness watermark.
 	RepairVolume(context.Context, *RepairVolumeRequest) (*RepairVolumeResponse, error)
-	// DeleteVolume records a deletion tombstone for a volume, waits until it is durable,
+	// DeleteVolume records a deletion marker for a volume in the object store
 	// and unloads the volume on this controller. Nothing is removed from the object store.
 	DeleteVolume(context.Context, *DeleteVolumeRequest) (*DeleteVolumeResponse, error)
 	// CompactPacks merges small blob packs under blobs/ into one larger pack, leaving inputs in place.

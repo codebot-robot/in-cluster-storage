@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -63,6 +64,9 @@ func newGatedGetBackend(base ObjectStorageBackend, entered, release chan struct{
 }
 
 func (b *gatedGetBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) error {
+	if strings.HasPrefix(key, "volumes/") {
+		return b.ObjectStorageBackend.GetObject(ctx, volumeID, key, offset, length, writer)
+	}
 	if b.entered != nil {
 		b.once.Do(func() {
 			close(b.entered)

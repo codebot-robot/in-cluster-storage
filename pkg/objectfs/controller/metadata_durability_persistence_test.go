@@ -78,7 +78,7 @@ func assertVolumeDurabilityInList(ctx context.Context, t *testing.T, server *Ser
 }
 
 // assertStoredVolumeFields verifies that VolumeInfo has the expected consistency and durability modes,
-// and confirms that pre-existing fields (deletion marker and retention policy) survived read-modify-write.
+// and confirms that pre-existing fields (retention policy) survived read-modify-write.
 // Requires no volume locks held; queries volume.metadataView directly under its internal synchronization.
 func assertStoredVolumeFields(ctx context.Context, t *testing.T, volume *Volume, volumeInfoKey sds.Key, expectedConsistency pb.ConsistencyMode, expectedDurability pb.MetadataDurability) {
 	t.Helper()
@@ -95,9 +95,6 @@ func assertStoredVolumeFields(ctx context.Context, t *testing.T, volume *Volume,
 	}
 	if storedVolumeInfo.GetMetadataDurability() != expectedDurability {
 		t.Fatalf("expected MetadataDurability %v, got %v", expectedDurability, storedVolumeInfo.GetMetadataDurability())
-	}
-	if !storedVolumeInfo.GetDeleted() {
-		t.Fatalf("expected Deleted=true to survive read-modify-write, got false")
 	}
 	if storedVolumeInfo.GetRetention() != 42 {
 		t.Fatalf("expected Retention=42 to survive read-modify-write, got %d", storedVolumeInfo.GetRetention())
@@ -184,9 +181,8 @@ func TestMetadataDurability_PreExistingFieldsSurviveReadModifyWrite(t *testing.T
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
 
-	// Seed VolumeInfo with pre-existing fields: Deleted=true and Retention=42.
+	// Seed VolumeInfo with pre-existing field Retention=42.
 	if _, err := volume.persistVolumeInfo(ctx, func(volumeInfo *pb.VolumeInfo) {
-		volumeInfo.Deleted = true
 		volumeInfo.Retention = proto.Int32(42)
 	}); err != nil {
 		t.Fatalf("persistVolumeInfo seed failed: %v", err)
