@@ -316,14 +316,17 @@ func TestSync_DoesNotPayForPacksSealedEarlier(t *testing.T) {
 }
 
 type testClock struct {
-	mu  sync.Mutex
-	now time.Time
+	mu   sync.Mutex
+	now  time.Time
+	step time.Duration
 }
 
 func (c *testClock) Now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.now
+	current := c.now
+	c.now = c.now.Add(c.step)
+	return current
 }
 
 func (c *testClock) Advance(duration time.Duration) {
@@ -410,5 +413,84 @@ func TestSync_UploadsPackUnderVolumePrefix(t *testing.T) {
 	}
 	if !bytes.Equal(got, payload) {
 		t.Fatalf("read back %d bytes, want %d matching bytes", len(got), len(payload))
+	}
+}
+
+func TestFileChunk_RecordsPackTime(t *testing.T) {
+	ctx := t.Context()
+	// Advance the clock on every call so a second clock read would not match the pack key.
+	clock := &testClock{now: time.Date(2026, 12, 14, 16, 0, 0, 987654321, time.UTC), step: time.Second}
+	backend := NewMemoryBackend()
+	server := NewTestServer(t, backend, WithServerClock(clock))
+	defer func() {
+		if err := server.Close(); err != nil {
+			t.Errorf("server.Close failed: %v", err)
+		}
+	}()
+
+	volumeID := "chunk-pack-time-vol"
+	volume, err := server.getOrCreateVolume(ctx, volumeID)
+	if err != nil {
+		t.Fatalf("getOrCreateVolume failed: %v", err)
+	}
+	readPackTime := func(ino uint64) int64 {
+		t.Helper()
+		message, ok, err := volume.View().Get(ctx, "objectfs.v1alpha1.FileChunk", pb.FileChunkKey(ino, 0))
+		if err != nil || !ok {
+			t.Fatalf("View.Get(FileChunk %d/0) ok=%v err=%v", ino, ok, err)
+		}
+		return message.(*pb.FileChunk).GetPackTimeUnixNano()
+	}
+	latestPackKeyTime := func(wantCount int) int64 {
+		t.Helper()
+		entries, err := backend.ListObjects(ctx, "", "packs/"+volumeID+"/")
+		if err != nil || len(entries) != wantCount {
+			t.Fatalf("ListObjects packs = %d, err=%v; want %d", len(entries), err, wantCount)
+		}
+		var nanoseconds int64
+		if _, err := fmt.Sscanf(strings.TrimPrefix(entries[wantCount-1].Key, "packs/"+volumeID+"/"), "%d-", &nanoseconds); err != nil {
+			t.Fatalf("parse pack time from %q: %v", entries[wantCount-1].Key, err)
+		}
+		return nanoseconds
+	}
+
+	// 1. Write + Fsync of a packed chunk records the exact seal time in the pack's key.
+	response, err := testCreateFile(ctx, server, volumeID, "/packed.bin", 0644, nil, 0, 0)
+	if err != nil || response.GetError() != 0 {
+		t.Fatalf("CreateFile /packed.bin failed: err=%v code=%v", err, response.GetError())
+	}
+	packedIno := response.GetAttr().GetInode().GetIno()
+	if _, _, _, _, err := volume.WriteFileWithEpoch(ctx, packedIno, 0, bytes.Repeat([]byte("chunk-pack-time-"), 512), pb.WriteMode_LAZY); err != nil {
+		t.Fatalf("WriteFileWithEpoch failed: %v", err)
+	}
+	if err := volume.Fsync(ctx, packedIno); err != nil {
+		t.Fatalf("Fsync failed: %v", err)
+	}
+	if got, want := readPackTime(packedIno), latestPackKeyTime(1); got != want || got == 0 {
+		t.Fatalf("packed chunk PackTimeUnixNano = %d, want %d", got, want)
+	}
+
+	// 2. Inline file carries no pack time.
+	response, err = testCreateFile(ctx, server, volumeID, "/inline.txt", 0644, nil, 0, 0)
+	if err != nil || response.GetError() != 0 {
+		t.Fatalf("CreateFile /inline.txt failed: err=%v code=%v", err, response.GetError())
+	}
+	inlineIno := response.GetAttr().GetInode().GetIno()
+	if _, _, _, _, err := volume.WriteFileWithEpoch(ctx, inlineIno, 0, []byte("small"), pb.WriteMode_LAZY); err != nil {
+		t.Fatalf("WriteFileWithEpoch inline failed: %v", err)
+	}
+	if err := volume.Fsync(ctx, inlineIno); err != nil {
+		t.Fatalf("Fsync inline failed: %v", err)
+	}
+	if got := readPackTime(inlineIno); got != 0 {
+		t.Fatalf("inline chunk PackTimeUnixNano = %d, want 0", got)
+	}
+
+	// 3. CreateFile records the exact pack key time for a packed chunk.
+	if response, err = testCreateFile(ctx, server, volumeID, "/create-packed.bin", 0644, bytes.Repeat([]byte("P"), 6*1024), 0, 0); err != nil || response.GetError() != 0 {
+		t.Fatalf("CreateFile /create-packed.bin failed: err=%v code=%v", err, response.GetError())
+	}
+	if got, want := readPackTime(response.GetAttr().GetInode().GetIno()), latestPackKeyTime(3); got != want || got == 0 {
+		t.Fatalf("CreateFile packed chunk PackTimeUnixNano = %d, want %d", got, want)
 	}
 }

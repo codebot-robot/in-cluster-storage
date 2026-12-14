@@ -6247,13 +6247,14 @@ func (x *Content) GetData() []byte {
 }
 
 type FileChunk struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Ino           *uint64                `protobuf:"varint,1,opt,name=ino,proto3,oneof" json:"ino,omitempty"`
-	Index         *uint32                `protobuf:"varint,2,opt,name=index,proto3,oneof" json:"index,omitempty"`
-	Sha256        string                 `protobuf:"bytes,3,opt,name=sha256,proto3" json:"sha256,omitempty"`
-	InlineData    []byte                 `protobuf:"bytes,4,opt,name=inline_data,json=inlineData,proto3" json:"inline_data,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	Ino              *uint64                `protobuf:"varint,1,opt,name=ino,proto3,oneof" json:"ino,omitempty"`
+	Index            *uint32                `protobuf:"varint,2,opt,name=index,proto3,oneof" json:"index,omitempty"`
+	Sha256           string                 `protobuf:"bytes,3,opt,name=sha256,proto3" json:"sha256,omitempty"`
+	InlineData       []byte                 `protobuf:"bytes,4,opt,name=inline_data,json=inlineData,proto3" json:"inline_data,omitempty"`
+	PackTimeUnixNano int64                  `protobuf:"varint,5,opt,name=pack_time_unix_nano,json=packTimeUnixNano,proto3" json:"pack_time_unix_nano,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *FileChunk) Reset() {
@@ -6312,6 +6313,13 @@ func (x *FileChunk) GetInlineData() []byte {
 		return x.InlineData
 	}
 	return nil
+}
+
+func (x *FileChunk) GetPackTimeUnixNano() int64 {
+	if x != nil {
+		return x.PackTimeUnixNano
+	}
+	return 0
 }
 
 type XAttr struct {
@@ -7078,13 +7086,14 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\aContent\x12\x1b\n" +
 	"\x06sha256\x18\x01 \x01(\tH\x00R\x06sha256\x88\x01\x01\x12\x12\n" +
 	"\x04data\x18\x02 \x01(\fR\x04dataB\t\n" +
-	"\a_sha256\"\x92\x01\n" +
+	"\a_sha256\"\xc1\x01\n" +
 	"\tFileChunk\x12\x15\n" +
 	"\x03ino\x18\x01 \x01(\x04H\x00R\x03ino\x88\x01\x01\x12\x19\n" +
 	"\x05index\x18\x02 \x01(\rH\x01R\x05index\x88\x01\x01\x12\x16\n" +
 	"\x06sha256\x18\x03 \x01(\tR\x06sha256\x12\x1f\n" +
 	"\vinline_data\x18\x04 \x01(\fR\n" +
-	"inlineData:\b\x82\xb5\x18\x04\n" +
+	"inlineData\x12-\n" +
+	"\x13pack_time_unix_nano\x18\x05 \x01(\x03R\x10packTimeUnixNano:\b\x82\xb5\x18\x04\n" +
 	"\x02\x01\x02B\x06\n" +
 	"\x04_inoB\b\n" +
 	"\x06_index\"h\n" +
