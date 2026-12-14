@@ -47,7 +47,7 @@ type component struct {
 }
 
 // Group owns a sequence of named Runnables that are launched together on Start
-// and cancelled one by one in reverse order of Add on Stop.
+// (or Run) and cancelled one by one in reverse order of Add on Stop.
 // A zero-value Group is ready to use.
 type Group struct {
 	mu         sync.Mutex
@@ -59,8 +59,10 @@ type Group struct {
 	errs       []error       // Guarded by mu; non-nil errors returned by components.
 }
 
+var _ Runnable = (*Group)(nil)
+
 // Add registers a named component with the group in order.
-// Must be called before Start or Stop.
+// Must be called before Start, Run, or Stop.
 func (g *Group) Add(name string, runnable Runnable) {
 	if runnable == nil {
 		panic("lifecycle: Group.Add called with nil Runnable")
@@ -74,6 +76,22 @@ func (g *Group) Add(name string, runnable Runnable) {
 		name:     name,
 		runnable: runnable,
 	})
+}
+
+// Run implements Runnable. It starts all registered components with a
+// non-cancellable copy of ctx, waits until ctx is cancelled or any component
+// returns, then stops remaining components in reverse order of Add and returns
+// Err().
+func (g *Group) Run(ctx context.Context) error {
+	if err := g.Start(context.WithoutCancel(ctx)); err != nil {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+	case <-g.Done():
+	}
+	g.Stop()
+	return g.Err()
 }
 
 // Start launches all registered components in their own goroutines without blocking.
