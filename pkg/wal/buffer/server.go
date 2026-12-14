@@ -38,6 +38,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	otelcodes "go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"k8s.io/klog/v2"
@@ -55,6 +56,8 @@ const (
 	defaultStartupRetryMaxBackoff     = 15 * time.Second
 
 	defaultFlushRetryInterval = 5 * time.Second
+
+	readBackendSegmentsConcurrency = 16
 
 	spanFlush                      = "wal.buffer.flush"
 	spanStartupRecover             = "wal.buffer.startup.recover"
@@ -595,14 +598,14 @@ func readBackendSegments(
 	acceptUnversioned bool,
 ) (records []*wal.LogRecord, watermarks map[string]uint64, err error) {
 	ctx, span := scoped.StartSpan(ctx, spanStartupReadSegments)
-	var segmentsRead int64
+	var segmentsRead atomic.Int64
 	var segmentsSkipped int64
-	var bytesRead int64
+	var bytesRead atomic.Int64
 	defer func() {
 		span.SetAttributes(
-			attribute.Int64(attributeReadSegmentsRead, segmentsRead),
+			attribute.Int64(attributeReadSegmentsRead, segmentsRead.Load()),
 			attribute.Int64(attributeReadSegmentsSkipped, segmentsSkipped),
-			attribute.Int64(attributeReadSegmentsBytesRead, bytesRead),
+			attribute.Int64(attributeReadSegmentsBytesRead, bytesRead.Load()),
 			attribute.Int64(attributeReadSegmentsRecords, int64(len(records))),
 		)
 		scoped.EndSpan(span, &err)
@@ -613,7 +616,7 @@ func readBackendSegments(
 		return nil, nil, fmt.Errorf("failed to load stream coverage: %w", err)
 	}
 
-	watermarks = make(map[string]uint64)
+	var segmentsToRead []string
 	for _, segmentPath := range discoveredSegments {
 		_, segmentLast, parseErr := wal.ParseSegmentPath(segmentPath)
 		if parseErr == nil && minCoveredPos > 0 && segmentLast <= minCoveredPos {
@@ -621,12 +624,56 @@ func readBackendSegments(
 			segmentsSkipped++
 			continue
 		}
-		segmentRecords, segmentBytes, readErr := readSegmentFromBackend(ctx, backend, segmentPath, wal.WithAcceptUnversioned(acceptUnversioned))
-		bytesRead += segmentBytes
-		if readErr != nil {
-			return nil, nil, fmt.Errorf("failed to recover stream watermarks from segment %s: %w", segmentPath, readErr)
+		segmentsToRead = append(segmentsToRead, segmentPath)
+	}
+
+	watermarks = make(map[string]uint64)
+	if len(segmentsToRead) == 0 {
+		return nil, watermarks, nil
+	}
+
+	results := make([][]*wal.LogRecord, len(segmentsToRead))
+	group, groupContext := errgroup.WithContext(ctx)
+	group.SetLimit(readBackendSegmentsConcurrency)
+	var cancelErr error
+
+	for i, segmentPath := range segmentsToRead {
+		if err := groupContext.Err(); err != nil {
+			cancelErr = fmt.Errorf("failed to recover stream watermarks from segment %s: %w", segmentPath, err)
+			break
 		}
-		segmentsRead++
+		group.Go(func() error {
+			if err := groupContext.Err(); err != nil {
+				return fmt.Errorf("failed to recover stream watermarks from segment %s: %w", segmentPath, err)
+			}
+			segmentRecords, segmentBytes, readErr := readSegmentFromBackend(groupContext, backend, segmentPath, wal.WithAcceptUnversioned(acceptUnversioned))
+			bytesRead.Add(segmentBytes)
+			if readErr != nil {
+				return fmt.Errorf("failed to recover stream watermarks from segment %s: %w", segmentPath, readErr)
+			}
+			segmentsRead.Add(1)
+			results[i] = segmentRecords
+			return nil
+		})
+	}
+
+	if waitErr := group.Wait(); waitErr != nil {
+		return nil, nil, waitErr
+	}
+	if cancelErr != nil {
+		return nil, nil, cancelErr
+	}
+
+	totalRecords := 0
+	for _, segmentRecords := range results {
+		totalRecords += len(segmentRecords)
+	}
+	if totalRecords > 0 {
+		records = make([]*wal.LogRecord, 0, totalRecords)
+	}
+
+	for i, segmentPath := range segmentsToRead {
+		segmentRecords := results[i]
 		streamStore.TrackSegmentCoverage(segmentPath, segmentRecords)
 		records = append(records, segmentRecords...)
 		for _, record := range segmentRecords {
