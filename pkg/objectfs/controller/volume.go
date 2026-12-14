@@ -2634,6 +2634,17 @@ func (v *Volume) IsDeleted() bool {
 	return v.deleted
 }
 
+// hasHistory reports whether the volume has any committed stream transactions
+// or snapshots (such as a clone initialized from a snapshot at position zero).
+func (v *Volume) hasHistory() bool {
+	if v.lastCommitSeq.Load() > 0 {
+		return true
+	}
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return v.replaySnapshotLocation != "" || len(v.snapshotPointers) > 0
+}
+
 // makeWaitFn returns a durability wait function for commitSeq using the specified WAL durability.
 // Where code needs a walclient.Level, it is computed from the effective proto value at the point of use.
 // An unspecified or unknown value produces an error from the wait, not a silent "local".
