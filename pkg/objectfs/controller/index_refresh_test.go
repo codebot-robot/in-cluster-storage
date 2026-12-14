@@ -57,7 +57,7 @@ func seedPackedBlob(t *testing.T, payload []byte) (ObjectStorageBackend, string)
 	backend := NewMemoryBackend()
 	hash := fmt.Sprintf("%x", sha256.Sum256(payload))
 	store := blob.NewStore(backend, 1024*1024)
-	if err := store.PutBlobs(t.Context(), map[string]blob.ByteStream{
+	if err := store.PutBlobs(t.Context(), "test-volume", store.Now(), map[string]blob.ByteStream{
 		hash: blob.NewByteStreamFromBytes(payload),
 	}); err != nil {
 		t.Fatalf("PutBlobs failed: %v", err)

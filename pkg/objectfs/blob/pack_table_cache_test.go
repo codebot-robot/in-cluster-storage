@@ -65,7 +65,7 @@ func putTestPack(t *testing.T, backend ObjectStorageBackend, payload []byte) (pa
 	t.Helper()
 	blobSHA = fmt.Sprintf("%x", sha256.Sum256(payload))
 	store := NewStore(backend, 0)
-	if err := store.PutBlobs(t.Context(), map[string]ByteStream{
+	if err := store.PutBlobs(t.Context(), "test-volume", store.Now(), map[string]ByteStream{
 		blobSHA: NewByteStreamFromBytes(payload),
 	}); err != nil {
 		t.Fatalf("PutBlobs failed: %v", err)
@@ -102,13 +102,13 @@ func TestPackTableCache_WarmRefreshZeroTableReads(t *testing.T) {
 	_, cacheKey, blobSHA := putTestPack(t, backend, payload)
 
 	// Cold store populates the cache; entry is named after the pack object base name.
-	refreshWithCounts(t, backend, cacheDirectory, 1, 1)
+	refreshWithCounts(t, backend, cacheDirectory, 2, 1)
 	if _, err := os.Stat(filepath.Join(cacheDirectory, cacheKey)); err != nil {
 		t.Fatalf("expected cache entry %s: %v", cacheKey, err)
 	}
 
-	// Second store on the same directory refreshes with one listing and zero table reads.
-	warmStore := refreshWithCounts(t, backend, cacheDirectory, 1, 0)
+	// Second store on the same directory refreshes with two listings (blobs/ and packs/) and zero table reads.
+	warmStore := refreshWithCounts(t, backend, cacheDirectory, 2, 0)
 	assertBlobContent(t, warmStore, blobSHA, payload)
 }
 
@@ -119,7 +119,7 @@ func TestPackTableCache_CorruptEntryRefetchedAndRepaired(t *testing.T) {
 	_, cacheKey, blobSHA := putTestPack(t, backend, payload)
 	entryPath := filepath.Join(cacheDirectory, cacheKey)
 
-	refreshWithCounts(t, backend, cacheDirectory, 1, 1)
+	refreshWithCounts(t, backend, cacheDirectory, 2, 1)
 
 	// Flip a byte inside the first entry's DataOffset so DecodePackTable would
 	// still accept the table and only the CRC-32 checksum catches the corruption.
@@ -132,11 +132,11 @@ func TestPackTableCache_CorruptEntryRefetchedAndRepaired(t *testing.T) {
 		t.Fatalf("WriteFile(%s) failed: %v", entryPath, err)
 	}
 
-	repairedStore := refreshWithCounts(t, backend, cacheDirectory, 1, 1)
+	repairedStore := refreshWithCounts(t, backend, cacheDirectory, 2, 1)
 	assertBlobContent(t, repairedStore, blobSHA, payload)
 
 	// Next store reads the repaired entry with zero table reads.
-	refreshWithCounts(t, backend, cacheDirectory, 1, 0)
+	refreshWithCounts(t, backend, cacheDirectory, 2, 0)
 }
 
 func TestPackTableCache_DeletedPackRemoved(t *testing.T) {
@@ -145,13 +145,13 @@ func TestPackTableCache_DeletedPackRemoved(t *testing.T) {
 	_, cacheKey1, _ := putTestPack(t, backend, []byte("pack-one-data"))
 	packKey2, cacheKey2, _ := putTestPack(t, backend, []byte("pack-two-data"))
 
-	refreshWithCounts(t, backend, cacheDirectory, 1, 2)
+	refreshWithCounts(t, backend, cacheDirectory, 2, 2)
 
 	if err := backend.DeleteObject(t.Context(), "", packKey2); err != nil {
 		t.Fatalf("DeleteObject(%s) failed: %v", packKey2, err)
 	}
 
-	refreshWithCounts(t, backend, cacheDirectory, 1, 0)
+	refreshWithCounts(t, backend, cacheDirectory, 2, 0)
 	if _, err := os.Stat(filepath.Join(cacheDirectory, cacheKey1)); err != nil {
 		t.Fatalf("expected live cache entry to remain: %v", err)
 	}

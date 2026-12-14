@@ -361,7 +361,7 @@ func TestBlobStoreOperations(t *testing.T) {
 		"small2": NewByteStreamFromBytes(smallData2),
 		"large":  NewByteStreamFromBytes(largeData),
 	}
-	if err := store.PutBlobs(ctx, batch); err != nil {
+	if err := store.PutBlobs(ctx, "test-volume", store.Now(), batch); err != nil {
 		t.Fatalf("PutBlobs failed: %v", err)
 	}
 
@@ -559,7 +559,7 @@ func TestStoreChunkedManifestInPacks(t *testing.T) {
 		manifestBlob.SHA256Hex(): manifestBlob.Stream,
 	}
 
-	if err := store.PutBlobs(ctx, blobsMap); err != nil {
+	if err := store.PutBlobs(ctx, "test-volume", store.Now(), blobsMap); err != nil {
 		t.Fatalf("PutBlobs failed: %v", err)
 	}
 
@@ -1843,7 +1843,7 @@ func runCountingRefreshTest(t *testing.T, packCount int, run func(t *testing.T, 
 	for i := range packCount {
 		data := fmt.Appendf(nil, "pack-blob-payload-%d", i)
 		hash := fmt.Sprintf("%x", sha256.Sum256(data))
-		if err := writerStore.PutBlobs(t.Context(), map[string]ByteStream{hash: NewByteStreamFromBytes(data)}); err != nil {
+		if err := writerStore.PutBlobs(t.Context(), "test-volume", writerStore.Now(), map[string]ByteStream{hash: NewByteStreamFromBytes(data)}); err != nil {
 			t.Fatalf("PutBlobs(%d) failed: %v", i, err)
 		}
 		hashes[i] = hash
@@ -1852,8 +1852,8 @@ func runCountingRefreshTest(t *testing.T, packCount int, run func(t *testing.T, 
 	synctest.Test(t, func(t *testing.T) {
 		counting := &refreshCountingBackend{ObjectStorageBackend: memoryBackend, releaseList: make(chan struct{})}
 		run(t, NewStore(counting, 1000), counting.releaseList, hashes, payloads)
-		if got := counting.listCalls.Load(); got != 1 {
-			t.Errorf("ListObjects calls = %d, want 1", got)
+		if got := counting.listCalls.Load(); got != 2 {
+			t.Errorf("ListObjects calls = %d, want 2", got)
 		}
 		// Each default-size pack takes one offset-0 read during a single refresh.
 		if got, want := counting.packTableGets.Load(), int64(packCount); got != want {
