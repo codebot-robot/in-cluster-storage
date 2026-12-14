@@ -127,10 +127,10 @@ func TestAppend_DuplicateSplitAcrossBatches(t *testing.T) {
 	}
 
 	streamState.mu.Lock()
-	for streamState.inFlight > 0 && streamState.commitErr == nil {
+	for streamState.inFlight > 0 && server.stopCtx.Err() == nil {
 		streamState.cond.Wait()
 	}
-	commitError := streamState.commitErr
+	commitError := context.Cause(server.stopCtx)
 	streamState.mu.Unlock()
 	if commitError != nil {
 		t.Fatalf("commit failed: %v", commitError)

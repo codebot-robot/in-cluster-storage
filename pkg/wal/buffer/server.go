@@ -149,9 +149,6 @@ type streamState struct {
 	// s3Seq is the highest sequence number flushed to object storage for this stream. Guarded by mu.
 	s3Seq uint64
 
-	// commitErr is the terminal error encountered during batch commit, if any. Guarded by mu.
-	commitErr error
-
 	// inFlight is the number of append requests currently queued or committing for this stream. Guarded by mu.
 	inFlight int
 
@@ -1292,7 +1289,7 @@ func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
 		lastAckedS3 := s3Seq
 		for {
 			st.mu.Lock()
-			for st.witnessSeq <= lastAckedWitness && st.s3Seq <= lastAckedS3 && !st.ackNeeded && st.commitErr == nil && sessionEpoch >= st.epoch && sessionError.Load() == nil {
+			for st.witnessSeq <= lastAckedWitness && st.s3Seq <= lastAckedS3 && !st.ackNeeded && sessionEpoch >= st.epoch && sessionError.Load() == nil {
 				select {
 				case <-ctx.Done():
 					st.mu.Unlock()
@@ -1312,16 +1309,6 @@ func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
 				st.mu.Unlock()
 				select {
 				case forwarderErrChan <- fencedStatus(streamID, sessionEpoch, acceptedEpoch):
-				default:
-				}
-				return
-			}
-
-			if st.commitErr != nil {
-				commitErr := st.commitErr
-				st.mu.Unlock()
-				select {
-				case forwarderErrChan <- status.Errorf(codes.Internal, "commit failed: %v", commitErr):
 				default:
 				}
 				return
@@ -1411,7 +1398,7 @@ func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
 		if result.err != nil {
 			if errors.Is(result.err, io.EOF) {
 				st.mu.Lock()
-				for st.inFlight > 0 && st.commitErr == nil && sessionError.Load() == nil {
+				for st.inFlight > 0 && sessionError.Load() == nil {
 					select {
 					case <-ctx.Done():
 						st.mu.Unlock()
@@ -1425,11 +1412,6 @@ func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
 					default:
 					}
 					st.cond.Wait()
-				}
-				if st.commitErr != nil {
-					commitErr := st.commitErr
-					st.mu.Unlock()
-					return status.Errorf(codes.Internal, "commit failed: %v", commitErr)
 				}
 				if rejectedError := sessionError.Load(); rejectedError != nil {
 					st.mu.Unlock()
@@ -1451,11 +1433,6 @@ func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
 		}
 
 		st.mu.Lock()
-		if st.commitErr != nil {
-			commitErr := st.commitErr
-			st.mu.Unlock()
-			return status.Errorf(codes.Internal, "commit failed: %v", commitErr)
-		}
 
 		// Idempotency: duplicate records at or below witness watermark trigger an Ack from the forwarder
 		if pbRec.StreamSeq <= st.witnessSeq {
@@ -1466,7 +1443,7 @@ func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
 		}
 
 		// Backpressure: wait while inFlight >= 1024
-		for st.inFlight >= 1024 && st.commitErr == nil {
+		for st.inFlight >= 1024 {
 			select {
 			case <-ctx.Done():
 				st.mu.Unlock()
@@ -1483,11 +1460,6 @@ func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
 			default:
 			}
 			st.cond.Wait()
-		}
-		if st.commitErr != nil {
-			commitErr := st.commitErr
-			st.mu.Unlock()
-			return status.Errorf(codes.Internal, "commit failed: %v", commitErr)
 		}
 
 		st.inFlight++
@@ -1671,37 +1643,28 @@ func (s *Server) planBatchLocked(items []incomingItem) *batchPlan {
 	return plan
 }
 
-// applyBatchLocked updates the per-stream state after writing records or upon a write failure.
-// It must be called with s.mu held. On error, applyBatchLocked sets commitErr on each stream in the plan.
-// On success, it publishes any per-session gap rejections before broadcasting, advances witnessSeq to
-// lastSeq if records were written, and sets ackNeeded if a stream had only duplicate records. For both
-// error and success, it decrements inFlight by count, broadcasts on the stream condition variable, and
-// logs accepted records on success.
-func (s *Server) applyBatchLocked(ctx context.Context, plan *batchPlan, err error) {
-	if err == nil {
-		for _, rejection := range plan.rejections {
-			if rejection.sessionError != nil {
-				rejection.sessionError.CompareAndSwap(nil, &rejection.err)
-			}
-			scoped.Log(ctx).Info("WAL buffer: refused out-of-sequence record",
-				"stream", rejection.streamID.String(), "err", rejection.err)
+// applyBatchLocked updates the per-stream state after writing records.
+// It must be called with s.mu held. It publishes any per-session gap rejections before
+// broadcasting, advances witnessSeq to lastSeq if records were written, sets ackNeeded if
+// a stream had only duplicate records, decrements inFlight by count, broadcasts on the
+// stream condition variable, and logs accepted records.
+func (s *Server) applyBatchLocked(ctx context.Context, plan *batchPlan) {
+	for _, rejection := range plan.rejections {
+		if rejection.sessionError != nil {
+			rejection.sessionError.CompareAndSwap(nil, &rejection.err)
 		}
+		scoped.Log(ctx).Info("WAL buffer: refused out-of-sequence record",
+			"stream", rejection.streamID.String(), "err", rejection.err)
 	}
 
 	for streamID, stream := range plan.streams {
 		streamState := s.streams[streamID]
 		streamState.mu.Lock()
-		if err != nil {
-			if streamState.commitErr == nil {
-				streamState.commitErr = err
-			}
-		} else {
-			if stream.written && stream.lastSeq > streamState.witnessSeq {
-				streamState.witnessSeq = stream.lastSeq
-			}
-			if !stream.written && stream.hadDuplicate {
-				streamState.ackNeeded = true
-			}
+		if stream.written && stream.lastSeq > streamState.witnessSeq {
+			streamState.witnessSeq = stream.lastSeq
+		}
+		if !stream.written && stream.hadDuplicate {
+			streamState.ackNeeded = true
 		}
 		streamState.inFlight -= stream.count
 		if streamState.inFlight < 0 {
@@ -1712,7 +1675,7 @@ func (s *Server) applyBatchLocked(ctx context.Context, plan *batchPlan, err erro
 		witnessSeq := streamState.witnessSeq
 		streamState.mu.Unlock()
 
-		if err == nil && stream.written {
+		if stream.written {
 			klog.Infof("WAL buffer stream %s: accepted %d records (%d..%d, witness watermark=%d)",
 				streamID, stream.count, stream.firstSeq, stream.lastSeq, witnessSeq)
 		}
@@ -1726,6 +1689,10 @@ func (s *Server) commitItems(ctx context.Context, items []incomingItem) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	var fatal fatalError
+	if errors.As(context.Cause(s.stopCtx), &fatal) {
+		return
+	}
 
 	// We check the writer epoch again at commit under s.mu and discard
 	// in-flight records from superseded sessions whose epoch is lower than
@@ -1785,8 +1752,8 @@ func (s *Server) commitItems(ctx context.Context, items []incomingItem) {
 
 	// 1. Write batch to local log segment store and fsync
 	if err := s.localStore.AppendBatch(plan.records); err != nil {
-		klog.Errorf("Failed writing batch to local log segment store: %v", err)
-		s.applyBatchLocked(ctx, plan, err)
+		scoped.Log(ctx).Error(err, "failed writing batch to local log segment store; stopping server")
+		s.fail(err)
 		return
 	}
 
@@ -1811,7 +1778,7 @@ func (s *Server) commitItems(ctx context.Context, items []incomingItem) {
 	s.tailMu.Unlock()
 
 	// 3. Update stream witness watermarks, decrement inFlight, and broadcast
-	s.applyBatchLocked(ctx, plan, nil)
+	s.applyBatchLocked(ctx, plan)
 
 	if triggerFlush {
 		select {

@@ -17,6 +17,8 @@ limitations under the License.
 package buffer
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"testing"
@@ -24,11 +26,10 @@ import (
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/inmemorystorage"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/internal/segmentio"
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/status"
 )
 
 func openPipelinedStream(t *testing.T, address string) pb.WalBuffer_AppendClient {
@@ -114,48 +115,47 @@ func TestAppend_PipelinedGroupCommit(t *testing.T) {
 	}
 }
 
-func TestAppend_CommitErrorEndsStreamWithInternal(t *testing.T) {
-	backend := inmemorystorage.New()
-	dataDir := t.TempDir()
-	server, address, cleanup := startTestServerWithBatchDelay(t, backend, dataDir, 20*time.Millisecond)
-	defer cleanup()
+func TestAppend_LocalBatchWriteRetry(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 
-	stream := openPipelinedStream(t, address)
+	originalWriteAt, originalSync := segmentio.FileWriteAt, segmentio.FileSync
+	t.Cleanup(func() {
+		segmentio.FileWriteAt, segmentio.FileSync = originalWriteAt, originalSync
+	})
 
-	// Force commit failures by closing the local segment store and removing its directory.
-	if err := server.localStore.Close(); err != nil {
-		t.Fatalf("localStore.Close failed: %v", err)
+	var writeAttempts, syncAttempts int
+	segmentio.FileWriteAt = func(file *os.File, data []byte, offset int64) (int, error) {
+		writeAttempts++
+		if writeAttempts == 1 {
+			return 0, errors.New("transient write failure")
+		}
+		return originalWriteAt(file, data, offset)
 	}
-	if err := os.RemoveAll(dataDir); err != nil {
-		t.Fatalf("os.RemoveAll failed: %v", err)
+	segmentio.FileSync = func(file *os.File) error {
+		syncAttempts++
+		if syncAttempts == 1 {
+			return errors.New("transient fsync failure")
+		}
+		return originalSync(file)
 	}
 
-	// Send pipelined records without calling CloseSend, testing that an idle client
-	// waiting for acknowledgements promptly receives codes.Internal on commit failure.
-	for i := uint64(1); i <= 5; i++ {
-		if err := stream.Send(&pb.AppendRequest{
-			Msg: &pb.AppendRequest_Record{
-				Record: &pb.AppendRecord{
-					StreamSeq: i,
-					Payload:   []byte(fmt.Sprintf("pipeline-record-%d", i)),
-				},
-			},
-		}); err != nil {
-			break
+	backend, dataDir, streamID := inmemorystorage.New(), t.TempDir(), uuid.New()
+	handle := startTestServerHandle(t, backend, dataDir)
+
+	session, _ := openClientSession(ctx, t, handle.addr, streamID, "")
+	for sequence := uint64(1); sequence <= 2; sequence++ {
+		ack, err := session.appendRecord(sequence, []byte(fmt.Sprintf("record-%d", sequence)))
+		if err != nil || ack.GetWitnessAckedStreamSeq() != sequence {
+			t.Fatalf("append %d failed: ack=%v err=%v", sequence, ack, err)
 		}
 	}
+	session.close(t)
+	handle.StopWithoutFlush()
 
-	// Recv must fail with codes.Internal
-	var streamErr error
-	for {
-		_, err := stream.Recv()
-		if err != nil {
-			streamErr = err
-			break
-		}
-	}
-
-	if status.Code(streamErr) != codes.Internal {
-		t.Fatalf("expected stream error with codes.Internal, got %v (code: %v)", streamErr, status.Code(streamErr))
+	_, addressTwo, cleanupTwo := startTestServer(t, backend, dataDir)
+	defer cleanupTwo()
+	if got := collectTailSequences(ctx, t, addressTwo, streamID, 2); len(got) != 2 || got[0] != 1 || got[1] != 2 {
+		t.Fatalf("tail sequences after restart = %v, want [1 2]", got)
 	}
 }

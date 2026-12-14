@@ -31,6 +31,7 @@ import (
 
 	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/internal/segmentio"
 	"github.com/go-logr/logr"
 	"github.com/google/uuid"
 )
@@ -519,6 +520,11 @@ type LogSegmentStore struct {
 	initialBytesRead    int64
 }
 
+const (
+	appendBatchMaxAttempts = 4
+	appendBatchRetryDelay  = 10 * time.Millisecond
+)
+
 // ScanStats returns the number of local segment files and bytes scanned when the store was opened.
 func (s *LogSegmentStore) ScanStats() (files int, bytes int64) {
 	return s.initialFilesScanned, s.initialBytesRead
@@ -591,7 +597,8 @@ func (s *LogSegmentStore) segmentFilename(firstPos uint64) string {
 	return filepath.Join(s.dir, fmt.Sprintf("%s-%019d.wal", s.filePrefix, firstPos))
 }
 
-// AppendBatch writes a slice of LogRecords in a batch with a single fsync.
+// AppendBatch writes a slice of LogRecords in a batch with a single fsync per segment chunk.
+// Retries re-write each chunk at the same offset before fsyncing again.
 func (s *LogSegmentStore) AppendBatch(records []*LogRecord) error {
 	if len(records) == 0 {
 		return nil
@@ -600,64 +607,86 @@ func (s *LogSegmentStore) AppendBatch(records []*LogRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	for _, rec := range records {
-		encoded := rec.Encode()
-		recordLen := int64(len(encoded))
-
-		if s.activeFile == nil || (s.activeMeta.Size+recordLen > s.maxSegmentSize && s.activeMeta.RecordCount > 0) {
-			if err := s.rotateLocked(rec.Position); err != nil {
+	for index := 0; index < len(records); {
+		encoded := records[index].Encode()
+		if s.activeFile == nil || (s.activeMeta.Size+int64(len(encoded)) > s.maxSegmentSize && s.activeMeta.RecordCount > 0) {
+			if err := s.rotateLocked(records[index].Position); err != nil {
 				return err
 			}
 		}
 
-		if _, err := s.activeFile.Write(encoded); err != nil {
-			return fmt.Errorf("failed writing to segment file %s: %w", s.activeMeta.Path, err)
+		offset := s.activeMeta.Size
+		chunkStart := index
+		var buffer []byte
+		if s.activeMeta.RecordCount == 0 {
+			buffer = append(buffer, DefaultSegmentHeader().Encode()...)
+		}
+		buffer = append(buffer, encoded...)
+		index++
+		for index < len(records) {
+			nextEncoded := records[index].Encode()
+			if offset+int64(len(buffer))+int64(len(nextEncoded)) > s.maxSegmentSize {
+				break
+			}
+			buffer = append(buffer, nextEncoded...)
+			index++
+		}
+
+		if err := s.writeAndSyncChunkLocked(buffer, offset); err != nil {
+			return err
 		}
 
 		if s.activeMeta.RecordCount == 0 {
-			s.activeMeta.FirstSeq = rec.Position
+			s.activeMeta.FirstSeq = records[chunkStart].Position
 		}
-		s.activeMeta.LastSeq = rec.Position
-		s.activeMeta.Size += recordLen
-		s.activeMeta.RecordCount++
-	}
-
-	if s.activeFile != nil && !s.noFsync {
-		if err := s.activeFile.Sync(); err != nil {
-			return fmt.Errorf("failed syncing segment file %s: %w", s.activeMeta.Path, err)
-		}
+		s.activeMeta.LastSeq = records[index-1].Position
+		s.activeMeta.Size = offset + int64(len(buffer))
+		s.activeMeta.RecordCount += index - chunkStart
 	}
 
 	return nil
 }
 
+func (s *LogSegmentStore) writeAndSyncChunkLocked(data []byte, offset int64) error {
+	var lastError error
+	for attempt := 0; attempt < appendBatchMaxAttempts; attempt++ {
+		if attempt > 0 {
+			time.Sleep(appendBatchRetryDelay)
+		}
+		if _, err := segmentio.FileWriteAt(s.activeFile, data, offset); err != nil {
+			lastError = fmt.Errorf("failed writing to segment file %s: %w", s.activeMeta.Path, err)
+			continue
+		}
+		if !s.noFsync {
+			if err := segmentio.FileSync(s.activeFile); err != nil {
+				lastError = fmt.Errorf("failed syncing segment file %s: %w", s.activeMeta.Path, err)
+				continue
+			}
+		}
+		return nil
+	}
+	return lastError
+}
+
 func (s *LogSegmentStore) rotateLocked(firstPos uint64) error {
 	if s.activeFile != nil {
-		syncErr := s.activeFile.Sync()
 		closeErr := s.activeFile.Close()
 		s.activeFile = nil
-		if err := errors.Join(syncErr, closeErr); err != nil {
-			return fmt.Errorf("failed to sync/close previous segment file: %w", err)
+		if closeErr != nil {
+			return fmt.Errorf("failed to close previous segment file: %w", closeErr)
 		}
 	}
 
 	path := s.segmentFilename(firstPos)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
 		return fmt.Errorf("failed to create new segment file %s: %w", path, err)
-	}
-
-	hdr := DefaultSegmentHeader().Encode()
-	if _, err := f.Write(hdr); err != nil {
-		errutil.CloseAndLog(f, fmt.Sprintf("segment file %s", path))
-		return fmt.Errorf("failed to write header to segment file %s: %w", path, err)
 	}
 
 	meta := &SegmentMeta{
 		Path:     path,
 		FirstSeq: firstPos,
 		LastSeq:  firstPos,
-		Size:     int64(len(hdr)),
 	}
 
 	s.activeFile = f
