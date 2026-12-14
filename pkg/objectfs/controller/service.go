@@ -1758,6 +1758,7 @@ func parseSnapshotTime(name string) time.Time {
 
 func (s *Server) ListVolumes(ctx context.Context, req *pb.ListVolumesRequest) (*pb.ListVolumesResponse, error) {
 	volMap := make(map[string]struct{})
+	hasCatalogInfo := make(map[string]bool)
 
 	s.mu.RLock()
 	for id := range s.volumes {
@@ -1768,13 +1769,19 @@ func (s *Server) ListVolumes(ctx context.Context, req *pb.ListVolumesRequest) (*
 	if s.backend != nil {
 		objects, err := s.backend.ListObjects(ctx, "", "volumes/")
 		if err != nil {
+			if rpcError := checkRPCErr(err); rpcError != nil {
+				return nil, rpcError
+			}
 			return nil, status.Errorf(codes.Internal, "failed to list volumes from backend: %v", err)
 		}
 		for _, obj := range objects {
 			trimmed := strings.TrimPrefix(obj.Key, "volumes/")
-			parts := strings.Split(trimmed, "/")
-			if len(parts) > 0 && parts[0] != "" {
-				volMap[parts[0]] = struct{}{}
+			volumeID, _, _ := strings.Cut(trimmed, "/")
+			if volumeID != "" {
+				volMap[volumeID] = struct{}{}
+				if obj.Key == volumeCatalogInfoKey(volumeID) {
+					hasCatalogInfo[volumeID] = true
+				}
 			}
 		}
 	}
@@ -1793,17 +1800,28 @@ func (s *Server) ListVolumes(ctx context.Context, req *pb.ListVolumesRequest) (*
 	}
 
 	var filtered []string
+	endOfData := true
 	for _, id := range allVols {
 		if fromVolumeID != "" && id <= fromVolumeID {
 			continue
 		}
+		if hasCatalogInfo[id] {
+			deleted, err := s.isVolumeDeleted(ctx, id)
+			if err != nil {
+				if rpcError := checkRPCErr(err); rpcError != nil {
+					return nil, rpcError
+				}
+				return nil, status.Errorf(codes.Internal, "failed to check volume catalogue info for %s: %v", id, err)
+			}
+			if deleted {
+				continue
+			}
+		}
+		if limit > 0 && len(filtered) == limit {
+			endOfData = false
+			break
+		}
 		filtered = append(filtered, id)
-	}
-
-	endOfData := true
-	if limit > 0 && len(filtered) > limit {
-		filtered = filtered[:limit]
-		endOfData = false
 	}
 
 	var volInfos []*pb.VolumeInfo

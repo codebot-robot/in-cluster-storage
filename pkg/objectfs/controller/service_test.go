@@ -2216,6 +2216,69 @@ func TestListVolumes(t *testing.T) {
 	}
 }
 
+func TestListVolumesExcludesDeleted(t *testing.T) {
+	ctx := t.Context()
+	backend := NewMemoryBackend()
+	server := NewTestServer(t, backend)
+
+	// Seed vol-c with a non-deleted catalogue document to ensure presence of
+	// volumeinfo.json without deleted_at does not hide a live volume.
+	if _, err := backend.PutObject(ctx, "", volumeCatalogInfoKey("vol-c"), blob.NewByteStreamFromBytes([]byte(`{"owner":"alice"}`))); err != nil {
+		t.Fatalf("PutObject volumeinfo.json failed: %v", err)
+	}
+	for _, volumeID := range []string{"vol-a", "vol-b", "vol-c"} {
+		if _, err := testCreateFile(ctx, server, volumeID, "/hello.txt", 0644, []byte("data"), 0, 0); err != nil {
+			t.Fatalf("CreateFile for %s failed: %v", volumeID, err)
+		}
+	}
+	if err := server.FlushAll(ctx); err != nil {
+		t.Fatalf("FlushAll failed: %v", err)
+	}
+
+	if _, err := server.DeleteVolume(ctx, &pb.DeleteVolumeRequest{VolumeId: "vol-a"}); err != nil {
+		t.Fatalf("DeleteVolume(vol-a) failed: %v", err)
+	}
+	if _, err := server.DeleteVolume(ctx, &pb.DeleteVolumeRequest{VolumeId: "vol-never-created"}); err != nil {
+		t.Fatalf("DeleteVolume(vol-never-created) failed: %v", err)
+	}
+
+	volumeIDs := func(volumes []*pb.VolumeInfo) []string {
+		ids := make([]string, len(volumes))
+		for i, info := range volumes {
+			ids[i] = info.GetVolumeId()
+		}
+		return ids
+	}
+
+	response, err := server.ListVolumes(ctx, &pb.ListVolumesRequest{})
+	if err != nil {
+		t.Fatalf("ListVolumes failed: %v", err)
+	}
+	if got, want := volumeIDs(response.GetVolumes()), []string{"vol-b", "vol-c"}; !slices.Equal(got, want) || !response.GetEndOfData() {
+		t.Fatalf("ListVolumes = %v (endOfData=%v), want %v (endOfData=true)", got, response.GetEndOfData(), want)
+	}
+
+	// A cold controller must filter deleted volumes without opening any stream,
+	// and pagination must count only live volumes when computing limit and end_of_data.
+	freshServer := NewTestServer(t, backend, WithServerStreamFactory(func(volumeID string) (walclient.Stream, error) {
+		return nil, fmt.Errorf("unexpected stream open for %s", volumeID)
+	}))
+	page1, err := freshServer.ListVolumes(ctx, &pb.ListVolumesRequest{Limit: 1})
+	if err != nil {
+		t.Fatalf("fresh ListVolumes page 1 failed: %v", err)
+	}
+	if got, want := volumeIDs(page1.GetVolumes()), []string{"vol-b"}; !slices.Equal(got, want) || page1.GetEndOfData() {
+		t.Fatalf("page 1 = %v (endOfData=%v), want %v (endOfData=false)", got, page1.GetEndOfData(), want)
+	}
+	page2, err := freshServer.ListVolumes(ctx, &pb.ListVolumesRequest{FromVolumeId: "vol-b", Limit: 1})
+	if err != nil {
+		t.Fatalf("fresh ListVolumes page 2 failed: %v", err)
+	}
+	if got, want := volumeIDs(page2.GetVolumes()), []string{"vol-c"}; !slices.Equal(got, want) || !page2.GetEndOfData() {
+		t.Fatalf("page 2 = %v (endOfData=%v), want %v (endOfData=true)", got, page2.GetEndOfData(), want)
+	}
+}
+
 func TestSnapshotsServicePagination(t *testing.T) {
 	ctx := t.Context()
 	backend := NewMemoryBackend()
