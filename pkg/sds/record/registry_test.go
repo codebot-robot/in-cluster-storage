@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 
@@ -382,7 +383,7 @@ func TestRegistryRejectsUnresolvableDefinition(t *testing.T) {
 	}
 }
 
-func TestRegistryCompiledTypeSharingAndDynamicFallback(t *testing.T) {
+func TestRegistryCompiledTypeSharingAndIncompatibleError(t *testing.T) {
 	// 1. Register a compiled Go type in two registries.
 	// Assert descriptor pointers match the compiled descriptor.
 	reg1 := NewRegistry()
@@ -431,9 +432,8 @@ func TestRegistryCompiledTypeSharingAndDynamicFallback(t *testing.T) {
 			mt1.Descriptor(), mt2.Descriptor(), compiledMD)
 	}
 
-	// 2. Register a dynamic schema with the same message name as a compiled type,
-	// but a different schema (different fields, hence mismatched fingerprint).
-	// Assert that it does NOT use the compiled descriptor and goes through NewFiles.
+	// 2. Registering or importing an incompatible definition for a compiled type
+	// fails with IncompatibleTypeError instead of falling back to dynamicpb.
 	dynMsgProto := &descriptorpb.DescriptorProto{
 		Name: proto.String("TxCommit"),
 		Field: []*descriptorpb.FieldDescriptorProto{
@@ -463,44 +463,34 @@ func TestRegistryCompiledTypeSharingAndDynamicFallback(t *testing.T) {
 		KeyFields:   []int32{1},
 	}
 
-	regDyn1 := NewRegistry()
-	regDyn2 := NewRegistry()
-
-	if err := regDyn1.Register(dynDef); err != nil {
-		t.Fatalf("regDyn1.Register(dynDef) failed: %v", err)
-	}
-	if err := regDyn2.Register(dynDef); err != nil {
-		t.Fatalf("regDyn2.Register(dynDef) failed: %v", err)
-	}
-
-	_, dynMD1, okDyn1 := regDyn1.LookupByID(dynDef.GetId())
-	if !okDyn1 || dynMD1 == nil {
-		t.Fatalf("regDyn1.LookupByID failed")
-	}
-	_, dynMD2, okDyn2 := regDyn2.LookupByID(dynDef.GetId())
-	if !okDyn2 || dynMD2 == nil {
-		t.Fatalf("regDyn2.LookupByID failed")
-	}
-
-	// Dynamic type with different fingerprint must NOT match compiled descriptor.
-	if dynMD1 == compiledMD {
-		t.Errorf("dynamic descriptor should NOT match compiled descriptor %p", compiledMD)
-	}
-	// Dynamic schemas with the same FileDescriptorSet share the cached NewFiles descriptor.
-	if dynMD1 != dynMD2 {
-		t.Errorf("expected shared cached dynamic descriptor across registries: %p != %p", dynMD1, dynMD2)
+	registry := NewRegistry()
+	for _, attempt := range []struct {
+		name string
+		call func() error
+	}{
+		{name: "Register", call: func() error { return registry.Register(dynDef) }},
+		{name: "Import", call: func() error {
+			return registry.Import(&sdsv1.Registry{Types: []*sdsv1.TypeDefinition{dynDef}})
+		}},
+	} {
+		err := attempt.call()
+		if !errors.Is(err, ErrIncompatibleType) {
+			t.Fatalf("%s error = %v, want ErrIncompatibleType", attempt.name, err)
+		}
+		var incompatibleError *IncompatibleTypeError
+		if !errors.As(err, &incompatibleError) {
+			t.Fatalf("%s error = %T, want *IncompatibleTypeError", attempt.name, err)
+		}
+		if incompatibleError.TypeName != "sds.v1.TxCommit" {
+			t.Errorf("%s TypeName = %q, want %q", attempt.name, incompatibleError.TypeName, "sds.v1.TxCommit")
+		}
+		if incompatibleError.Reason == nil || !strings.Contains(incompatibleError.Reason.Error(), "changed kind") {
+			t.Errorf("%s Reason = %v, want changed kind", attempt.name, incompatibleError.Reason)
+		}
 	}
 
-	// Verify ResolveMessageType returns the dynamic message type with dynMD1.
-	dynMT, err := regDyn1.ResolveMessageType(dynDef.GetId())
-	if err != nil {
-		t.Fatalf("regDyn1.ResolveMessageType failed: %v", err)
-	}
-	if dynMT.Descriptor() == compiledMD {
-		t.Errorf("expected dynamic message type to NOT use compiled descriptor")
-	}
-	if dynMT.Descriptor() != dynMD1 {
-		t.Errorf("expected dynamic message type descriptor %p to equal dynMD1 %p", dynMT.Descriptor(), dynMD1)
+	if _, _, ok := registry.LookupByID(dynDef.GetId()); ok {
+		t.Errorf("failed registration should not leave type ID %d in registry", dynDef.GetId())
 	}
 }
 

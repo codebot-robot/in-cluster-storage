@@ -16,7 +16,6 @@ package record
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -26,7 +25,6 @@ import (
 	"sync/atomic"
 
 	sdsv1 "github.com/gke-labs/in-cluster-storage/pkg/api/sds/v1"
-	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -47,12 +45,30 @@ var (
 	ErrTypeIDTooLow = errors.New("application type ID must be >= 16")
 	// ErrTypeConflict is returned when an incoming type registration conflicts with an existing type ID or name.
 	ErrTypeConflict = errors.New("conflicting type registration")
+	// ErrIncompatibleType is returned when a stored or evolved type definition is incompatible
+	// with the build's compiled Go type or an existing registration.
+	ErrIncompatibleType = errors.New("incompatible type definition")
 
 	compiledFPCache   sync.Map // protoreflect.FullName -> []byte
 	dynamicFilesMu    sync.RWMutex
 	dynamicFilesCache = make(map[[32]byte]*protoregistry.Files)
 	typeDefCache      sync.Map // typeDefKey -> *sdsv1.TypeDefinition
 )
+
+// IncompatibleTypeError describes a stored or evolved type definition that is incompatible
+// with the build's compiled Go type or an existing registration.
+type IncompatibleTypeError struct {
+	TypeName string
+	Reason   error
+}
+
+func (e *IncompatibleTypeError) Error() string {
+	return fmt.Sprintf("incompatible type %q: %v", e.TypeName, e.Reason)
+}
+
+func (e *IncompatibleTypeError) Unwrap() []error {
+	return []error{ErrIncompatibleType, e.Reason}
+}
 
 // TypeConflictError describes a conflict where an incoming type registration's ID or name
 // disagrees with an existing registration in the registry.
@@ -275,7 +291,10 @@ func registerIntoSnapshot(s *registrySnapshot, def *sdsv1.TypeDefinition) error 
 
 		// New fingerprint for existing ID: verify compatibility (rule 2).
 		if err := CheckCompatibility(existing.def, def); err != nil {
-			return fmt.Errorf("incompatible schema evolution for type ID %d (%s): %w", def.GetId(), def.GetName(), err)
+			return fmt.Errorf("incompatible schema evolution for type ID %d: %w", def.GetId(), &IncompatibleTypeError{
+				TypeName: def.GetName(),
+				Reason:   err,
+			})
 		}
 
 		key := typeDefKey{name: def.GetName(), fingerprint: string(def.GetFingerprint())}
@@ -403,35 +422,38 @@ func resolveMessageDescriptor(def *sdsv1.TypeDefinition) (protoreflect.MessageDe
 	return md, nil
 }
 
-func resolveMessageType(def *sdsv1.TypeDefinition, md protoreflect.MessageDescriptor) (protoreflect.MessageType, error) {
-	if md == nil {
+func resolveMessageType(definition *sdsv1.TypeDefinition, descriptor protoreflect.MessageDescriptor) (protoreflect.MessageType, error) {
+	if descriptor == nil {
 		return nil, fmt.Errorf("nil message descriptor")
 	}
 
-	fullName := protoreflect.FullName(def.GetName())
-	if globalType, err := protoregistry.GlobalTypes.FindMessageByName(fullName); err == nil && globalType != nil {
-		compiledMD := globalType.Descriptor()
-		if compiledMD == md {
+	fullName := protoreflect.FullName(definition.GetName())
+	globalType, err := protoregistry.GlobalTypes.FindMessageByName(fullName)
+	if err != nil && !errors.Is(err, protoregistry.NotFound) {
+		return nil, fmt.Errorf("failed to look up compiled type %q: %w", fullName, err)
+	}
+	if globalType != nil {
+		compiledDescriptor := globalType.Descriptor()
+		if compiledDescriptor == descriptor {
 			return globalType, nil
 		}
-		compiledFP, err := getCompiledFingerprint(compiledMD)
+		compiledFingerprint, err := getCompiledFingerprint(compiledDescriptor)
 		if err != nil {
 			return nil, fmt.Errorf("failed to compute fingerprint for compiled type %s: %w", fullName, err)
 		}
-		if bytes.Equal(compiledFP, def.GetFingerprint()) {
+		if bytes.Equal(compiledFingerprint, definition.GetFingerprint()) {
 			return globalType, nil
 		}
-		// Return the compiled Go type when the stored schema is a compatible ancestor
-		// (e.g. fields added to this message or unrelated edits in the same .proto file).
-		// Truly incompatible schemas fall through to dynamicpb so typed consumers reject them.
-		compatibilityErr := CheckMessageCompatibility(md, compiledMD)
-		if compatibilityErr == nil {
-			return globalType, nil
+		if compatibilityErr := CheckMessageCompatibility(descriptor, compiledDescriptor); compatibilityErr != nil {
+			return nil, &IncompatibleTypeError{
+				TypeName: string(fullName),
+				Reason:   compatibilityErr,
+			}
 		}
-		scoped.Log(context.Background()).Info("falling back to dynamic message for incompatible schema", "type", string(fullName), "err", compatibilityErr)
+		return globalType, nil
 	}
 
-	return dynamicpb.NewMessageType(md), nil
+	return dynamicpb.NewMessageType(descriptor), nil
 }
 
 // RegisterMessage registers a proto.Message, allocating a new type ID if not already registered,

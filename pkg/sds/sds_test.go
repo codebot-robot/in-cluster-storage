@@ -18,10 +18,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 
 	sdsv1 "github.com/gke-labs/in-cluster-storage/pkg/api/sds/v1"
+	"github.com/gke-labs/in-cluster-storage/pkg/sds/record"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -674,5 +676,67 @@ func TestReplayCompiledTypeCompatibility(t *testing.T) {
 	}
 	if evolved.GetId() != streamTypeID {
 		t.Errorf("evolved type ID = %d, want stream type ID %d", evolved.GetId(), streamTypeID)
+	}
+}
+
+func TestReplayIncompatibleCompiledTypeFailsWithReason(t *testing.T) {
+	optional := descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum()
+	files, err := protodesc.NewFiles(&descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{{
+			Name:    proto.String("sds_newer.proto"),
+			Package: proto.String("sds.v1"),
+			Syntax:  proto.String("proto3"),
+			MessageType: []*descriptorpb.DescriptorProto{{
+				Name: proto.String("SnapshotPointer"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{Name: proto.String("position"), Number: proto.Int32(1), Type: descriptorpb.FieldDescriptorProto_TYPE_UINT64.Enum(), Label: optional},
+					{Name: proto.String("format"), Number: proto.Int32(2), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(), Label: optional},
+					{Name: proto.String("location"), Number: proto.Int32(3), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(), Label: optional},
+					{Name: proto.String("extra_tag"), Number: proto.Int32(99), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(), Label: optional},
+				},
+			}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("protodesc.NewFiles failed: %v", err)
+	}
+	found, err := files.FindDescriptorByName("sds.v1.SnapshotPointer")
+	if err != nil {
+		t.Fatalf("FindDescriptorByName failed: %v", err)
+	}
+	incompatibleDefinition, err := record.BuildTypeDefinition(16, found.(protoreflect.MessageDescriptor), []int32{1})
+	if err != nil {
+		t.Fatalf("BuildTypeDefinition failed: %v", err)
+	}
+
+	frame := func(typeID uint32, message proto.Message) []byte {
+		body, marshalErr := proto.Marshal(message)
+		if marshalErr != nil {
+			t.Fatalf("marshal type %d: %v", typeID, marshalErr)
+		}
+		encoded, encodeErr := record.EncodeFrame(typeID, body)
+		if encodeErr != nil {
+			t.Fatalf("EncodeFrame type %d: %v", typeID, encodeErr)
+		}
+		return encoded
+	}
+
+	reader := NewChangeReader()
+	if _, err := reader.Feed(1, frame(record.TypeIDStreamHeader, &sdsv1.StreamHeader{FormatVersion: StreamFormatVersion})); err != nil {
+		t.Fatalf("Feed header failed: %v", err)
+	}
+	_, err = reader.Feed(2, frame(record.TypeIDTypeDefinition, incompatibleDefinition))
+	if !errors.Is(err, record.ErrIncompatibleType) {
+		t.Fatalf("Feed TypeDefinition error = %v, want record.ErrIncompatibleType", err)
+	}
+	var incompatibleError *record.IncompatibleTypeError
+	if !errors.As(err, &incompatibleError) {
+		t.Fatalf("Feed TypeDefinition error = %T, want *record.IncompatibleTypeError", err)
+	}
+	if incompatibleError.TypeName != "sds.v1.SnapshotPointer" {
+		t.Errorf("TypeName = %q, want %q", incompatibleError.TypeName, "sds.v1.SnapshotPointer")
+	}
+	if incompatibleError.Reason == nil || !strings.Contains(incompatibleError.Reason.Error(), "removed without reserving") {
+		t.Errorf("Reason = %v, want removed without reserving", incompatibleError.Reason)
 	}
 }
