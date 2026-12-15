@@ -22,11 +22,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
-	"maps"
 	"math"
 	"reflect"
 	"sort"
-	"strings"
 	"testing"
 	"time"
 )
@@ -34,14 +32,18 @@ import (
 func TestCompactPacks(t *testing.T) {
 	ctx := t.Context()
 	backend := newTestMemoryBackend()
-	store := NewStore(backend, DefaultLargeBlobThreshold)
+	counted := &countingBackend{ObjectStorageBackend: backend}
+	store := NewStore(counted, DefaultLargeBlobThreshold)
+	const volumeID = "vol-a"
 
 	for _, invalid := range []CompactPacksOptions{
-		{MaxInputPackBytes: 0, TargetPackBytes: 1024},
-		{MaxInputPackBytes: 100 * 1024, TargetPackBytes: 100 * 1024},
-		{MaxInputPackBytes: 100 * 1024, TargetPackBytes: 50 * 1024},
-		{MaxInputPackBytes: 1, TargetPackBytes: math.MaxUint32},
-		{MaxInputPackBytes: 1 << 31, TargetPackBytes: (1 << 31) + 1},
+		{VolumeID: "", MaxInputPackBytes: 1024, TargetPackBytes: 2048},
+		{VolumeID: "bad/vol", MaxInputPackBytes: 1024, TargetPackBytes: 2048},
+		{VolumeID: volumeID, MaxInputPackBytes: 0, TargetPackBytes: 1024},
+		{VolumeID: volumeID, MaxInputPackBytes: 100 * 1024, TargetPackBytes: 100 * 1024},
+		{VolumeID: volumeID, MaxInputPackBytes: 100 * 1024, TargetPackBytes: 50 * 1024},
+		{VolumeID: volumeID, MaxInputPackBytes: 1, TargetPackBytes: math.MaxUint32},
+		{VolumeID: volumeID, MaxInputPackBytes: 1 << 31, TargetPackBytes: (1 << 31) + 1},
 	} {
 		if _, err := store.CompactPacks(ctx, invalid); !errors.Is(err, ErrInvalidCompactOptions) {
 			t.Fatalf("CompactPacks(%+v) error = %v, want ErrInvalidCompactOptions", invalid, err)
@@ -52,10 +54,10 @@ func TestCompactPacks(t *testing.T) {
 	payloadB := bytes.Repeat([]byte("compressible-bravo-"), 64)
 	payloadC := []byte("charlie-payload")
 	payloadD := []byte("delta-payload")
-	payloadLarge := bytes.Repeat([]byte("oversized-"), 256)
-	payloadV1 := []byte("v1-only-payload")
+	payloadE := []byte("echo-payload")
+	payloadOther := []byte("other-payload")
 
-	putPack := func(key string, modified time.Time, slots uint32, payloads ...[]byte) {
+	putPack := func(key string, slots uint32, payloads ...[]byte) string {
 		t.Helper()
 		encoded := make([]*EncodedBlob, len(payloads))
 		for i, payload := range payloads {
@@ -70,62 +72,43 @@ func TestCompactPacks(t *testing.T) {
 			t.Fatalf("writePackfileWithSlotsForTest: %v", err)
 		}
 		backend.mu.Lock()
-		backend.objects[key] = testMemoryObject{data: packBytes, modTime: modified}
+		backend.objects[key] = testMemoryObject{data: packBytes}
 		backend.mu.Unlock()
+		return key
 	}
 
-	baseTime := time.Date(2026, 12, 13, 1, 0, 0, 0, time.UTC)
-	encodedV1, err := EncodeBlob(ctx, NewByteStreamFromBytes(payloadV1), true)
-	if err != nil {
-		t.Fatalf("EncodeBlob v1: %v", err)
-	}
-	var v1Buffer bytes.Buffer
-	if _, err := WritePackfileV1(&v1Buffer, []*EncodedBlob{encodedV1}); err != nil {
-		t.Fatalf("WritePackfileV1: %v", err)
-	}
-	backend.mu.Lock()
-	backend.objects["blobs/v1-oldest-1.pack"] = testMemoryObject{data: v1Buffer.Bytes(), modTime: baseTime.Add(-2 * time.Second)}
-	backend.mu.Unlock()
+	baseTime := time.Date(2026, 12, 15, 1, 0, 0, 0, time.UTC)
+	at := func(seconds int) time.Time { return baseTime.Add(time.Duration(seconds) * time.Second) }
 
-	putPack("blobs/z-first-2.pack", baseTime, DefaultPackSlots, payloadA, payloadB)
-	putPack("blobs/m-second-2.pack", baseTime.Add(time.Second), DefaultPackSlots, payloadB, payloadC)
-	putPack("blobs/a-third-1.pack", baseTime.Add(time.Second), DefaultPackSlots, payloadD)
-	putPack("blobs/large-1.pack", baseTime.Add(-time.Second), DefaultPackSlots*4, payloadLarge)
+	// Isolated small pack, oversized barrier, legacy blobs/ pack, and another volume's pack.
+	isolatedKey := putPack(PackKey(volumeID, at(3), at(3), "isolated-small"), DefaultPackSlots, payloadOther)
+	barrierKey := putPack(PackKey(volumeID, at(4), at(4), "oversized-barrier"), DefaultPackSlots*4, payloadOther)
+	legacyKey := putPack("blobs/legacy-1.pack", DefaultPackSlots, payloadOther)
+	otherVolKey := putPack(PackKey("vol-b", at(5), at(5), "other-volume"), DefaultPackSlots, payloadOther)
+
+	// Neighbouring run after the barrier, including overlapping ranges and a duplicate blob.
+	pack1Key := putPack(PackKey(volumeID, at(5), at(7), "p1"), DefaultPackSlots, payloadA, payloadB)
+	pack2Key := putPack(PackKey(volumeID, at(6), at(6), "p2"), DefaultPackSlots, payloadB, payloadC)
+	pack3Key := putPack(PackKey(volumeID, at(8), at(9), "p3"), DefaultPackSlots, payloadD)
 
 	if err := store.RefreshIndexes(ctx); err != nil {
 		t.Fatalf("RefreshIndexes: %v", err)
 	}
-	store.mu.RLock()
-	wantPackIndexes := maps.Clone(store.packIndexes)
-	wantSHAToLocation := maps.Clone(store.shaToLocation)
-	wantLocalPacks := maps.Clone(store.localPacks)
-	store.mu.RUnlock()
 
-	result, err := store.CompactPacks(ctx, CompactPacksOptions{
-		MaxInputPackBytes: 100 * 1024,
-		TargetPackBytes:   1024 * 1024,
-	})
+	compactOptions := CompactPacksOptions{VolumeID: volumeID, MaxInputPackBytes: 100 * 1024, TargetPackBytes: 1024 * 1024}
+	result, err := store.CompactPacks(ctx, compactOptions)
 	if err != nil {
 		t.Fatalf("CompactPacks: %v", err)
 	}
 
-	store.mu.RLock()
-	gotPackIndexes := maps.Clone(store.packIndexes)
-	gotSHAToLocation := maps.Clone(store.shaToLocation)
-	gotLocalPacks := maps.Clone(store.localPacks)
-	store.mu.RUnlock()
-	if !reflect.DeepEqual(gotPackIndexes, wantPackIndexes) ||
-		!reflect.DeepEqual(gotSHAToLocation, wantSHAToLocation) ||
-		!reflect.DeepEqual(gotLocalPacks, wantLocalPacks) {
-		t.Fatalf("CompactPacks modified Store in-memory index")
-	}
-
-	wantInputs := []string{"blobs/z-first-2.pack", "blobs/a-third-1.pack", "blobs/m-second-2.pack"}
+	wantInputs := []string{pack1Key, pack2Key, pack3Key}
 	if !reflect.DeepEqual(result.InputPackKeys, wantInputs) {
 		t.Fatalf("InputPackKeys = %v, want %v", result.InputPackKeys, wantInputs)
 	}
-	if !strings.HasPrefix(result.OutputPackKey, "blobs/") || !strings.HasSuffix(result.OutputPackKey, ".pack") {
-		t.Fatalf("OutputPackKey = %q, want blobs/*.pack", result.OutputPackKey)
+	gotVolume, gotRange, ok := parsePackKey(result.OutputPackKey)
+	if !ok || gotVolume != volumeID || gotRange.first != at(5).UnixNano() || gotRange.last != at(9).UnixNano() {
+		t.Fatalf("OutputPackKey = %q (parsed volume=%q range=[%d,%d] ok=%v), want volume=%q range=[%d,%d]",
+			result.OutputPackKey, gotVolume, gotRange.first, gotRange.last, ok, volumeID, at(5).UnixNano(), at(9).UnixNano())
 	}
 	if result.BlobsCopied != 4 {
 		t.Fatalf("BlobsCopied = %d, want 4", result.BlobsCopied)
@@ -139,14 +122,13 @@ func TestCompactPacks(t *testing.T) {
 		t.Fatalf("output pack version=%d slots=%d entries=%d, want v2 with 4 slots and 4 entries",
 			packFile.Version, packFile.Slots, len(packFile.Entries))
 	}
-
 	storedOrder := append([]BlobEntry(nil), packFile.Entries...)
 	sort.Slice(storedOrder, func(i, j int) bool { return storedOrder[i].DataOffset < storedOrder[j].DataOffset })
 	wantOrder := [][32]byte{
 		sha256.Sum256(payloadA),
 		sha256.Sum256(payloadB),
-		sha256.Sum256(payloadD),
 		sha256.Sum256(payloadC),
+		sha256.Sum256(payloadD),
 	}
 	for i, wantSHA := range wantOrder {
 		if storedOrder[i].SHA256 != wantSHA {
@@ -154,30 +136,86 @@ func TestCompactPacks(t *testing.T) {
 		}
 	}
 
-	for _, inputKey := range wantInputs {
-		backend.mu.Lock()
-		_, exists := backend.objects[inputKey]
-		delete(backend.objects, inputKey)
-		backend.mu.Unlock()
-		if !exists {
-			t.Fatalf("input pack %s was removed by compaction", inputKey)
+	// Merged inputs are deleted; unrelated packs remain.
+	backend.mu.RLock()
+	for _, deletedKey := range wantInputs {
+		if _, exists := backend.objects[deletedKey]; exists {
+			backend.mu.RUnlock()
+			t.Fatalf("pack %s still exists in backend after compaction", deletedKey)
+		}
+	}
+	for _, keptKey := range []string{isolatedKey, barrierKey, legacyKey, otherVolKey, result.OutputPackKey} {
+		if _, exists := backend.objects[keptKey]; !exists {
+			backend.mu.RUnlock()
+			t.Fatalf("pack %s missing from backend after compaction", keptKey)
+		}
+	}
+	backend.mu.RUnlock()
+
+	type expectedBlob struct {
+		payload  []byte
+		packTime time.Time
+	}
+	readCheck := func(targetStore *Store, payloads []expectedBlob) {
+		t.Helper()
+		for _, item := range payloads {
+			sum := sha256.Sum256(item.payload)
+			stream, getErr := targetStore.GetBlobByPackTime(ctx, volumeID, hex.EncodeToString(sum[:]), item.packTime.UnixNano())
+			if getErr != nil {
+				t.Fatalf("GetBlobByPackTime: %v", getErr)
+			}
+			gotPayload, readErr := io.ReadAll(stream)
+			closeErr := stream.Close()
+			if readErr != nil || closeErr != nil {
+				t.Fatalf("read/close blob: read=%v close=%v", readErr, closeErr)
+			}
+			if !bytes.Equal(gotPayload, item.payload) {
+				t.Fatalf("blob content mismatch: got %d bytes, want %d bytes", len(gotPayload), len(item.payload))
+			}
+		}
+	}
+	initialBlobs := []expectedBlob{
+		{payloadA, at(5)},
+		{payloadB, at(6)},
+		{payloadC, at(6)},
+		{payloadD, at(9)},
+	}
+	counted.listCalls.Store(0)
+	readCheck(store, initialBlobs)
+	sumA := sha256.Sum256(payloadA)
+	streamA, err := store.GetBlob(ctx, hex.EncodeToString(sumA[:]))
+	if err != nil {
+		t.Fatalf("GetBlob: %v", err)
+	}
+	gotA, readErr := io.ReadAll(streamA)
+	if closeErr := streamA.Close(); readErr != nil || closeErr != nil || !bytes.Equal(gotA, payloadA) {
+		t.Fatalf("GetBlob payload mismatch: read=%v close=%v got=%d want=%d", readErr, closeErr, len(gotA), len(payloadA))
+	}
+	if lists := counted.listCalls.Load(); lists != 0 {
+		t.Fatalf("reads after compaction triggered %d ListObjects calls, want 0", lists)
+	}
+
+	// Passes 2 and 3 over the same packs with nothing new must upload nothing.
+	for pass := 2; pass <= 3; pass++ {
+		if repeat, err := store.CompactPacks(ctx, compactOptions); err != nil || repeat.OutputPackKey != "" || repeat.BytesWritten != 0 || repeat.BytesRead != 0 {
+			t.Fatalf("CompactPacks pass %d = (%+v, %v), want no-op", pass, repeat, err)
 		}
 	}
 
-	freshStore := NewStore(backend, DefaultLargeBlobThreshold)
-	for _, wantPayload := range [][]byte{payloadA, payloadB, payloadC, payloadD} {
-		sum := sha256.Sum256(wantPayload)
-		stream, getErr := freshStore.GetBlob(ctx, hex.EncodeToString(sum[:]))
-		if getErr != nil {
-			t.Fatalf("freshStore.GetBlob: %v", getErr)
-		}
-		gotPayload, readErr := io.ReadAll(stream)
-		closeErr := stream.Close()
-		if readErr != nil || closeErr != nil {
-			t.Fatalf("read/close blob: read=%v close=%v", readErr, closeErr)
-		}
-		if !bytes.Equal(gotPayload, wantPayload) {
-			t.Fatalf("blob content mismatch: got %d bytes, want %d bytes", len(gotPayload), len(wantPayload))
-		}
+	// A pack not yet recorded in the store must not be taken; once recorded, a
+	// small output may be merged with it on a later pass.
+	pack4Key := putPack(PackKey(volumeID, at(10), at(10), "p4"), DefaultPackSlots, payloadE)
+	if unindexed, err := store.CompactPacks(ctx, compactOptions); err != nil || unindexed.OutputPackKey != "" {
+		t.Fatalf("CompactPacks with unindexed pack = (%+v, %v), want no-op", unindexed, err)
 	}
+	if err := store.RefreshIndexes(ctx); err != nil {
+		t.Fatalf("RefreshIndexes for pack4: %v", err)
+	}
+	merged, err := store.CompactPacks(ctx, compactOptions)
+	if err != nil || !reflect.DeepEqual(merged.InputPackKeys, []string{result.OutputPackKey, pack4Key}) || merged.OutputPackKey == "" {
+		t.Fatalf("follow-up CompactPacks = (%+v, %v), want inputs [%s %s]", merged, err, result.OutputPackKey, pack4Key)
+	}
+
+	freshStore := NewStore(backend, DefaultLargeBlobThreshold)
+	readCheck(freshStore, append(initialBlobs, expectedBlob{payloadE, at(10)}))
 }

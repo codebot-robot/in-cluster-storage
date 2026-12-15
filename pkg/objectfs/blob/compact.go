@@ -18,6 +18,7 @@ package blob
 
 import (
 	"bytes"
+	"cmp"
 	"compress/zlib"
 	"context"
 	"crypto/sha256"
@@ -26,8 +27,10 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/tempfile"
@@ -37,6 +40,7 @@ import (
 const (
 	spanCompactPacks = "blob.CompactPacks"
 
+	attributeCompactVolumeID          = "blob.compact.volume_id"
 	attributeCompactMaxInputPackBytes = "blob.compact.max_input_pack_bytes"
 	attributeCompactTargetPackBytes   = "blob.compact.target_pack_bytes"
 	attributeCompactCandidates        = "blob.compact.candidates"
@@ -52,6 +56,7 @@ var ErrInvalidCompactOptions = errors.New("invalid compact packs options")
 
 // CompactPacksOptions configures a single pack compaction pass.
 type CompactPacksOptions struct {
+	VolumeID          string
 	MaxInputPackBytes int64
 	TargetPackBytes   int64
 }
@@ -65,16 +70,27 @@ type CompactPacksResult struct {
 	BytesWritten  int64
 }
 
+type compactCandidate struct {
+	packRange
+	size int64
+}
+
 type compactInputPack struct {
 	key     string
 	entries []BlobEntry
 }
 
-// CompactPacks merges small version-2 packs under blobs/ into one sealed
-// version-2 pack with as many slots as unique entries. Input packs are left in
-// place and the store's in-memory index is not updated for the output pack.
+// CompactPacks merges a contiguous run of neighbouring small version-2 packs
+// under packs/<volume>/ into one sealed version-2 pack covering the union of
+// their pack-time ranges with as many slots as unique entries. Only packs
+// already recorded in the store's in-memory tables are considered so a pass
+// never races with an upload whose index entry has not been recorded yet. After
+// verifying the uploaded output table from the store, it updates the store's
+// in-memory index and deletes the input packs. Legacy packs under blobs/ are
+// left alone.
 func (s *Store) CompactPacks(ctx context.Context, options CompactPacksOptions) (CompactPacksResult, error) {
 	ctx, span := scoped.StartSpan(ctx, spanCompactPacks,
+		attribute.String(attributeCompactVolumeID, options.VolumeID),
 		attribute.Int64(attributeCompactMaxInputPackBytes, options.MaxInputPackBytes),
 		attribute.Int64(attributeCompactTargetPackBytes, options.TargetPackBytes),
 	)
@@ -92,6 +108,9 @@ func (s *Store) CompactPacks(ctx context.Context, options CompactPacksOptions) (
 }
 
 func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (CompactPacksResult, int64, error) {
+	if options.VolumeID == "" || strings.Contains(options.VolumeID, "/") {
+		return CompactPacksResult{}, 0, fmt.Errorf("%w: volume ID %q must be non-empty and contain no '/'", ErrInvalidCompactOptions, options.VolumeID)
+	}
 	if options.MaxInputPackBytes <= 0 || options.TargetPackBytes <= 0 {
 		return CompactPacksResult{}, 0, fmt.Errorf("%w: max input pack bytes (%d) and target pack bytes (%d) must be positive", ErrInvalidCompactOptions, options.MaxInputPackBytes, options.TargetPackBytes)
 	}
@@ -101,35 +120,42 @@ func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (
 	if options.TargetPackBytes > int64(math.MaxUint32)-options.MaxInputPackBytes {
 		return CompactPacksResult{}, 0, fmt.Errorf("%w: target pack bytes (%d) plus max input pack bytes (%d) exceeds uint32 pack offset limit", ErrInvalidCompactOptions, options.TargetPackBytes, options.MaxInputPackBytes)
 	}
-	objects, err := s.backend.ListObjects(ctx, "", "blobs/")
+	objects, err := s.backend.ListObjects(ctx, "", "packs/"+options.VolumeID+"/")
 	if err != nil {
-		return CompactPacksResult{}, 0, fmt.Errorf("list blobs: %w", err)
+		return CompactPacksResult{}, 0, fmt.Errorf("list packs for volume %s: %w", options.VolumeID, err)
 	}
-	var candidates []ObjectEntry
+	s.mu.RLock()
+	packs := make([]compactCandidate, 0, len(objects))
 	for _, object := range objects {
-		if strings.HasSuffix(object.Key, ".pack") && object.Size < options.MaxInputPackBytes {
-			candidates = append(candidates, object)
+		if _, indexed := s.packIndexes[object.Key]; !indexed {
+			continue
+		}
+		if parsedVolume, item, ok := parsePackKey(object.Key); ok && parsedVolume == options.VolumeID {
+			packs = append(packs, compactCandidate{packRange: item, size: object.Size})
 		}
 	}
-	candidateCount := int64(len(candidates))
-	if len(candidates) < 2 {
+	s.mu.RUnlock()
+	slices.SortFunc(packs, func(left, right compactCandidate) int {
+		return cmp.Or(
+			cmp.Compare(left.first, right.first),
+			cmp.Compare(right.last, left.last),
+			strings.Compare(left.key, right.key),
+		)
+	})
+
+	run, candidateCount := selectCompactRun(packs, options.MaxInputPackBytes, options.TargetPackBytes)
+	if len(run) < 2 {
 		return CompactPacksResult{}, candidateCount, nil
 	}
-	sort.Slice(candidates, func(i, j int) bool {
-		if !candidates[i].LastModified.Equal(candidates[j].LastModified) {
-			return candidates[i].LastModified.Before(candidates[j].LastModified)
-		}
-		return candidates[i].Key < candidates[j].Key
-	})
 
 	var result CompactPacksResult
 	var inputs []compactInputPack
-	var selectedBytes int64
+	var firstTime, lastTime int64
 	written := make(map[[32]byte]bool)
-	for _, candidate := range candidates {
-		packFile, rawTable, loadErr := s.loadPackTable(ctx, candidate.Key)
+	for _, candidate := range run {
+		packFile, rawTable, loadErr := s.loadPackTable(ctx, candidate.key)
 		if loadErr != nil {
-			return result, candidateCount, fmt.Errorf("load pack table %s: %w", candidate.Key, loadErr)
+			return result, candidateCount, fmt.Errorf("load pack table %s: %w", candidate.key, loadErr)
 		}
 		result.BytesRead += int64(len(rawTable))
 		if packFile.Version == VersionV1 {
@@ -141,12 +167,14 @@ func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (
 		for _, entry := range entries {
 			written[entry.SHA256] = false
 		}
-		inputs = append(inputs, compactInputPack{key: candidate.Key, entries: entries})
-		result.InputPackKeys = append(result.InputPackKeys, candidate.Key)
-		selectedBytes += candidate.Size
-		if selectedBytes >= options.TargetPackBytes {
-			break
+		if len(inputs) == 0 || candidate.first < firstTime {
+			firstTime = candidate.first
 		}
+		if len(inputs) == 0 || candidate.last > lastTime {
+			lastTime = candidate.last
+		}
+		inputs = append(inputs, compactInputPack{key: candidate.key, entries: entries})
+		result.InputPackKeys = append(result.InputPackKeys, candidate.key)
 	}
 	if len(inputs) < 2 || len(written) == 0 {
 		return CompactPacksResult{BytesRead: result.BytesRead}, candidateCount, nil
@@ -185,7 +213,7 @@ func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (
 		return result, candidateCount, fmt.Errorf("rewind sealed packfile: %w", err)
 	}
 
-	outputPackKey := s.packKey(hex.EncodeToString(packHasher.Sum(nil)), outputPack.Count())
+	outputPackKey := PackKey(options.VolumeID, time.Unix(0, firstTime), time.Unix(0, lastTime), hex.EncodeToString(packHasher.Sum(nil)))
 	packStream := NewByteStreamFromReadSeekCloser(tempPackFile, bytesWritten)
 	if _, err := s.backend.PutObject(ctx, "", outputPackKey, packStream); err != nil {
 		return result, candidateCount, fmt.Errorf("write output packfile %s: %w", outputPackKey, err)
@@ -194,10 +222,100 @@ func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (
 		return result, candidateCount, fmt.Errorf("close packfile stream %s: %w", outputPackKey, err)
 	}
 
+	verifiedOutput, rawOutputTable, err := s.loadPackTable(ctx, outputPackKey)
+	if err != nil {
+		return result, candidateCount, fmt.Errorf("verify output pack table %s: %w", outputPackKey, err)
+	}
+	result.BytesRead += int64(len(rawOutputTable))
+	for _, input := range inputs {
+		if !packCoversEntries(verifiedOutput, input.entries) {
+			return result, candidateCount, fmt.Errorf("output pack %s missing entries from input %s", outputPackKey, input.key)
+		}
+	}
+
 	result.OutputPackKey = outputPackKey
 	result.BlobsCopied = int64(outputPack.Count())
 	result.BytesWritten = bytesWritten
+
+	s.replacePacksInMemory(outputPackKey, verifiedOutput, result.InputPackKeys)
+	for _, input := range inputs {
+		if input.key == outputPackKey {
+			continue
+		}
+		if err := s.backend.DeleteObject(ctx, "", input.key); err != nil {
+			return result, candidateCount, fmt.Errorf("delete input pack %s: %w", input.key, err)
+		}
+	}
 	return result, candidateCount, nil
+}
+
+func packCoversEntries(cover *PackFile, entries []BlobEntry) bool {
+	if cover.Version != VersionV2 {
+		return false
+	}
+	for _, entry := range entries {
+		matched, found := cover.Lookup(entry.SHA256)
+		if !found || matched.FinalLength != entry.FinalLength {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Store) replacePacksInMemory(coverKey string, coverPack *PackFile, removedKeys []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, removedKey := range removedKeys {
+		if removedKey == coverKey {
+			continue
+		}
+		delete(s.packIndexes, removedKey)
+		delete(s.localPacks, removedKey)
+		if volumeID, item, ok := parsePackKey(removedKey); ok {
+			ranges := s.volumePacks[volumeID]
+			if index, found := slices.BinarySearchFunc(ranges, item, comparePackRanges); found {
+				ranges = slices.Delete(ranges, index, index+1)
+				if len(ranges) == 0 {
+					delete(s.volumePacks, volumeID)
+				} else {
+					s.volumePacks[volumeID] = ranges
+				}
+			}
+		}
+	}
+	s.recordPackRangeLocked(coverKey)
+	s.indexPackLocked(coverKey, coverPack.Version, coverPack.Entries)
+}
+
+func selectCompactRun(packs []compactCandidate, maxInputPackBytes, targetPackBytes int64) ([]compactCandidate, int64) {
+	var candidateCount int64
+	var chosen, current []compactCandidate
+	var currentBytes int64
+
+	finishRun := func() {
+		if chosen == nil && len(current) >= 2 {
+			chosen = current
+		}
+		current, currentBytes = nil, 0
+	}
+
+	for _, pack := range packs {
+		if pack.size >= maxInputPackBytes {
+			finishRun()
+			continue
+		}
+		candidateCount++
+		if chosen != nil {
+			continue
+		}
+		current = append(current, pack)
+		currentBytes += pack.size
+		if len(current) >= 2 && currentBytes >= targetPackBytes {
+			finishRun()
+		}
+	}
+	finishRun()
+	return chosen, candidateCount
 }
 
 func (s *Store) copyInputPack(ctx context.Context, pack compactInputPack, outputPack *IncrementalPack, written map[[32]byte]bool) (int64, error) {

@@ -201,10 +201,6 @@ func (s *Store) blobKey(sha256Hex string) string {
 	return path.Join("blobs", sha256Hex)
 }
 
-func (s *Store) packKey(packID string, count int) string {
-	return path.Join("blobs", fmt.Sprintf("%s-%d.pack", packID, count))
-}
-
 // PackKey returns the object storage key for a volume packfile covering the
 // inclusive Unix-nanosecond range [first, last] with the given content hash.
 func PackKey(volumeID string, first, last time.Time, hash string) string {
@@ -842,7 +838,13 @@ func (s *Store) getBlobByPackRange(ctx context.Context, volumeID, sha256Hex stri
 
 func (s *Store) getBlobFallback(ctx context.Context, sha256Hex string) (ByteStream, error) {
 	if location, localPack, found := s.lookupLocation(sha256Hex); found {
-		return s.readLocatedBlob(ctx, sha256Hex, location, localPack)
+		stream, err := s.readLocatedBlob(ctx, sha256Hex, location, localPack)
+		if err != nil && errors.Is(err, ErrObjectNotFound) {
+			if refreshed, refreshedLocal, ok := s.lookupLocation(sha256Hex); ok && refreshed.PackKey != location.PackKey {
+				return s.readLocatedBlob(ctx, sha256Hex, refreshed, refreshedLocal)
+			}
+		}
+		return stream, err
 	}
 
 	// 1. Try standalone loose blob directly
