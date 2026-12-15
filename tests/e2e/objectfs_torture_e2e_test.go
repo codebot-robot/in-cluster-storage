@@ -1958,7 +1958,7 @@ spec:
 	}
 	t.Logf("Invariant 5: PASS (no unexpected container restarts and tree hashes are byte-identical across all nodes and fresh mount verifier; snapshot restore path pending #320)")
 
-	countUploadedSyncPacks(ctrlLogs)
+	countUploadedSyncPacks(h.GetPodLogsByName("objectfs-controller-0", "default"))
 	if compactionsMerged > 0 {
 		remainingPacks, err := countVolumePacks(testCtx, h, pod1Name, volumeID)
 		if err != nil {
