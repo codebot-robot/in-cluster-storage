@@ -36,7 +36,7 @@ Three concurrent workloads run for a configurable duration (default: 10 minutes 
 During the run, the test executes timed disruptions:
 - **Controller Kill:** Force-kills `objectfs-controller-0` every ~90 seconds.
 - **WAL Buffer Kill:** Force-kills `wal-buffer-0` every ~120 seconds (offset from controller kills).
-- **Controller Outage:** Scales `objectfs-controller` to 0 replicas once per run for 35 seconds (exceeding the 30-second metadata timeout), then scales back up to test the bounded-EIO recovery contract.
+- **Controller & Object Store Outages:** Scales `objectfs-controller` to 0 replicas for 10 seconds once per run and injects 15-second `fakes3` outages, staying within the 30-second RPC timeout so `fsx` survives both as pauses.
 - **Mid-Run Snapshot:** Creates an online snapshot (`objectfsctl snapshots create`) midway through the workload.
 - **Node Daemon Restart:** Deferred pending #132 (FUSE fd handoff is required for existing mounts to survive daemon restarts).
 - **Watch Stream Kill:** Evaluated; watch streams share the primary gRPC port (50051) with controller RPCs, so stream-only disruption is skipped.
@@ -50,7 +50,7 @@ A violation of any invariant results in an immediate test failure and triggers a
 1. **Invariant 1: Nothing Hangs:**
    Every step (workload iteration, reader verification, disruption recovery) executes under a hard deadline (default: 60 seconds). A timeout fails immediately naming the specific step rather than stalling until the global Go test timeout.
 2. **Invariant 2: `fsx` Integrity:**
-   Every `fsx` process verifies its own data integrity continuously. Any detected corruption fails the test immediately.
+   Every `fsx` instance must run for the full load duration and exit 0. Any earlier exit, non-zero exit status, or hang fails the run with the instance's last log lines and `.fsxops` dump; all `fsx` logs and `.fsxops` files are uploaded as artifacts.
 3. **Invariant 3: Durability:**
    Every file written and acknowledged after `fsync` must match its expected SHA256 hash when read on the other node (cross-node content checks are made only on fsynced files; data closed without fsync becomes visible on other nodes asynchronously, once the sync-on-close pack is uploaded and the metadata is durable; the 30 s background interval is the fallback, not the bound), and must persist byte-for-byte on a fresh cross-node mount of the live volume taken at the end of the run. (Note: Snapshot restore verification is pending an external restore RPC / CSI snapshot dataSource path, tracked in #320).
 4. **Invariant 4: Bounded Outage Failure:**

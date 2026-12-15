@@ -284,6 +284,90 @@ func tortureLogDirectory(repositoryRoot string) string {
 	return filepath.Join(artifactsDirectory, "torture-controller-logs")
 }
 
+func tortureFsxLogDirectory(repositoryRoot string) string {
+	return filepath.Join(filepath.Dir(tortureLogDirectory(repositoryRoot)), "torture-fsx-logs")
+}
+
+func writeFsxArtifact(t *testing.T, repositoryRoot, fileName, content string) string {
+	t.Helper()
+	logDirectory := tortureFsxLogDirectory(repositoryRoot)
+	if err := os.MkdirAll(logDirectory, 0755); err != nil {
+		t.Logf("Warning: failed to create fsx log directory %s: %v", logDirectory, err)
+		return ""
+	}
+	artifactPath := filepath.Join(logDirectory, fileName)
+	if err := os.WriteFile(artifactPath, []byte(content), 0644); err != nil {
+		t.Logf("Warning: failed to write fsx artifact %s: %v", artifactPath, err)
+		return ""
+	}
+	return artifactPath
+}
+
+func readOptionalPodFile(t *testing.T, h *Harness, pod, path string) string {
+	t.Helper()
+	output, err := h.RunInPod(pod, "default", "/bin/sh", "-c", fmt.Sprintf("if [ -f %s ]; then cat %s; fi", path, path))
+	if err != nil {
+		t.Logf("Warning: failed to read %s on %s: %v", path, pod, err)
+		return ""
+	}
+	return output
+}
+
+type fsxInstance struct {
+	name     string
+	pod      string
+	instance int
+	seed     int64
+	fileName string
+}
+
+func (f fsxInstance) logFile() string        { return fmt.Sprintf("/tmp/%s.log", f.name) }
+func (f fsxInstance) pidFile() string        { return fmt.Sprintf("/tmp/%s.pid", f.name) }
+func (f fsxInstance) exitFile() string       { return fmt.Sprintf("/tmp/%s.exit", f.name) }
+func (f fsxInstance) operationsFile() string { return fmt.Sprintf("/tmp/%s.bin.fsxops", f.name) }
+
+func lastLines(content string, maxLines int) string {
+	trimmed := strings.TrimRight(content, "\n")
+	if trimmed == "" {
+		return ""
+	}
+	lines := strings.Split(trimmed, "\n")
+	if len(lines) <= maxLines {
+		return trimmed
+	}
+	return strings.Join(lines[len(lines)-maxLines:], "\n")
+}
+
+func waitForFsxExit(h *Harness, instance fsxInstance, deadline time.Time) (int, bool, bool) {
+	checkCommand := fmt.Sprintf(
+		"if [ -s %s ]; then cat %s; elif kill -0 \"$(cat %s 2>/dev/null)\" 2>/dev/null; then echo RUNNING; else echo MISSING; fi",
+		instance.exitFile(), instance.exitFile(), instance.pidFile(),
+	)
+	var missingSince time.Time
+	for {
+		output, err := h.RunInPod(instance.pod, "default", "/bin/sh", "-c", checkCommand)
+		status := strings.TrimSpace(output)
+		if err == nil {
+			if exitCode, parseErr := strconv.Atoi(status); parseErr == nil {
+				return exitCode, true, false
+			}
+			if status == "MISSING" {
+				if missingSince.IsZero() {
+					missingSince = time.Now()
+				} else if time.Since(missingSince) >= 5*time.Second {
+					return 0, false, false
+				}
+			} else {
+				missingSince = time.Time{}
+			}
+		}
+		if !time.Now().Before(deadline) {
+			return 0, false, status == "RUNNING"
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
 func writeTortureLog(t *testing.T, repositoryRoot, podName, filePrefix, reason string, sequence int, logs string) string {
 	t.Helper()
 	logDirectory := tortureLogDirectory(repositoryRoot)
@@ -794,16 +878,35 @@ func TestObjectFSTortureE2E(t *testing.T) {
 		}
 	}
 
+	var fsxList []fsxInstance
+	var savedFsxLogs []string
+	saveFsxArtifacts := func() {
+		for _, instance := range fsxList {
+			for _, remotePath := range []string{instance.logFile(), instance.operationsFile()} {
+				if content := readOptionalPodFile(t, h, instance.pod, remotePath); content != "" {
+					if path := writeFsxArtifact(t, h.GetGitRoot(), filepath.Base(remotePath), content); path != "" {
+						savedFsxLogs = append(savedFsxLogs, path)
+					}
+				}
+			}
+		}
+		if len(savedFsxLogs) > 0 {
+			t.Logf("[%s] Saved %d fsx artifact(s) to %s", time.Now().Format("15:04:05"), len(savedFsxLogs), tortureFsxLogDirectory(h.GetGitRoot()))
+		}
+	}
+
 	t.Cleanup(func() {
+		saveFsxArtifacts()
 		saveController("end")
 		saveStreamServer("end")
 		saveNodeDaemons("end")
 		if t.Failed() {
 			dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-			savedLogs := make([]string, 0, len(savedControllerLogs)+len(savedStreamServerLogs)+len(savedNodeDaemonLogs))
+			savedLogs := make([]string, 0, len(savedControllerLogs)+len(savedStreamServerLogs)+len(savedNodeDaemonLogs)+len(savedFsxLogs))
 			savedLogs = append(savedLogs, savedControllerLogs...)
 			savedLogs = append(savedLogs, savedStreamServerLogs...)
 			savedLogs = append(savedLogs, savedNodeDaemonLogs...)
+			savedLogs = append(savedLogs, savedFsxLogs...)
 			if len(savedLogs) > 0 {
 				t.Logf("Saved torture logs: %s", strings.Join(savedLogs, ", "))
 			}
@@ -916,41 +1019,37 @@ spec:
 	// Workload 1: fsx x K per node (all concurrent, mapped writes on)
 	// -------------------------------------------------------------------------
 	rng := rand.New(rand.NewSource(masterSeed))
-	type fsxInstance struct {
-		pod      string
-		instance int
-		seed     int64
-		fileName string
-		logFile  string
-		pidFile  string
-	}
+	runStart := time.Now()
+	runDeadline := runStart.Add(duration)
+	fsxDurationSeconds := max(1, int((duration+time.Second-1)/time.Second))
 
-	var fsxList []fsxInstance
 	for i := 0; i < kPerNode; i++ {
-		seed1 := rng.Int63()
-		fn1 := fmt.Sprintf("/data/fsx_n1_%d.bin", i)
-		log1 := fmt.Sprintf("/tmp/fsx_n1_%d.log", i)
-		pid1 := fmt.Sprintf("/tmp/fsx_n1_%d.pid", i)
-		fsxList = append(fsxList, fsxInstance{pod1Name, i, seed1, fn1, log1, pid1})
-		t.Logf("fsx Node 1 instance %d: seed=%d file=%s", i, seed1, fn1)
-
-		seed2 := rng.Int63()
-		fn2 := fmt.Sprintf("/data/fsx_n2_%d.bin", i)
-		log2 := fmt.Sprintf("/tmp/fsx_n2_%d.log", i)
-		pid2 := fmt.Sprintf("/tmp/fsx_n2_%d.pid", i)
-		fsxList = append(fsxList, fsxInstance{pod2Name, i, seed2, fn2, log2, pid2})
-		t.Logf("fsx Node 2 instance %d: seed=%d file=%s", i, seed2, fn2)
+		for nodeIndex, podName := range []string{pod1Name, pod2Name} {
+			nodeNumber := nodeIndex + 1
+			seed := rng.Int63()
+			name := fmt.Sprintf("fsx_n%d_%d", nodeNumber, i)
+			fileName := fmt.Sprintf("/data/%s.bin", name)
+			fsxList = append(fsxList, fsxInstance{name: name, pod: podName, instance: i, seed: seed, fileName: fileName})
+			t.Logf("fsx Node %d instance %d: seed=%d file=%s", nodeNumber, i, seed, fileName)
+		}
 	}
 
-	for _, fi := range fsxList {
-		startCmd := fmt.Sprintf(
-			"rm -f %s %s %s %s.fsxops %s.fsxgood; (/usr/local/bin/fsx -N 1000000 -S %d -l 16777216 -o 65536 -p 200 -C -I -0 -B -J -E %s > %s 2>&1 & echo $! > %s)",
-			fi.fileName, fi.logFile, fi.pidFile, fi.fileName, fi.fileName,
-			fi.seed, fi.fileName, fi.logFile, fi.pidFile,
+	for _, instance := range fsxList {
+		startCommand := fmt.Sprintf(
+			"rm -f %s %s %s %s %s.tmp %s /tmp/%s.bin.fsxgood /tmp/%s.bin.fsxlog; ("+
+				"/usr/local/bin/fsx -P /tmp --duration=%d -S %d -l 16777216 -o 65536 -p 200 -C -I -0 -B -J -E %s > %s 2>&1 & "+
+				"pid=$!; echo \"$pid\" > %s; wait \"$pid\"; rc=$?; printf '%%d\\n' \"$rc\" > %s.tmp && mv %s.tmp %s"+
+				") </dev/null >/dev/null 2>&1 & "+
+				"i=0; while [ ! -s %s ] && [ \"$i\" -lt 50 ]; do sleep 0.1 || sleep 1; i=$((i + 1)); done; [ -s %s ]",
+			instance.fileName, instance.logFile(), instance.pidFile(), instance.exitFile(), instance.exitFile(),
+			instance.operationsFile(), instance.name, instance.name,
+			fsxDurationSeconds, instance.seed, instance.fileName, instance.logFile(),
+			instance.pidFile(), instance.exitFile(), instance.exitFile(), instance.exitFile(),
+			instance.pidFile(), instance.pidFile(),
 		)
-		_, err := runInPodWithDeadline(testCtx, h, fi.pod, fmt.Sprintf("start_fsx_%s_%d", fi.pod, fi.instance), stepDeadline, nil, "/bin/sh", "-c", startCmd)
+		_, err := runInPodWithDeadline(testCtx, h, instance.pod, fmt.Sprintf("start_fsx_%s_%d", instance.pod, instance.instance), stepDeadline, nil, "/bin/sh", "-c", startCommand)
 		if err != nil {
-			t.Fatalf("Failed to launch fsx instance %d on %s: %v", fi.instance, fi.pod, err)
+			t.Fatalf("Failed to launch fsx instance %d on %s: %v", instance.instance, instance.pod, err)
 		}
 	}
 
@@ -1193,18 +1292,20 @@ echo "$h1 $h2"
 	// Disruption Schedule
 	// -------------------------------------------------------------------------
 	t.Logf("Starting disruption schedule for %v...", duration)
-	runStart := time.Now()
-	runDeadline := runStart.Add(duration)
 
 	streamCount := countDistinctControllerReplicationStreams(h)
 
 	const (
-		// 30s is long enough to outlast short transient retries and exercise
+		// 15s is long enough to outlast short transient retries and exercise
 		// sustained object store unavailability across concurrent workloads,
-		// while leaving ample healthy runtime within the torture duration
-		// (the hang detector adds overlapping outage time to stepDeadline).
-		objectStoreOutageDuration   = 30 * time.Second
-		objectStoreOutageInterval   = 240 * time.Second
+		// while staying below DefaultRPCTimeout (30s) so in-flight RPCs pause
+		// and recover instead of returning EIO to fsx by design.
+		objectStoreOutageDuration = 15 * time.Second
+		objectStoreOutageInterval = 240 * time.Second
+		// 10s scaled to 0 plus controller pod startup (~5-10s) stays below
+		// DefaultRPCTimeout (30s) so fsx survives the outage as a pause
+		// (outages exceeding 30s are covered by TestObjectFSControllerOutageE2E).
+		controllerOutageDuration    = 10 * time.Second
 		packCompactionMaxInputBytes = 1 << 20
 		packCompactionTargetBytes   = 64 << 20
 		packCompactionInterval      = 180 * time.Second
@@ -1280,8 +1381,8 @@ disruptionLoop:
 			// Disruption 4: Object store outage (fakes3 503).
 			// Checked before the higher-frequency controller/wal-buffer kills so they
 			// cannot starve this rarer disruption.
-			// Counts as an outage window for Invariant 4 because Fsync synchronously uploads
-			// sealed packs to object storage and returns EIO while the store is unavailable.
+			// Counts as an outage window for the hang detector because in-flight
+			// Fsync and read/punch RPCs pause until the object store recovers.
 			if now.After(nextObjectStoreOutage) && time.Until(runDeadline) > objectStoreOutageDuration+30*time.Second {
 				t.Logf("[%s] DISRUPTION: Starting %v object store outage via fakes3 (starting outage window)", time.Now().Format("15:04:05"), objectStoreOutageDuration)
 				tracker.StartOutage()
@@ -1317,16 +1418,16 @@ disruptionLoop:
 				continue
 			}
 
-			// Disruption 3: Outage (scale controller to 0 for >30s metadata timeout once per run).
+			// Disruption 3: Outage (scale controller to 0 briefly, staying within
+			// DefaultRPCTimeout once pod restart time is included).
 			// Checked before controller/wal-buffer kills so they cannot starve it.
 			if !outageDone && now.After(outageTriggerTime) {
 				outageDone = true
 				saveController("before-scale-to-zero")
-				t.Logf("[%s] DISRUPTION: Scaling objectfs-controller to 0 (starting outage window)", time.Now().Format("15:04:05"))
+				t.Logf("[%s] DISRUPTION: Scaling objectfs-controller to 0 for %v (starting outage window)", time.Now().Format("15:04:05"), controllerOutageDuration)
 				tracker.StartOutage()
 				h.RunCommand("kubectl", "scale", "statefulset", "objectfs-controller", "-n", "default", "--replicas=0")
-				// Sleep 35s (> 30s metadata timeout)
-				scaleOutageTimer := time.NewTimer(35 * time.Second)
+				scaleOutageTimer := time.NewTimer(controllerOutageDuration)
 				select {
 				case <-testCtx.Done():
 					scaleOutageTimer.Stop()
@@ -1434,27 +1535,43 @@ disruptionLoop:
 		t.Fatalf("%v", fatalErr)
 	}
 
-	// Stop all background fsx instances gracefully and wait for them to exit
-	t.Logf("Stopping fsx processes on all nodes...")
-	for _, fi := range fsxList {
-		_, _ = h.RunInPod(fi.pod, "default", "/bin/sh", "-c", fmt.Sprintf("kill -TERM $(cat %s 2>/dev/null) 2>/dev/null || true", fi.pidFile))
-	}
-
-	// Poll bounded up to 20s until all fsx processes have terminated
-	pollDeadline := time.Now().Add(20 * time.Second)
-	for _, fi := range fsxList {
-		for time.Now().Before(pollDeadline) {
-			out, err := h.RunInPod(fi.pod, "default", "/bin/sh", "-c", fmt.Sprintf("kill -0 $(cat %s 2>/dev/null) 2>/dev/null && echo alive || echo dead", fi.pidFile))
-			if err != nil || strings.TrimSpace(out) == "dead" {
-				break
+	// Wait for all fsx instances to finish their --duration cleanly and check Invariant 2.
+	t.Logf("Waiting for fsx processes on all nodes to finish and checking Invariant 2...")
+	waitDeadline := time.Now().Add(stepDeadline)
+	var fsxFailures []string
+	for _, instance := range fsxList {
+		exitCode, hasExitCode, hung := waitForFsxExit(h, instance, waitDeadline)
+		if hung {
+			if _, err := h.RunInPod(instance.pod, "default", "/bin/sh", "-c", fmt.Sprintf("kill -KILL $(cat %s 2>/dev/null) 2>/dev/null || true", instance.pidFile())); err != nil {
+				t.Logf("Warning: failed to force-kill hung fsx %s on %s: %v", instance.name, instance.pod, err)
 			}
-			time.Sleep(200 * time.Millisecond)
+		}
+		logOutput := readOptionalPodFile(t, h, instance.pod, instance.logFile())
+
+		exitDescription := "unknown"
+		if hasExitCode {
+			exitDescription = strconv.Itoa(exitCode)
+		} else if hung {
+			exitDescription = "hung"
+		}
+		ranToEnd := hasExitCode && exitCode == 0
+		t.Logf("fsx summary: instance=%s pod=%s seed=%d exit=%s ran_to_end=%t last=%q",
+			instance.name, instance.pod, instance.seed, exitDescription, ranToEnd, lastLines(logOutput, 1))
+		if !ranToEnd {
+			detail := fmt.Sprintf("%s (%s, seed=%d, file=%s, exit=%s):\n--- last log lines ---\n%s",
+				instance.name, instance.pod, instance.seed, instance.fileName, exitDescription, lastLines(logOutput, 50))
+			if operationsDump := readOptionalPodFile(t, h, instance.pod, instance.operationsFile()); strings.TrimSpace(operationsDump) != "" {
+				detail += fmt.Sprintf("\n--- %s ---\n%s", filepath.Base(instance.operationsFile()), strings.TrimRight(operationsDump, "\n"))
+			}
+			fsxFailures = append(fsxFailures, detail)
 		}
 	}
-	// Force-kill any lingering process if needed
-	for _, fi := range fsxList {
-		_, _ = h.RunInPod(fi.pod, "default", "/bin/sh", "-c", fmt.Sprintf("kill -KILL $(cat %s 2>/dev/null) 2>/dev/null || true", fi.pidFile))
+	if len(fsxFailures) > 0 {
+		dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
+		t.Fatalf("Invariant 2 violated (%d/%d fsx instances did not run to the end and exit 0):\n%s",
+			len(fsxFailures), len(fsxList), strings.Join(fsxFailures, "\n\n"))
 	}
+	t.Logf("Invariant 2: PASS (all %d fsx instances ran to the end and exited 0)", len(fsxList))
 
 	// Run explicit sync on both pods to ensure all written dirty buffers and metadata are committed
 	t.Logf("Flushing and syncing filesystems on both worker nodes...")
@@ -1466,19 +1583,6 @@ disruptionLoop:
 		dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
 		t.Fatalf("Invariant 1 violated: final sync on %s failed: %v (out: %s)", pod2Name, err, out)
 	}
-
-	// -------------------------------------------------------------------------
-	// Invariant 2: fsx integrity holds for every instance
-	// -------------------------------------------------------------------------
-	t.Logf("Checking Invariant 2 (fsx data integrity across all instances)...")
-	for _, fi := range fsxList {
-		logOut, _ := h.RunInPod(fi.pod, "default", "cat", fi.logFile)
-		if strings.Contains(logOut, "bad data") || strings.Contains(logOut, "fsx: read:") || strings.Contains(logOut, "fsx: mappedwrite:") {
-			dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-			t.Fatalf("Invariant 2 violated (fsx data corruption): %s instance %d (seed=%d):\n%s", fi.pod, fi.instance, fi.seed, logOut)
-		}
-	}
-	t.Logf("Invariant 2: PASS (all fsx instances verified clean with no data corruption)")
 
 	// -------------------------------------------------------------------------
 	// Invariant 4: Bounded failure during outages (EIO only during outage window)
