@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -402,65 +403,121 @@ func TestParseAndFormatStreamPath(t *testing.T) {
 	}
 }
 
-func TestNewLogSegmentStore_ShortSegmentHeader(t *testing.T) {
+func TestNewLogSegmentStore_DamagedSegmentByPosition(t *testing.T) {
 	header := DefaultSegmentHeader().Encode()
 	streamID := uuid.New()
-	writeSegment := func(t *testing.T, directory string, position uint64) *LogRecord {
+	encodeRecord := func(position uint64) []byte {
+		return (&LogRecord{Position: position, StreamID: streamID, StreamSeq: position, Payload: []byte("payload")}).Encode()
+	}
+	writeSegment := func(t *testing.T, directory string, positions ...uint64) {
 		t.Helper()
-		record := &LogRecord{Position: position, StreamID: streamID, StreamSeq: position, Payload: []byte("acknowledged")}
-		path := filepath.Join(directory, fmt.Sprintf("log-%019d.wal", position))
-		if err := os.WriteFile(path, append(append([]byte(nil), header...), record.Encode()...), 0644); err != nil {
-			t.Fatalf("failed to write segment %s: %v", path, err)
+		content := append([]byte(nil), header...)
+		for _, position := range positions {
+			content = append(content, encodeRecord(position)...)
 		}
-		return record
+		if err := os.WriteFile(filepath.Join(directory, fmt.Sprintf("log-%019d.wal", positions[0])), content, 0644); err != nil {
+			t.Fatalf("write segment %d: %v", positions[0], err)
+		}
 	}
 
+	record3 := encodeRecord(3)
+	record4 := encodeRecord(4)
+	badCRC := append([]byte(nil), record4...)
+	badCRC[len(badCRC)-1] ^= 0xFF
+	valid3Only := slices.Concat(header, record3)
+	tornFirst := slices.Concat(header, record3[:LogHeaderSize/2])
+	validThenTorn := slices.Concat(header, record3, record4[:LogHeaderSize/2])
+	validThenBadCRC := slices.Concat(header, record3, badCRC)
+
 	cases := []struct {
-		name      string
-		content   []byte
-		hasNewer  bool
-		wantError error
+		name          string
+		hasBefore     bool
+		hasAfter      bool
+		targetContent []byte
+		wantSentinel  error
+		wantPositions []uint64 // nil means startup must fail without modifying disk
+		wantRemaining []byte   // non-nil means target stays with these bytes; nil means removed
 	}{
-		{name: "0_bytes", content: header[:0]},
-		{name: "5_bytes", content: header[:5]},
-		{name: "16_bytes", content: header[:SegmentHeaderSize]},
-		{name: "wrong_magic", content: []byte("JUNK!"), wantError: ErrInvalidSegmentMagic},
-		{name: "short_header_not_newest", content: header[:5], hasNewer: true, wantError: ErrTruncatedSegmentHeader},
+		{name: "empty/first", hasAfter: true, targetContent: []byte{}},
+		{name: "empty/middle", hasBefore: true, hasAfter: true, targetContent: []byte{}},
+		{name: "empty/newest", hasBefore: true, targetContent: []byte{}, wantPositions: []uint64{1, 2}},
+		{name: "short_header/middle", hasBefore: true, hasAfter: true, targetContent: header[:5], wantSentinel: ErrTruncatedSegmentHeader},
+		{name: "short_header/newest", hasBefore: true, targetContent: header[:5], wantPositions: []uint64{1, 2}},
+		{name: "header_only/middle", hasBefore: true, hasAfter: true, targetContent: header},
+		{name: "header_only/newest", hasBefore: true, targetContent: header, wantPositions: []uint64{1, 2}},
+		{name: "wrong_magic/newest", hasBefore: true, targetContent: []byte("JUNK!"), wantSentinel: ErrInvalidSegmentMagic},
+		{name: "torn_first/first", hasAfter: true, targetContent: tornFirst, wantSentinel: ErrTruncatedRecord},
+		{name: "torn_first/middle", hasBefore: true, hasAfter: true, targetContent: tornFirst, wantSentinel: ErrTruncatedRecord},
+		{name: "torn_first/newest", hasBefore: true, targetContent: tornFirst, wantPositions: []uint64{1, 2}},
+		{name: "valid_then_torn/middle", hasBefore: true, hasAfter: true, targetContent: validThenTorn, wantSentinel: ErrTruncatedRecord},
+		{name: "valid_then_torn/newest", hasBefore: true, targetContent: validThenTorn, wantPositions: []uint64{1, 2, 3}, wantRemaining: valid3Only},
+		{name: "valid_then_bad_crc/middle", hasBefore: true, hasAfter: true, targetContent: validThenBadCRC, wantSentinel: ErrChecksumMismatch},
+		{name: "valid_then_bad_crc/newest", hasBefore: true, targetContent: validThenBadCRC, wantPositions: []uint64{1, 2, 3}, wantRemaining: valid3Only},
+		{name: "position_gap_healthy_files", hasBefore: true, hasAfter: true, wantPositions: []uint64{1, 2, 4, 5}},
 	}
 
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
 			directory := t.TempDir()
-			firstRecord := writeSegment(t, directory, 1)
-			targetPath := filepath.Join(directory, "log-0000000000000000009.wal")
-			if err := os.WriteFile(targetPath, testCase.content, 0644); err != nil {
-				t.Fatalf("failed to write target segment: %v", err)
+			if testCase.hasBefore {
+				writeSegment(t, directory, 1, 2)
 			}
-			if testCase.hasNewer {
-				writeSegment(t, directory, 10)
+			var targetPath string
+			if testCase.targetContent != nil {
+				targetPath = filepath.Join(directory, "log-0000000000000000003.wal")
+				if err := os.WriteFile(targetPath, testCase.targetContent, 0644); err != nil {
+					t.Fatalf("write target segment: %v", err)
+				}
+			}
+			if testCase.hasAfter {
+				writeSegment(t, directory, 4, 5)
 			}
 
 			store, records, err := NewLogSegmentStore(directory, "log", DefaultMaxSegmentSize)
-			if testCase.wantError != nil {
-				if !errors.Is(err, testCase.wantError) {
-					t.Fatalf("NewLogSegmentStore error = %v, want %v", err, testCase.wantError)
+			if testCase.wantPositions == nil {
+				if err == nil || !strings.Contains(err.Error(), targetPath) {
+					t.Fatalf("error = %v, want error naming %s", err, targetPath)
+				}
+				if testCase.wantSentinel != nil && !errors.Is(err, testCase.wantSentinel) {
+					t.Fatalf("error = %v, want %v", err, testCase.wantSentinel)
+				}
+				if gotBytes, readError := os.ReadFile(targetPath); readError != nil || !bytes.Equal(gotBytes, testCase.targetContent) {
+					t.Fatalf("damaged file modified: readError=%v, len=%d want %d", readError, len(gotBytes), len(testCase.targetContent))
+				}
+				entries, readDirError := os.ReadDir(directory)
+				if readDirError != nil {
+					t.Fatalf("read dir: %v", readDirError)
+				}
+				for _, entry := range entries {
+					if strings.HasSuffix(entry.Name(), ".recover") {
+						t.Fatalf("unexpected recover backup %s on startup failure", entry.Name())
+					}
 				}
 				return
 			}
 			if err != nil {
 				t.Fatalf("NewLogSegmentStore failed: %v", err)
 			}
-			defer func() {
-				if closeError := store.Close(); closeError != nil {
-					t.Errorf("store.Close failed: %v", closeError)
-				}
-			}()
-
-			if len(records) != 1 || records[0].Position != firstRecord.Position || !bytes.Equal(records[0].Payload, firstRecord.Payload) {
-				t.Fatalf("recovered records = %+v, want [position %d]", records, firstRecord.Position)
+			if err := store.Close(); err != nil {
+				t.Fatalf("store.Close failed: %v", err)
 			}
-			if _, statError := os.Stat(targetPath); !os.IsNotExist(statError) {
-				t.Fatalf("expected target segment %s to be removed, stat err = %v", targetPath, statError)
+
+			gotPositions := make([]uint64, len(records))
+			for i, record := range records {
+				gotPositions[i] = record.Position
+			}
+			if !slices.Equal(gotPositions, testCase.wantPositions) {
+				t.Fatalf("recovered positions = %v, want %v", gotPositions, testCase.wantPositions)
+			}
+			if targetPath == "" {
+				return
+			}
+			if testCase.wantRemaining == nil {
+				if _, statError := os.Stat(targetPath); !os.IsNotExist(statError) {
+					t.Fatalf("expected %s to be removed, stat err = %v", targetPath, statError)
+				}
+			} else if gotBytes, readError := os.ReadFile(targetPath); readError != nil || !bytes.Equal(gotBytes, testCase.wantRemaining) {
+				t.Fatalf("truncated segment mismatch: readError=%v, len=%d want %d", readError, len(gotBytes), len(testCase.wantRemaining))
 			}
 		})
 	}
