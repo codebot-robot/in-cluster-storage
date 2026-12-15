@@ -1060,17 +1060,19 @@ spec:
 	// file2_renamed.bin). Data closed without fsync becomes visible on other
 	// nodes asynchronously, once the sync-on-close pack is uploaded and metadata
 	// is durable; the 30s background interval is the fallback, not the bound.
-	// Expected hashes are recorded only from files that were fsynced.
+	// Expected hashes are computed from container-local /tmp before copying to
+	// /data with fsync, and recorded only after sync completes.
 	// -------------------------------------------------------------------------
 	type churnState struct {
-		step    int
-		entries map[string]string // relPath -> sha256 or "dir"
+		step      int
+		file1Hash string
+		file2Hash string
 	}
 
 	var churnMu sync.RWMutex
 	var latestChurn *churnState
 
-	if _, err := h.RunInPod(pod1Name, "default", "/bin/sh", "-c", "rm -rf /data/churn && mkdir -p /data/churn"); err != nil {
+	if _, err := h.RunInPod(pod1Name, "default", "/bin/sh", "-c", "rm -rf /data/churn /tmp/churn_src && mkdir -p /data/churn /tmp/churn_src"); err != nil {
 		t.Fatalf("Failed to initialize /data/churn on %s: %v", pod1Name, err)
 	}
 
@@ -1090,9 +1092,15 @@ spec:
 			stepName := fmt.Sprintf("churn_step_%d", step)
 			churnCmd := fmt.Sprintf(`
 set -e
+src1=/tmp/churn_src/file1.bin
+src2=/tmp/churn_src/file2.bin
+dd if=/dev/urandom of="$src1" bs=1k count=4 status=none
+h1=$(sha256sum "$src1" | awk '{print $1}')
+dd if=/dev/urandom of="$src2" bs=2k count=2 status=none
+h2=$(sha256sum "$src2" | awk '{print $1}')
 mkdir -p /data/churn/dir_%d/sub
-dd if=/dev/urandom of=/data/churn/dir_%d/file1.bin bs=1k count=4 conv=fsync status=none
-dd if=/dev/urandom of=/data/churn/dir_%d/sub/file2.bin bs=2k count=2 conv=fsync status=none
+dd if="$src1" of=/data/churn/dir_%d/file1.bin bs=1k conv=fsync status=none
+dd if="$src2" of=/data/churn/dir_%d/sub/file2.bin bs=2k conv=fsync status=none
 ln -s file1.bin /data/churn/dir_%d/sym1 2>/dev/null || true
 mv /data/churn/dir_%d/sub/file2.bin /data/churn/dir_%d/sub/file2_renamed.bin
 sync /data/churn/dir_%d/sub/file2_renamed.bin
@@ -1101,6 +1109,8 @@ if [ %d -gt 3 ]; then
   rm -rf /data/churn/dir_$old
 fi
 sync /data/churn
+rm -f "$src1" "$src2"
+echo "$h1 $h2"
 `, step, step, step, step, step, step, step, step, step-3)
 
 			out, err := runInPodWithDeadline(testCtx, h, pod1Name, stepName, stepDeadline, tracker, "/bin/sh", "-c", churnCmd)
@@ -1115,20 +1125,19 @@ sync /data/churn
 				continue
 			}
 
-			// Record tree state only after sync completes successfully for fsynced files
-			listOut, listErr := runInPodWithDeadline(testCtx, h, pod1Name, "churn_stat_"+stepName, stepDeadline, tracker, "/bin/sh", "-c", "cd /data/churn && for f in $(find . -type f | sort); do echo \"$(sha256sum \"$f\" | awk '{print $1}') $f\"; done")
-			if listErr == nil {
-				entries := make(map[string]string)
-				for _, line := range strings.Split(strings.TrimSpace(listOut), "\n") {
-					parts := strings.Fields(line)
-					if len(parts) >= 2 {
-						entries[parts[1]] = parts[0]
-					}
-				}
-				churnMu.Lock()
-				latestChurn = &churnState{step: step, entries: entries}
-				churnMu.Unlock()
+			fields := strings.Fields(strings.TrimSpace(out))
+			if len(fields) != 2 || len(fields[0]) != 64 || len(fields[1]) != 64 {
+				dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
+				recordFatal(fmt.Errorf("churn step %d produced unexpected hash output: %q", step, strings.TrimSpace(out)))
+				return
 			}
+			churnMu.Lock()
+			latestChurn = &churnState{
+				step:      step,
+				file1Hash: fields[0],
+				file2Hash: fields[1],
+			}
+			churnMu.Unlock()
 			time.Sleep(200 * time.Millisecond)
 		}
 	}()
@@ -1144,7 +1153,7 @@ sync /data/churn
 	var manifestMu sync.RWMutex
 	manifest := make(map[string]string)
 
-	if _, err := h.RunInPod(pod1Name, "default", "/bin/sh", "-c", "rm -rf /data/ckpt && mkdir -p /data/ckpt"); err != nil {
+	if _, err := h.RunInPod(pod1Name, "default", "/bin/sh", "-c", "rm -rf /data/ckpt /tmp/ckpt_src && mkdir -p /data/ckpt /tmp/ckpt_src"); err != nil {
 		t.Fatalf("Failed to initialize /data/ckpt on %s: %v", pod1Name, err)
 	}
 
@@ -1166,9 +1175,13 @@ sync /data/churn
 			stepName := fmt.Sprintf("writer_ckpt_%d", ckptNum)
 			writeCmd := fmt.Sprintf(`
 set -e
-dd if=/dev/urandom of=%s bs=4k count=4 conv=fsync status=none
-sha256sum %s | awk '{print $1}'
-`, fullPath, fullPath)
+src=/tmp/ckpt_src/current.bin
+dd if=/dev/urandom of="$src" bs=4k count=4 status=none
+hash=$(sha256sum "$src" | awk '{print $1}')
+dd if="$src" of=%s bs=4k conv=fsync status=none
+rm -f "$src"
+echo "$hash"
+`, fullPath)
 
 			out, err := runInPodWithDeadline(testCtx, h, pod1Name, stepName, stepDeadline, tracker, "/bin/sh", "-c", writeCmd)
 			tracker.RecordResult(stepName, out, err)
@@ -1182,12 +1195,15 @@ sha256sum %s | awk '{print $1}'
 				continue
 			}
 
-			hsh := strings.TrimSpace(out)
-			if len(hsh) == 64 {
-				manifestMu.Lock()
-				manifest[relPath] = hsh
-				manifestMu.Unlock()
+			hash := strings.TrimSpace(out)
+			if len(hash) != 64 {
+				dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
+				recordFatal(fmt.Errorf("checkpoint writer step %s produced unexpected hash output: %q", stepName, hash))
+				return
 			}
+			manifestMu.Lock()
+			manifest[relPath] = hash
+			manifestMu.Unlock()
 			time.Sleep(300 * time.Millisecond)
 		}
 	}()
@@ -1245,13 +1261,13 @@ sha256sum %s | awk '{print $1}'
 			snapChurn := latestChurn
 			churnMu.RUnlock()
 
-			if snapChurn != nil && len(snapChurn.entries) > 0 {
+			if snapChurn != nil {
 				stepName := fmt.Sprintf("reader_churn_verify_step_%d", snapChurn.step)
 				checkDir := fmt.Sprintf("/data/churn/dir_%d", snapChurn.step)
 				f1Path := checkDir + "/file1.bin"
 				f2Path := checkDir + "/sub/file2_renamed.bin"
-				expectedF1 := snapChurn.entries[fmt.Sprintf("./dir_%d/file1.bin", snapChurn.step)]
-				expectedF2 := snapChurn.entries[fmt.Sprintf("./dir_%d/sub/file2_renamed.bin", snapChurn.step)]
+				expectedF1 := snapChurn.file1Hash
+				expectedF2 := snapChurn.file2Hash
 
 				verifyCmd := fmt.Sprintf(`
 set -e
