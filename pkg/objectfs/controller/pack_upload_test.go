@@ -587,6 +587,23 @@ func TestManifestAndGetBlob_CarryPackTime(t *testing.T) {
 		t.Fatalf("expected distinct pack times across separate packs, both = %d", manifest.GetChunkPackTimeUnixNano()[0])
 	}
 
+	// Inline file manifest carries inline_data and no chunk_sha256.
+	inlineData := bytes.Repeat([]byte("I"), 4096)
+	inlineResp, err := testCreateFile(ctx, server, volumeID, "/inline.bin", 0644, nil, 0, 0)
+	if err != nil || inlineResp.GetError() != 0 {
+		t.Fatalf("CreateFile /inline.bin failed: err=%v code=%v", err, inlineResp.GetError())
+	}
+	inlineIno := inlineResp.GetAttr().GetInode().GetIno()
+	if _, _, _, _, err := volume.WriteFileWithEpoch(ctx, inlineIno, 0, inlineData, pb.WriteMode_LAZY); err != nil {
+		t.Fatalf("WriteFileWithEpoch inline failed: %v", err)
+	}
+	if err := volume.Fsync(ctx, inlineIno); err != nil {
+		t.Fatalf("Fsync inline failed: %v", err)
+	}
+	if inlineManifest, err := server.GetManifest(ctx, &pb.GetManifestRequest{VolumeId: volumeID, Inode: inlineIno}); err != nil || inlineManifest.GetError() != 0 || !bytes.Equal(inlineManifest.GetInlineData(), inlineData) || len(inlineManifest.GetChunkSha256()) != 0 {
+		t.Fatalf("inline GetManifest: err=%v code=%d inlineLen=%d chunkSHAs=%v", err, inlineManifest.GetError(), len(inlineManifest.GetInlineData()), inlineManifest.GetChunkSha256())
+	}
+
 	// Swap in a cold blob store (empty SHA-256 map) and prime its per-volume range list.
 	coldStore := blob.NewStore(backend, 0)
 	server.blobStore = coldStore
@@ -611,11 +628,12 @@ func TestManifestAndGetBlob_CarryPackTime(t *testing.T) {
 		t.Fatalf("partial WriteFile err=%v code=%d outcomes=%v", err, writeResponse.GetError(), spanOutcomes("test.partialwrite"))
 	}
 
-	// GetBlob with and without volume_id returns the same bytes; invalid volume_id fails.
+	// GetBlob separates range hit, no_hint (missing volume), and hint_missed (wrong pack time).
 	withVolume := fetchBlob("test.getblob.withvol", volumeID, chunk1SHA, chunk1Time)
 	withoutVolume := fetchBlob("test.getblob.novol", "", chunk1SHA, chunk1Time)
-	if !slices.Equal(spanOutcomes("test.getblob.withvol"), []string{"range"}) || !bytes.Equal(withVolume, chunks[1]) || !bytes.Equal(withoutVolume, chunks[1]) {
-		t.Fatalf("GetBlob with/without volume mismatch (outcomes=%v)", spanOutcomes("test.getblob.withvol"))
+	wrongTime := fetchBlob("test.getblob.wrongtime", volumeID, chunk1SHA, chunk0Time)
+	if !slices.Equal(spanOutcomes("test.getblob.withvol"), []string{"range"}) || !slices.Equal(spanOutcomes("test.getblob.novol"), []string{"no_hint"}) || !slices.Equal(spanOutcomes("test.getblob.wrongtime"), []string{"hint_missed"}) || !bytes.Equal(withVolume, chunks[1]) || !bytes.Equal(withoutVolume, chunks[1]) || !bytes.Equal(wrongTime, chunks[1]) {
+		t.Fatalf("GetBlob outcomes mismatch (withvol=%v novol=%v wrongtime=%v)", spanOutcomes("test.getblob.withvol"), spanOutcomes("test.getblob.novol"), spanOutcomes("test.getblob.wrongtime"))
 	}
 	if err := server.GetBlob(&pb.GetBlobRequest{VolumeId: "../bad", Sha256: chunk1SHA}, &testGetBlobServer{ctx: ctx}); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("GetBlob invalid volume code = %v, want InvalidArgument", status.Code(err))

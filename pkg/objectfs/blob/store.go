@@ -70,9 +70,10 @@ const (
 	eventBlobLookup        = "blob.lookup"
 	attributeLookupOutcome = "blob.lookup.outcome"
 
-	lookupOutcomeRange    = "range"
-	lookupOutcomeRelist   = "relist"
-	lookupOutcomeFallback = "fallback"
+	lookupOutcomeRange      = "range"
+	lookupOutcomeRelist     = "relist"
+	lookupOutcomeNoHint     = "no_hint"
+	lookupOutcomeHintMissed = "hint_missed"
 )
 
 // ErrNotFound is returned when a requested blob does not exist in the store.
@@ -675,15 +676,17 @@ func (s *Store) GetBlob(ctx context.Context, sha256Hex string) (ByteStream, erro
 // checks the in-memory SHA-256 map before re-listing packs/<volumeID>/ once;
 // otherwise it falls back to today's path.
 func (s *Store) GetBlobByPackTime(ctx context.Context, volumeID, sha256Hex string, packTimeUnixNano int64) (ByteStream, error) {
+	fallbackOutcome := lookupOutcomeNoHint
 	if volumeID != "" && packTimeUnixNano > 0 {
 		if stream, rangeOutcome := s.getBlobByPackRange(ctx, volumeID, sha256Hex, packTimeUnixNano); stream != nil {
 			recordLookupOutcome(ctx, rangeOutcome)
 			return stream, nil
 		}
+		fallbackOutcome = lookupOutcomeHintMissed
 	}
 	stream, err := s.getBlobFallback(ctx, sha256Hex)
 	if err == nil {
-		recordLookupOutcome(ctx, lookupOutcomeFallback)
+		recordLookupOutcome(ctx, fallbackOutcome)
 	}
 	return stream, err
 }
@@ -834,7 +837,7 @@ func (s *Store) getBlobByPackRange(ctx context.Context, volumeID, sha256Hex stri
 		if location, localPack, found := s.lookupLocation(sha256Hex); found {
 			stream, err := s.readLocatedBlob(ctx, sha256Hex, location, localPack)
 			if err == nil {
-				return stream, lookupOutcomeFallback
+				return stream, lookupOutcomeHintMissed
 			}
 			scoped.Log(ctx).V(2).Info("in-memory blob location unreadable; relisting volume packs", "blob", sha256Hex, "pack", location.PackKey, "err", err)
 		}

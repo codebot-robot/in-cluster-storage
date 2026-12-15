@@ -318,7 +318,7 @@ func (fs *ObjectFS) startPrefetchOnOpen(ctx context.Context, inode, fh uint64) {
 	prefetchCtx, cancel := context.WithCancel(scoped.WithLog(context.Background(), scoped.Log(ctx)))
 
 	manifest, err := fs.getOrLoadManifest(prefetchCtx, inode)
-	if err != nil || manifest == nil || len(manifest.chunkSHAs) == 0 {
+	if err != nil || manifest == nil || len(manifest.chunkSHAs) == 0 || (len(manifest.inlineData) > 0 && len(manifest.chunkSHAs) <= 1) {
 		cancel()
 		return
 	}

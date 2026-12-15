@@ -462,10 +462,10 @@ func TestGetBlobByPackTime(t *testing.T) {
 	store.mu.Unlock()
 	assertRead(store, shaHex(payload1), t1.UnixNano(), payload1, lookupOutcomeRange)
 
-	// Stale time, large loose blob with non-zero time, and zero time fall back.
-	assertRead(store, shaHex(payload2), t1.UnixNano(), payload2, lookupOutcomeFallback)
-	assertRead(store, shaHex(loose), t2.UnixNano(), loose, lookupOutcomeFallback)
-	assertRead(store, shaHex(payload2), 0, payload2, lookupOutcomeFallback)
+	// Stale time and loose blob miss the hint; zero time has no hint.
+	assertRead(store, shaHex(payload2), t1.UnixNano(), payload2, lookupOutcomeHintMissed)
+	assertRead(store, shaHex(loose), t2.UnixNano(), loose, lookupOutcomeHintMissed)
+	assertRead(store, shaHex(payload2), 0, payload2, lookupOutcomeNoHint)
 
 	// Re-list after compaction replaces pack1 with a wider range [t1-10s, t2].
 	if err := store.RefreshIndexes(ctx); err != nil {
@@ -493,7 +493,7 @@ func TestGetBlobByPackTime(t *testing.T) {
 	if got := countingBackend.totalReads.Load() - readsBeforeRepeat; got != 1 {
 		t.Fatalf("repeat range read GetObject count = %d, want 1", got)
 	}
-	assertRead(coldStore, shaHex(payload1), 0, payload1, lookupOutcomeFallback)
+	assertRead(coldStore, shaHex(payload1), 0, payload1, lookupOutcomeNoHint)
 
 	// Corrupt candidate packs record span error events naming their pack keys
 	// while another valid candidate serves the blob.
