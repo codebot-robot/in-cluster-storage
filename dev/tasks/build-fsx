@@ -31,18 +31,29 @@ mkdir -p "$(dirname "${TARGET_BIN}")"
 
 CACHE_DIR="${XFSTESTS_CACHE_DIR:-/tmp/xfstests-cache}"
 XFSTESTS_COMMIT="3e1ee800e52a0f53d7d9a7809be1ffc80ec1788f"
+XFSTESTS_PRIMARY_REPO="https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git"
+XFSTESTS_FALLBACK_REPO="https://github.com/kdave/xfstests.git"
 
 if [[ ! -d "${CACHE_DIR}/.git" ]]; then
-  echo "Fetching fsx from xfstests at commit ${XFSTESTS_COMMIT}..."
   mkdir -p "${CACHE_DIR}"
-  if ! git clone --quiet --depth 1 https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git "${CACHE_DIR}" 2>/dev/null; then
-    git clone --quiet https://github.com/kdave/xfstests.git "${CACHE_DIR}"
-  fi
+  git init --quiet "${CACHE_DIR}"
 fi
 
 (
   cd "${CACHE_DIR}"
-  git checkout --quiet "${XFSTESTS_COMMIT}" 2>/dev/null || true
+  if ! git rev-parse --verify --quiet "${XFSTESTS_COMMIT}^{commit}" >/dev/null; then
+    echo "Fetching fsx from xfstests at commit ${XFSTESTS_COMMIT}..."
+    if ! git fetch --quiet --depth 1 --no-tags "${XFSTESTS_PRIMARY_REPO}" "${XFSTESTS_COMMIT}"; then
+      echo "Primary xfstests remote failed; falling back to ${XFSTESTS_FALLBACK_REPO}..." >&2
+      git fetch --quiet --depth 1 --no-tags "${XFSTESTS_FALLBACK_REPO}" "${XFSTESTS_COMMIT}"
+    fi
+  fi
+  git checkout --quiet --detach "${XFSTESTS_COMMIT}"
+  checked_out_commit="$(git rev-parse HEAD)"
+  if [[ "${checked_out_commit}" != "${XFSTESTS_COMMIT}" ]]; then
+    echo "ERROR: expected xfstests commit ${XFSTESTS_COMMIT}, got ${checked_out_commit}" >&2
+    exit 1
+  fi
   cat << 'EOF' > config.h
 #define _GNU_SOURCE 1
 #define HAVE_SYS_PARAM_H 1
