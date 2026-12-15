@@ -700,13 +700,13 @@ spec:
 	return h, node1, node2
 }
 
-func summarizeCompactPacksOutput(output string) string {
+func summarizeCompactPacksOutput(output string) (string, string) {
 	trimmed := strings.TrimSpace(output)
 	if strings.HasPrefix(trimmed, "No packs compacted") {
 		if line, _, ok := strings.Cut(trimmed, "\n"); ok {
-			return strings.TrimSpace(line)
+			return strings.TrimSpace(line), ""
 		}
-		return trimmed
+		return trimmed, ""
 	}
 
 	var outputPack, blobsCopied, bytesRead, bytesWritten, inputPacks string
@@ -727,9 +727,9 @@ func summarizeCompactPacksOutput(output string) string {
 	}
 	if outputPack != "" {
 		return fmt.Sprintf("output_pack=%s input_packs=%s blobs=%s bytes_read=%s bytes_written=%s",
-			outputPack, inputPacks, blobsCopied, bytesRead, bytesWritten)
+			outputPack, inputPacks, blobsCopied, bytesRead, bytesWritten), outputPack
 	}
-	return strings.Join(strings.Fields(trimmed), " ")
+	return strings.Join(strings.Fields(trimmed), " "), ""
 }
 
 func TestObjectFSTortureE2E(t *testing.T) {
@@ -1226,6 +1226,8 @@ echo "$h1 $h2"
 	snapshotTriggerTime := runStart.Add(duration / 2)
 	outageDone := false
 	snapshotDone := false
+	compactionsRun := 0
+	compactionsMerged := 0
 
 	disruptionTicker := time.NewTicker(1 * time.Second)
 	defer disruptionTicker.Stop()
@@ -1252,15 +1254,15 @@ disruptionLoop:
 				t.Logf("[%s] Mid-run snapshot created: %s", time.Now().Format("15:04:05"), strings.TrimSpace(snapOut))
 			}
 
-			// Disruption 6: Pack compaction (leaves input packs in place;
-			// subsequent controller restarts re-list the bucket and serve
-			// blobs from the compacted packs).
+			// Disruption 6: Pack compaction (merges neighbouring small packs
+			// and deletes inputs once the output is verified).
 			if now.After(nextPackCompaction) {
 				compactStart := time.Now()
 				compactOutput, compactErr := h.RunInPod(
 					"objectfs-admin-pod", "default",
 					"objectfsctl", "--server", "objectfs-controller:50051",
 					"blobs", "compact",
+					"--volume", volumeID,
 					"--max-input-pack-bytes", strconv.Itoa(packCompactionMaxInputBytes),
 					"--target-pack-bytes", strconv.Itoa(packCompactionTargetBytes),
 				)
@@ -1268,10 +1270,20 @@ disruptionLoop:
 					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
 					t.Fatalf("Failed to compact packs: %v (out: %s)", compactErr, strings.TrimSpace(compactOutput))
 				}
+				compactSummary, outputPack := summarizeCompactPacksOutput(compactOutput)
+				compactionsRun++
+				if outputPack != "" {
+					wantPrefix := "packs/" + volumeID + "/"
+					if !strings.HasPrefix(outputPack, wantPrefix) {
+						dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
+						t.Fatalf("Compacted output pack %q does not have expected prefix %q", outputPack, wantPrefix)
+					}
+					compactionsMerged++
+				}
 				t.Logf("[%s] DISRUPTION: Pack compaction completed in %v: %s",
 					time.Now().Format("15:04:05"),
 					time.Since(compactStart).Round(time.Millisecond),
-					summarizeCompactPacksOutput(compactOutput),
+					compactSummary,
 				)
 				nextPackCompaction = time.Now().Add(packCompactionInterval)
 				continue
@@ -1432,6 +1444,10 @@ disruptionLoop:
 
 	if fatalErr != nil {
 		t.Fatalf("%v", fatalErr)
+	}
+	if compactionsRun > 0 && compactionsMerged == 0 {
+		dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
+		t.Fatalf("Expected pack compaction to merge packs for volume %s across %d pass(es), but 0 packs were merged", volumeID, compactionsRun)
 	}
 
 	// Stop all background fsx instances gracefully and wait for them to exit

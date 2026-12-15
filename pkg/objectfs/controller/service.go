@@ -1624,14 +1624,27 @@ func (s *Server) ListBlobs(ctx context.Context, req *pb.ListBlobsRequest) (*pb.L
 	}, nil
 }
 
-// CompactPacks merges small version-2 blob packs under blobs/ into one larger
-// pack, leaving the input packs in place.
+// CompactPacks merges a contiguous run of neighbouring small version-2 packs
+// for one volume served by this controller under packs/<volume>/ and deletes
+// the inputs once the output is verified.
 func (s *Server) CompactPacks(ctx context.Context, request *pb.CompactPacksRequest) (*pb.CompactPacksResponse, error) {
 	if s.blobStore == nil {
 		return nil, status.Error(codes.FailedPrecondition, "blob store is not configured")
 	}
 
+	volumeID := request.GetVolumeId()
+	if !isValidVolumeID(volumeID) {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid volume ID %q (must match [A-Za-z0-9._-] and not be '.' or '..')", volumeID)
+	}
+	s.mu.RLock()
+	_, served := s.volumes[volumeID]
+	s.mu.RUnlock()
+	if !served {
+		return nil, status.Errorf(codes.FailedPrecondition, "volume %s is not served by this controller", volumeID)
+	}
+
 	result, err := s.blobStore.CompactPacks(ctx, blob.CompactPacksOptions{
+		VolumeID:          volumeID,
 		MaxInputPackBytes: request.GetMaxInputPackBytes(),
 		TargetPackBytes:   request.GetTargetPackBytes(),
 	})
@@ -1649,6 +1662,7 @@ func (s *Server) CompactPacks(ctx context.Context, request *pb.CompactPacksReque
 			return nil, status.Errorf(codes.Unavailable, "object store unavailable: %v", err)
 		}
 		scoped.Log(ctx).Error(err, "failed to compact packs",
+			"volume_id", volumeID,
 			"max_input_pack_bytes", request.GetMaxInputPackBytes(),
 			"target_pack_bytes", request.GetTargetPackBytes(),
 		)
