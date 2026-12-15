@@ -82,7 +82,7 @@ func (g *pendingOperations) abandonLocked(operation *pendingOperation) {
 }
 
 func (v *Volume) hasPendingInodeDataLocked(inodeID uint64) bool {
-	if len(v.stagedChunks[inodeID]) > 0 {
+	if v.stagedFiles[inodeID].chunkCount() > 0 {
 		return true
 	}
 	if v.currentSync != nil {

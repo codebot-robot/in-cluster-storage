@@ -1083,7 +1083,7 @@ func TestStageAndSync_MaxStagingBytesEnforced(t *testing.T) {
 }
 
 // TestStageAndSync_EmptyCoalesceTimerFireDoesNotDeadlock reproduces the pjdfstest churn scenario:
-// create, stage write, arm coalesce timer on release, unlink drops staged data, timer fires on empty stagedChunks.
+// create, stage write, arm coalesce timer on release, unlink drops staged data, timer fires on empty stagedFiles.
 // Ensures executeSyncLocked leaves stagingMu unlocked so subsequent operations never deadlock.
 func TestStageAndSync_EmptyCoalesceTimerFireDoesNotDeadlock(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -1114,7 +1114,7 @@ func TestStageAndSync_EmptyCoalesceTimerFireDoesNotDeadlock(t *testing.T) {
 		t.Fatalf("Unlink failed: %v", err)
 	}
 
-	time.Sleep(100 * time.Millisecond) // timer fires with empty stagedChunks
+	time.Sleep(100 * time.Millisecond) // timer fires with empty stagedFiles
 
 	// Subsequent operations must succeed promptly without blocking on stagingMu
 	cResp2, err := testCreateFile(ctx, s, vol, "/after", 0644, nil, 0, 0)
@@ -1328,7 +1328,7 @@ func TestOpenBarrier_StagedInodeBlocksAndReturnsFreshAttrs(t *testing.T) {
 
 	// Verify staged chunks exist before Open
 	vol.stagingMu.Lock()
-	stagedCount := len(vol.stagedChunks[ino])
+	stagedCount := vol.stagedFiles[ino].chunkCount()
 	vol.stagingMu.Unlock()
 	if stagedCount == 0 {
 		t.Fatalf("Expected staged chunks for inode %d, found 0", ino)
@@ -1357,7 +1357,7 @@ func TestOpenBarrier_StagedInodeBlocksAndReturnsFreshAttrs(t *testing.T) {
 
 	// Verify staged chunks were flushed
 	vol.stagingMu.Lock()
-	remainingStaged := len(vol.stagedChunks[ino])
+	remainingStaged := vol.stagedFiles[ino].chunkCount()
 	vol.stagingMu.Unlock()
 	if remainingStaged != 0 {
 		t.Fatalf("Expected 0 staged chunks after barrier sync, got %d", remainingStaged)
@@ -1418,7 +1418,7 @@ func TestOpenBarrier_CleanInodeDoesNotBlock(t *testing.T) {
 
 	// Verify staged chunks on the other inode are still staged (not flushed by opening clean file)
 	vol.stagingMu.Lock()
-	stagedCount := len(vol.stagedChunks[stagedIno])
+	stagedCount := vol.stagedFiles[stagedIno].chunkCount()
 	vol.stagingMu.Unlock()
 	if stagedCount == 0 {
 		t.Fatalf("Expected staged chunks for inode %d to remain staged, but were cleared", stagedIno)
@@ -1945,7 +1945,7 @@ func TestStageAndSync_ScratchOpenPack_PushAndReadBack(t *testing.T) {
 	helper.write(0, payload)
 
 	helper.volume.stagingMu.Lock()
-	stagedChunksCount := len(helper.volume.stagedChunks[helper.inodeID])
+	stagedChunksCount := helper.volume.stagedFiles[helper.inodeID].chunkCount()
 	scratchPackPath := helper.volume.scratchPackPath(helper.volume.activePackID)
 	helper.volume.stagingMu.Unlock()
 	if stagedChunksCount == 0 {
@@ -2841,7 +2841,7 @@ func TestVolume_Stop_Guards(t *testing.T) {
 				}
 				volume.stagingMu.Lock()
 				defer volume.stagingMu.Unlock()
-				if volume.currentSync != nil || volume.stopping || len(volume.stagedChunks) == 0 || backend.getPackCount() != 0 {
+				if volume.currentSync != nil || volume.stopping || len(volume.stagedFiles) == 0 || backend.getPackCount() != 0 {
 					t.Fatal("expected volume untouched after done context Stop")
 				}
 			} else if stopErr == nil || !strings.Contains(stopErr.Error(), "failed to drain") {

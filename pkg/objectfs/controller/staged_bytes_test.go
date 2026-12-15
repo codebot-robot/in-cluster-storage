@@ -288,16 +288,16 @@ func TestControllerStagedBytesAccounting_CloseVolumeWithInFlightSync(t *testing.
 		t.Fatal("timed out waiting for sync to finish")
 	}
 
-	// Assert the closed volume's own stagedBytes is zero and stagedChunks is empty.
+	// Assert the closed volume's own stagedBytes is zero and stagedFiles is empty.
 	volume1.stagingMu.Lock()
 	volume1StagedBytes := volume1.stagedBytes
-	volume1StagedChunksCount := len(volume1.stagedChunks)
+	volume1StagedFilesCount := len(volume1.stagedFiles)
 	volume1.stagingMu.Unlock()
 	if volume1StagedBytes != 0 {
 		t.Fatalf("expected volume 1 stagedBytes = 0, got %d", volume1StagedBytes)
 	}
-	if volume1StagedChunksCount != 0 {
-		t.Fatalf("expected volume 1 stagedChunks to be empty, got %d entries", volume1StagedChunksCount)
+	if volume1StagedFilesCount != 0 {
+		t.Fatalf("expected volume 1 stagedFiles to be empty, got %d entries", volume1StagedFilesCount)
 	}
 
 	// Assert controller-wide staged total equals the second volume's staged bytes.

@@ -480,7 +480,7 @@ func TestStagingCeiling_ZeroLengthWriteDoesNotStage(t *testing.T) {
 
 	// Arm closeTimer and populate closeInodes to verify triggerDrainSync does not touch them when declined.
 	volume.stagingMu.Lock()
-	stagedCount := len(volume.stagedChunks)
+	stagedCount := len(volume.stagedFiles)
 	volume.closeInodes = map[uint64]struct{}{inode: {}}
 	volume.closeTimer = time.AfterFunc(10*time.Minute, volume.triggerCloseSync)
 	volume.stagingMu.Unlock()
