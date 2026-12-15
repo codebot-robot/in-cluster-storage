@@ -140,21 +140,36 @@ func ScanClientSegmentFile(path string, opts ...ScanOption) (records []*ClientRe
 
 // ScanLogSegmentFile reads a witness log segment file from disk, validating all records.
 // If a torn trailing record is detected, it backs up the file, truncates, and returns valid records.
-func ScanLogSegmentFile(path string, opts ...ScanOption) (records []*LogRecord, meta *SegmentMeta, err error) {
+func ScanLogSegmentFile(path string, opts ...ScanOption) ([]*LogRecord, *SegmentMeta, error) {
+	return scanLogSegmentFile(path, true, opts...)
+}
+
+func scanLogSegmentFile(path string, repairTail bool, opts ...ScanOption) (records []*LogRecord, meta *SegmentMeta, err error) {
 	var opt ScanOptions
 	for _, o := range opts {
 		o(&opt)
 	}
 
-	f, err := os.OpenFile(path, os.O_RDWR, 0644)
+	flags := os.O_RDONLY
+	if repairTail {
+		flags = os.O_RDWR
+	}
+	f, err := os.OpenFile(path, flags, 0644)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to open segment file %s: %w", path, err)
 	}
-	defer errutil.CloseWithErr(f, &err)
+	if repairTail {
+		defer errutil.CloseWithErr(f, &err)
+	} else {
+		defer errutil.CloseAndLog(f, fmt.Sprintf("segment file %s", path))
+	}
 
 	_, hdrOffset, err := ReadSegmentHeader(f, opt.AcceptUnversioned)
 	if err != nil {
 		if errors.Is(err, io.EOF) {
+			if !repairTail {
+				return nil, nil, fmt.Errorf("empty log segment file %s: %w", path, io.EOF)
+			}
 			return nil, &SegmentMeta{Path: path, Size: 0, RecordCount: 0}, nil
 		}
 		return nil, nil, fmt.Errorf("failed to read segment header %s: %w", path, err)
@@ -170,6 +185,9 @@ func ScanLogSegmentFile(path string, opts ...ScanOption) (records []*LogRecord, 
 				break
 			}
 			if errors.Is(decErr, ErrTruncatedRecord) || errors.Is(decErr, ErrChecksumMismatch) || errors.Is(decErr, ErrCorruptedRecord) {
+				if !repairTail {
+					return nil, nil, fmt.Errorf("corrupted log segment file %s at offset %d: %w", path, validOffset, decErr)
+				}
 				rootLogger().Info("torn trailing record detected in log segment, creating recover backup and truncating file", "err", decErr, "path", path, "offset", validOffset)
 				backupCorruptedSegment(path)
 				if err := f.Truncate(validOffset); err != nil {
@@ -185,6 +203,10 @@ func ScanLogSegmentFile(path string, opts ...ScanOption) (records []*LogRecord, 
 
 		validRecords = append(validRecords, rec)
 		validOffset += int64(LogHeaderSize + len(rec.Payload))
+	}
+
+	if !repairTail && len(validRecords) == 0 {
+		return nil, nil, fmt.Errorf("log segment file %s contains no records", path)
 	}
 
 	meta = &SegmentMeta{
@@ -569,16 +591,16 @@ func NewLogSegmentStore(dir string, filePrefix string, maxSegmentSize int64, opt
 	}
 
 	var allRecords []*LogRecord
-	var removeErrs []error
 	for i, file := range walFiles {
-		records, meta, err := ScanLogSegmentFile(file, opts...)
+		isNewest := i == len(walFiles)-1
+		records, meta, err := scanLogSegmentFile(file, isNewest, opts...)
 		if err != nil {
-			if i == len(walFiles)-1 && errors.Is(err, ErrTruncatedSegmentHeader) {
+			if isNewest && errors.Is(err, ErrTruncatedSegmentHeader) {
 				rootLogger().Info("torn segment header detected in newest log segment, creating recover backup and removing file", "err", err, "path", file)
 				backupCorruptedSegment(file)
 				store.initialFilesScanned++
 				if removeError := os.Remove(file); removeError != nil && !os.IsNotExist(removeError) {
-					removeErrs = append(removeErrs, fmt.Errorf("failed to remove truncated segment file %s: %w", file, removeError))
+					return nil, nil, fmt.Errorf("failed to remove truncated segment file %s: %w", file, removeError)
 				}
 				continue
 			}
@@ -590,13 +612,10 @@ func NewLogSegmentStore(dir string, filePrefix string, maxSegmentSize int64, opt
 			store.segments = append(store.segments, meta)
 			allRecords = append(allRecords, records...)
 		} else {
-			if err := os.Remove(file); err != nil && !os.IsNotExist(err) {
-				removeErrs = append(removeErrs, fmt.Errorf("failed to remove empty segment file %s: %w", file, err))
+			if removeError := os.Remove(file); removeError != nil && !os.IsNotExist(removeError) {
+				return nil, nil, fmt.Errorf("failed to remove empty segment file %s: %w", file, removeError)
 			}
 		}
-	}
-	if len(removeErrs) > 0 {
-		return nil, nil, errors.Join(removeErrs...)
 	}
 
 	return store, allRecords, nil

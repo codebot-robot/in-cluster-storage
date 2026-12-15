@@ -60,19 +60,15 @@ func TestNewClientSegmentStore_EmptySegmentRemovalFailure(t *testing.T) {
 	}
 }
 
-func TestNewLogSegmentStore_StaleSegmentRemovalFailure(t *testing.T) {
+func TestNewLogSegmentStore_EmptySegmentRemovalFailure(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("skipping read-only directory test when running as root")
 	}
 
 	dir := t.TempDir()
-	file1 := filepath.Join(dir, "log-0000000000000000001.wal")
-	file2 := filepath.Join(dir, "log-0000000000000000002.wal")
-	if err := os.WriteFile(file1, []byte{}, 0644); err != nil {
-		t.Fatalf("failed to create file1: %v", err)
-	}
-	if err := os.WriteFile(file2, []byte{}, 0644); err != nil {
-		t.Fatalf("failed to create file2: %v", err)
+	emptyFile := filepath.Join(dir, "log-0000000000000000001.wal")
+	if err := os.WriteFile(emptyFile, []byte{}, 0644); err != nil {
+		t.Fatalf("failed to create empty segment file: %v", err)
 	}
 
 	if err := os.Chmod(dir, 0555); err != nil {
@@ -84,11 +80,10 @@ func TestNewLogSegmentStore_StaleSegmentRemovalFailure(t *testing.T) {
 
 	_, _, err := NewLogSegmentStore(dir, "log", DefaultMaxSegmentSize)
 	if err == nil {
-		t.Fatalf("expected error removing stale segment files in read-only dir, got nil")
+		t.Fatalf("expected error removing empty segment file in read-only dir, got nil")
 	}
-	// Verify it attempted both files (joined errors)
-	if !strings.Contains(err.Error(), file1) || !strings.Contains(err.Error(), file2) {
-		t.Errorf("expected both sibling files in error, got: %v", err)
+	if !strings.Contains(err.Error(), "failed to remove empty segment file") || !strings.Contains(err.Error(), emptyFile) {
+		t.Errorf("expected failed to remove empty segment file %s in error, got: %v", emptyFile, err)
 	}
 }
 
