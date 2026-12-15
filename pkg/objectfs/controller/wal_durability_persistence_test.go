@@ -176,11 +176,13 @@ func TestWALDurability_SurvivesRestartAndControllerDefault(t *testing.T) {
 	if err := storedVolume.PersistWalDurability(ctx, pb.WalDurability_WITNESS); err != nil {
 		t.Fatalf("PersistWalDurability: %v", err)
 	}
-	if _, err := server1.getOrCreateVolume(t.Context(), "vol-unstored"); err != nil {
+	unstoredVolume, err := server1.getOrCreateVolume(t.Context(), "vol-unstored")
+	if err != nil {
 		t.Fatalf("getOrCreateVolume: %v", err)
 	}
+	assertVolumeDurabilitySettings(t, unstoredVolume, pb.WalDurability_LOCAL, pb.WalDurability_WAL_DURABILITY_UNSPECIFIED)
 	assertVolumeWALDurability(ctx, t, server1, "vol-stored", pb.WalDurability_WITNESS)
-	assertVolumeWALDurability(ctx, t, server1, "vol-unstored", pb.WalDurability_LOCAL)
+	assertVolumeWALDurability(ctx, t, server1, "vol-unstored", pb.WalDurability_WAL_DURABILITY_UNSPECIFIED)
 	if err := server1.Close(); err != nil {
 		t.Fatalf("server1.Close: %v", err)
 	}
@@ -203,7 +205,7 @@ func TestWALDurability_SurvivesRestartAndControllerDefault(t *testing.T) {
 	}
 	assertVolumeDurabilitySettings(t, restartedDefault, pb.WalDurability_PERMANENT, pb.WalDurability_WAL_DURABILITY_UNSPECIFIED)
 	assertVolumeWALDurability(ctx, t, server2, "vol-stored", pb.WalDurability_WITNESS)
-	assertVolumeWALDurability(ctx, t, server2, "vol-unstored", pb.WalDurability_PERMANENT)
+	assertVolumeWALDurability(ctx, t, server2, "vol-unstored", pb.WalDurability_WAL_DURABILITY_UNSPECIFIED)
 }
 
 func TestWALDurability_UnknownStoredValueFailsLoad(t *testing.T) {

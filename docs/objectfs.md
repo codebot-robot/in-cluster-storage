@@ -550,6 +550,8 @@ The gRPC contract between `objectfs-node-daemon` and `objectfs-controller` is de
 
 When a volume's underlying write-ahead log (WAL) stream encounters an unrecoverable local storage error (such as a read-only filesystem, out-of-space condition, or permission denial during stream divergence reconciliation), the stream marks itself as **degraded** (`DegradedError`) and stops replication.
 
+A volume whose catalogue object (`volumes/<id>/volumeinfo.json`) cannot be decoded is listed by `ListVolumes` with code `CATALOG_UNREADABLE` without affecting other volumes. Such a volume cannot be opened, deleted, or reconfigured until the object is corrected. The operational characteristics and recovery runbook below apply to `WAL_STREAM_DEGRADED` only (`RepairVolume` does not help). When a volume has both conditions, `ListVolumes` reports `CATALOG_UNREADABLE`.
+
 ### Operational Characteristics
 
 1. **Read Availability:** The controller keeps the degraded volume fully readable. Workloads can continue reading existing cached and persistent metadata and object data.

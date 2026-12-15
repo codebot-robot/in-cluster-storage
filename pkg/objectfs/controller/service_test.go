@@ -2367,6 +2367,52 @@ func TestListVolumesCatalogCache(t *testing.T) {
 	assertListing([]string{"vol-b", "vol-c"}, []string{volumeInfoObjectKey("vol-c")})
 }
 
+func TestListVolumesCatalogFactsAndUnreadableIsolation(t *testing.T) {
+	ctx := t.Context()
+	backend := &unavailableGetBackend{ObjectStorageBackend: NewMemoryBackend()}
+	server := NewTestServer(t, backend,
+		WithServerStreamFactory(func(volumeID string) (walclient.Stream, error) {
+			return nil, fmt.Errorf("unexpected stream open for %s", volumeID)
+		}),
+	)
+
+	putCatalog := func(volumeID, body string) {
+		t.Helper()
+		if _, err := backend.PutObject(ctx, "", volumeInfoObjectKey(volumeID), blob.NewByteStreamFromBytes([]byte(body))); err != nil {
+			t.Fatalf("PutObject(%s) failed: %v", volumeID, err)
+		}
+	}
+	putCatalog("vol-a", `{"consistencyMode":"CLOSE_TO_OPEN","retention":14}`)
+	putCatalog("vol-b", `{"unknownField":"v"}`)
+	putCatalog("vol-c", `{}`)
+
+	response, err := server.ListVolumes(ctx, &pb.ListVolumesRequest{})
+	if err != nil {
+		t.Fatalf("ListVolumes failed: %v", err)
+	}
+	volumes := response.GetVolumes()
+	if len(volumes) != 3 || !response.GetEndOfData() {
+		t.Fatalf("ListVolumes returned %d volumes (endOfData=%v), want 3 (endOfData=true)", len(volumes), response.GetEndOfData())
+	}
+	if volumes[0].GetVolumeId() != "vol-a" || volumes[0].GetDegraded() != nil ||
+		volumes[0].GetConsistencyMode() != pb.ConsistencyMode_CLOSE_TO_OPEN || volumes[0].GetRetention() != 14 {
+		t.Fatalf("vol-a entry = %v, want healthy with CLOSE_TO_OPEN and retention=14", volumes[0])
+	}
+	if degraded := volumes[1].GetDegraded(); volumes[1].GetVolumeId() != "vol-b" ||
+		degraded.GetCode() != pb.Degraded_CATALOG_UNREADABLE ||
+		!strings.Contains(degraded.GetMessage(), "unknownField") || degraded.GetSince() != nil {
+		t.Fatalf("vol-b entry = %v, want CATALOG_UNREADABLE with unknownField and no since", volumes[1])
+	}
+	if volumes[2].GetVolumeId() != "vol-c" || volumes[2].GetDegraded() != nil {
+		t.Fatalf("vol-c entry = %v, want healthy", volumes[2])
+	}
+
+	backend.unavailable.Store(true)
+	if _, err := server.ListVolumes(ctx, &pb.ListVolumesRequest{}); err == nil {
+		t.Fatalf("ListVolumes during outage: expected error, got nil")
+	}
+}
+
 func TestSnapshotsServicePagination(t *testing.T) {
 	ctx := t.Context()
 	backend := NewMemoryBackend()
