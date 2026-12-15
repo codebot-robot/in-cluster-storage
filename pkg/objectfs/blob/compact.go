@@ -80,14 +80,14 @@ type compactInputPack struct {
 	entries []BlobEntry
 }
 
-// CompactPacks merges a contiguous run of neighbouring small version-2 packs
-// under packs/<volume>/ into one sealed version-2 pack covering the union of
-// their pack-time ranges with as many slots as unique entries. Only packs
-// already recorded in the store's in-memory tables are considered so a pass
-// never races with an upload whose index entry has not been recorded yet. After
-// verifying the uploaded output table from the store, it updates the store's
-// in-memory index and deletes the input packs. Legacy packs under blobs/ are
-// left alone.
+// CompactPacks cleans up duplicate packs covered by another pack of the volume,
+// then merges a contiguous run of neighbouring small version-2 packs under
+// packs/<volume>/ into one sealed version-2 pack covering the union of their
+// pack-time ranges with as many slots as unique entries. Only packs already
+// recorded in the store's in-memory tables are considered so a pass never races
+// with an upload whose index entry has not been recorded yet. After verifying
+// the uploaded output table from the store, it updates the store's in-memory
+// index and deletes the input packs. Legacy packs under blobs/ are left alone.
 func (s *Store) CompactPacks(ctx context.Context, options CompactPacksOptions) (CompactPacksResult, error) {
 	ctx, span := scoped.StartSpan(ctx, spanCompactPacks,
 		attribute.String(attributeCompactVolumeID, options.VolumeID),
@@ -143,21 +143,38 @@ func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (
 		)
 	})
 
-	run, candidateCount := selectCompactRun(packs, options.MaxInputPackBytes, options.TargetPackBytes)
-	if len(run) < 2 {
-		return CompactPacksResult{}, candidateCount, nil
+	var result CompactPacksResult
+	loadedTables := make(map[string]*PackFile)
+	loadTable := func(key string) (*PackFile, error) {
+		if packFile, ok := loadedTables[key]; ok {
+			return packFile, nil
+		}
+		packFile, rawTable, loadErr := s.loadPackTable(ctx, key)
+		if loadErr != nil {
+			return nil, fmt.Errorf("load pack table %s: %w", key, loadErr)
+		}
+		result.BytesRead += int64(len(rawTable))
+		loadedTables[key] = packFile
+		return packFile, nil
 	}
 
-	var result CompactPacksResult
+	packs, err = s.deleteCoveredPacks(ctx, packs, loadTable)
+	if err != nil {
+		return result, 0, err
+	}
+	run, candidateCount := selectCompactRun(packs, options.MaxInputPackBytes, options.TargetPackBytes)
+	if len(run) < 2 {
+		return result, candidateCount, nil
+	}
+
 	var inputs []compactInputPack
 	var firstTime, lastTime int64
 	written := make(map[[32]byte]bool)
 	for _, candidate := range run {
-		packFile, rawTable, loadErr := s.loadPackTable(ctx, candidate.key)
+		packFile, loadErr := loadTable(candidate.key)
 		if loadErr != nil {
-			return result, candidateCount, fmt.Errorf("load pack table %s: %w", candidate.key, loadErr)
+			return result, candidateCount, loadErr
 		}
-		result.BytesRead += int64(len(rawTable))
 		if packFile.Version == VersionV1 {
 			continue
 		}
@@ -260,6 +277,57 @@ func packCoversEntries(cover *PackFile, entries []BlobEntry) bool {
 		}
 	}
 	return true
+}
+
+func (s *Store) deleteCoveredPacks(ctx context.Context, packs []compactCandidate, loadTable func(string) (*PackFile, error)) ([]compactCandidate, error) {
+	surviving := make([]compactCandidate, 0, len(packs))
+	var active []int
+	for i, pack := range packs {
+		keptActive := active[:0]
+		var containing []int
+		for _, activeIndex := range active {
+			if packs[activeIndex].last >= pack.first {
+				keptActive = append(keptActive, activeIndex)
+				if packs[activeIndex].last >= pack.last {
+					containing = append(containing, activeIndex)
+				}
+			}
+		}
+		active = keptActive
+		for j := i + 1; j < len(packs) && packs[j].first == pack.first && packs[j].last == pack.last; j++ {
+			containing = append(containing, j)
+		}
+
+		covered := false
+		if len(containing) > 0 {
+			packFile, err := loadTable(pack.key)
+			if err != nil {
+				return nil, err
+			}
+			if packFile.Version == VersionV2 {
+				for _, coverIndex := range containing {
+					coverKey := packs[coverIndex].key
+					coverFile, err := loadTable(coverKey)
+					if err != nil {
+						return nil, err
+					}
+					if packCoversEntries(coverFile, packFile.Entries) {
+						s.replacePacksInMemory(coverKey, coverFile, []string{pack.key})
+						if err := s.backend.DeleteObject(ctx, "", pack.key); err != nil {
+							return nil, fmt.Errorf("delete covered pack %s: %w", pack.key, err)
+						}
+						covered = true
+						break
+					}
+				}
+			}
+		}
+		if !covered {
+			surviving = append(surviving, pack)
+			active = append(active, i)
+		}
+	}
+	return surviving, nil
 }
 
 func (s *Store) replacePacksInMemory(coverKey string, coverPack *PackFile, removedKeys []string) {
