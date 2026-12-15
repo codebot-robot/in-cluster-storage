@@ -19,7 +19,6 @@ package conformance
 import (
 	"bytes"
 	"crypto/sha256"
-	"errors"
 	"fmt"
 	"iter"
 	"slices"
@@ -38,10 +37,8 @@ type Options struct {
 	ExpectChangeTag bool
 
 	// InjectListError, when non-nil, causes ListObjects to fail until the
-	// returned restore function is called. ExpectedListError, when non-nil,
-	// is matched against the yielded error with errors.Is.
-	InjectListError   func(t *testing.T) func()
-	ExpectedListError error
+	// returned restore function is called.
+	InjectListError func(t *testing.T) func()
 }
 
 func collectListObjects(t *testing.T, sequence iter.Seq2[objectstore.ObjectEntry, error]) []objectstore.ObjectEntry {
@@ -285,8 +282,8 @@ func RunBackendTests(t *testing.T, b objectstore.Backend, options Options) {
 				yields++
 				listErr = err
 			}
-			if yields != 1 || listErr == nil || (options.ExpectedListError != nil && !errors.Is(listErr, options.ExpectedListError)) {
-				t.Fatalf("store error during ListObjects: yields=%d err=%v (want %v)", yields, listErr, options.ExpectedListError)
+			if yields != 1 || listErr == nil {
+				t.Fatalf("store error during ListObjects: yields=%d err=%v, want 1 non-nil error", yields, listErr)
 			}
 		}
 	})

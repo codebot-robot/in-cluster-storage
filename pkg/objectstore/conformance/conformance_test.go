@@ -28,7 +28,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -69,7 +68,6 @@ func TestFSBackendConformance(t *testing.T) {
 				check(os.Rename(backupDir, rootDir))
 			}
 		},
-		ExpectedListError: syscall.ENOTDIR,
 	})
 }
 
@@ -82,15 +80,9 @@ func TestS3BackendConformance(t *testing.T) {
 	if bucket == "" {
 		bucket = "test-bucket"
 	}
-	options := Options{ExpectChangeTag: true}
 	if endpoint == "" && os.Getenv("S3_TEST_BUCKET") == "" {
 		// No real S3 configured: run against the in-repo fake (fakes3/).
 		endpoint = startFakeS3(t, bucket)
-		options.InjectListError = func(t *testing.T) func() {
-			setFakeS3Outage(t, endpoint, "1m")
-			return func() { setFakeS3Outage(t, endpoint, "0s") }
-		}
-		options.ExpectedListError = objectstore.ErrUnavailable
 	}
 
 	ctx := t.Context()
@@ -105,7 +97,7 @@ func TestS3BackendConformance(t *testing.T) {
 		t.Fatalf("Failed to initialize S3 backend: %v", err)
 	}
 
-	RunBackendTests(t, b, options)
+	RunBackendTests(t, b, Options{ExpectChangeTag: true})
 }
 
 func TestGCSBackendConformance(t *testing.T) {

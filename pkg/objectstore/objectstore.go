@@ -83,7 +83,8 @@ type Backend interface {
 
 	// ListObjects yields relative object entries matching the given prefix within the volumeID scope
 	// in ascending lexicographical key order. Breaking out of the range loop stops listing before
-	// fetching further pages.
+	// fetching further pages. After an error is yielded the sequence ends, and a cancelled context
+	// ends it with the context's error. Ranging over the returned sequence a second time lists again.
 	ListObjects(ctx context.Context, volumeID, prefix string) iter.Seq2[ObjectEntry, error]
 }
 
