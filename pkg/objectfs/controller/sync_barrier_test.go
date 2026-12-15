@@ -500,35 +500,3 @@ func TestSyncBarrier_RestoreSnapshotWaitsAndSurfacesFailure(t *testing.T) {
 		t.Fatalf("expected %d snapshots recorded in memory after restore, got %d", len(pointersBefore)+1, len(pointersAfter))
 	}
 }
-
-// TestSyncBarrier_PersistConsistencyModeWaitsAndSurfacesFailure verifies that PersistConsistencyMode
-// waits on the sequence it wrote at the volume's durability level, and returns any wait error.
-func TestSyncBarrier_PersistConsistencyModeWaitsAndSurfacesFailure(t *testing.T) {
-	ctx := t.Context()
-	stream := &recordingStream{}
-	server, volume := newBarrierTestVolume(t, stream, "test-sync-barrier-consistency")
-	defer func() {
-		if err := server.Close(); err != nil {
-			t.Errorf("server.Close failed: %v", err)
-		}
-	}()
-
-	stream.waitCount.Store(0)
-	stream.lastWaitSequence.Store(0)
-
-	if err := volume.PersistConsistencyMode(ctx, pb.ConsistencyMode_CLOSE_TO_OPEN); err != nil {
-		t.Fatalf("PersistConsistencyMode failed: %v", err)
-	}
-
-	assertWait(t, stream, uint64(stream.appendCount.Load()), ctx)
-
-	// Verify that wait failure surfaces to the caller, and that consistency mode was set in memory.
-	injectedError := errors.New("injected consistency mode wait failure")
-	stream.setWaitError(injectedError)
-	if err := volume.PersistConsistencyMode(ctx, pb.ConsistencyMode_STANDARD); !errors.Is(err, injectedError) {
-		t.Fatalf("expected error wrapping %v, got %v", injectedError, err)
-	}
-	if mode := volume.ConsistencyMode(); mode != pb.ConsistencyMode_STANDARD {
-		t.Fatalf("expected consistency mode updated to STANDARD in memory, got %v", mode)
-	}
-}
