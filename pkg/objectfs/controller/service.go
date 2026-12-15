@@ -339,7 +339,9 @@ type Server struct {
 	restoringMu sync.Mutex
 	restoring   map[string]bool
 
-	deleteMu sync.Mutex
+	// volumeInfoMu serializes read-modify-write updates to volumes/<id>/volumeinfo.json.
+	// Leaf lock: never acquire s.mu or any Volume lock while holding volumeInfoMu.
+	volumeInfoMu sync.Mutex
 }
 
 // ExclusiveHold tracks an active exclusive-local hold on a volume.
@@ -1783,7 +1785,7 @@ func (s *Server) ListVolumes(ctx context.Context, req *pb.ListVolumesRequest) (*
 			volumeID, _, _ := strings.Cut(trimmed, "/")
 			if volumeID != "" {
 				volMap[volumeID] = struct{}{}
-				if obj.Key == volumeCatalogInfoKey(volumeID) {
+				if obj.Key == volumeInfoObjectKey(volumeID) {
 					hasCatalogInfo[volumeID] = true
 				}
 			}
@@ -1994,55 +1996,75 @@ func (s *Server) DeleteSnapshot(ctx context.Context, request *pb.DeleteSnapshotR
 	return &pb.DeleteSnapshotResponse{}, nil
 }
 
-func volumeCatalogInfoKey(volumeID string) string {
+func volumeInfoObjectKey(volumeID string) string {
 	return fmt.Sprintf("volumes/%s/volumeinfo.json", volumeID)
 }
 
-func (s *Server) readVolumeCatalogInfo(ctx context.Context, volumeID string) (*pb.VolumeCatalogInfo, []byte, error) {
+func (s *Server) readVolumeInfo(ctx context.Context, volumeID string) (*pb.VolumeInfo, []byte, error) {
 	if s.backend == nil {
-		return &pb.VolumeCatalogInfo{}, nil, nil
+		return &pb.VolumeInfo{}, nil, nil
 	}
 	var encoded bytes.Buffer
-	_, err := s.backend.GetObject(ctx, "", volumeCatalogInfoKey(volumeID), 0, 0, &encoded)
+	_, err := s.backend.GetObject(ctx, "", volumeInfoObjectKey(volumeID), 0, 0, &encoded)
 	if err != nil {
 		if errors.Is(err, objectstore.ErrNotFound) {
-			return &pb.VolumeCatalogInfo{}, nil, nil
+			return &pb.VolumeInfo{}, nil, nil
 		}
 		return nil, nil, err
 	}
-	info := &pb.VolumeCatalogInfo{}
+	info := &pb.VolumeInfo{}
 	if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(encoded.Bytes(), info); err != nil {
-		return nil, nil, fmt.Errorf("failed to decode volume catalogue info %s: %w", volumeCatalogInfoKey(volumeID), err)
+		return nil, nil, fmt.Errorf("failed to decode volume catalogue info %s: %w", volumeInfoObjectKey(volumeID), err)
 	}
 	return info, encoded.Bytes(), nil
 }
 
 func (s *Server) isVolumeDeleted(ctx context.Context, volumeID string) (bool, error) {
-	info, _, err := s.readVolumeCatalogInfo(ctx, volumeID)
+	info, _, err := s.readVolumeInfo(ctx, volumeID)
 	if err != nil {
 		return false, err
 	}
 	return info.GetDeletedAt() != nil, nil
 }
 
-func (s *Server) writeVolumeDeletedAt(ctx context.Context, volumeID string, existingRaw []byte, info *pb.VolumeCatalogInfo) error {
+// updateVolumeInfo performs a serialized read-modify-write of volumes/<id>/volumeinfo.json.
+// It is the sole writer of the volume catalogue document so future conditional-put
+// logic can live in one place. mutate runs under s.volumeInfoMu (a leaf lock) and
+// must not acquire s.mu or any Volume lock; returning changed=false skips the write.
+func (s *Server) updateVolumeInfo(ctx context.Context, volumeID string, mutate func(*pb.VolumeInfo) (bool, error)) error {
 	if s.backend == nil {
 		return errors.New("no backend configured")
 	}
-	info.DeletedAt = timestamppb.New(time.Now().UTC())
-	encoded, err := marshalVolumeCatalogInfoPreservingUnknown(existingRaw, info)
+
+	s.volumeInfoMu.Lock()
+	defer s.volumeInfoMu.Unlock()
+
+	info, existingRaw, err := s.readVolumeInfo(ctx, volumeID)
+	if err != nil {
+		return err
+	}
+	changed, err := mutate(info)
+	if err != nil {
+		return err
+	}
+	if !changed {
+		return nil
+	}
+	// Degraded is an RPC-only transient field; clear it here so it is never persisted.
+	info.Degraded = nil
+	encoded, err := marshalVolumeInfoPreservingUnknown(existingRaw, info)
 	if err != nil {
 		return fmt.Errorf("failed to encode volume catalogue info for %s: %w", volumeID, err)
 	}
 	stream := blob.NewByteStreamFromBytes(encoded)
 	defer errutil.CloseAndLog(stream, "volume catalogue info")
-	if _, err := s.backend.PutObject(ctx, "", volumeCatalogInfoKey(volumeID), stream); err != nil {
+	if _, err := s.backend.PutObject(ctx, "", volumeInfoObjectKey(volumeID), stream); err != nil {
 		return fmt.Errorf("failed to write volume catalogue info for %s: %w", volumeID, err)
 	}
 	return nil
 }
 
-func marshalVolumeCatalogInfoPreservingUnknown(existingRaw []byte, info *pb.VolumeCatalogInfo) ([]byte, error) {
+func marshalVolumeInfoPreservingUnknown(existingRaw []byte, info *pb.VolumeInfo) ([]byte, error) {
 	protoEncoded, err := protojson.Marshal(info)
 	if err != nil {
 		return nil, err
@@ -2061,10 +2083,17 @@ func marshalVolumeCatalogInfoPreservingUnknown(existingRaw []byte, info *pb.Volu
 	if err := json.Unmarshal(protoEncoded, &updated); err != nil {
 		return nil, err
 	}
-	// Drop any snake_case alias before setting camelCase so protojson never sees duplicate fields.
-	delete(merged, "deleted_at")
-	for k, v := range updated {
-		merged[k] = v
+	// Drop known VolumeInfo fields (both camelCase and snake_case) before setting
+	// updated fields so protojson never sees duplicate aliases and cleared fields
+	// (such as RPC-only degraded) do not linger from existingRaw.
+	fields := info.ProtoReflect().Descriptor().Fields()
+	for i := range fields.Len() {
+		field := fields.Get(i)
+		delete(merged, field.JSONName())
+		delete(merged, string(field.Name()))
+	}
+	for key, value := range updated {
+		merged[key] = value
 	}
 	return json.Marshal(merged)
 }
@@ -2081,17 +2110,14 @@ func (s *Server) DeleteVolume(ctx context.Context, request *pb.DeleteVolumeReque
 		return nil, status.Errorf(codes.InvalidArgument, "invalid volume ID %q (must match [A-Za-z0-9._-] and not be '.' or '..')", volumeID)
 	}
 
-	s.deleteMu.Lock()
-	defer s.deleteMu.Unlock()
-
-	info, existingRaw, err := s.readVolumeCatalogInfo(ctx, volumeID)
-	if err != nil {
-		return nil, deleteVolumeError(err)
-	}
-	if info.GetDeletedAt() == nil {
-		if err := s.writeVolumeDeletedAt(ctx, volumeID, existingRaw, info); err != nil {
-			return nil, deleteVolumeError(err)
+	if err := s.updateVolumeInfo(ctx, volumeID, func(info *pb.VolumeInfo) (bool, error) {
+		if info.GetDeletedAt() != nil {
+			return false, nil
 		}
+		info.DeletedAt = timestamppb.New(time.Now().UTC())
+		return true, nil
+	}); err != nil {
+		return nil, deleteVolumeError(err)
 	}
 
 	s.unloadLoadedVolume(ctx, volumeID)

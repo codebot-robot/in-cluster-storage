@@ -2223,7 +2223,7 @@ func TestListVolumesExcludesDeleted(t *testing.T) {
 
 	// Seed vol-c with a non-deleted catalogue document to ensure presence of
 	// volumeinfo.json without deleted_at does not hide a live volume.
-	if _, err := backend.PutObject(ctx, "", volumeCatalogInfoKey("vol-c"), blob.NewByteStreamFromBytes([]byte(`{"owner":"alice"}`))); err != nil {
+	if _, err := backend.PutObject(ctx, "", volumeInfoObjectKey("vol-c"), blob.NewByteStreamFromBytes([]byte(`{"owner":"alice"}`))); err != nil {
 		t.Fatalf("PutObject volumeinfo.json failed: %v", err)
 	}
 	for _, volumeID := range []string{"vol-a", "vol-b", "vol-c"} {
@@ -7876,7 +7876,7 @@ func TestDeleteVolume_RPCAndCSI(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ListObjects(volumes/) failed: %v", err)
 		}
-		wantKey := volumeCatalogInfoKey(volumeID)
+		wantKey := volumeInfoObjectKey(volumeID)
 		if !slices.ContainsFunc(entries, func(entry blob.ObjectEntry) bool { return entry.Key == wantKey }) {
 			t.Fatalf("expected %q in volumes/ listing, got %v", wantKey, entries)
 		}
@@ -7884,7 +7884,7 @@ func TestDeleteVolume_RPCAndCSI(t *testing.T) {
 
 	// 1. Delete via RPC: writes volumeinfo.json, preserves existing objects, idempotent, unloads volume.
 	// Seed vol-delete-csi with an unknown field to verify non-deleted volumeinfo.json opens and survives delete.
-	if _, err := backend.PutObject(ctx, "", volumeCatalogInfoKey("vol-delete-csi"), blob.NewByteStreamFromBytes([]byte(`{"owner":"alice"}`))); err != nil {
+	if _, err := backend.PutObject(ctx, "", volumeInfoObjectKey("vol-delete-csi"), blob.NewByteStreamFromBytes([]byte(`{"owner":"alice"}`))); err != nil {
 		t.Fatalf("PutObject seed volumeinfo.json failed: %v", err)
 	}
 	server1 := newServer(t)
@@ -7944,7 +7944,7 @@ func TestDeleteVolume_RPCAndCSI(t *testing.T) {
 	assertCatalogueListed(t, backend, "vol-delete-csi")
 	assertCatalogueListed(t, backend, "vol-unflushed")
 	var rawInfo bytes.Buffer
-	if _, err := backend.GetObject(ctx, "", volumeCatalogInfoKey("vol-delete-csi"), 0, 0, &rawInfo); err != nil {
+	if _, err := backend.GetObject(ctx, "", volumeInfoObjectKey("vol-delete-csi"), 0, 0, &rawInfo); err != nil {
 		t.Fatalf("GetObject volumeinfo.json failed: %v", err)
 	}
 	var fields map[string]any
@@ -7969,6 +7969,34 @@ func TestDeleteVolume_RPCAndCSI(t *testing.T) {
 	}
 	assertCatalogueListed(t, emptyBackend, "never-created-csi")
 	assertDeleted(t, emptyServer, "never-created-csi")
+}
+
+func TestUpdateVolumeInfoOmitsDegraded(t *testing.T) {
+	ctx := t.Context()
+	backend := NewMemoryBackend()
+	server := NewTestServer(t, backend)
+
+	seed := `{"owner":"alice","degraded":{"code":"WAL_STREAM_DEGRADED","message":"stale"}}`
+	if _, err := backend.PutObject(ctx, "", volumeInfoObjectKey("vol-degraded"), blob.NewByteStreamFromBytes([]byte(seed))); err != nil {
+		t.Fatalf("PutObject seed failed: %v", err)
+	}
+	if err := server.updateVolumeInfo(ctx, "vol-degraded", func(info *pb.VolumeInfo) (bool, error) {
+		info.Degraded = &pb.Degraded{Code: pb.Degraded_WAL_STREAM_DEGRADED, Message: "transient"}
+		return true, nil
+	}); err != nil {
+		t.Fatalf("updateVolumeInfo failed: %v", err)
+	}
+	var raw bytes.Buffer
+	if _, err := backend.GetObject(ctx, "", volumeInfoObjectKey("vol-degraded"), 0, 0, &raw); err != nil {
+		t.Fatalf("GetObject failed: %v", err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(raw.Bytes(), &fields); err != nil {
+		t.Fatalf("json.Unmarshal failed: %v", err)
+	}
+	if _, hasDegraded := fields["degraded"]; hasDegraded || fields["owner"] != "alice" {
+		t.Fatalf("expected degraded omitted and unknown key preserved, got %s", raw.String())
+	}
 }
 
 func TestCreateFileNoHandle_UnlinkDeletesInode(t *testing.T) {
