@@ -67,6 +67,7 @@ const (
 	attributeRefreshPacksIndexed        = "blob.refresh.packs_indexed"
 	attributeRefreshBlobsIndexed        = "blob.refresh.blobs_indexed"
 
+	eventBlobLookup        = "blob.lookup"
 	attributeLookupOutcome = "blob.lookup.outcome"
 
 	lookupOutcomeRange    = "range"
@@ -654,6 +655,12 @@ func (s *Store) readLocatedBlob(ctx context.Context, sha256Hex string, loc BlobL
 	return stream, nil
 }
 
+func recordLookupOutcome(ctx context.Context, outcome string) {
+	if span := trace.SpanFromContext(ctx); span.IsRecording() {
+		span.AddEvent(eventBlobLookup, trace.WithAttributes(attribute.String(attributeLookupOutcome, outcome)))
+	}
+}
+
 // GetBlob retrieves a blob as a ByteStream directly.
 func (s *Store) GetBlob(ctx context.Context, sha256Hex string) (ByteStream, error) {
 	return s.GetBlobByPackTime(ctx, "", sha256Hex, 0)
@@ -664,19 +671,17 @@ func (s *Store) GetBlob(ctx context.Context, sha256Hex string) (ByteStream, erro
 // checks the in-memory SHA-256 map before re-listing packs/<volumeID>/ once;
 // otherwise it falls back to today's path.
 func (s *Store) GetBlobByPackTime(ctx context.Context, volumeID, sha256Hex string, packTimeUnixNano int64) (ByteStream, error) {
-	outcome := lookupOutcomeFallback
-	defer func() {
-		if span := trace.SpanFromContext(ctx); span.IsRecording() {
-			span.SetAttributes(attribute.String(attributeLookupOutcome, outcome))
-		}
-	}()
 	if volumeID != "" && packTimeUnixNano > 0 {
 		if stream, rangeOutcome := s.getBlobByPackRange(ctx, volumeID, sha256Hex, packTimeUnixNano); stream != nil {
-			outcome = rangeOutcome
+			recordLookupOutcome(ctx, rangeOutcome)
 			return stream, nil
 		}
 	}
-	return s.getBlobFallback(ctx, sha256Hex)
+	stream, err := s.getBlobFallback(ctx, sha256Hex)
+	if err == nil {
+		recordLookupOutcome(ctx, lookupOutcomeFallback)
+	}
+	return stream, err
 }
 
 type packRange struct {
