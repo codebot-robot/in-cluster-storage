@@ -80,7 +80,10 @@ func TestCompactPacks(t *testing.T) {
 	baseTime := time.Date(2026, 12, 15, 1, 0, 0, 0, time.UTC)
 	at := func(seconds int) time.Time { return baseTime.Add(time.Duration(seconds) * time.Second) }
 
-	// Isolated small pack, oversized barrier, legacy blobs/ pack, and another volume's pack.
+	// Interrupted-pass duplicate (covered by [0,2]), isolated small pack, oversized
+	// barrier, legacy blobs/ pack, and another volume's pack.
+	coverKey := putPack(PackKey(volumeID, at(0), at(2), "oversized-cover"), DefaultPackSlots*4, payloadOther)
+	duplicateKey := putPack(PackKey(volumeID, at(1), at(1), "covered-duplicate"), DefaultPackSlots, payloadOther)
 	isolatedKey := putPack(PackKey(volumeID, at(3), at(3), "isolated-small"), DefaultPackSlots, payloadOther)
 	barrierKey := putPack(PackKey(volumeID, at(4), at(4), "oversized-barrier"), DefaultPackSlots*4, payloadOther)
 	legacyKey := putPack("blobs/legacy-1.pack", DefaultPackSlots, payloadOther)
@@ -136,15 +139,15 @@ func TestCompactPacks(t *testing.T) {
 		}
 	}
 
-	// Merged inputs are deleted; unrelated packs remain.
+	// Covered duplicate and merged inputs are deleted; unrelated packs remain.
 	backend.mu.RLock()
-	for _, deletedKey := range wantInputs {
+	for _, deletedKey := range append([]string{duplicateKey}, wantInputs...) {
 		if _, exists := backend.objects[deletedKey]; exists {
 			backend.mu.RUnlock()
 			t.Fatalf("pack %s still exists in backend after compaction", deletedKey)
 		}
 	}
-	for _, keptKey := range []string{isolatedKey, barrierKey, legacyKey, otherVolKey, result.OutputPackKey} {
+	for _, keptKey := range []string{coverKey, isolatedKey, barrierKey, legacyKey, otherVolKey, result.OutputPackKey} {
 		if _, exists := backend.objects[keptKey]; !exists {
 			backend.mu.RUnlock()
 			t.Fatalf("pack %s missing from backend after compaction", keptKey)
@@ -202,11 +205,19 @@ func TestCompactPacks(t *testing.T) {
 		}
 	}
 
-	// A pack not yet recorded in the store must not be taken; once recorded, a
-	// small output may be merged with it on a later pass.
+	// A pack not yet recorded in the store must not be taken for cleanup or
+	// merging; once recorded, cleanup removes it and a small output may be
+	// merged with a new neighbour on a later pass.
+	unindexedDuplicateKey := putPack(PackKey(volumeID, at(1), at(1), "unindexed-duplicate"), DefaultPackSlots, payloadOther)
 	pack4Key := putPack(PackKey(volumeID, at(10), at(10), "p4"), DefaultPackSlots, payloadE)
 	if unindexed, err := store.CompactPacks(ctx, compactOptions); err != nil || unindexed.OutputPackKey != "" {
-		t.Fatalf("CompactPacks with unindexed pack = (%+v, %v), want no-op", unindexed, err)
+		t.Fatalf("CompactPacks with unindexed packs = (%+v, %v), want no-op", unindexed, err)
+	}
+	backend.mu.RLock()
+	_, unindexedStillPresent := backend.objects[unindexedDuplicateKey]
+	backend.mu.RUnlock()
+	if !unindexedStillPresent {
+		t.Fatalf("unindexed covered pack %s was deleted before being recorded in store", unindexedDuplicateKey)
 	}
 	if err := store.RefreshIndexes(ctx); err != nil {
 		t.Fatalf("RefreshIndexes for pack4: %v", err)
@@ -214,6 +225,12 @@ func TestCompactPacks(t *testing.T) {
 	merged, err := store.CompactPacks(ctx, compactOptions)
 	if err != nil || !reflect.DeepEqual(merged.InputPackKeys, []string{result.OutputPackKey, pack4Key}) || merged.OutputPackKey == "" {
 		t.Fatalf("follow-up CompactPacks = (%+v, %v), want inputs [%s %s]", merged, err, result.OutputPackKey, pack4Key)
+	}
+	backend.mu.RLock()
+	_, cleanedStillPresent := backend.objects[unindexedDuplicateKey]
+	backend.mu.RUnlock()
+	if cleanedStillPresent {
+		t.Fatalf("indexed covered pack %s still exists after follow-up compaction", unindexedDuplicateKey)
 	}
 
 	freshStore := NewStore(backend, DefaultLargeBlobThreshold)
