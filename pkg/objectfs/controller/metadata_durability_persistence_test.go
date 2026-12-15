@@ -78,7 +78,7 @@ func assertVolumeDurabilityInList(ctx context.Context, t *testing.T, server *Ser
 
 func assertStoredVolumeFields(ctx context.Context, t *testing.T, server *Server, volumeID string, expectedConsistency pb.ConsistencyMode, expectedDurability pb.MetadataDurability) {
 	t.Helper()
-	storedVolumeInfo, err := server.readVolumeInfo(ctx, volumeID)
+	storedVolumeInfo, _, err := server.readVolumeInfo(ctx, volumeID, "")
 	if err != nil {
 		t.Fatalf("readVolumeInfo failed: %v", err)
 	}
