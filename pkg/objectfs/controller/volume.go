@@ -365,6 +365,7 @@ type Volume struct {
 	stagedMtimes  map[uint64]time.Time
 	stagedBytes   int64
 	lastSyncError map[uint64]error
+	pending       pendingOperations
 
 	coalesce    syncCoalesceState
 	closeTimer  *time.Timer
@@ -2357,6 +2358,7 @@ func (v *Volume) drainStagedData(ctx context.Context) (uint64, error) {
 		return 0, nil
 	}
 	v.stopping = true
+	v.syncCond.Broadcast()
 	v.startFinalSyncLocked()
 
 	if v.currentSync == nil {
@@ -2457,6 +2459,7 @@ func (v *Volume) closeStagingLocked() bool {
 	if v.cancelUpload != nil {
 		v.cancelUpload()
 	}
+	v.syncCond.Broadcast()
 	return drained
 }
 
@@ -5058,26 +5061,6 @@ func (v *Volume) dropStagedChunksLocked(inodeID uint64) {
 	delete(v.stagedMtimes, inodeID)
 }
 
-// rewriteStagedChunkLocked modifies an existing staged chunk in-place by reading, transforming, and re-appending it.
-// Kept for Truncate only.
-func (v *Volume) rewriteStagedChunkLocked(ctx context.Context, inodeID uint64, index int, modify func([]byte) []byte) error {
-	existing, ok := v.stagedChunks[inodeID][index]
-	if !ok {
-		return fmt.Errorf("staged chunk %d on inode %d not found for rewrite", index, inodeID)
-	}
-	chunkData, err := v.readStagedChunkBytesLocked(ctx, existing)
-	if err != nil {
-		return fmt.Errorf("failed reading staged chunk %d for rewrite: %w", index, err)
-	}
-	modifiedData := modify(chunkData)
-	reference, err := v.appendChunkLocked(ctx, modifiedData)
-	if err != nil {
-		return err
-	}
-	v.setStagedChunkLocked(inodeID, index, reference)
-	return nil
-}
-
 func (v *Volume) WriteFile(ctx context.Context, inodeID uint64, offset int64, data []byte, writeMode pb.WriteMode) (int64, int64, time.Time, error) {
 	bytesWritten, newSize, modifiedTime, _, err := v.WriteFileWithEpoch(ctx, inodeID, offset, data, writeMode)
 	return bytesWritten, newSize, modifiedTime, err
@@ -5120,33 +5103,38 @@ func (v *Volume) WriteFileWithEpoch(ctx context.Context, inodeID uint64, offset 
 		modifiedTime time.Time
 		stagingEpoch int64
 	)
-	err = v.retryWithChunkBlobs(ctx, func(prefetchedBlobs map[string][]byte) ([]chunkBlobRequest, error) {
-		var missing []chunkBlobRequest
-		var attemptError error
-		bytesWritten, newSize, modifiedTime, stagingEpoch, missing, attemptError = v.writeFileAttempt(ctx, inodeID, offset, data, prefetchedBlobs)
-		return missing, attemptError
-	})
-	if err != nil {
-		return 0, 0, time.Time{}, 0, err
+	for {
+		var waitOperation *pendingOperation
+		err = v.retryWithChunkBlobs(ctx, func(prefetchedBlobs map[string][]byte) ([]chunkBlobRequest, error) {
+			var missing []chunkBlobRequest
+			var attemptError error
+			bytesWritten, newSize, modifiedTime, stagingEpoch, missing, waitOperation, attemptError = v.writeFileAttempt(ctx, inodeID, offset, data, prefetchedBlobs)
+			return missing, attemptError
+		})
+		if err != nil || waitOperation == nil {
+			return bytesWritten, newSize, modifiedTime, stagingEpoch, err
+		}
+		if err := waitOperation.wait(ctx); err != nil {
+			return 0, 0, time.Time{}, 0, err
+		}
 	}
-	return bytesWritten, newSize, modifiedTime, stagingEpoch, nil
 }
 
 // writeFileAttempt performs one lock-protected attempt of WriteFileWithEpoch
 // under v.mu.RLock -> v.stagingMu.Lock using prefetchedBlobs, mutating nothing
 // and returning missing base-chunk blob requests if any required chunk digest
-// is not yet prefetched.
-func (v *Volume) writeFileAttempt(ctx context.Context, inodeID uint64, offset int64, data []byte, prefetchedBlobs map[string][]byte) (int64, int64, time.Time, int64, []chunkBlobRequest, error) {
+// is not yet prefetched, or a pending operation tail to wait on if one arrived.
+func (v *Volume) writeFileAttempt(ctx context.Context, inodeID uint64, offset int64, data []byte, prefetchedBlobs map[string][]byte) (int64, int64, time.Time, int64, []chunkBlobRequest, *pendingOperation, error) {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
 
 	inodeID = v.normalizeInodeID(inodeID)
 	inodeRow, err := v.getInodeRowLocked(ctx, nil, inodeID)
 	if err != nil {
-		return 0, 0, time.Time{}, 0, nil, err
+		return 0, 0, time.Time{}, 0, nil, nil, err
 	}
 	if inodeRow.GetIsDir() {
-		return 0, 0, time.Time{}, 0, nil, fmt.Errorf("cannot write to directory: %w", syscall.EISDIR)
+		return 0, 0, time.Time{}, 0, nil, nil, fmt.Errorf("cannot write to directory: %w", syscall.EISDIR)
 	}
 
 	dataLength := int64(len(data))
@@ -5156,7 +5144,10 @@ func (v *Volume) writeFileAttempt(ctx context.Context, inodeID uint64, offset in
 	defer v.stagingMu.Unlock()
 
 	if err := v.rejectMutationLocked(); err != nil {
-		return 0, 0, time.Time{}, 0, nil, err
+		return 0, 0, time.Time{}, 0, nil, nil, err
+	}
+	if tail := v.pending.tails[inodeID]; tail != nil {
+		return 0, 0, time.Time{}, 0, nil, tail, nil
 	}
 
 	currentSize := inodeRow.GetSize()
@@ -5168,10 +5159,10 @@ func (v *Volume) writeFileAttempt(ctx context.Context, inodeID uint64, offset in
 		if stagedMtime, ok := v.stagedMtimes[inodeID]; ok && !stagedMtime.IsZero() {
 			modifiedTime = stagedMtime
 		}
-		return 0, currentSize, modifiedTime, v.stagingEpoch, nil, nil
+		return 0, currentSize, modifiedTime, v.stagingEpoch, nil, nil, nil
 	}
 	if v.stagedBytes+dataLength > v.limits.maxStagingBytes {
-		return 0, 0, time.Time{}, 0, nil, syscall.ENOSPC
+		return 0, 0, time.Time{}, 0, nil, nil, syscall.ENOSPC
 	}
 
 	startChunk := int(offset / chunkSize)
@@ -5207,7 +5198,7 @@ func (v *Volume) writeFileAttempt(ctx context.Context, inodeID uint64, offset in
 		if writeStart > 0 || writeEnd < expectedChunkLength {
 			baseData, request, err := v.readPrefetchedChunkRowLocked(ctx, nil, inodeRow, i, prefetchedBlobs)
 			if err != nil {
-				return 0, 0, time.Time{}, 0, nil, err
+				return 0, 0, time.Time{}, 0, nil, nil, err
 			}
 			if request.sha256 != "" {
 				missing = append(missing, request)
@@ -5219,7 +5210,7 @@ func (v *Volume) writeFileAttempt(ctx context.Context, inodeID uint64, offset in
 		}
 	}
 	if len(missing) > 0 {
-		return 0, 0, time.Time{}, 0, missing, nil
+		return 0, 0, time.Time{}, 0, missing, nil, nil
 	}
 
 	// If there's inline data committed on the base inode and chunk 0 is not yet
@@ -5231,12 +5222,12 @@ func (v *Volume) writeFileAttempt(ctx context.Context, inodeID uint64, offset in
 		if _, ok := v.stagedChunks[inodeID][0]; !ok {
 			chunk0, found, err := v.getFileChunkLocked(ctx, nil, inodeRow.GetIno(), 0)
 			if err != nil {
-				return 0, 0, time.Time{}, 0, nil, fmt.Errorf("read chunk: inode %d chunk 0: %w", inodeRow.GetIno(), err)
+				return 0, 0, time.Time{}, 0, nil, nil, fmt.Errorf("read chunk: inode %d chunk 0: %w", inodeRow.GetIno(), err)
 			}
 			if found && len(chunk0.GetInlineData()) > 0 {
 				reference, err := v.appendChunkLocked(ctx, chunk0.GetInlineData())
 				if err != nil {
-					return 0, 0, time.Time{}, 0, nil, err
+					return 0, 0, time.Time{}, 0, nil, nil, err
 				}
 				v.setStagedChunkLocked(inodeID, 0, reference)
 			}
@@ -5274,7 +5265,7 @@ func (v *Volume) writeFileAttempt(ctx context.Context, inodeID uint64, offset in
 			var err error
 			chunkData, err = v.readStagedChunkBytesLocked(ctx, existing)
 			if err != nil {
-				return 0, 0, time.Time{}, 0, nil, fmt.Errorf("failed reading staged chunk %d: %w", i, err)
+				return 0, 0, time.Time{}, 0, nil, nil, fmt.Errorf("failed reading staged chunk %d: %w", i, err)
 			}
 		} else if baseData, ok := baseChunks[i]; ok && len(baseData) > 0 {
 			chunkData = baseData
@@ -5288,7 +5279,7 @@ func (v *Volume) writeFileAttempt(ctx context.Context, inodeID uint64, offset in
 		copy(chunkData[writeStart:writeEnd], data[dataStart:dataEnd])
 		reference, err := v.appendChunkLocked(ctx, chunkData)
 		if err != nil {
-			return 0, 0, time.Time{}, 0, nil, err
+			return 0, 0, time.Time{}, 0, nil, nil, err
 		}
 		v.setStagedChunkLocked(inodeID, i, reference)
 	}
@@ -5301,18 +5292,35 @@ func (v *Volume) writeFileAttempt(ctx context.Context, inodeID uint64, offset in
 		v.coalesce.armTimer(v.runCoalesceSyncAndLog)
 	}
 
-	return dataLength, calculatedSize, now, v.stagingEpoch, nil, nil
+	return dataLength, calculatedSize, now, v.stagingEpoch, nil, nil, nil
 }
 
 func (v *Volume) TruncateFile(ctx context.Context, inodeID uint64, size int64) (*pb.EntryAttr, error) {
-	var attr *pb.EntryAttr
-	err := v.retryWithChunkBlobs(ctx, func(prefetchedBlobs map[string][]byte) ([]chunkBlobRequest, error) {
-		var missing []chunkBlobRequest
-		var attemptError error
-		attr, missing, attemptError = v.truncateFileAttempt(ctx, inodeID, size, prefetchedBlobs)
-		return missing, attemptError
-	})
-	return attr, err
+	v.mu.RLock()
+	inodeID = v.normalizeInodeID(inodeID)
+	v.mu.RUnlock()
+
+	for {
+		operation, err := v.beginPendingInodeOperation(ctx, inodeID)
+		if err != nil {
+			return nil, err
+		}
+		var attr *pb.EntryAttr
+		err = v.retryWithChunkBlobs(ctx, func(prefetchedBlobs map[string][]byte) ([]chunkBlobRequest, error) {
+			var missing []chunkBlobRequest
+			var attemptError error
+			attr, missing, attemptError = v.truncateFileAttempt(ctx, inodeID, size, prefetchedBlobs)
+			return missing, attemptError
+		})
+		if operation != nil {
+			v.stagingMu.Lock()
+			v.pending.completeLocked(operation)
+			v.stagingMu.Unlock()
+		}
+		if !errors.Is(err, errPendingInodeData) {
+			return attr, err
+		}
+	}
 }
 
 func (v *Volume) effectiveChunkSizeLocked(row *pb.Inode) int64 {
@@ -5325,34 +5333,16 @@ func (v *Volume) effectiveChunkSizeLocked(row *pb.Inode) int64 {
 	return 64 * 1024
 }
 
-// truncateStagedChunks truncates any uncommitted staged chunks for inodeID.
-// Callers hold v.mu; this method acquires v.stagingMu to preserve v.mu -> v.stagingMu.
-func (v *Volume) truncateStagedChunks(ctx context.Context, inodeID uint64, chunkSize, size int64, now time.Time) error {
+var errPendingInodeData = errors.New("inode has pending data")
+
+func (v *Volume) checkPendingClearForTruncate(inodeID uint64) error {
 	v.stagingMu.Lock()
 	defer v.stagingMu.Unlock()
 	if err := v.rejectMutationLocked(); err != nil {
 		return err
 	}
-	if chunks, ok := v.stagedChunks[inodeID]; ok {
-		for index, reference := range chunks {
-			if int64(index)*chunkSize >= size {
-				v.dropStagedChunkLocked(inodeID, index)
-			} else if int64(index+1)*chunkSize > size {
-				keep := size - int64(index)*chunkSize
-				if int64(reference.Length) > keep {
-					err := v.rewriteStagedChunkLocked(ctx, inodeID, index, func(data []byte) []byte {
-						return data[:keep]
-					})
-					if err != nil {
-						return fmt.Errorf("failed appending truncated chunk: %w", err)
-					}
-				}
-			}
-		}
-		if _, ok := v.stagedChunks[inodeID]; ok {
-			v.stagedSizes[inodeID] = size
-			v.stagedMtimes[inodeID] = now
-		}
+	if v.hasPendingInodeDataLocked(inodeID) {
+		return errPendingInodeData
 	}
 	return nil
 }
@@ -5395,7 +5385,7 @@ func (v *Volume) truncateFileAttempt(ctx context.Context, inodeID uint64, size i
 		chunkSize := v.effectiveChunkSizeLocked(node.Row)
 
 		if size == 0 {
-			if err := v.truncateStagedChunks(ctx, inodeID, chunkSize, size, now); err != nil {
+			if err := v.checkPendingClearForTruncate(inodeID); err != nil {
 				return nil, nil, err
 			}
 			node.IsDirty = true
@@ -5434,7 +5424,7 @@ func (v *Volume) truncateFileAttempt(ctx context.Context, inodeID uint64, size i
 				missing = []chunkBlobRequest{request}
 				return nil, nil, nil
 			}
-			if err := v.truncateStagedChunks(ctx, inodeID, chunkSize, size, now); err != nil {
+			if err := v.checkPendingClearForTruncate(inodeID); err != nil {
 				return nil, nil, err
 			}
 			node.IsDirty = true
@@ -5484,7 +5474,7 @@ func (v *Volume) truncateFileAttempt(ctx context.Context, inodeID uint64, size i
 					hasLastChunkData = true
 				}
 			}
-			if err := v.truncateStagedChunks(ctx, inodeID, cs, size, now); err != nil {
+			if err := v.checkPendingClearForTruncate(inodeID); err != nil {
 				return nil, nil, err
 			}
 			if node.Chunks == nil {
@@ -6478,60 +6468,35 @@ func (v *Volume) hasOpenHandlesLocked(inodeID uint64) bool {
 	return v.openInodes != nil && v.openInodes[inodeID] > 0
 }
 
-func (v *Volume) openBarrier(ctx context.Context, inodeID uint64) error {
-	if deg := v.Degraded(); deg != nil {
-		return syscall.EIO
-	}
-
-	timeout := v.limits.openBarrierTimeout
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
-	barrierCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	stopTimer := context.AfterFunc(barrierCtx, func() {
+func (v *Volume) drainPendingInode(ctx context.Context, inodeID uint64) (string, error) {
+	stopWake := context.AfterFunc(ctx, func() {
 		v.stagingMu.Lock()
 		v.syncCond.Broadcast()
 		v.stagingMu.Unlock()
 	})
-	defer stopTimer()
+	defer stopWake()
 
-	barrierStartTime := time.Now()
 	var waitReason string
-
 	for {
-		if deg := v.Degraded(); deg != nil {
-			return syscall.EIO
+		if degraded := v.Degraded(); degraded != nil {
+			return waitReason, degraded
 		}
 
 		v.stagingMu.Lock()
-		if barrierCtx.Err() != nil {
+		if err := ctx.Err(); err != nil {
 			v.stagingMu.Unlock()
-			reason := waitReason
-			if reason == "" {
-				reason = "context_timeout"
-			}
-			klog.Warningf("ObjectFS volume %s inode %d open barrier timed out after %v waiting on %s", v.volumeID, inodeID, time.Since(barrierStartTime), reason)
-			return syscall.EIO
+			return waitReason, err
 		}
-
-		hasStaged := len(v.stagedChunks[inodeID]) > 0
-		inFlight := false
+		if !v.hasPendingInodeDataLocked(inodeID) {
+			v.stagingMu.Unlock()
+			return waitReason, nil
+		}
+		if err := v.rejectMutationLocked(); err != nil {
+			v.stagingMu.Unlock()
+			return waitReason, err
+		}
 		if v.currentSync != nil {
-			_, inFlight = v.currentSync.syncingInodes[inodeID]
-		}
-
-		if !hasStaged && !inFlight {
-			v.stagingMu.Unlock()
-			if waitReason != "" {
-				klog.Infof("ObjectFS volume %s inode %d open barrier satisfied in %v (waited on %s)", v.volumeID, inodeID, time.Since(barrierStartTime), waitReason)
-			}
-			return nil
-		}
-
-		if inFlight || v.currentSync != nil {
-			if inFlight {
+			if _, inFlight := v.currentSync.syncingInodes[inodeID]; inFlight {
 				waitReason = "in_flight_inode_sync"
 			} else {
 				waitReason = "in_flight_volume_sync"
@@ -6554,21 +6519,44 @@ func (v *Volume) openBarrier(ctx context.Context, inodeID uint64) error {
 		}
 
 		waitReason = "staged_inode_sync"
-		_, err := v.syncInodesLocked(barrierCtx, map[uint64]struct{}{inodeID: {}}, trigger)
-		if err != nil {
-			klog.Warningf("ObjectFS volume %s inode %d open barrier sync failed after %v: %v", v.volumeID, inodeID, time.Since(barrierStartTime), err)
-			return syscall.EIO
-		}
-		if deg := v.Degraded(); deg != nil {
-			return syscall.EIO
-		}
-		if barrierCtx.Err() != nil {
-			klog.Warningf("ObjectFS volume %s inode %d open barrier timed out after %v waiting on %s", v.volumeID, inodeID, time.Since(barrierStartTime), waitReason)
-			return syscall.EIO
-		}
-		klog.Infof("ObjectFS volume %s inode %d open barrier satisfied in %v (executed %s)", v.volumeID, inodeID, time.Since(barrierStartTime), waitReason)
+		_, err := v.syncInodesLocked(ctx, map[uint64]struct{}{inodeID: {}}, trigger)
+		return waitReason, err
+	}
+}
+
+func (v *Volume) openBarrier(ctx context.Context, inodeID uint64) error {
+	timeout := v.limits.openBarrierTimeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	barrierCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	start := time.Now()
+	waitReason, err := v.drainPendingInode(barrierCtx, inodeID)
+	if err == nil && waitReason == "" {
 		return nil
 	}
+	if v.Degraded() != nil {
+		return syscall.EIO
+	}
+	if err != nil && (waitReason == "staged_inode_sync" || barrierCtx.Err() == nil) {
+		klog.Warningf("ObjectFS volume %s inode %d open barrier sync failed after %v: %v", v.volumeID, inodeID, time.Since(start), err)
+		return syscall.EIO
+	}
+	if err != nil || (waitReason == "staged_inode_sync" && barrierCtx.Err() != nil) {
+		if waitReason == "" {
+			waitReason = "context_timeout"
+		}
+		klog.Warningf("ObjectFS volume %s inode %d open barrier timed out after %v waiting on %s", v.volumeID, inodeID, time.Since(start), waitReason)
+		return syscall.EIO
+	}
+	action := "waited on"
+	if waitReason == "staged_inode_sync" {
+		action = "executed"
+	}
+	klog.Infof("ObjectFS volume %s inode %d open barrier satisfied in %v (%s %s)", v.volumeID, inodeID, time.Since(start), action, waitReason)
+	return nil
 }
 
 func (v *Volume) Open(ctx context.Context, inodeID uint64, flags uint32) (uint64, *pb.EntryAttr, uint64, error) {
