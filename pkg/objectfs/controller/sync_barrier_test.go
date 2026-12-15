@@ -103,6 +103,8 @@ func (s *recordingStream) Tail(ctx context.Context, fromSequence uint64) (iter.S
 
 func (s *recordingStream) Degraded() *walclient.DegradedError { return nil }
 
+func (s *recordingStream) HoldsWriterLock() bool { return true }
+
 func (s *recordingStream) Close() error { return nil }
 
 func TestSyncBarrier_FsyncWaitsOnNewestCommitSequence(t *testing.T) {

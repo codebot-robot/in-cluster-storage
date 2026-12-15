@@ -51,7 +51,7 @@ const (
 	DefaultTailCache       = 64 * 1024 * 1024
 	DefaultBatchDelay      = 5 * time.Millisecond
 	DefaultBatchSize       = 1024 * 1024
-	DefaultWriterLockGrace = 15 * time.Second
+	DefaultWriterLockGrace = wal.DefaultWriterLockGrace
 
 	defaultStartupRetryInitialBackoff = 1 * time.Second
 	defaultStartupRetryMaxBackoff     = 15 * time.Second

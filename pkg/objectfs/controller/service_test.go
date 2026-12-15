@@ -3335,6 +3335,8 @@ func (s *fakeBlockingStream) Degraded() *walclient.DegradedError {
 	return nil
 }
 
+func (s *fakeBlockingStream) HoldsWriterLock() bool { return true }
+
 func (s *fakeBlockingStream) Close() error {
 	return nil
 }

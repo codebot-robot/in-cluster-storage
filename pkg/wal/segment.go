@@ -49,6 +49,10 @@ const (
 
 	// DefaultMaxRetainedBytes is 256 MB.
 	DefaultMaxRetainedBytes int64 = 256 * 1024 * 1024
+
+	// DefaultWriterLockGrace is the default grace period for which a stream's
+	// writer lock remains reserved after an unclean disconnect.
+	DefaultWriterLockGrace = 15 * time.Second
 )
 
 // SegmentMeta tracks metadata of a single local WAL segment file.

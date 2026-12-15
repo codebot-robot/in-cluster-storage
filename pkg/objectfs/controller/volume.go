@@ -2170,6 +2170,36 @@ func (v *Volume) Stream() walclient.Stream {
 	return v.stream
 }
 
+// HoldsWriterLock reports whether this volume is open and its WAL stream holds
+// the writer lock according to the state last known to this client; it stays
+// true until the client observes the end of its session and does not ask the
+// stream server.
+func (v *Volume) HoldsWriterLock() bool {
+	v.mu.RLock()
+	closed := v.closed
+	stream := v.stream
+	v.mu.RUnlock()
+	return !closed && stream != nil && stream.HoldsWriterLock()
+}
+
+// VerifyWriterLock confirms with the WAL stream server that this volume still
+// holds its writer lock by appending a zero-length SDS padding record on the
+// writer's session and waiting for witness-level acknowledgement.
+func (v *Volume) VerifyWriterLock(ctx context.Context) error {
+	v.mu.Lock()
+	if v.closed || v.stream == nil || v.metadataStream == nil || !v.stream.HoldsWriterLock() {
+		v.mu.Unlock()
+		return fmt.Errorf("volume %s does not hold writer lock", v.volumeID)
+	}
+	seq, err := v.metadataStream.AppendPadding(ctx, 0)
+	stream := v.stream
+	v.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return stream.Wait(ctx, seq, walclient.Witness, false)
+}
+
 // StreamID returns the stream UUID associated with this volume.
 func (v *Volume) StreamID() uuid.UUID {
 	return v.streamID

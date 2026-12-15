@@ -18,6 +18,7 @@ package blob
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -28,6 +29,10 @@ import (
 	"testing"
 	"time"
 )
+
+func noDeleteCheck(context.Context) (time.Time, error) {
+	return time.Now().Add(time.Hour), nil
+}
 
 func TestCompactPacks(t *testing.T) {
 	ctx := t.Context()
@@ -45,7 +50,7 @@ func TestCompactPacks(t *testing.T) {
 		{VolumeID: volumeID, MaxInputPackBytes: 1, TargetPackBytes: math.MaxUint32},
 		{VolumeID: volumeID, MaxInputPackBytes: 1 << 31, TargetPackBytes: (1 << 31) + 1},
 	} {
-		if _, err := store.CompactPacks(ctx, invalid); !errors.Is(err, ErrInvalidCompactOptions) {
+		if _, err := store.CompactPacks(ctx, invalid, noDeleteCheck); !errors.Is(err, ErrInvalidCompactOptions) {
 			t.Fatalf("CompactPacks(%+v) error = %v, want ErrInvalidCompactOptions", invalid, err)
 		}
 	}
@@ -99,7 +104,7 @@ func TestCompactPacks(t *testing.T) {
 	}
 
 	compactOptions := CompactPacksOptions{VolumeID: volumeID, MaxInputPackBytes: 100 * 1024, TargetPackBytes: 1024 * 1024}
-	result, err := store.CompactPacks(ctx, compactOptions)
+	result, err := store.CompactPacks(ctx, compactOptions, noDeleteCheck)
 	if err != nil {
 		t.Fatalf("CompactPacks: %v", err)
 	}
@@ -200,7 +205,7 @@ func TestCompactPacks(t *testing.T) {
 
 	// Passes 2 and 3 over the same packs with nothing new must upload nothing.
 	for pass := 2; pass <= 3; pass++ {
-		if repeat, err := store.CompactPacks(ctx, compactOptions); err != nil || repeat.OutputPackKey != "" || repeat.BytesWritten != 0 || repeat.BytesRead != 0 {
+		if repeat, err := store.CompactPacks(ctx, compactOptions, noDeleteCheck); err != nil || repeat.OutputPackKey != "" || repeat.BytesWritten != 0 || repeat.BytesRead != 0 {
 			t.Fatalf("CompactPacks pass %d = (%+v, %v), want no-op", pass, repeat, err)
 		}
 	}
@@ -210,7 +215,7 @@ func TestCompactPacks(t *testing.T) {
 	// merged with a new neighbour on a later pass.
 	unindexedDuplicateKey := putPack(PackKey(volumeID, at(1), at(1), "unindexed-duplicate"), DefaultPackSlots, payloadOther)
 	pack4Key := putPack(PackKey(volumeID, at(10), at(10), "p4"), DefaultPackSlots, payloadE)
-	if unindexed, err := store.CompactPacks(ctx, compactOptions); err != nil || unindexed.OutputPackKey != "" {
+	if unindexed, err := store.CompactPacks(ctx, compactOptions, noDeleteCheck); err != nil || unindexed.OutputPackKey != "" {
 		t.Fatalf("CompactPacks with unindexed packs = (%+v, %v), want no-op", unindexed, err)
 	}
 	backend.mu.RLock()
@@ -222,7 +227,7 @@ func TestCompactPacks(t *testing.T) {
 	if err := store.RefreshIndexes(ctx); err != nil {
 		t.Fatalf("RefreshIndexes for pack4: %v", err)
 	}
-	merged, err := store.CompactPacks(ctx, compactOptions)
+	merged, err := store.CompactPacks(ctx, compactOptions, noDeleteCheck)
 	if err != nil || !reflect.DeepEqual(merged.InputPackKeys, []string{result.OutputPackKey, pack4Key}) || merged.OutputPackKey == "" {
 		t.Fatalf("follow-up CompactPacks = (%+v, %v), want inputs [%s %s]", merged, err, result.OutputPackKey, pack4Key)
 	}

@@ -79,6 +79,45 @@ type compactInputPack struct {
 	entries []BlobEntry
 }
 
+// deleteLease tracks safeToDeleteUntil, the time until which pack deletes are
+// known to be safe, obtained from a check that the stream server answered. A
+// controller that has lost the volume's writer lock without noticing must not
+// delete packs under the new owner. Because the stream server grants the lock
+// to another controller only after the grace period, deletes remain safe for a
+// fraction of that period after a successful check. Once safeToDeleteUntil has
+// passed, ensure runs the check again before the next delete; a failed check
+// stops the pass with nothing further deleted. Each delete carries
+// safeToDeleteUntil as its context deadline.
+type deleteLease struct {
+	check             func(context.Context) (time.Time, error)
+	safeToDeleteUntil time.Time
+}
+
+func (l *deleteLease) ensure(ctx context.Context) error {
+	if time.Now().Before(l.safeToDeleteUntil) {
+		return nil
+	}
+	safeToDeleteUntil, err := l.check(ctx)
+	if err != nil {
+		return err
+	}
+	l.safeToDeleteUntil = safeToDeleteUntil
+	return nil
+}
+
+func (l *deleteLease) deleteObject(ctx context.Context, backend ObjectStorageBackend, kind, key string) error {
+	if err := l.ensure(ctx); err != nil {
+		return err
+	}
+	deleteCtx, cancel := context.WithDeadline(ctx, l.safeToDeleteUntil)
+	err := backend.DeleteObject(deleteCtx, "", key)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("delete %s %s: %w", kind, key, err)
+	}
+	return nil
+}
+
 // CompactPacks cleans up duplicate packs covered by another pack of the volume,
 // then merges a contiguous run of neighbouring small version-2 packs under
 // packs/<volume>/ into one sealed version-2 pack covering the union of their
@@ -87,13 +126,18 @@ type compactInputPack struct {
 // with an upload whose index entry has not been recorded yet. After verifying
 // the uploaded output table from the store, it updates the store's in-memory
 // index and deletes the input packs. Legacy packs under blobs/ are left alone.
-func (s *Store) CompactPacks(ctx context.Context, options CompactPacksOptions) (CompactPacksResult, error) {
+//
+// beforeDelete is required and returns the deadline by which deletes must
+// finish. It is called before each delete phase and again before a delete if
+// the deadline has passed. Each delete runs with that deadline as its context
+// deadline; an error from beforeDelete or a delete stops the pass.
+func (s *Store) CompactPacks(ctx context.Context, options CompactPacksOptions, beforeDelete func(context.Context) (time.Time, error)) (CompactPacksResult, error) {
 	ctx, span := scoped.StartSpan(ctx, spanCompactPacks,
 		scoped.VolumeID(options.VolumeID),
 		attribute.Int64(attributeCompactMaxInputPackBytes, options.MaxInputPackBytes),
 		attribute.Int64(attributeCompactTargetPackBytes, options.TargetPackBytes),
 	)
-	result, candidates, err := s.compactPacks(ctx, options)
+	result, candidates, err := s.compactPacks(ctx, options, beforeDelete)
 	span.SetAttributes(
 		attribute.Int64(attributeCompactCandidates, candidates),
 		attribute.Int64(attributeCompactInputPacks, int64(len(result.InputPackKeys))),
@@ -106,7 +150,7 @@ func (s *Store) CompactPacks(ctx context.Context, options CompactPacksOptions) (
 	return result, err
 }
 
-func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (CompactPacksResult, int64, error) {
+func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions, beforeDelete func(context.Context) (time.Time, error)) (CompactPacksResult, int64, error) {
 	if options.VolumeID == "" || strings.Contains(options.VolumeID, "/") {
 		return CompactPacksResult{}, 0, fmt.Errorf("%w: volume ID %q must be non-empty and contain no '/'", ErrInvalidCompactOptions, options.VolumeID)
 	}
@@ -160,7 +204,7 @@ func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (
 		return packFile, nil
 	}
 
-	packs, err := s.deleteCoveredPacks(ctx, packs, loadTable)
+	packs, err := s.deleteCoveredPacks(ctx, packs, loadTable, beforeDelete)
 	if err != nil {
 		return result, 0, err
 	}
@@ -251,6 +295,10 @@ func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (
 			return result, candidateCount, fmt.Errorf("output pack %s missing entries from input %s", outputPackKey, input.key)
 		}
 	}
+	lease := deleteLease{check: beforeDelete}
+	if err := lease.ensure(ctx); err != nil {
+		return result, candidateCount, err
+	}
 
 	result.OutputPackKey = outputPackKey
 	result.BlobsCopied = int64(outputPack.Count())
@@ -261,8 +309,8 @@ func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (
 		if input.key == outputPackKey {
 			continue
 		}
-		if err := s.backend.DeleteObject(ctx, "", input.key); err != nil {
-			return result, candidateCount, fmt.Errorf("delete input pack %s: %w", input.key, err)
+		if err := lease.deleteObject(ctx, s.backend, "input pack", input.key); err != nil {
+			return result, candidateCount, err
 		}
 	}
 	return result, candidateCount, nil
@@ -281,7 +329,8 @@ func packCoversEntries(cover *PackFile, entries []BlobEntry) bool {
 	return true
 }
 
-func (s *Store) deleteCoveredPacks(ctx context.Context, packs []compactCandidate, loadTable func(string) (*PackFile, error)) ([]compactCandidate, error) {
+func (s *Store) deleteCoveredPacks(ctx context.Context, packs []compactCandidate, loadTable func(string) (*PackFile, error), beforeDelete func(context.Context) (time.Time, error)) ([]compactCandidate, error) {
+	lease := deleteLease{check: beforeDelete}
 	surviving := make([]compactCandidate, 0, len(packs))
 	var active []int
 	for i, pack := range packs {
@@ -314,9 +363,12 @@ func (s *Store) deleteCoveredPacks(ctx context.Context, packs []compactCandidate
 						return nil, err
 					}
 					if packCoversEntries(coverFile, packFile.Entries) {
+						if err := lease.ensure(ctx); err != nil {
+							return nil, err
+						}
 						s.replacePacksInMemory(coverKey, coverFile, []string{pack.key})
-						if err := s.backend.DeleteObject(ctx, "", pack.key); err != nil {
-							return nil, fmt.Errorf("delete covered pack %s: %w", pack.key, err)
+						if err := lease.deleteObject(ctx, s.backend, "covered pack", pack.key); err != nil {
+							return nil, err
 						}
 						covered = true
 						break

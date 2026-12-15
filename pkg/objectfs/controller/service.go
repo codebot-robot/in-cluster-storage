@@ -41,6 +41,7 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds/view"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
@@ -1669,6 +1670,52 @@ func (s *Server) ListBlobs(ctx context.Context, req *pb.ListBlobsRequest) (*pb.L
 	}, nil
 }
 
+const (
+	// compactLockVerifyTimeout bounds the WAL witness round trip that confirms
+	// this controller still holds the volume's writer lock before deleting packs.
+	compactLockVerifyTimeout = 3 * time.Second
+
+	// compactDeleteWindow bounds how long pack deletes may run after a writer-lock
+	// verification round trip starts before repeating the round trip. The stream
+	// server grants the writer lock to another controller only after this holder's
+	// session has ended and the writer-lock grace period has elapsed, so keeping
+	// deletes within one third of wal.DefaultWriterLockGrace ensures they finish
+	// before another owner can take the lock. This bound holds only while the
+	// stream server's --writer-lock-grace is not below wal.DefaultWriterLockGrace.
+	compactDeleteWindow = wal.DefaultWriterLockGrace / 3
+)
+
+func (s *Server) volumeWithWriterLock(volumeID string) (*Volume, error) {
+	s.mu.RLock()
+	volume, served := s.volumes[volumeID]
+	s.mu.RUnlock()
+	if !served {
+		return nil, status.Errorf(codes.FailedPrecondition, "volume %s is not served by this controller", volumeID)
+	}
+	if !volume.HoldsWriterLock() {
+		return nil, status.Errorf(codes.FailedPrecondition, "controller does not hold writer lock for volume %s", volumeID)
+	}
+	return volume, nil
+}
+
+func (s *Server) verifyVolumeWriterLock(ctx context.Context, volumeID string) (time.Time, error) {
+	volume, err := s.volumeWithWriterLock(volumeID)
+	if err != nil {
+		return time.Time{}, err
+	}
+	roundTripStart := time.Now()
+	verifyCtx, cancel := context.WithTimeout(ctx, compactLockVerifyTimeout)
+	err = volume.VerifyWriterLock(verifyCtx)
+	cancel()
+	if err != nil {
+		if ctx.Err() != nil {
+			return time.Time{}, ctx.Err()
+		}
+		return time.Time{}, status.Errorf(codes.FailedPrecondition, "controller could not verify writer lock for volume %s: %v", volumeID, err)
+	}
+	return roundTripStart.Add(compactDeleteWindow), nil
+}
+
 // CompactPacks merges a contiguous run of neighbouring small version-2 packs
 // for one volume served by this controller under packs/<volume>/ and deletes
 // the inputs once the output is verified.
@@ -1681,19 +1728,21 @@ func (s *Server) CompactPacks(ctx context.Context, request *pb.CompactPacksReque
 	if !isValidVolumeID(volumeID) {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid volume ID %q (must match [A-Za-z0-9._-] and not be '.' or '..')", volumeID)
 	}
-	s.mu.RLock()
-	_, served := s.volumes[volumeID]
-	s.mu.RUnlock()
-	if !served {
-		return nil, status.Errorf(codes.FailedPrecondition, "volume %s is not served by this controller", volumeID)
+	if _, err := s.volumeWithWriterLock(volumeID); err != nil {
+		return nil, err
 	}
 
 	result, err := s.blobStore.CompactPacks(ctx, blob.CompactPacksOptions{
 		VolumeID:          volumeID,
 		MaxInputPackBytes: request.GetMaxInputPackBytes(),
 		TargetPackBytes:   request.GetTargetPackBytes(),
+	}, func(checkCtx context.Context) (time.Time, error) {
+		return s.verifyVolumeWriterLock(checkCtx, volumeID)
 	})
 	if err != nil {
+		if status.Code(err) == codes.FailedPrecondition {
+			return nil, err
+		}
 		if errors.Is(err, blob.ErrInvalidCompactOptions) {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}

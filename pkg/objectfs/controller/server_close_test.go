@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,6 +31,7 @@ import (
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	walpb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
 	"google.golang.org/grpc"
@@ -119,9 +121,36 @@ const writerLockGracePeriod = 15 * time.Second
 
 type killableWalBufferClient struct {
 	walpb.WalBufferClient
-	mu      sync.Mutex
-	killed  bool
-	cancels []context.CancelFunc
+	mu          sync.Mutex
+	killed      bool
+	partitioned atomic.Bool
+	cancels     []context.CancelFunc
+}
+
+type partitionableAppendStream struct {
+	walpb.WalBuffer_AppendClient
+	partitioned *atomic.Bool
+	clientCtx   context.Context
+}
+
+func (s *partitionableAppendStream) Send(req *walpb.AppendRequest) error {
+	if s.partitioned.Load() {
+		return nil
+	}
+	return s.WalBuffer_AppendClient.Send(req)
+}
+
+func (s *partitionableAppendStream) Recv() (*walpb.AppendResponse, error) {
+	if s.partitioned.Load() {
+		<-s.clientCtx.Done()
+		return nil, s.clientCtx.Err()
+	}
+	resp, err := s.WalBuffer_AppendClient.Recv()
+	if err != nil && s.partitioned.Load() {
+		<-s.clientCtx.Done()
+		return nil, s.clientCtx.Err()
+	}
+	return resp, err
 }
 
 func (c *killableWalBufferClient) Append(ctx context.Context, opts ...grpc.CallOption) (walpb.WalBuffer_AppendClient, error) {
@@ -133,7 +162,15 @@ func (c *killableWalBufferClient) Append(ctx context.Context, opts ...grpc.CallO
 	streamCtx, cancel := context.WithCancel(ctx)
 	c.cancels = append(c.cancels, cancel)
 	c.mu.Unlock()
-	return c.WalBufferClient.Append(streamCtx, opts...)
+	stream, err := c.WalBufferClient.Append(streamCtx, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return &partitionableAppendStream{
+		WalBuffer_AppendClient: stream,
+		partitioned:            &c.partitioned,
+		clientCtx:              ctx,
+	}, nil
 }
 
 func (c *killableWalBufferClient) Kill() {
@@ -147,6 +184,14 @@ func (c *killableWalBufferClient) Kill() {
 	}
 }
 
+// SilentPartition ends the server-side Append streams while keeping the client
+// side hanging without error, matching a silent network partition where the
+// client still believes its session is active.
+func (c *killableWalBufferClient) SilentPartition() {
+	c.partitioned.Store(true)
+	c.Kill()
+}
+
 type writerLockHarness struct {
 	t          *testing.T
 	backend    *MemoryBackend
@@ -156,6 +201,7 @@ type writerLockHarness struct {
 	server1    *Server
 	volumeID   string
 	data       []byte
+	onPackPut  atomic.Pointer[func()]
 }
 
 func startWriterLockHarness(t *testing.T, volumeID string, data []byte) *writerLockHarness {
@@ -179,19 +225,20 @@ func startWriterLockHarness(t *testing.T, volumeID string, data []byte) *writerL
 		data:       data,
 	}
 	h.server1 = h.startServer(WithServerWALClient(h.killClient))
-
-	createResp, err := testCreateFile(ctx, h.server1, volumeID, "/hello.txt", 0644, data, 0, 0)
-	if err != nil || createResp.GetError() != 0 {
-		t.Fatalf("CreateFile failed: err=%v code=%d", err, createResp.GetError())
-	}
-	if fsyncResp, err := h.server1.Fsync(ctx, &pb.FsyncRequest{
-		VolumeId: volumeID,
-		Inode:    createResp.GetAttr().GetInode().GetIno(),
-		Blocking: true,
-	}); err != nil || fsyncResp.GetError() != 0 {
-		t.Fatalf("Fsync failed: err=%v code=%d", err, fsyncResp.GetError())
-	}
+	writeSyncedFile(t, h.server1, volumeID, "/hello.txt", data)
 	return h
+}
+
+func writeSyncedFile(t *testing.T, server *Server, volumeID, path string, data []byte) {
+	t.Helper()
+	ctx := t.Context()
+	created, err := testCreateFile(ctx, server, volumeID, path, 0644, data, 0, 0)
+	if err != nil || created.GetError() != 0 {
+		t.Fatalf("CreateFile(%s): err=%v code=%d", path, err, created.GetError())
+	}
+	if response, err := server.Fsync(ctx, &pb.FsyncRequest{VolumeId: volumeID, Inode: created.GetAttr().GetInode().GetIno(), Blocking: true}); err != nil || response.GetError() != 0 {
+		t.Fatalf("Fsync(%s): err=%v code=%d", path, err, response.GetError())
+	}
 }
 
 func (h *writerLockHarness) startServer(extraOptions ...ServerOption) *Server {
@@ -203,7 +250,19 @@ func (h *writerLockHarness) startServer(extraOptions ...ServerOption) *Server {
 		WithServerMetadataDir(h.t.TempDir()),
 		WithServerWithoutFsync(),
 	}, extraOptions...)
-	server := NewServer(h.backend, options...)
+	backend := &putObjectHookBackend{
+		ObjectStorageBackend: h.backend,
+		onPutObject: func(ctx context.Context, volumeID, key string, stream blob.ByteStream) (blob.ObjectVersion, error) {
+			version, err := h.backend.PutObject(ctx, volumeID, key, stream)
+			if err == nil && strings.HasPrefix(key, "packs/") && strings.HasSuffix(key, ".pack") {
+				if hook := h.onPackPut.Swap(nil); hook != nil {
+					(*hook)()
+				}
+			}
+			return version, err
+		},
+	}
+	server := NewServer(backend, options...)
 	if err := server.Start(h.t.Context()); err != nil {
 		h.t.Fatalf("server.Start failed: %v", err)
 	}
@@ -296,5 +355,56 @@ func TestServer_UncleanTerminationHitsWriterLockGracePeriod(t *testing.T) {
 	response, err := testReadFile(ctx, server2, h.volumeID, "/hello.txt", 0, int64(len(h.data)))
 	if err != nil || response.GetError() != 0 || !bytes.Equal(response.GetData(), h.data) {
 		t.Fatalf("ReadFile after grace period failed: err=%v code=%d data=%q", err, response.GetError(), string(response.GetData()))
+	}
+}
+
+func listVolumePacks(t *testing.T, backend ObjectStorageBackend, volumeID string) []string {
+	t.Helper()
+	var keys []string
+	for entry, err := range backend.ListObjects(t.Context(), "", "packs/"+volumeID+"/") {
+		if err != nil {
+			t.Fatalf("ListObjects: %v", err)
+		}
+		keys = append(keys, entry.Key)
+	}
+	return keys
+}
+
+func TestServer_CompactPacks_RequiresWriterLock(t *testing.T) {
+	ctx := t.Context()
+	const volumeID = "test-compact-writer-lock"
+	harness := startWriterLockHarness(t, volumeID, bytes.Repeat([]byte("1"), 8*1024))
+	writeSyncedFile(t, harness.server1, volumeID, "/file2.txt", bytes.Repeat([]byte("2"), 8*1024))
+	inputPacks := listVolumePacks(t, harness.backend, volumeID)
+	if len(inputPacks) != 2 {
+		t.Fatalf("input packs = %v, want 2", inputPacks)
+	}
+	request := &pb.CompactPacksRequest{VolumeId: volumeID, MaxInputPackBytes: 100 * 1024, TargetPackBytes: 1024 * 1024}
+
+	// Silently partitioning the controller after upload aborts before deleting any input pack.
+	partition := func() {
+		harness.killClient.SilentPartition()
+	}
+	harness.onPackPut.Store(&partition)
+	if _, err := harness.server1.CompactPacks(ctx, request); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("mid-upload partition CompactPacks error = %v, want FailedPrecondition", err)
+	}
+	packsAfterAbort := listVolumePacks(t, harness.backend, volumeID)
+	if len(packsAfterAbort) != 3 || !slices.Contains(packsAfterAbort, inputPacks[0]) || !slices.Contains(packsAfterAbort, inputPacks[1]) {
+		t.Fatalf("packs after mid-upload abort = %v, want inputs %v plus output pack", packsAfterAbort, inputPacks)
+	}
+
+	// After the grace period, the replacement owner refreshes its indexes and compacts to one pack.
+	harness.clock.Advance(writerLockGracePeriod + time.Second)
+	server2 := harness.startReplacement("controller-new-owner")
+	writeSyncedFile(t, server2, volumeID, "/file3.txt", bytes.Repeat([]byte("3"), 8*1024))
+	if err := server2.blobStore.RefreshIndexes(ctx); err != nil {
+		t.Fatalf("RefreshIndexes: %v", err)
+	}
+	if response, err := server2.CompactPacks(ctx, request); err != nil || response.GetOutputPackKey() == "" {
+		t.Fatalf("owner CompactPacks = (%+v, %v), want merged output pack", response, err)
+	}
+	if remaining := listVolumePacks(t, harness.backend, volumeID); len(remaining) != 1 {
+		t.Fatalf("packs after owner compaction = %v, want 1", remaining)
 	}
 }

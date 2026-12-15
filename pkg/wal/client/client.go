@@ -132,6 +132,10 @@ type Stream interface {
 	Tail(ctx context.Context, fromSeq uint64) (iter.Seq2[uint64, []byte], error)
 	// Degraded returns any fatal, unrecoverable stream error encountered by the stream.
 	Degraded() *DegradedError
+	// HoldsWriterLock reports the writer-lock state last known to this client;
+	// it stays true until the client observes the end of its session and does
+	// not ask the stream server.
+	HoldsWriterLock() bool
 	Close() error
 }
 
@@ -314,6 +318,9 @@ type streamImpl struct {
 	flushRequestedWhileInFlight bool
 	// state is the lifecycle state. Change it only through setStateLocked.
 	state streamState
+	// sessionActive reports whether the current replication session completed
+	// HelloAck and has not yet exited. Guarded by mu.
+	sessionActive bool
 	// lastSessionErr records the most recent error from a failed replication session. Guarded by mu.
 	lastSessionErr error
 
@@ -801,6 +808,16 @@ func (s *streamImpl) Degraded() *DegradedError {
 	return s.state.DegradedError()
 }
 
+// HoldsWriterLock reports the writer-lock state last known to this client;
+// it stays true until the client observes the end of its session and does not
+// ask the stream server.
+func (s *streamImpl) HoldsWriterLock() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, ready := s.state.(stateReady)
+	return s.sessionActive && ready
+}
+
 // setStateLocked moves the stream to next, wakes Append callers blocked on the
 // state, and returns the previous state. stateClosed is terminal: once closed
 // the state never changes. s.mu must be held for writing.
@@ -1054,6 +1071,11 @@ func (s *streamImpl) runStreamSession() error {
 		s.setStateLocked(stateVerifying{})
 	}
 	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.sessionActive = false
+		s.mu.Unlock()
+	}()
 
 	if err := s.handleHelloAck(ctx, helloAck); err != nil {
 		s.initialHelloAckOnce.Do(func() {
@@ -1345,6 +1367,7 @@ func (s *streamImpl) handleHelloAck(ctx context.Context, helloAck *pb.HelloAck) 
 	}
 
 	s.notifyWaitersLocked()
+	s.sessionActive = true
 	s.setStateLocked(stateReady{})
 	s.triggerFlushLocked()
 	s.initialHelloAckOnce.Do(func() {

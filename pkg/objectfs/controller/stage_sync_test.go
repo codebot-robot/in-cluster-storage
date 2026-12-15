@@ -2335,6 +2335,8 @@ func (s *durabilityCountingStream) Degraded() *walclient.DegradedError {
 	return nil
 }
 
+func (s *durabilityCountingStream) HoldsWriterLock() bool { return true }
+
 func (s *durabilityCountingStream) Close() error {
 	return nil
 }
