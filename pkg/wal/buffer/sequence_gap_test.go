@@ -556,17 +556,23 @@ func TestAppend_PartlyDuplicateBurst(t *testing.T) {
 			appendDirectRecord(t, server, streamID, sequence, fmt.Appendf(nil, "record-%d", sequence))
 		}
 
-		streamState := mustGetOrCreateStream(t, ctx, server, streamID)
+		const clientID = "test-client"
+		streamState, _, _, sessionEpoch, err := server.attachSession(ctx, streamID, 0, clientID)
+		if err != nil {
+			t.Fatalf("attachSession(%s) failed: %v", streamID, err)
+		}
+		defer server.detachSession(ctx, streamID, streamState, sessionEpoch, clientID, true)
+
 		streamState.mu.Lock()
 		streamState.inFlight += 4
 		streamState.mu.Unlock()
 
 		var sessionError atomic.Pointer[error]
 		server.commitItems(ctx, []incomingItem{
-			{streamID: streamID, streamSeq: 4, payload: []byte("dup-4"), sessionError: &sessionError},
-			{streamID: streamID, streamSeq: 5, payload: []byte("dup-5"), sessionError: &sessionError},
-			{streamID: streamID, streamSeq: 6, payload: []byte("record-6"), sessionError: &sessionError},
-			{streamID: streamID, streamSeq: 7, payload: []byte("record-7"), sessionError: &sessionError},
+			{streamID: streamID, streamSeq: 4, payload: []byte("dup-4"), epoch: sessionEpoch, sessionError: &sessionError},
+			{streamID: streamID, streamSeq: 5, payload: []byte("dup-5"), epoch: sessionEpoch, sessionError: &sessionError},
+			{streamID: streamID, streamSeq: 6, payload: []byte("record-6"), epoch: sessionEpoch, sessionError: &sessionError},
+			{streamID: streamID, streamSeq: 7, payload: []byte("record-7"), epoch: sessionEpoch, sessionError: &sessionError},
 		})
 		if rejectedError := sessionError.Load(); rejectedError != nil {
 			t.Fatalf("unexpected refusal on partly-duplicate burst: %v", *rejectedError)
