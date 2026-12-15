@@ -570,9 +570,18 @@ func NewLogSegmentStore(dir string, filePrefix string, maxSegmentSize int64, opt
 
 	var allRecords []*LogRecord
 	var removeErrs []error
-	for _, file := range walFiles {
+	for i, file := range walFiles {
 		records, meta, err := ScanLogSegmentFile(file, opts...)
 		if err != nil {
+			if i == len(walFiles)-1 && errors.Is(err, ErrTruncatedSegmentHeader) {
+				rootLogger().Info("torn segment header detected in newest log segment, creating recover backup and removing file", "err", err, "path", file)
+				backupCorruptedSegment(file)
+				store.initialFilesScanned++
+				if removeError := os.Remove(file); removeError != nil && !os.IsNotExist(removeError) {
+					removeErrs = append(removeErrs, fmt.Errorf("failed to remove truncated segment file %s: %w", file, removeError))
+				}
+				continue
+			}
 			return nil, nil, err
 		}
 		store.initialFilesScanned++

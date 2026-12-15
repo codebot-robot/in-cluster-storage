@@ -18,6 +18,8 @@ package wal
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -397,5 +399,69 @@ func TestParseAndFormatStreamPath(t *testing.T) {
 	}
 	if _, _, _, err := ParseStreamPath("streams/wal/from00000000000000000001-to00000000000000000100.wal"); err == nil {
 		t.Fatalf("expected error on streams/wal sealed stream path")
+	}
+}
+
+func TestNewLogSegmentStore_ShortSegmentHeader(t *testing.T) {
+	header := DefaultSegmentHeader().Encode()
+	streamID := uuid.New()
+	writeSegment := func(t *testing.T, directory string, position uint64) *LogRecord {
+		t.Helper()
+		record := &LogRecord{Position: position, StreamID: streamID, StreamSeq: position, Payload: []byte("acknowledged")}
+		path := filepath.Join(directory, fmt.Sprintf("log-%019d.wal", position))
+		if err := os.WriteFile(path, append(append([]byte(nil), header...), record.Encode()...), 0644); err != nil {
+			t.Fatalf("failed to write segment %s: %v", path, err)
+		}
+		return record
+	}
+
+	cases := []struct {
+		name      string
+		content   []byte
+		hasNewer  bool
+		wantError error
+	}{
+		{name: "0_bytes", content: header[:0]},
+		{name: "5_bytes", content: header[:5]},
+		{name: "16_bytes", content: header[:SegmentHeaderSize]},
+		{name: "wrong_magic", content: []byte("JUNK!"), wantError: ErrInvalidSegmentMagic},
+		{name: "short_header_not_newest", content: header[:5], hasNewer: true, wantError: ErrTruncatedSegmentHeader},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			directory := t.TempDir()
+			firstRecord := writeSegment(t, directory, 1)
+			targetPath := filepath.Join(directory, "log-0000000000000000009.wal")
+			if err := os.WriteFile(targetPath, testCase.content, 0644); err != nil {
+				t.Fatalf("failed to write target segment: %v", err)
+			}
+			if testCase.hasNewer {
+				writeSegment(t, directory, 10)
+			}
+
+			store, records, err := NewLogSegmentStore(directory, "log", DefaultMaxSegmentSize)
+			if testCase.wantError != nil {
+				if !errors.Is(err, testCase.wantError) {
+					t.Fatalf("NewLogSegmentStore error = %v, want %v", err, testCase.wantError)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("NewLogSegmentStore failed: %v", err)
+			}
+			defer func() {
+				if closeError := store.Close(); closeError != nil {
+					t.Errorf("store.Close failed: %v", closeError)
+				}
+			}()
+
+			if len(records) != 1 || records[0].Position != firstRecord.Position || !bytes.Equal(records[0].Payload, firstRecord.Payload) {
+				t.Fatalf("recovered records = %+v, want [position %d]", records, firstRecord.Position)
+			}
+			if _, statError := os.Stat(targetPath); !os.IsNotExist(statError) {
+				t.Fatalf("expected target segment %s to be removed, stat err = %v", targetPath, statError)
+			}
+		})
 	}
 }

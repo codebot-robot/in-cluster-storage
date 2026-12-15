@@ -122,6 +122,9 @@ func ReadSegmentHeader(r io.ReadSeeker, acceptUnversioned bool) (SegmentHeader, 
 		if errors.Is(err, io.EOF) {
 			return SegmentHeader{}, 0, io.EOF
 		}
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			return SegmentHeader{}, 0, err
+		}
 		if n < 4 {
 			return SegmentHeader{}, 0, ErrTruncatedSegmentHeader
 		}
