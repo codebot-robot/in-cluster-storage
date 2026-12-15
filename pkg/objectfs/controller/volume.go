@@ -79,6 +79,10 @@ const (
 	spanVolumeSyncAppend     = "objectfs.volume.sync.append"
 	spanVolumeSyncCommitWait = "objectfs.volume.sync.commit_wait"
 
+	spanVolumeOpenSnapshot     = "objectfs.volume.open.snapshot"
+	spanVolumeOpenReplay       = "objectfs.volume.open.replay"
+	spanVolumeOpenCleanOrphans = "objectfs.volume.open.clean_orphans"
+
 	attributeVolume      = "objectfs.volume"
 	attributeSyncTrigger = "objectfs.sync.trigger"
 	// attributeSyncBytes measures the bytes of the packs this sync made durable.
@@ -88,6 +92,13 @@ const (
 	attributeSyncBytes   = "objectfs.sync.bytes"
 	attributeSyncRecords = "objectfs.sync.records"
 	attributeSyncPacks   = "objectfs.sync.packs"
+
+	attributeOpenSnapshotSource       = "objectfs.open.snapshot.source"
+	attributeOpenSnapshotPosition     = "objectfs.open.snapshot.position"
+	attributeOpenReplayStartPosition  = "objectfs.open.replay.start_position"
+	attributeOpenReplayTargetPosition = "objectfs.open.replay.target_position"
+	attributeOpenReplayRecords        = "objectfs.open.replay.records"
+	attributeOpenCleanOrphansCleaned  = "objectfs.open.clean_orphans.cleaned"
 
 	defaultApplierBatchSize = 100
 
@@ -2910,7 +2921,12 @@ func (v *Volume) normalizeInodeID(id uint64) uint64 {
 // cleanOrphanInodesLocked scans and deletes orphan inodes during volume open,
 // always waiting for the deletion transaction to achieve durability.
 // Requires v.mu held.
-func (v *Volume) cleanOrphanInodesLocked(ctx context.Context) (int, error) {
+func (v *Volume) cleanOrphanInodesLocked(ctx context.Context) (cleanedCount int, err error) {
+	ctx, span := scoped.StartSpan(ctx, spanVolumeOpenCleanOrphans)
+	defer func() {
+		span.SetAttributes(attribute.Int64(attributeOpenCleanOrphansCleaned, int64(cleanedCount)))
+		scoped.EndSpan(span, &err)
+	}()
 	tx := v.beginTxLocked("cleanOrphanInodes")
 
 	prefix, err := sds.EncodeKeyPrefix(&pb.Inode{}, 0)
@@ -7302,24 +7318,28 @@ func (v *Volume) countStatsFromIndex(ctx context.Context, target sds.LocalIndex)
 	return st, nil
 }
 
-func (v *Volume) loadFromBackendMetadataLocked(ctx context.Context) error {
+func (v *Volume) restoreSnapshotLocked(ctx context.Context) (initialized bool, err error) {
+	ctx, span := scoped.StartSpan(ctx, spanVolumeOpenSnapshot)
+	source := "none"
+	var snapPos uint64
+	defer func() {
+		span.SetAttributes(attribute.String(attributeOpenSnapshotSource, source), attribute.Int64(attributeOpenSnapshotPosition, int64(snapPos)))
+		scoped.EndSpan(span, &err)
+	}()
 	if v.indexFactory == nil {
 		f, err := sds.GetIndexFactory("sqlite")
 		if err != nil {
-			return err
+			return false, err
 		}
 		v.indexFactory = f
 	}
-
-	var snapPos uint64
-	var initialized bool
 
 	var remoteSnapKey string
 	var remoteSnapPos uint64
 	if v.backend != nil && v.indexFactory != nil {
 		snapKey, rPos, err := v.indexFactory.FindLatestSnapshot(ctx, v.backend, v.streamID.String(), 0)
 		if err != nil {
-			return fmt.Errorf("failed to find latest snapshot: %w", err)
+			return false, fmt.Errorf("failed to find latest snapshot: %w", err)
 		}
 		if snapKey != "" {
 			remoteSnapKey = snapKey
@@ -7335,17 +7355,19 @@ func (v *Volume) loadFromBackendMetadataLocked(ctx context.Context) error {
 			if pos > 0 && pos >= remoteSnapPos {
 				snapPos = pos
 				initialized = true
+				source = "local"
 			}
 		} else if v.localStorageDir != "" {
 			localIdx, found, err := v.indexFactory.OpenLocal(ctx, v.streamID.String(), v.localStorageDir)
 			if err == nil && found && localIdx != nil {
 				if localIdx.Position() >= remoteSnapPos {
 					if err := v.initMetadataViewLocked(ctx, localIdx); err != nil {
-						return fmt.Errorf("failed to init metadata view from local index: %w", err)
+						return false, fmt.Errorf("failed to init metadata view from local index: %w", err)
 					}
 					if localIdx.Position() > 0 {
 						snapPos = localIdx.Position()
 						initialized = true
+						source = "local"
 					}
 				} else {
 					klog.Infof("Volume %s: local SQLite metadata index on disk is stale (local pos %d < remote snapshot pos %d); restoring snapshot %s", v.volumeID, localIdx.Position(), remoteSnapPos, remoteSnapKey)
@@ -7363,18 +7385,19 @@ func (v *Volume) loadFromBackendMetadataLocked(ctx context.Context) error {
 		}
 		restoredIdx, rPos, err := v.indexFactory.RestoreSnapshot(ctx, v.backend, v.streamID.String(), remoteSnapKey, v.localStorageDir)
 		if err != nil {
-			return fmt.Errorf("failed to restore latest snapshot: %w", err)
+			return false, fmt.Errorf("failed to restore latest snapshot: %w", err)
 		}
 		if restoredIdx != nil {
 			if err := v.importIndexRegistryLocked(restoredIdx); err != nil {
 				errutil.CloseAndLog(restoredIdx, "restored index")
-				return err
+				return false, err
 			}
 			if err := v.initMetadataViewLocked(ctx, restoredIdx); err != nil {
-				return fmt.Errorf("failed to init metadata view from restored snapshot: %w", err)
+				return false, fmt.Errorf("failed to init metadata view from restored snapshot: %w", err)
 			}
 			snapPos = rPos
 			initialized = true
+			source = "remote"
 		}
 	}
 
@@ -7386,18 +7409,19 @@ func (v *Volume) loadFromBackendMetadataLocked(ctx context.Context) error {
 			}
 			if v.localStorageDir != "" {
 				if err := os.RemoveAll(v.localStorageDir); err != nil && !os.IsNotExist(err) {
-					return fmt.Errorf("failed to clear stale local storage dir %s: %w", v.localStorageDir, err)
+					return false, fmt.Errorf("failed to clear stale local storage dir %s: %w", v.localStorageDir, err)
 				}
 				if err := os.MkdirAll(v.localStorageDir, 0755); err != nil {
-					return fmt.Errorf("failed to recreate local storage dir %s: %w", v.localStorageDir, err)
+					return false, fmt.Errorf("failed to recreate local storage dir %s: %w", v.localStorageDir, err)
 				}
 			}
 		}
 		if v.metadataView == nil {
 			if err := v.initMetadataViewLocked(ctx, nil); err != nil {
-				return fmt.Errorf("failed to init empty metadata view: %w", err)
+				return false, fmt.Errorf("failed to init empty metadata view: %w", err)
 			}
 		}
+		source = "empty"
 	}
 
 	if snapPos > v.lastCommitSeq.Load() {
@@ -7405,9 +7429,19 @@ func (v *Volume) loadFromBackendMetadataLocked(ctx context.Context) error {
 	}
 	v.replayStartPos = snapPos
 	v.replaySnapshotLocation = remoteSnapKey
+	return initialized, nil
+}
+
+func (v *Volume) replayStreamLocked(ctx context.Context, snapPos uint64) (highestReplayedIno uint64, err error) {
+	ctx, span := scoped.StartSpan(ctx, spanVolumeOpenReplay, attribute.Int64(attributeOpenReplayStartPosition, int64(snapPos)))
+	var targetHead uint64
+	var replayedRecords int64
+	defer func() {
+		span.SetAttributes(attribute.Int64(attributeOpenReplayTargetPosition, int64(targetHead)), attribute.Int64(attributeOpenReplayRecords, replayedRecords))
+		scoped.EndSpan(span, &err)
+	}()
 
 	// Replay stream from snapPos
-	var highestReplayedIno uint64
 	cr := sds.NewChangeReader(record.WithDecoderRegistry(v.metadataStream.Registry()))
 	cr.SetAcceptUnversioned(v.acceptUnversioned)
 	seenSeqs := make(map[uint64]bool)
@@ -7434,7 +7468,7 @@ func (v *Volume) loadFromBackendMetadataLocked(ctx context.Context) error {
 	}
 
 	localHead, witnessHead, _ := v.stream.Watermarks()
-	targetHead := witnessHead
+	targetHead = witnessHead
 	if witnessHead == 0 && (v.stream.ReplicationLevel() == walclient.Local || len(v.stream.RecoveredRecords()) == 0) {
 		targetHead = localHead
 	}
@@ -7444,31 +7478,32 @@ func (v *Volume) loadFromBackendMetadataLocked(ctx context.Context) error {
 	if targetHead > snapPos {
 		tailIter, err := v.stream.Tail(ctx, snapPos)
 		if err != nil {
-			return fmt.Errorf("failed to tail stream: %w", err)
+			return 0, fmt.Errorf("failed to tail stream: %w", err)
 		}
 		for seq, payload := range tailIter {
 			if seq <= snapPos || seenSeqs[seq] {
 				continue
 			}
 			if seq != expectedSeq {
-				return fmt.Errorf("stream contiguity violation in stream tail: expected seq %d, got %d", expectedSeq, seq)
+				return 0, fmt.Errorf("stream contiguity violation in stream tail: expected seq %d, got %d", expectedSeq, seq)
 			}
 			expectedSeq++
 			seenSeqs[seq] = true
+			replayedRecords++
 			rec, decErr := dec.Decode(payload)
 			if decErr != nil {
 				klog.Warningf("volume %s: failed to decode authoritative record at seq %d: %v", v.volumeID, seq, decErr)
 			} else if rec.TypeID == record.TypeIDTypeDefinition {
 				if v.metadataView != nil && v.metadataStream != nil {
 					if err := v.metadataView.SyncRegistry(ctx, v.metadataStream.Registry()); err != nil {
-						return fmt.Errorf("failed to sync registry with metadata view during replay: %w", err)
+						return 0, fmt.Errorf("failed to sync registry with metadata view during replay: %w", err)
 					}
 				}
 			} else if rec.TypeID == record.TypeIDSnapshotPointer {
 				if ptr, ok := rec.Message.(*sdsv1.SnapshotPointer); ok && ptr != nil {
 					if ptr.GetRestoredFrom() != "" {
 						if err := v.applyRestoreRecordLocked(ctx, ptr, seq, &highestReplayedIno); err != nil {
-							return err
+							return 0, err
 						}
 						cr.DiscardPending()
 						if seq >= targetHead {
@@ -7481,17 +7516,17 @@ func (v *Volume) loadFromBackendMetadataLocked(ctx context.Context) error {
 			}
 			changes, err := cr.Feed(seq, payload)
 			if err != nil {
-				return fmt.Errorf("failed to feed authoritative record at seq %d: %w", seq, err)
+				return 0, fmt.Errorf("failed to feed authoritative record at seq %d: %w", seq, err)
 			}
 			if err := applyChangeList(changes); err != nil {
-				return err
+				return 0, err
 			}
 			if seq >= targetHead {
 				break
 			}
 		}
 		if expectedSeq-1 < targetHead {
-			return fmt.Errorf("failed to recover stream: expected head %d but only reached %d", targetHead, expectedSeq-1)
+			return 0, fmt.Errorf("failed to recover stream: expected head %d but only reached %d", targetHead, expectedSeq-1)
 		}
 	}
 
@@ -7502,24 +7537,25 @@ func (v *Volume) loadFromBackendMetadataLocked(ctx context.Context) error {
 			continue
 		}
 		if rec.StreamSeq != expectedSeq {
-			return fmt.Errorf("stream contiguity violation in local recovered records: expected seq %d, got %d", expectedSeq, rec.StreamSeq)
+			return 0, fmt.Errorf("stream contiguity violation in local recovered records: expected seq %d, got %d", expectedSeq, rec.StreamSeq)
 		}
 		expectedSeq++
 		seenSeqs[rec.StreamSeq] = true
+		replayedRecords++
 		r, decErr := dec.Decode(rec.Payload)
 		if decErr != nil {
 			klog.Warningf("volume %s: failed to decode local recovered record at seq %d: %v", v.volumeID, rec.StreamSeq, decErr)
 		} else if r.TypeID == record.TypeIDTypeDefinition {
 			if v.metadataView != nil && v.metadataStream != nil {
 				if err := v.metadataView.SyncRegistry(ctx, v.metadataStream.Registry()); err != nil {
-					return fmt.Errorf("failed to sync registry with metadata view during replay: %w", err)
+					return 0, fmt.Errorf("failed to sync registry with metadata view during replay: %w", err)
 				}
 			}
 		} else if r.TypeID == record.TypeIDSnapshotPointer {
 			if ptr, ok := r.Message.(*sdsv1.SnapshotPointer); ok && ptr != nil {
 				if ptr.GetRestoredFrom() != "" {
 					if err := v.applyRestoreRecordLocked(ctx, ptr, rec.StreamSeq, &highestReplayedIno); err != nil {
-						return err
+						return 0, err
 					}
 					cr.DiscardPending()
 					continue
@@ -7529,14 +7565,26 @@ func (v *Volume) loadFromBackendMetadataLocked(ctx context.Context) error {
 		}
 		changes, err := cr.Feed(rec.StreamSeq, rec.Payload)
 		if err != nil {
-			return fmt.Errorf("failed to feed local recovered record at seq %d: %w", rec.StreamSeq, err)
+			return 0, fmt.Errorf("failed to feed local recovered record at seq %d: %w", rec.StreamSeq, err)
 		}
 		if err := applyChangeList(changes); err != nil {
-			return err
+			return 0, err
 		}
 	}
 
 	cr.DiscardPending()
+	return highestReplayedIno, nil
+}
+
+func (v *Volume) loadFromBackendMetadataLocked(ctx context.Context) error {
+	initialized, err := v.restoreSnapshotLocked(ctx)
+	if err != nil {
+		return err
+	}
+	highestReplayedIno, err := v.replayStreamLocked(ctx, v.replayStartPos)
+	if err != nil {
+		return err
+	}
 
 	if err := v.registerMetadataTypesLocked(ctx, v.metadataView); err != nil {
 		return fmt.Errorf("failed to register metadata types after replay: %w", err)

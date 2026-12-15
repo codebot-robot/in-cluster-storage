@@ -244,9 +244,16 @@ type stagingDrain struct {
 
 const (
 	spanVolumeOpen           = "objectfs.volume.open"
+	spanVolumeOpenCatalogue  = "objectfs.volume.open.catalogue"
+	spanVolumeOpenStream     = "objectfs.volume.open.stream"
 	spanStagingDrainSync     = "objectfs.controller.staging_drain.sync"
 	spanPackCacheEvictorPass = "objectfs.controller.pack_cache_evictor.pass"
 	spanListVolumes          = "objectfs.controller.list_volumes"
+
+	attributeOpenCatalogueDeleted       = "objectfs.open.catalogue.deleted"
+	attributeOpenStreamLocalHead        = "objectfs.open.stream.local_head"
+	attributeOpenStreamWitnessHead      = "objectfs.open.stream.witness_head"
+	attributeOpenStreamRecoveredRecords = "objectfs.open.stream.recovered_records"
 
 	attributeEvictorPacks = "objectfs.pack_cache_evictor.packs"
 	attributeEvictorBytes = "objectfs.pack_cache_evictor.bytes"
@@ -680,7 +687,15 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) *Server {
 	return s
 }
 
-func (s *Server) openStreamForVolume(volumeID string, dir string) (walclient.Stream, error) {
+func (s *Server) openStreamForVolume(ctx context.Context, volumeID string, dir string) (stream walclient.Stream, err error) {
+	_, span := scoped.StartSpan(ctx, spanVolumeOpenStream)
+	defer func() {
+		if err == nil && stream != nil {
+			localHead, witnessHead, _ := stream.Watermarks()
+			span.SetAttributes(attribute.Int64(attributeOpenStreamLocalHead, int64(localHead)), attribute.Int64(attributeOpenStreamWitnessHead, int64(witnessHead)), attribute.Int64(attributeOpenStreamRecoveredRecords, int64(len(stream.RecoveredRecords()))))
+		}
+		scoped.EndSpan(span, &err)
+	}()
 	if s.wal.streamFactory != nil {
 		return s.wal.streamFactory(volumeID)
 	}
@@ -710,9 +725,9 @@ func (s *Server) openStreamForVolume(volumeID string, dir string) (walclient.Str
 	return walclient.Open(context.Background(), dir, streamID, s.wal.target, walOpts...)
 }
 
-func (s *Server) createVolumeInstanceLocked(volumeID string, volumeInfo *pb.VolumeInfo) (*Volume, error) {
+func (s *Server) createVolumeInstanceLocked(ctx context.Context, volumeID string, volumeInfo *pb.VolumeInfo) (*Volume, error) {
 	var volumeOptions []VolumeOption
-	stream, err := s.openStreamForVolume(volumeID, s.wal.dir)
+	stream, err := s.openStreamForVolume(ctx, volumeID, s.wal.dir)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open stream for volume %s: %w", volumeID, err)
 	}
@@ -778,19 +793,14 @@ func (s *Server) createVolumeInstanceLocked(volumeID string, volumeInfo *pb.Volu
 
 func (s *Server) openVolumeLocked(ctx context.Context, volumeID string) (volume *Volume, err error) {
 	openCtx, span := scoped.StartSpan(context.WithoutCancel(ctx), spanVolumeOpen, attribute.String(attributeVolume, volumeID))
-	defer func() {
-		if err != nil {
-			span.SetStatus(otelcodes.Error, err.Error())
-		}
-		span.End()
-	}()
+	defer scoped.EndSpan(span, &err)
 
 	volumeInfo, err := s.readVolumeInfoForOpen(openCtx, volumeID)
 	if err != nil {
 		return nil, err
 	}
 
-	volume, err = s.createVolumeInstanceLocked(volumeID, volumeInfo)
+	volume, err = s.createVolumeInstanceLocked(openCtx, volumeID, volumeInfo)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create volume %s: %w", volumeID, err)
 	}
@@ -1126,7 +1136,7 @@ func (s *Server) CreateVolumeFromSnapshot(ctx context.Context, newVolumeID, sour
 		return err
 	}
 
-	newVolume, err := s.createVolumeInstanceLocked(newVolumeID, volumeInfo)
+	newVolume, err := s.createVolumeInstanceLocked(ctx, newVolumeID, volumeInfo)
 	if err != nil {
 		return fmt.Errorf("failed to create volume %s: %w", newVolumeID, err)
 	}
@@ -2129,11 +2139,14 @@ func (s *Server) pruneCatalogCache(listed map[string]string) {
 	}
 }
 
-func (s *Server) readVolumeInfoForOpen(ctx context.Context, volumeID string) (*pb.VolumeInfo, error) {
-	info, _, err := s.readVolumeInfo(ctx, volumeID, "")
+func (s *Server) readVolumeInfoForOpen(ctx context.Context, volumeID string) (info *pb.VolumeInfo, err error) {
+	ctx, span := scoped.StartSpan(ctx, spanVolumeOpenCatalogue)
+	defer scoped.EndSpan(span, &err)
+	info, _, err = s.readVolumeInfo(ctx, volumeID, "")
 	if err != nil {
 		return nil, fmt.Errorf("failed to check volume catalogue info for %s: %w", volumeID, err)
 	}
+	span.SetAttributes(attribute.Bool(attributeOpenCatalogueDeleted, info.GetDeletedAt() != nil))
 	if info.GetDeletedAt() != nil {
 		return nil, status.Errorf(codes.NotFound, "volume %s has been deleted", volumeID)
 	}
@@ -2602,7 +2615,7 @@ func (s *Server) RepairVolume(ctx context.Context, req *pb.RepairVolumeRequest) 
 		oldPath = movedPath
 	}
 
-	newStream, err := s.openStreamForVolume(volumeID, s.wal.dir)
+	newStream, err := s.openStreamForVolume(ctx, volumeID, s.wal.dir)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to reopen stream for volume %s: %v", volumeID, err)
 	}
