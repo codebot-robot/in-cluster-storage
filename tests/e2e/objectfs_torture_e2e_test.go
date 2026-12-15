@@ -19,8 +19,10 @@ package e2e
 import (
 	"context"
 	"encoding/base64"
+	"encoding/xml"
 	"fmt"
 	"math/rand"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -700,6 +702,41 @@ spec:
 	return h, node1, node2
 }
 
+func countVolumePacks(ctx context.Context, h *Harness, podName, volumeID string) (int, error) {
+	prefix := "packs/" + volumeID + "/"
+	var count int
+	var continuationToken string
+	for {
+		listURL := "http://fakes3.default.svc:9000/objectfs-bucket?list-type=2&prefix=" + url.QueryEscape(prefix)
+		if continuationToken != "" {
+			listURL += "&continuation-token=" + url.QueryEscape(continuationToken)
+		}
+		out, err := runInPodWithDeadline(ctx, h, podName, "list_volume_packs", 30*time.Second, nil, "wget", "-q", "-O", "-", listURL)
+		if err != nil {
+			return 0, fmt.Errorf("list %s: %w", prefix, err)
+		}
+		var page struct {
+			IsTruncated           bool   `xml:"IsTruncated"`
+			NextContinuationToken string `xml:"NextContinuationToken"`
+			Contents              []struct {
+				Key string `xml:"Key"`
+			} `xml:"Contents"`
+		}
+		if err := xml.Unmarshal([]byte(out), &page); err != nil {
+			return 0, fmt.Errorf("parse list response for %s: %w", prefix, err)
+		}
+		for _, item := range page.Contents {
+			if strings.HasSuffix(item.Key, ".pack") {
+				count++
+			}
+		}
+		if !page.IsTruncated {
+			return count, nil
+		}
+		continuationToken = page.NextContinuationToken
+	}
+}
+
 func summarizeCompactPacksOutput(output string) (string, string) {
 	trimmed := strings.TrimSpace(output)
 	if strings.HasPrefix(trimmed, "No packs compacted") {
@@ -1228,6 +1265,11 @@ echo "$h1 $h2"
 	snapshotDone := false
 	compactionsRun := 0
 	compactionsMerged := 0
+	uploadedSyncPacks := 0
+	uploadLogMarker := "ObjectFS volume " + volumeID + " uploaded sealed pack "
+	countUploadedSyncPacks := func(logs string) {
+		uploadedSyncPacks += strings.Count(logs, uploadLogMarker)
+	}
 
 	disruptionTicker := time.NewTicker(1 * time.Second)
 	defer disruptionTicker.Stop()
@@ -1333,6 +1375,7 @@ disruptionLoop:
 			// Checked before controller/wal-buffer kills so they cannot starve it.
 			if !outageDone && now.After(outageTriggerTime) {
 				outageDone = true
+				countUploadedSyncPacks(h.GetPodLogsByName("objectfs-controller-0", "default"))
 				saveController("before-scale-to-zero")
 				t.Logf("[%s] DISRUPTION: Scaling objectfs-controller to 0 (starting outage window)", time.Now().Format("15:04:05"))
 				tracker.StartOutage()
@@ -1368,6 +1411,7 @@ disruptionLoop:
 
 			// Disruption 1: Force-kill objectfs-controller-0 (~90s)
 			if now.After(nextControllerKill) {
+				countUploadedSyncPacks(h.GetPodLogsByName("objectfs-controller-0", "default"))
 				saveController("before-kill")
 				t.Logf("[%s] DISRUPTION: Force-killing objectfs-controller-0", time.Now().Format("15:04:05"))
 				oldUID := getPodUID("objectfs-controller-0", "default")
@@ -1608,6 +1652,22 @@ spec:
 		t.Fatalf("Invariant 5 violated: silent tree divergence detected: Node 1=%s, Node 2=%s, Verifier=%s", h1, h2, hV)
 	}
 	t.Logf("Invariant 5: PASS (tree hashes are byte-identical across all nodes and fresh mount verifier; snapshot restore path pending #320)")
+
+	countUploadedSyncPacks(ctrlLogs)
+	if compactionsMerged > 0 {
+		remainingPacks, err := countVolumePacks(testCtx, h, pod1Name, volumeID)
+		if err != nil {
+			dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
+			t.Fatalf("Failed to count packs under packs/%s/: %v", volumeID, err)
+		}
+		t.Logf("Pack compaction: %d packs remaining under packs/%s/ after %d sync pack uploads (%d/%d passes merged)",
+			remainingPacks, volumeID, uploadedSyncPacks, compactionsMerged, compactionsRun)
+		if remainingPacks >= uploadedSyncPacks {
+			dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
+			t.Fatalf("Expected fewer packs under packs/%s/ (%d) than sync pack uploads (%d) after %d compaction pass(es)",
+				volumeID, remainingPacks, uploadedSyncPacks, compactionsMerged)
+		}
+	}
 
 	t.Logf("================================================================================")
 	t.Logf("ALL 5 INVARIANTS PASSED! ObjectFS Torture E2E Test SUCCESSFUL")
