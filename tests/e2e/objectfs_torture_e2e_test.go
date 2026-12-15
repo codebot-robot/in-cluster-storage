@@ -326,33 +326,6 @@ func (f fsxInstance) pidFile() string        { return fmt.Sprintf("/tmp/%s.pid",
 func (f fsxInstance) exitFile() string       { return fmt.Sprintf("/tmp/%s.exit", f.name) }
 func (f fsxInstance) operationsFile() string { return fmt.Sprintf("/tmp/%s.bin.fsxops", f.name) }
 
-func parseFsxOperations(logOutput string) int64 {
-	var progress int64
-	for _, line := range strings.Split(logOutput, "\n") {
-		trimmed := strings.TrimSpace(line)
-		var count int64
-		for _, format := range []string{
-			"All %d operations completed A-OK!",
-			"LOG DUMP (%d total operations):",
-			"testcalls = %d",
-		} {
-			if _, err := fmt.Sscanf(trimmed, format, &count); err == nil {
-				return count
-			}
-		}
-		fields := strings.Fields(trimmed)
-		if len(fields) >= 2 {
-			if operationCount, err := strconv.ParseInt(fields[0], 10, 64); err == nil && operationCount > progress {
-				switch fields[1] {
-				case "read", "mapread", "write", "mapwrite", "trunc", "punch", "zero", "wzero", "falloc", "pollute_eof":
-					progress = operationCount
-				}
-			}
-		}
-	}
-	return progress
-}
-
 func lastLines(content string, maxLines int) string {
 	trimmed := strings.TrimRight(content, "\n")
 	if trimmed == "" {
@@ -906,49 +879,24 @@ func TestObjectFSTortureE2E(t *testing.T) {
 	}
 
 	var fsxList []fsxInstance
-	var fsxStopped bool
-	var saveFsxOnce sync.Once
 	var savedFsxLogs []string
-	saveFsxArtifacts := func(logsByName, operationsByName map[string]string) {
-		saveFsxOnce.Do(func() {
-			saveFile := func(pod, remotePath, cached string, hasCached bool) {
-				content := cached
-				if !hasCached {
-					content = readOptionalPodFile(t, h, pod, remotePath)
-				}
-				if content != "" {
+	saveFsxArtifacts := func() {
+		for _, instance := range fsxList {
+			for _, remotePath := range []string{instance.logFile(), instance.operationsFile()} {
+				if content := readOptionalPodFile(t, h, instance.pod, remotePath); content != "" {
 					if path := writeFsxArtifact(t, h.GetGitRoot(), filepath.Base(remotePath), content); path != "" {
 						savedFsxLogs = append(savedFsxLogs, path)
 					}
 				}
 			}
-			for _, instance := range fsxList {
-				logOutput, hasLog := logsByName[instance.name]
-				saveFile(instance.pod, instance.logFile(), logOutput, hasLog)
-				operationsDump, hasOperations := operationsByName[instance.name]
-				saveFile(instance.pod, instance.operationsFile(), operationsDump, hasOperations)
-			}
-			if len(savedFsxLogs) > 0 {
-				t.Logf("[%s] Saved %d fsx artifact(s) to %s", time.Now().Format("15:04:05"), len(savedFsxLogs), tortureFsxLogDirectory(h.GetGitRoot()))
-			}
-		})
+		}
+		if len(savedFsxLogs) > 0 {
+			t.Logf("[%s] Saved %d fsx artifact(s) to %s", time.Now().Format("15:04:05"), len(savedFsxLogs), tortureFsxLogDirectory(h.GetGitRoot()))
+		}
 	}
 
 	t.Cleanup(func() {
-		if !fsxStopped && len(fsxList) > 0 {
-			for _, instance := range fsxList {
-				if _, err := h.RunInPod(instance.pod, "default", "/bin/sh", "-c", fmt.Sprintf("pid=$(cat %s 2>/dev/null) || true; [ -n \"$pid\" ] && kill -TERM \"$pid\" 2>/dev/null || true", instance.pidFile())); err != nil {
-					t.Logf("Warning: failed to signal fsx %s on %s during cleanup: %v", instance.name, instance.pod, err)
-				}
-			}
-			time.Sleep(1 * time.Second)
-			for _, instance := range fsxList {
-				if _, err := h.RunInPod(instance.pod, "default", "/bin/sh", "-c", fmt.Sprintf("kill -KILL $(cat %s 2>/dev/null) 2>/dev/null || true", instance.pidFile())); err != nil {
-					t.Logf("Warning: failed to force-kill fsx %s on %s during cleanup: %v", instance.name, instance.pod, err)
-				}
-			}
-		}
-		saveFsxArtifacts(nil, nil)
+		saveFsxArtifacts()
 		saveController("end")
 		saveStreamServer("end")
 		saveNodeDaemons("end")
@@ -1590,8 +1538,6 @@ disruptionLoop:
 	// Wait for all fsx instances to finish their --duration cleanly and check Invariant 2.
 	t.Logf("Waiting for fsx processes on all nodes to finish and checking Invariant 2...")
 	waitDeadline := time.Now().Add(stepDeadline)
-	logsByName := make(map[string]string, len(fsxList))
-	operationsByName := make(map[string]string, len(fsxList))
 	var fsxFailures []string
 	for _, instance := range fsxList {
 		exitCode, hasExitCode, hung := waitForFsxExit(h, instance, waitDeadline)
@@ -1601,10 +1547,6 @@ disruptionLoop:
 			}
 		}
 		logOutput := readOptionalPodFile(t, h, instance.pod, instance.logFile())
-		operationsDump := readOptionalPodFile(t, h, instance.pod, instance.operationsFile())
-		logsByName[instance.name] = logOutput
-		operationsByName[instance.name] = operationsDump
-		operations := parseFsxOperations(logOutput)
 
 		exitDescription := "unknown"
 		if hasExitCode {
@@ -1613,19 +1555,17 @@ disruptionLoop:
 			exitDescription = "hung"
 		}
 		ranToEnd := hasExitCode && exitCode == 0
-		t.Logf("fsx summary: instance=%s pod=%s seed=%d ops=%d exit=%s ran_to_end=%t",
-			instance.name, instance.pod, instance.seed, operations, exitDescription, ranToEnd)
+		t.Logf("fsx summary: instance=%s pod=%s seed=%d exit=%s ran_to_end=%t last=%q",
+			instance.name, instance.pod, instance.seed, exitDescription, ranToEnd, lastLines(logOutput, 1))
 		if !ranToEnd {
-			detail := fmt.Sprintf("%s (%s, seed=%d, file=%s, ops=%d, exit=%s):\n--- last log lines ---\n%s",
-				instance.name, instance.pod, instance.seed, instance.fileName, operations, exitDescription, lastLines(logOutput, 50))
-			if strings.TrimSpace(operationsDump) != "" {
+			detail := fmt.Sprintf("%s (%s, seed=%d, file=%s, exit=%s):\n--- last log lines ---\n%s",
+				instance.name, instance.pod, instance.seed, instance.fileName, exitDescription, lastLines(logOutput, 50))
+			if operationsDump := readOptionalPodFile(t, h, instance.pod, instance.operationsFile()); strings.TrimSpace(operationsDump) != "" {
 				detail += fmt.Sprintf("\n--- %s ---\n%s", filepath.Base(instance.operationsFile()), strings.TrimRight(operationsDump, "\n"))
 			}
 			fsxFailures = append(fsxFailures, detail)
 		}
 	}
-	fsxStopped = true
-	saveFsxArtifacts(logsByName, operationsByName)
 	if len(fsxFailures) > 0 {
 		dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
 		t.Fatalf("Invariant 2 violated (%d/%d fsx instances did not run to the end and exit 0):\n%s",
