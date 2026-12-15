@@ -96,6 +96,17 @@ func TestVolumeOpenTracing(t *testing.T) {
 			helloSpans[0].StartTime, helloSpans[0].EndTime,
 			spanVolumeOpen, openSpan.StartTime, openSpan.EndTime)
 	}
+	children := make(map[string]tracetest.SpanStub)
+	for _, span := range exporter.GetSpans() {
+		if span.Parent.SpanID() == openSpan.SpanContext.SpanID() && span.SpanContext.TraceID() == openSpan.SpanContext.TraceID() {
+			children[span.Name] = span
+		}
+	}
+	for _, name := range []string{spanVolumeOpenCatalogue, spanVolumeOpenStream, spanVolumeOpenSnapshot, spanVolumeOpenReplay, spanVolumeOpenCleanOrphans} {
+		if child, ok := children[name]; !ok || child.Status.Code != otelcodes.Unset {
+			t.Fatalf("child span %s: present=%v status=%v, want Unset child of %s", name, ok, child.Status.Code, spanVolumeOpen)
+		}
+	}
 
 	// Failure path: backend failure records error status once on objectfs.volume.open.
 	exporter.Reset()
