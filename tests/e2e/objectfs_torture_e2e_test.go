@@ -17,9 +17,11 @@ limitations under the License.
 package e2e
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"fmt"
+	"maps"
 	"math/rand"
 	"os"
 	"os/exec"
@@ -225,6 +227,79 @@ func getPodUID(podName, namespace string) string {
 		return ""
 	}
 	return strings.TrimSpace(string(out))
+}
+
+var tortureMonitoredContainers = []string{
+	"objectfs-controller",
+	"wal-buffer",
+	"objectfs-node-daemon",
+	"objectfs-fuse-holder",
+}
+
+type containerKey struct {
+	pod       string
+	container string
+}
+
+type containerState struct {
+	uid          string
+	restartCount int
+}
+
+func getContainerStates(namespace string, containers []string) (map[containerKey]containerState, error) {
+	states := make(map[containerKey]containerState)
+	for _, container := range containers {
+		query := fmt.Sprintf(`jsonpath={range .items[*]}{.metadata.name}{"\t"}{.metadata.uid}{"\t"}{.status.containerStatuses[?(@.name==%q)].restartCount}{"\n"}{end}`, container)
+		command := exec.Command("kubectl", "get", "pods", "-n", namespace, "-l", "app="+container, "-o", query)
+		var stderr strings.Builder
+		command.Stderr = &stderr
+		output, err := command.Output()
+		if err != nil {
+			return nil, fmt.Errorf("kubectl get pods -l app=%s: %w (%s)", container, err, strings.TrimSpace(stderr.String()))
+		}
+		found := 0
+		for _, line := range strings.Split(strings.TrimRight(string(output), "\n"), "\n") {
+			if line == "" {
+				continue
+			}
+			fields := strings.Split(line, "\t")
+			if len(fields) != 3 || fields[0] == "" || fields[1] == "" || fields[2] == "" {
+				return nil, fmt.Errorf("container %q status missing: %q", container, line)
+			}
+			restartCount, err := strconv.Atoi(fields[2])
+			if err != nil {
+				return nil, fmt.Errorf("parse restart count %q for %s/%s: %w", fields[2], fields[0], container, err)
+			}
+			states[containerKey{pod: fields[0], container: container}] = containerState{uid: fields[1], restartCount: restartCount}
+			found++
+		}
+		if found == 0 {
+			return nil, fmt.Errorf("no pods found for app=%s", container)
+		}
+	}
+	return states, nil
+}
+
+func compareContainerStates(expected, current map[containerKey]containerState) map[containerKey]string {
+	mismatches := make(map[containerKey]string)
+	for key, want := range expected {
+		got, ok := current[key]
+		if !ok {
+			mismatches[key] = fmt.Sprintf("pod UID %s disappeared", want.uid)
+			continue
+		}
+		if got.uid != want.uid {
+			mismatches[key] = fmt.Sprintf("pod UID changed from %s to %s (restartCount=%d)", want.uid, got.uid, got.restartCount)
+		} else if got.restartCount != want.restartCount {
+			mismatches[key] = fmt.Sprintf("restartCount changed from %d to %d in pod UID %s", want.restartCount, got.restartCount, got.uid)
+		}
+	}
+	for key, got := range current {
+		if _, ok := expected[key]; !ok {
+			mismatches[key] = fmt.Sprintf("unexpected pod UID %s appeared (restartCount=%d)", got.uid, got.restartCount)
+		}
+	}
+	return mismatches
 }
 
 func waitForNewPodReady(t *testing.T, h *Harness, podName, namespace, oldUID string, timeout time.Duration) error {
@@ -856,6 +931,49 @@ func TestObjectFSTortureE2E(t *testing.T) {
 	pod1Name := "torture-worker-node1"
 	pod2Name := "torture-worker-node2"
 
+	expectedContainers, baselineErr := getContainerStates("default", tortureMonitoredContainers)
+	if baselineErr != nil {
+		t.Fatalf("Failed to record baseline container states: %v", baselineErr)
+	}
+	injectedKills := make(map[containerKey]int)
+	for key, state := range expectedContainers {
+		t.Logf("Baseline container status: %s/%s uid=%s restarts=%d", key.pod, key.container, state.uid, state.restartCount)
+	}
+	checkContainers := func(when string) {
+		current, err := getContainerStates("default", tortureMonitoredContainers)
+		if err != nil {
+			dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
+			t.Fatalf("Failed to inspect container states (%s): %v", when, err)
+		}
+		mismatches := compareContainerStates(expectedContainers, current)
+		if len(mismatches) == 0 {
+			return
+		}
+		keys := slices.SortedFunc(maps.Keys(mismatches), func(left, right containerKey) int {
+			return cmp.Or(strings.Compare(left.pod, right.pod), strings.Compare(left.container, right.container))
+		})
+		details := make([]string, 0, len(keys))
+		for index, key := range keys {
+			details = append(details, fmt.Sprintf("- %s/%s (injected kills=%d): %s", key.pod, key.container, injectedKills[key], mismatches[key]))
+			if previousLogs := h.getContainerLogs(key.pod, key.container, "default", true); previousLogs != "" {
+				writeTortureLog(t, h.GetGitRoot(), key.pod, key.container, "previous-unexpected-restart", index+1, previousLogs)
+				t.Logf("Previous container log for %s/%s:\n%s", key.pod, key.container, previousLogs)
+			}
+		}
+		dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
+		t.Fatalf("Invariant 5 violated (%s): unexpected container restart(s):\n%s", when, strings.Join(details, "\n"))
+	}
+	recordKill := func(podName, containerName string) {
+		key := containerKey{pod: podName, container: containerName}
+		newUID := getPodUID(podName, "default")
+		if newUID == "" || newUID == expectedContainers[key].uid {
+			dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
+			t.Fatalf("Failed to record replacement pod UID for %s/%s (old=%q, new=%q)", podName, containerName, expectedContainers[key].uid, newUID)
+		}
+		expectedContainers[key] = containerState{uid: newUID, restartCount: 0}
+		injectedKills[key]++
+	}
+
 	var savedControllerLogs []string
 	saveController := func(reason string) {
 		if path := saveContainerLog(t, h, "objectfs-controller-0", "objectfs-controller", "controller", reason, len(savedControllerLogs)+1); path != "" {
@@ -1483,7 +1601,9 @@ disruptionLoop:
 			if !outageDone && now.After(outageTriggerTime) {
 				outageDone = true
 				saveController("before-scale-to-zero")
+				oldUID := getPodUID("objectfs-controller-0", "default")
 				t.Logf("[%s] DISRUPTION: Scaling objectfs-controller to 0 for %v (starting outage window)", time.Now().Format("15:04:05"), controllerOutageDuration)
+				checkContainers("before controller scale-to-zero")
 				tracker.StartOutage()
 				h.RunCommand("kubectl", "scale", "statefulset", "objectfs-controller", "-n", "default", "--replicas=0")
 				scaleOutageTimer := time.NewTimer(controllerOutageDuration)
@@ -1496,10 +1616,15 @@ disruptionLoop:
 				t.Logf("[%s] DISRUPTION: Scaling objectfs-controller back to 1", time.Now().Format("15:04:05"))
 				recoveryStart := time.Now()
 				h.RunCommand("kubectl", "scale", "statefulset", "objectfs-controller", "-n", "default", "--replicas=1")
+				if err := waitForNewPodReady(t, h, "objectfs-controller-0", "default", oldUID, 2*time.Minute); err != nil {
+					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
+					t.Fatalf("ObjectFS Controller failed to recover from scale to 0: %v", err)
+				}
 				if err := h.WaitForStatefulSet("objectfs-controller", "default", 2*time.Minute); err != nil {
 					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
 					t.Fatalf("ObjectFS Controller failed to recover from scale to 0: %v", err)
 				}
+				recordKill("objectfs-controller-0", "objectfs-controller")
 				probeDuration, err := waitForFsyncRecovery(testCtx, t, h, pod1Name, 2*time.Minute)
 				if err != nil {
 					if testCtx.Err() != nil {
@@ -1519,6 +1644,7 @@ disruptionLoop:
 				saveController("before-kill")
 				t.Logf("[%s] DISRUPTION: Force-killing objectfs-controller-0", time.Now().Format("15:04:05"))
 				oldUID := getPodUID("objectfs-controller-0", "default")
+				checkContainers("before controller kill")
 				recoveryStart := time.Now()
 				h.RunCommand("kubectl", "delete", "pod", "objectfs-controller-0", "-n", "default", "--force", "--grace-period=0")
 				if err := waitForNewPodReady(t, h, "objectfs-controller-0", "default", oldUID, 2*time.Minute); err != nil {
@@ -1529,6 +1655,7 @@ disruptionLoop:
 					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
 					t.Fatalf("ObjectFS Controller failed to recover after kill: %v", err)
 				}
+				recordKill("objectfs-controller-0", "objectfs-controller")
 				probeDuration, err := waitForFsyncRecovery(testCtx, t, h, pod1Name, 2*time.Minute)
 				if err != nil {
 					if testCtx.Err() != nil {
@@ -1550,6 +1677,7 @@ disruptionLoop:
 				sessionsBeforeKill := countControllerReplicationSessions(h)
 				streamCount = countDistinctControllerReplicationStreams(h)
 				oldWalUID := getPodUID("wal-buffer-0", "default")
+				checkContainers("before wal-buffer kill")
 				recoveryStart := time.Now()
 				h.RunCommand("kubectl", "delete", "pod", "wal-buffer-0", "-n", "default", "--force", "--grace-period=0")
 				if err := waitForNewPodReady(t, h, "wal-buffer-0", "default", oldWalUID, 2*time.Minute); err != nil {
@@ -1560,6 +1688,7 @@ disruptionLoop:
 					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
 					t.Fatalf("WAL Buffer failed to recover after kill: %v", err)
 				}
+				recordKill("wal-buffer-0", "wal-buffer")
 				waitForControllerReplicationSessionIncrease(t, h, sessionsBeforeKill, streamCount, 2*time.Minute)
 				probeDuration, err := waitForFsyncRecovery(testCtx, t, h, pod1Name, 2*time.Minute)
 				if err != nil {
@@ -1578,7 +1707,7 @@ disruptionLoop:
 
 	fatalErrMu.Lock()
 	if fatalErr != nil {
-		t.Logf("Torture workload stopped early by fatal error; shutting down workloads...")
+		t.Logf("Torture workload stopped early by fatal error (%v); shutting down workloads...", fatalErr)
 	} else {
 		t.Logf("Torture workload duration completed; shutting down workloads and verifying invariants...")
 	}
@@ -1589,6 +1718,11 @@ disruptionLoop:
 	churnWg.Wait()
 	writerWg.Wait()
 	readerWg.Wait()
+
+	checkContainers("after workloads stopped")
+	t.Logf("Container restart check passed (controller kills=%d, wal-buffer kills=%d)",
+		injectedKills[containerKey{pod: "objectfs-controller-0", container: "objectfs-controller"}],
+		injectedKills[containerKey{pod: "wal-buffer-0", container: "wal-buffer"}])
 
 	if fatalErr != nil {
 		t.Fatalf("%v", fatalErr)
@@ -1739,14 +1873,9 @@ spec:
 	t.Logf("Invariant 3: PASS (%d checkpointed files verified with exact matching hashes on fresh cross-node mount; snapshot restore path pending #320)", durabilityChecked)
 
 	// -------------------------------------------------------------------------
-	// Invariant 5: No silent divergence (--debug-mutation-check and byte-identical tree)
+	// Invariant 5: No silent divergence (byte-identical tree across nodes and verifier)
 	// -------------------------------------------------------------------------
 	t.Logf("Checking Invariant 5 (No silent divergence)...")
-	ctrlLogs := h.GetPodLogsByName("objectfs-controller-0", "default")
-	if strings.Contains(ctrlLogs, "mutation check failed") || strings.Contains(ctrlLogs, "stats check failed") {
-		dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-		t.Fatalf("Invariant 5 violated: controller logged mutation or stats check failure:\n%s", ctrlLogs)
-	}
 
 	treeHashCmd := "/bin/sh -c 'find /data -type f | sort | xargs sha256sum | sha256sum | awk \"{print \\$1}\"'"
 	hashPod1, err1 := runInPodWithDeadline(testCtx, h, pod1Name, "tree_hash_pod1", stepDeadline, nil, "/bin/sh", "-c", treeHashCmd)
@@ -1767,7 +1896,7 @@ spec:
 		dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
 		t.Fatalf("Invariant 5 violated: silent tree divergence detected: Node 1=%s, Node 2=%s, Verifier=%s", h1, h2, hV)
 	}
-	t.Logf("Invariant 5: PASS (tree hashes are byte-identical across all nodes and fresh mount verifier; snapshot restore path pending #320)")
+	t.Logf("Invariant 5: PASS (no unexpected container restarts and tree hashes are byte-identical across all nodes and fresh mount verifier; snapshot restore path pending #320)")
 
 	t.Logf("================================================================================")
 	t.Logf("ALL 5 INVARIANTS PASSED! ObjectFS Torture E2E Test SUCCESSFUL")

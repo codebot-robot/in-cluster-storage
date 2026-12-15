@@ -856,3 +856,37 @@ func TestOTelDisabledWhenArtifactsUnset(t *testing.T) {
 		t.Fatalf("otelArtifactsDirectory = %q; want %q", gotDirectory, wantDirectory)
 	}
 }
+
+func TestCompareContainerStates(t *testing.T) {
+	controller := containerKey{pod: "objectfs-controller-0", container: "objectfs-controller"}
+	daemon := containerKey{pod: "objectfs-node-daemon-a", container: "objectfs-node-daemon"}
+	daemonNew := containerKey{pod: "objectfs-node-daemon-b", container: "objectfs-node-daemon"}
+	expected := map[containerKey]containerState{
+		controller: {uid: "ctrl-1", restartCount: 0},
+		daemon:     {uid: "nd-1", restartCount: 1},
+	}
+
+	cases := []struct {
+		name     string
+		current  map[containerKey]containerState
+		wantKeys []containerKey
+	}{
+		{name: "matching", current: map[containerKey]containerState{controller: {uid: "ctrl-1", restartCount: 0}, daemon: {uid: "nd-1", restartCount: 1}}},
+		{name: "restart in same pod", current: map[containerKey]containerState{controller: {uid: "ctrl-1", restartCount: 1}, daemon: {uid: "nd-1", restartCount: 1}}, wantKeys: []containerKey{controller}},
+		{name: "unexpected uid change", current: map[containerKey]containerState{controller: {uid: "ctrl-2", restartCount: 0}, daemon: {uid: "nd-1", restartCount: 1}}, wantKeys: []containerKey{controller}},
+		{name: "pod replaced", current: map[containerKey]containerState{controller: {uid: "ctrl-1", restartCount: 0}, daemonNew: {uid: "nd-2", restartCount: 0}}, wantKeys: []containerKey{daemon, daemonNew}},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			got := compareContainerStates(expected, testCase.current)
+			if len(got) != len(testCase.wantKeys) {
+				t.Fatalf("compareContainerStates() = %v; want keys %v", got, testCase.wantKeys)
+			}
+			for _, key := range testCase.wantKeys {
+				if got[key] == "" {
+					t.Fatalf("missing mismatch for %+v in %v", key, got)
+				}
+			}
+		})
+	}
+}

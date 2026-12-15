@@ -55,8 +55,8 @@ A violation of any invariant results in an immediate test failure and triggers a
    Every file written and acknowledged after `fsync` must match its expected SHA256 hash when read on the other node (cross-node content checks are made only on fsynced files; data closed without fsync becomes visible on other nodes asynchronously, once the sync-on-close pack is uploaded and the metadata is durable; the 30 s background interval is the fallback, not the bound), and must persist byte-for-byte on a fresh cross-node mount of the live volume taken at the end of the run (at least one checkpointed file must be verified). (Note: Snapshot restore verification is pending an external restore RPC / CSI snapshot dataSource path, tracked in #320).
 4. **Invariant 4: Bounded Outage Failure & Progress:**
    Shell workload operations may fail with `EIO` only during an injected outage window (plus the recovery bound from #299). Any error outside an outage window—and any non-`EIO` error at any time—is a hard failure. At the end of the run, each shell workload loop (metadata churn, checkpoint writer, cross-node reader) must have completed at least one successful step per minute of run time.
-5. **Invariant 5: No Silent Divergence:**
-   `--debug-mutation-check` on the controller must remain clean. At the conclusion of the test, recursive tree checksums across Node 1, Node 2, and the fresh mount verifier must be byte-identical. (Snapshot restore verification is tracked in #320).
+5. **Invariant 5: No Silent Divergence (and No Unexpected Container Restarts):**
+   Every objectfs container (controller, stream server, node daemon, FUSE holder) must match its test-injected kill count with zero unexpected restarts, catching panics such as `--debug-mutation-check` and stats divergence checks and printing the previous container log on mismatch. At the conclusion of the test, recursive tree checksums across Node 1, Node 2, and the fresh mount verifier must be byte-identical. (Snapshot restore verification is tracked in #320).
 
 ---
 
