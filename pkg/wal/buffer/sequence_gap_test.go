@@ -171,13 +171,16 @@ func TestAppend_SequenceGapRefused(t *testing.T) {
 	if err := server.SealStream(ctx, streamID); err != nil {
 		t.Fatalf("SealStream failed: %v", err)
 	}
-	entries, err := backend.ListObjects(ctx, "", fmt.Sprintf("streams/%s/", streamID.String()))
-	if err != nil {
-		t.Fatalf("ListObjects failed: %v", err)
+	var keys []string
+	for entry, listErr := range backend.ListObjects(ctx, "", fmt.Sprintf("streams/%s/", streamID.String())) {
+		if listErr != nil {
+			t.Fatalf("ListObjects failed: %v", listErr)
+		}
+		keys = append(keys, entry.Key)
 	}
 	expectedKey := wal.FormatStreamObjectKey(streamID, 1, 2)
-	if len(entries) != 1 || entries[0].Key != expectedKey {
-		t.Fatalf("expected single sealed object %s, got %+v", expectedKey, entries)
+	if len(keys) != 1 || keys[0] != expectedKey {
+		t.Fatalf("expected single sealed object %s, got %+v", expectedKey, keys)
 	}
 
 	// Reconnect: replay 1 and 2 as duplicates, then accept next sequence 3.

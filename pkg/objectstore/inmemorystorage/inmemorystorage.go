@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"iter"
 	"sort"
 	"strconv"
 	"strings"
@@ -142,24 +143,38 @@ func (backend *Backend) GetRedirectURL(ctx context.Context, volumeID, key string
 	return "", nil
 }
 
-func (backend *Backend) ListObjects(ctx context.Context, volumeID, prefix string) ([]blob.ObjectEntry, error) {
-	backend.mu.RLock()
-	defer backend.mu.RUnlock()
+func (backend *Backend) ListObjects(ctx context.Context, volumeID, prefix string) iter.Seq2[blob.ObjectEntry, error] {
+	return func(yield func(blob.ObjectEntry, error) bool) {
+		if err := ctx.Err(); err != nil {
+			yield(blob.ObjectEntry{}, err)
+			return
+		}
+		backend.mu.RLock()
+		fullPrefix := backend.storageKey(volumeID, prefix)
+		var matches []blob.ObjectEntry
+		for storageKey, object := range backend.objects {
+			if strings.HasPrefix(storageKey, fullPrefix) {
+				matches = append(matches, blob.ObjectEntry{
+					Key:          storageKey,
+					Size:         int64(len(object.data)),
+					LastModified: object.modTime,
+					ChangeTag:    object.changeTag,
+				})
+			}
+		}
+		backend.mu.RUnlock()
 
-	fullPrefix := backend.storageKey(volumeID, prefix)
-	var matches []blob.ObjectEntry
-	for storageKey, obj := range backend.objects {
-		if strings.HasPrefix(storageKey, fullPrefix) {
-			matches = append(matches, blob.ObjectEntry{
-				Key:          storageKey,
-				Size:         int64(len(obj.data)),
-				LastModified: obj.modTime,
-				ChangeTag:    obj.changeTag,
-			})
+		sort.Slice(matches, func(firstIndex, secondIndex int) bool {
+			return matches[firstIndex].Key < matches[secondIndex].Key
+		})
+		for _, entry := range matches {
+			if err := ctx.Err(); err != nil {
+				yield(blob.ObjectEntry{}, err)
+				return
+			}
+			if !yield(entry, nil) {
+				return
+			}
 		}
 	}
-	sort.Slice(matches, func(firstIndex, secondIndex int) bool {
-		return matches[firstIndex].Key < matches[secondIndex].Key
-	})
-	return matches, nil
 }

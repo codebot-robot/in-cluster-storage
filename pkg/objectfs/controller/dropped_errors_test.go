@@ -228,9 +228,11 @@ type faultyListBackend struct {
 	failList atomic.Bool
 }
 
-func (backend *faultyListBackend) ListObjects(ctx context.Context, bucket, prefix string) ([]objectstore.ObjectEntry, error) {
+func (backend *faultyListBackend) ListObjects(ctx context.Context, bucket, prefix string) iter.Seq2[objectstore.ObjectEntry, error] {
 	if backend.failList.Load() {
-		return nil, errors.New("injected backend list failure")
+		return func(yield func(objectstore.ObjectEntry, error) bool) {
+			yield(objectstore.ObjectEntry{}, errors.New("injected backend list failure"))
+		}
 	}
 	return backend.Backend.ListObjects(ctx, bucket, prefix)
 }
@@ -518,9 +520,11 @@ type snapshotFaultBackend struct {
 	failGet  atomic.Bool
 }
 
-func (b *snapshotFaultBackend) ListObjects(ctx context.Context, volumeID, prefix string) ([]objectstore.ObjectEntry, error) {
+func (b *snapshotFaultBackend) ListObjects(ctx context.Context, volumeID, prefix string) iter.Seq2[objectstore.ObjectEntry, error] {
 	if b.failList.Load() {
-		return nil, fmt.Errorf("injected list failure: %w", objectstore.ErrUnavailable)
+		return func(yield func(objectstore.ObjectEntry, error) bool) {
+			yield(objectstore.ObjectEntry{}, fmt.Errorf("injected list failure: %w", objectstore.ErrUnavailable))
+		}
 	}
 	return b.Backend.ListObjects(ctx, volumeID, prefix)
 }
@@ -680,9 +684,12 @@ func TestCreateSnapshot_FailsWhenSyncUploadFails(t *testing.T) {
 		t.Fatalf("expected 0 snapshot object uploads while sync failed, got %d", puts)
 	}
 	snapshotPrefix := fmt.Sprintf("streams/%s/snapshots/", volume.StreamID().String())
-	objects, err := backend.ListObjects(ctx, "", snapshotPrefix)
-	if err != nil {
-		t.Fatalf("ListObjects(%q) failed: %v", snapshotPrefix, err)
+	var objects []objectstore.ObjectEntry
+	for object, err := range backend.ListObjects(ctx, "", snapshotPrefix) {
+		if err != nil {
+			t.Fatalf("ListObjects(%q) failed: %v", snapshotPrefix, err)
+		}
+		objects = append(objects, object)
 	}
 	if len(objects) != 0 {
 		t.Fatalf("expected no published snapshot objects while sync failed, got %d", len(objects))

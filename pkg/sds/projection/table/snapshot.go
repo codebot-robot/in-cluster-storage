@@ -91,10 +91,6 @@ func FindLatestSnapshot(ctx context.Context, backend objectstore.Backend, stream
 	}
 
 	prefix := fmt.Sprintf("streams/%s/snapshots/table/", streamID)
-	entries, err := backend.ListObjects(ctx, "", prefix)
-	if err != nil {
-		return "", 0, fmt.Errorf("failed to list snapshots for stream %s: %w", streamID, err)
-	}
 
 	type match struct {
 		key string
@@ -102,7 +98,10 @@ func FindLatestSnapshot(ctx context.Context, backend objectstore.Backend, stream
 	}
 	var matches []match
 
-	for _, entry := range entries {
+	for entry, listErr := range backend.ListObjects(ctx, "", prefix) {
+		if listErr != nil {
+			return "", 0, fmt.Errorf("failed to list snapshots for stream %s: %w", streamID, listErr)
+		}
 		sID, pos, parseErr := ParseSnapshotKey(entry.Key)
 		if parseErr != nil || sID != streamID {
 			continue

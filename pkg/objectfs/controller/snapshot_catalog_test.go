@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"slices"
 	"strings"
 	"sync"
@@ -83,10 +84,12 @@ func (b *catalogTestBackend) GetObject(ctx context.Context, volumeID, key string
 	return b.Backend.GetObject(ctx, volumeID, key, offset, length, w)
 }
 
-func (b *catalogTestBackend) ListObjects(ctx context.Context, volumeID, prefix string) ([]objectstore.ObjectEntry, error) {
+func (b *catalogTestBackend) ListObjects(ctx context.Context, volumeID, prefix string) iter.Seq2[objectstore.ObjectEntry, error] {
 	b.listCount.Add(1)
 	if err := b.checkFault(&b.failList, prefix); err != nil {
-		return nil, err
+		return func(yield func(objectstore.ObjectEntry, error) bool) {
+			yield(objectstore.ObjectEntry{}, err)
+		}
 	}
 	return b.Backend.ListObjects(ctx, volumeID, prefix)
 }

@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"iter"
 	"net"
 	"strings"
 	"sync"
@@ -43,7 +44,7 @@ type watchGateBackend struct {
 	once           sync.Once
 }
 
-func (g *watchGateBackend) ListObjects(ctx context.Context, volumeID string, prefix string) ([]objectstore.ObjectEntry, error) {
+func (g *watchGateBackend) ListObjects(ctx context.Context, volumeID string, prefix string) iter.Seq2[objectstore.ObjectEntry, error] {
 	if g.targetStreamID != "" && strings.Contains(prefix, g.targetStreamID) {
 		g.once.Do(func() {
 			close(g.enteredGate)
@@ -52,7 +53,9 @@ func (g *watchGateBackend) ListObjects(ctx context.Context, volumeID string, pre
 			select {
 			case <-g.gate:
 			case <-ctx.Done():
-				return nil, ctx.Err()
+				return func(yield func(objectstore.ObjectEntry, error) bool) {
+					yield(objectstore.ObjectEntry{}, ctx.Err())
+				}
 			}
 		}
 	}

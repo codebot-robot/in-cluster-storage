@@ -19,7 +19,10 @@ package conformance
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"fmt"
+	"iter"
+	"slices"
 	"sort"
 	"testing"
 
@@ -33,6 +36,24 @@ type Options struct {
 	// non-empty ChangeTag matching across operations and changing on same-size
 	// overwrites. When false, all three must leave ChangeTag empty ("unknown").
 	ExpectChangeTag bool
+
+	// InjectListError, when non-nil, causes ListObjects to fail until the
+	// returned restore function is called. ExpectedListError, when non-nil,
+	// is matched against the yielded error with errors.Is.
+	InjectListError   func(t *testing.T) func()
+	ExpectedListError error
+}
+
+func collectListObjects(t *testing.T, sequence iter.Seq2[objectstore.ObjectEntry, error]) []objectstore.ObjectEntry {
+	t.Helper()
+	var entries []objectstore.ObjectEntry
+	for entry, err := range sequence {
+		if err != nil {
+			t.Fatalf("ListObjects failed: %v", err)
+		}
+		entries = append(entries, entry)
+	}
+	return entries
 }
 
 // RunBackendTests executes the full conformance suite against a Backend implementation.
@@ -197,12 +218,8 @@ func RunBackendTests(t *testing.T, b objectstore.Backend, options Options) {
 		}
 
 		// List all under prefix
-		listAll, err := b.ListObjects(ctx, "", prefix)
-		if err != nil {
-			t.Fatalf("ListObjects %s failed: %v", prefix, err)
-		}
 		var allKeys []string
-		for _, entry := range listAll {
+		for _, entry := range collectListObjects(t, b.ListObjects(ctx, "", prefix)) {
 			allKeys = append(allKeys, entry.Key)
 		}
 		sort.Strings(allKeys)
@@ -211,17 +228,66 @@ func RunBackendTests(t *testing.T, b objectstore.Backend, options Options) {
 		}
 
 		// List sub-prefix
-		listA, err := b.ListObjects(ctx, "", prefix+"a/")
-		if err != nil {
-			t.Fatalf("ListObjects subprefix failed: %v", err)
-		}
 		var subKeys []string
-		for _, entry := range listA {
+		for _, entry := range collectListObjects(t, b.ListObjects(ctx, "", prefix+"a/")) {
 			subKeys = append(subKeys, entry.Key)
 		}
 		sort.Strings(subKeys)
 		if len(subKeys) != 2 || subKeys[0] != firstKey || subKeys[1] != secondKey {
 			t.Fatalf("ListObjects subprefix mismatch: got %v, want [%s, %s]", subKeys, firstKey, secondKey)
+		}
+	})
+
+	t.Run("ListObjectsStreaming", func(t *testing.T) {
+		prefix := "conformance/order/"
+		wantOrder := []string{
+			prefix + "vol-2/a.txt",
+			prefix + "vol.1/a.txt",
+			prefix + "vol/a.txt",
+			prefix + "vol0/a.txt",
+		}
+		for _, itemKey := range []string{wantOrder[3], wantOrder[2], wantOrder[0], wantOrder[1]} {
+			if _, err := b.PutObject(ctx, "", itemKey, blob.NewByteStreamFromBytes([]byte(itemKey))); err != nil {
+				t.Fatalf("PutObject %s failed: %v", itemKey, err)
+			}
+		}
+
+		var gotOrder []string
+		for _, entry := range collectListObjects(t, b.ListObjects(ctx, "", prefix)) {
+			if entry.Size != int64(len(entry.Key)) {
+				t.Fatalf("entry %s size = %d, want %d", entry.Key, entry.Size, len(entry.Key))
+			}
+			gotOrder = append(gotOrder, entry.Key)
+		}
+		if !slices.Equal(gotOrder, wantOrder) {
+			t.Fatalf("ListObjects got %v, want %v", gotOrder, wantOrder)
+		}
+
+		var stopped []string
+		for entry, err := range b.ListObjects(ctx, "", prefix) {
+			if err != nil {
+				t.Fatalf("ListObjects %s failed: %v", prefix, err)
+			}
+			stopped = append(stopped, entry.Key)
+			if len(stopped) == 2 {
+				break
+			}
+		}
+		if !slices.Equal(stopped, wantOrder[:2]) {
+			t.Fatalf("early stop got %v, want %v", stopped, wantOrder[:2])
+		}
+
+		if options.InjectListError != nil {
+			defer options.InjectListError(t)()
+			var yields int
+			var listErr error
+			for _, err := range b.ListObjects(ctx, "", prefix) {
+				yields++
+				listErr = err
+			}
+			if yields != 1 || listErr == nil || (options.ExpectedListError != nil && !errors.Is(listErr, options.ExpectedListError)) {
+				t.Fatalf("store error during ListObjects: yields=%d err=%v (want %v)", yields, listErr, options.ExpectedListError)
+			}
 		}
 	})
 
@@ -242,10 +308,7 @@ func RunBackendTests(t *testing.T, b objectstore.Backend, options Options) {
 			t.Fatalf("PutObject %s failed: %v", secondKey, err)
 		}
 
-		entries, err := b.ListObjects(ctx, "", prefix)
-		if err != nil {
-			t.Fatalf("ListObjects failed: %v", err)
-		}
+		entries := collectListObjects(t, b.ListObjects(ctx, "", prefix))
 		if len(entries) != 2 {
 			t.Fatalf("expected 2 entries, got %d", len(entries))
 		}
@@ -323,9 +386,9 @@ func RunBackendTests(t *testing.T, b objectstore.Backend, options Options) {
 			t.Errorf("overwritten %s SHA256 put=%q get=%q, want %q (distinct from %q)", firstKey, updatedVersion.SHA256, updatedReadVersion.SHA256, want, firstVersion.SHA256)
 		}
 		if options.ExpectChangeTag {
-			entriesAfter, err := b.ListObjects(ctx, "", firstKey)
-			if err != nil || len(entriesAfter) != 1 {
-				t.Fatalf("ListObjects(%s) after overwrite: entries=%v err=%v", firstKey, entriesAfter, err)
+			entriesAfter := collectListObjects(t, b.ListObjects(ctx, "", firstKey))
+			if len(entriesAfter) != 1 {
+				t.Fatalf("ListObjects(%s) after overwrite: entries=%v", firstKey, entriesAfter)
 			}
 			if tag := entriesAfter[0].ChangeTag; tag == "" || tag != updatedVersion.ChangeTag || tag != updatedReadVersion.ChangeTag || tag == firstVersion.ChangeTag {
 				t.Errorf("overwritten %s ChangeTag list=%q put=%q get=%q, want non-empty and distinct from %q", firstKey, tag, updatedVersion.ChangeTag, updatedReadVersion.ChangeTag, firstVersion.ChangeTag)

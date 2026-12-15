@@ -670,9 +670,15 @@ func TestBackendPeriodicAndIncrementalFlush(t *testing.T) {
 	// Verify snapshots exist in backend
 	vol := mustGetVolume(t, server, volumeID)
 	prefix := fmt.Sprintf("streams/%s/snapshots/", vol.StreamID().String())
-	snaps, err := backend.ListObjects(ctx, "", prefix)
-	if err != nil || len(snaps) == 0 {
-		t.Fatalf("Expected snapshot in backend, got: %v (err=%v)", snaps, err)
+	var snaps []blob.ObjectEntry
+	for entry, err := range backend.ListObjects(ctx, "", prefix) {
+		if err != nil {
+			t.Fatalf("ListObjects failed: %v", err)
+		}
+		snaps = append(snaps, entry)
+	}
+	if len(snaps) == 0 {
+		t.Fatalf("Expected snapshot in backend, got none")
 	}
 
 	// Verify metadata JSON file is NOT uploaded
@@ -1215,15 +1221,27 @@ func TestSnapshotCreationAndRecovery(t *testing.T) {
 
 	// Verify backend object layout:
 	// 1. Snapshot exists under streams/ in backend
-	snapObjects, err := backend.ListObjects(ctx, "", "streams/")
-	if err != nil || len(snapObjects) == 0 {
-		t.Fatalf("Expected index snapshot in backend under streams/: %v", err)
+	var snapObjects []blob.ObjectEntry
+	for entry, err := range backend.ListObjects(ctx, "", "streams/") {
+		if err != nil {
+			t.Fatalf("ListObjects streams/ failed: %v", err)
+		}
+		snapObjects = append(snapObjects, entry)
+	}
+	if len(snapObjects) == 0 {
+		t.Fatalf("Expected index snapshot in backend under streams/")
 	}
 
 	// 2. Packfiles exist in packs/<volume>/
-	packObjects, err := backend.ListObjects(ctx, "", "packs/"+volumeID+"/")
-	if err != nil || len(packObjects) == 0 {
-		t.Fatalf("Expected packs in backend under packs/%s/, got: %v (err=%v)", volumeID, packObjects, err)
+	var packObjects []blob.ObjectEntry
+	for entry, err := range backend.ListObjects(ctx, "", "packs/"+volumeID+"/") {
+		if err != nil {
+			t.Fatalf("ListObjects packs/%s/ failed: %v", volumeID, err)
+		}
+		packObjects = append(packObjects, entry)
+	}
+	if len(packObjects) == 0 {
+		t.Fatalf("Expected packs in backend under packs/%s/", volumeID)
 	}
 
 	// 3. List snapshots returns the snapshot
@@ -2279,16 +2297,23 @@ type contentHashRaceBackend struct {
 	beforeRead func()
 }
 
-func (b *contentHashRaceBackend) ListObjects(ctx context.Context, volumeID, prefix string) ([]blob.ObjectEntry, error) {
-	entries, err := b.ObjectStorageBackend.ListObjects(ctx, volumeID, prefix)
-	b.mu.Lock()
-	for i := range entries {
-		if changeTag, ok := b.changeTags[entries[i].Key]; ok {
-			entries[i].ChangeTag = changeTag
+func (b *contentHashRaceBackend) ListObjects(ctx context.Context, volumeID, prefix string) iter.Seq2[blob.ObjectEntry, error] {
+	return func(yield func(blob.ObjectEntry, error) bool) {
+		for entry, err := range b.ObjectStorageBackend.ListObjects(ctx, volumeID, prefix) {
+			if err != nil {
+				yield(blob.ObjectEntry{}, err)
+				return
+			}
+			b.mu.Lock()
+			if changeTag, ok := b.changeTags[entry.Key]; ok {
+				entry.ChangeTag = changeTag
+			}
+			b.mu.Unlock()
+			if !yield(entry, nil) {
+				return
+			}
 		}
 	}
-	b.mu.Unlock()
-	return entries, err
 }
 
 func (b *contentHashRaceBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) (blob.ObjectVersion, error) {
@@ -7973,9 +7998,12 @@ func TestDeleteVolume_RPCAndCSI(t *testing.T) {
 	}
 	assertCatalogueListed := func(t *testing.T, store ObjectStorageBackend, volumeID string) {
 		t.Helper()
-		entries, err := store.ListObjects(ctx, "", "volumes/")
-		if err != nil {
-			t.Fatalf("ListObjects(volumes/) failed: %v", err)
+		var entries []blob.ObjectEntry
+		for entry, err := range store.ListObjects(ctx, "", "volumes/") {
+			if err != nil {
+				t.Fatalf("ListObjects(volumes/) failed: %v", err)
+			}
+			entries = append(entries, entry)
 		}
 		wantKey := volumeInfoObjectKey(volumeID)
 		if !slices.ContainsFunc(entries, func(entry blob.ObjectEntry) bool { return entry.Key == wantKey }) {
@@ -8001,16 +8029,22 @@ func TestDeleteVolume_RPCAndCSI(t *testing.T) {
 	if _, err := testCreateFile(ctx, server1, "vol-unflushed", "/wal-only.txt", 0644, []byte("buffered"), 0, 0); err != nil {
 		t.Fatalf("testCreateFile unflushed failed: %v", err)
 	}
-	objectsBefore, err := backend.ListObjects(ctx, "", "")
-	if err != nil {
-		t.Fatalf("ListObjects before delete failed: %v", err)
+	var objectsBefore []blob.ObjectEntry
+	for entry, err := range backend.ListObjects(ctx, "", "") {
+		if err != nil {
+			t.Fatalf("ListObjects before delete failed: %v", err)
+		}
+		objectsBefore = append(objectsBefore, entry)
 	}
 	if _, err := server1.DeleteVolume(ctx, &pb.DeleteVolumeRequest{VolumeId: "vol-delete-rpc"}); err != nil {
 		t.Fatalf("first DeleteVolume failed: %v", err)
 	}
-	objectsAfter, err := backend.ListObjects(ctx, "", "")
-	if err != nil {
-		t.Fatalf("ListObjects after delete failed: %v", err)
+	var objectsAfter []blob.ObjectEntry
+	for entry, err := range backend.ListObjects(ctx, "", "") {
+		if err != nil {
+			t.Fatalf("ListObjects after delete failed: %v", err)
+		}
+		objectsAfter = append(objectsAfter, entry)
 	}
 	for _, entry := range objectsBefore {
 		if !slices.ContainsFunc(objectsAfter, func(after blob.ObjectEntry) bool { return after.Key == entry.Key }) {

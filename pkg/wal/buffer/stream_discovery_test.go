@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -56,9 +57,11 @@ func isPerStreamKey(keyOrPrefix string) bool {
 }
 
 // ListObjects returns ErrUnavailable for per-stream prefixes while failStreamList is enabled.
-func (b *streamListingFaultBackend) ListObjects(ctx context.Context, volumeID, prefix string) ([]objectstore.ObjectEntry, error) {
+func (b *streamListingFaultBackend) ListObjects(ctx context.Context, volumeID, prefix string) iter.Seq2[objectstore.ObjectEntry, error] {
 	if b.failStreamList.Load() && isPerStreamKey(prefix) {
-		return nil, fmt.Errorf("list: %w", objectstore.ErrUnavailable)
+		return func(yield func(objectstore.ObjectEntry, error) bool) {
+			yield(objectstore.ObjectEntry{}, fmt.Errorf("list: %w", objectstore.ErrUnavailable))
+		}
 	}
 	return b.Backend.ListObjects(ctx, volumeID, prefix)
 }

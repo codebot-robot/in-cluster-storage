@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"runtime"
 	"sync/atomic"
 	"testing"
@@ -48,13 +49,15 @@ type faultyListBackend struct {
 	onList        func()
 }
 
-func (b *faultyListBackend) ListObjects(ctx context.Context, volumeID, prefix string) ([]objectstore.ObjectEntry, error) {
+func (b *faultyListBackend) ListObjects(ctx context.Context, volumeID, prefix string) iter.Seq2[objectstore.ObjectEntry, error] {
 	attempts := b.listAttempts.Add(1)
 	if b.onList != nil {
 		b.onList()
 	}
 	if b.listError != nil && (b.failListCalls == 0 || attempts <= b.failListCalls) {
-		return nil, b.listError
+		return func(yield func(objectstore.ObjectEntry, error) bool) {
+			yield(objectstore.ObjectEntry{}, b.listError)
+		}
 	}
 	return b.Backend.ListObjects(ctx, volumeID, prefix)
 }

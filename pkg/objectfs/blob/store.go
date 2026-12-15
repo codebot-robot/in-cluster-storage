@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"iter"
 	"os"
 	"path"
 	"path/filepath"
@@ -115,7 +116,7 @@ type ObjectStorageBackend interface {
 	GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) (ObjectVersion, error)
 	DeleteObject(ctx context.Context, volumeID, key string) error
 	GetRedirectURL(ctx context.Context, volumeID, key string) (string, error)
-	ListObjects(ctx context.Context, volumeID, prefix string) ([]ObjectEntry, error)
+	ListObjects(ctx context.Context, volumeID, prefix string) iter.Seq2[ObjectEntry, error]
 }
 
 // BlobLocation describes where a blob can be fetched from.
@@ -393,15 +394,21 @@ func (s *Store) refreshIndexes(ctx context.Context) (err error) {
 		scoped.EndSpan(span, &err)
 	}()
 
-	blobObjects, err := s.backend.ListObjects(ctx, "", "blobs/")
-	if err != nil {
-		scoped.Log(ctx).Error(err, "failed to list blobs during RefreshIndexes")
-		return fmt.Errorf("failed to list blobs: %w", err)
+	var blobObjects []ObjectEntry
+	for objectEntry, listErr := range s.backend.ListObjects(ctx, "", "blobs/") {
+		if listErr != nil {
+			scoped.Log(ctx).Error(listErr, "failed to list blobs during RefreshIndexes")
+			return fmt.Errorf("failed to list blobs: %w", listErr)
+		}
+		blobObjects = append(blobObjects, objectEntry)
 	}
-	packObjects, err := s.backend.ListObjects(ctx, "", "packs/")
-	if err != nil {
-		scoped.Log(ctx).Error(err, "failed to list packs during RefreshIndexes")
-		return fmt.Errorf("failed to list packs: %w", err)
+	var packObjects []ObjectEntry
+	for objectEntry, listErr := range s.backend.ListObjects(ctx, "", "packs/") {
+		if listErr != nil {
+			scoped.Log(ctx).Error(listErr, "failed to list packs during RefreshIndexes")
+			return fmt.Errorf("failed to list packs: %w", listErr)
+		}
+		packObjects = append(packObjects, objectEntry)
 	}
 	objectsListed = int64(len(blobObjects) + len(packObjects))
 
@@ -754,12 +761,11 @@ func (s *Store) candidatePackKeys(volumeID string, packTimeUnixNano int64) []str
 }
 
 func (s *Store) listVolumePacks(ctx context.Context, volumeID string) error {
-	objects, err := s.backend.ListObjects(ctx, "", "packs/"+volumeID+"/")
-	if err != nil {
-		return fmt.Errorf("list packs for volume %s: %w", volumeID, err)
-	}
-	ranges := make([]packRange, 0, len(objects))
-	for _, objectEntry := range objects {
+	var ranges []packRange
+	for objectEntry, err := range s.backend.ListObjects(ctx, "", "packs/"+volumeID+"/") {
+		if err != nil {
+			return fmt.Errorf("list packs for volume %s: %w", volumeID, err)
+		}
 		if parsedVolume, item, ok := parsePackKey(objectEntry.Key); ok && parsedVolume == volumeID {
 			ranges = append(ranges, item)
 		}

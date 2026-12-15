@@ -1843,21 +1843,20 @@ func (s *Server) ListVolumes(ctx context.Context, req *pb.ListVolumesRequest) (r
 	s.mu.RUnlock()
 
 	if s.backend != nil {
-		objects, err := s.backend.ListObjects(ctx, "", "volumes/")
-		if err != nil {
-			if rpcError := checkRPCErr(err); rpcError != nil {
-				return nil, rpcError
+		for object, err := range s.backend.ListObjects(ctx, "", "volumes/") {
+			if err != nil {
+				if rpcError := checkRPCErr(err); rpcError != nil {
+					return nil, rpcError
+				}
+				return nil, status.Errorf(codes.Internal, "failed to list volumes from backend: %v", err)
 			}
-			return nil, status.Errorf(codes.Internal, "failed to list volumes from backend: %v", err)
-		}
-		for _, obj := range objects {
 			objectsListed++
-			trimmed := strings.TrimPrefix(obj.Key, "volumes/")
+			trimmed := strings.TrimPrefix(object.Key, "volumes/")
 			volumeID, _, _ := strings.Cut(trimmed, "/")
 			if volumeID != "" {
 				volMap[volumeID] = struct{}{}
-				if obj.Key == volumeInfoObjectKey(volumeID) {
-					catalogChangeTags[volumeID] = obj.ChangeTag
+				if object.Key == volumeInfoObjectKey(volumeID) {
+					catalogChangeTags[volumeID] = object.ChangeTag
 				}
 			}
 		}
@@ -2035,11 +2034,14 @@ func (s *Server) findVolume(ctx context.Context, volumeID string) (*Volume, erro
 		return volume, nil
 	}
 	if s.backend != nil {
-		objects, err := s.backend.ListObjects(ctx, "", fmt.Sprintf("volumes/%s/", volumeID))
-		if err != nil {
-			return nil, status.Errorf(codes.Internal, "failed to check volume in backend: %v", err)
+		found := false
+		for _, err := range s.backend.ListObjects(ctx, "", fmt.Sprintf("volumes/%s/", volumeID)) {
+			if err != nil {
+				return nil, status.Errorf(codes.Internal, "failed to check volume in backend: %v", err)
+			}
+			found = true
 		}
-		if len(objects) > 0 {
+		if found {
 			return s.getOrCreateVolume(ctx, volumeID)
 		}
 	}

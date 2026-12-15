@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -233,9 +234,11 @@ type faultyReadBackend struct {
 	getErr  error
 }
 
-func (b *faultyReadBackend) ListObjects(ctx context.Context, volumeID, prefix string) ([]ObjectEntry, error) {
+func (b *faultyReadBackend) ListObjects(ctx context.Context, volumeID, prefix string) iter.Seq2[ObjectEntry, error] {
 	if b.listErr != nil {
-		return nil, b.listErr
+		return func(yield func(ObjectEntry, error) bool) {
+			yield(ObjectEntry{}, b.listErr)
+		}
 	}
 	return b.ObjectStorageBackend.ListObjects(ctx, volumeID, prefix)
 }
@@ -309,15 +312,21 @@ func TestGetBlob_IndexedPackMissingNotReportedAsNotFound(t *testing.T) {
 		t.Fatalf("PutBlobs failed: %v", err)
 	}
 
-	entries, err := backend.ListObjects(ctx, "", "packs/")
-	if err != nil || len(entries) != 1 {
-		t.Fatalf("ListObjects = (%v, %v), want 1 pack entry", entries, err)
+	var entries []ObjectEntry
+	for entry, listErr := range backend.ListObjects(ctx, "", "packs/") {
+		if listErr != nil {
+			t.Fatalf("ListObjects error: %v", listErr)
+		}
+		entries = append(entries, entry)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("ListObjects = %v, want 1 pack entry", entries)
 	}
 	if err := backend.DeleteObject(ctx, "", entries[0].Key); err != nil {
 		t.Fatalf("DeleteObject pack failed: %v", err)
 	}
 
-	_, err = store.GetBlob(ctx, blobSHA)
+	_, err := store.GetBlob(ctx, blobSHA)
 	if err == nil {
 		t.Fatal("GetBlob returned nil error for indexed blob with missing pack")
 	}
@@ -360,9 +369,15 @@ func TestRefreshIndexes_UnreadablePackReturnsError(t *testing.T) {
 				t.Fatalf("PutObject corrupt pack failed: %v", err)
 			}
 
-			entries, err := backend.ListObjects(ctx, "", "packs/")
-			if err != nil || len(entries) != 2 {
-				t.Fatalf("ListObjects = (%v, %v), want 2 entries", entries, err)
+			var entries []ObjectEntry
+			for entry, listErr := range backend.ListObjects(ctx, "", "packs/") {
+				if listErr != nil {
+					t.Fatalf("ListObjects error: %v", listErr)
+				}
+				entries = append(entries, entry)
+			}
+			if len(entries) != 2 {
+				t.Fatalf("ListObjects = %v, want 2 entries", entries)
 			}
 			if gotCorruptFirst := entries[0].Key == testCase.corruptPackKey; gotCorruptFirst != testCase.corruptFirst {
 				t.Fatalf("listing order = %v, want corruptFirst=%v", entries, testCase.corruptFirst)

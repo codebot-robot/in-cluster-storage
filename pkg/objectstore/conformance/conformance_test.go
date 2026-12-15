@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -47,12 +48,29 @@ func TestMemoryBackendConformance(t *testing.T) {
 }
 
 func TestFSBackendConformance(t *testing.T) {
-	tempDir := t.TempDir()
-	b, err := filesystemstorage.New(tempDir)
+	rootDir := filepath.Join(t.TempDir(), "root")
+	b, err := filesystemstorage.New(rootDir)
 	if err != nil {
 		t.Fatalf("Failed to initialize FSBackend: %v", err)
 	}
-	RunBackendTests(t, b, Options{ExpectChangeTag: false})
+	RunBackendTests(t, b, Options{
+		ExpectChangeTag: false,
+		InjectListError: func(t *testing.T) func() {
+			backupDir := rootDir + ".bak"
+			check := func(err error) {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			check(os.Rename(rootDir, backupDir))
+			check(os.WriteFile(rootDir, nil, 0600))
+			return func() {
+				check(os.Remove(rootDir))
+				check(os.Rename(backupDir, rootDir))
+			}
+		},
+		ExpectedListError: syscall.ENOTDIR,
+	})
 }
 
 func TestS3BackendConformance(t *testing.T) {
@@ -64,9 +82,15 @@ func TestS3BackendConformance(t *testing.T) {
 	if bucket == "" {
 		bucket = "test-bucket"
 	}
+	options := Options{ExpectChangeTag: true}
 	if endpoint == "" && os.Getenv("S3_TEST_BUCKET") == "" {
 		// No real S3 configured: run against the in-repo fake (fakes3/).
 		endpoint = startFakeS3(t, bucket)
+		options.InjectListError = func(t *testing.T) func() {
+			setFakeS3Outage(t, endpoint, "1m")
+			return func() { setFakeS3Outage(t, endpoint, "0s") }
+		}
+		options.ExpectedListError = objectstore.ErrUnavailable
 	}
 
 	ctx := t.Context()
@@ -81,7 +105,7 @@ func TestS3BackendConformance(t *testing.T) {
 		t.Fatalf("Failed to initialize S3 backend: %v", err)
 	}
 
-	RunBackendTests(t, b, Options{ExpectChangeTag: true})
+	RunBackendTests(t, b, options)
 }
 
 func TestGCSBackendConformance(t *testing.T) {
@@ -228,9 +252,14 @@ func TestS3BackendUnavailable(t *testing.T) {
 			t.Fatalf("GetObject during outage: got %v, want ErrUnavailable", getErr)
 		}
 
-		_, listErr := backend.ListObjects(ctx, "vol", "")
-		if !errors.Is(listErr, objectstore.ErrUnavailable) {
-			t.Fatalf("ListObjects during outage: got %v, want ErrUnavailable", listErr)
+		var listErr error
+		listYields := 0
+		for _, err := range backend.ListObjects(ctx, "vol", "") {
+			listErr = err
+			listYields++
+		}
+		if listYields != 1 || !errors.Is(listErr, objectstore.ErrUnavailable) {
+			t.Fatalf("ListObjects during outage: yields=%d err=%v, want 1 ErrUnavailable", listYields, listErr)
 		}
 
 		setFakeS3Outage(t, endpoint, "0s")

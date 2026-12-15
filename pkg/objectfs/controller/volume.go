@@ -7815,12 +7815,11 @@ func (v *Volume) getSnapshotCatalogEntryLocked(ctx context.Context, name string)
 
 func (v *Volume) readSnapshotCatalogLocked(ctx context.Context) (map[string]*sdsv1.SnapshotPointer, error) {
 	prefix := v.snapshotCatalogPrefixLocked()
-	objects, err := v.backend.ListObjects(ctx, "", prefix)
-	if err != nil {
-		return nil, fmt.Errorf("failed to list snapshot catalogue: %w", err)
-	}
-	entries := make(map[string]*sdsv1.SnapshotPointer, len(objects))
-	for _, object := range objects {
+	entries := make(map[string]*sdsv1.SnapshotPointer)
+	for object, err := range v.backend.ListObjects(ctx, "", prefix) {
+		if err != nil {
+			return nil, fmt.Errorf("failed to list snapshot catalogue: %w", err)
+		}
 		if !strings.HasSuffix(object.Key, ".json") {
 			return nil, fmt.Errorf("unexpected snapshot catalogue object %s", object.Key)
 		}
@@ -7871,9 +7870,12 @@ func (v *Volume) listSnapshotsWithMissingLocked(ctx context.Context) ([]*sdsv1.S
 	if v.backend != nil && v.indexFactory != nil {
 		format := v.indexFactory.Format()
 		prefix := fmt.Sprintf("streams/%s/snapshots/%s/", v.streamID.String(), format)
-		entries, err := v.backend.ListObjects(ctx, "", prefix)
-		if err != nil {
-			return nil, nil, nil, fmt.Errorf("failed to list snapshot objects from backend: %w", err)
+		var entries []objectstore.ObjectEntry
+		for entry, listErr := range v.backend.ListObjects(ctx, "", prefix) {
+			if listErr != nil {
+				return nil, nil, nil, fmt.Errorf("failed to list snapshot objects from backend: %w", listErr)
+			}
+			entries = append(entries, entry)
 		}
 		existingKeys := make(map[string]bool, len(entries))
 		for _, entry := range entries {
@@ -7909,6 +7911,7 @@ func (v *Volume) listSnapshotsWithMissingLocked(ctx context.Context) ([]*sdsv1.S
 			}
 		}
 
+		var err error
 		catalog, err = v.readSnapshotCatalogLocked(ctx)
 		if err != nil {
 			return nil, nil, nil, err

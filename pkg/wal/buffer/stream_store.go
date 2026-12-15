@@ -707,11 +707,10 @@ func (s *StreamStore) remoteListingFor(ctx context.Context, streamID uuid.UUID) 
 
 	listing = &remoteListing{}
 	if s.backend != nil {
-		entries, err := s.backend.ListObjects(ctx, "", fmt.Sprintf("streams/%s/", streamKey))
-		if err != nil {
-			return nil, fmt.Errorf("failed to list remote sealed objects for stream %s: %w", streamKey, err)
-		}
-		for _, entry := range entries {
+		for entry, err := range s.backend.ListObjects(ctx, "", fmt.Sprintf("streams/%s/", streamKey)) {
+			if err != nil {
+				return nil, fmt.Errorf("failed to list remote sealed objects for stream %s: %w", streamKey, err)
+			}
 			from, to, sealed, err := wal.ParseStreamPath(entry.Key)
 			if err != nil || !sealed {
 				continue

@@ -74,9 +74,12 @@ func TestPeriodicPerStreamSealing(t *testing.T) {
 	}
 
 	// Check object storage: Stream A must have sealed file
-	entriesA, err := backend.ListObjects(ctx, "", fmt.Sprintf("streams/%s/", streamIDA.String()))
-	if err != nil {
-		t.Fatalf("ListObjects failed: %v", err)
+	var entriesA []objectstore.ObjectEntry
+	for entry, err := range backend.ListObjects(ctx, "", fmt.Sprintf("streams/%s/", streamIDA.String())) {
+		if err != nil {
+			t.Fatalf("ListObjects failed: %v", err)
+		}
+		entriesA = append(entriesA, entry)
 	}
 	if len(entriesA) != 1 {
 		t.Fatalf("expected 1 sealed object for stream A, got %d (%v)", len(entriesA), entriesA)
@@ -91,9 +94,12 @@ func TestPeriodicPerStreamSealing(t *testing.T) {
 	if err := srv.SealStream(ctx, streamIDB); err != nil {
 		t.Fatalf("SealStream on idle stream B failed: %v", err)
 	}
-	entriesB, err := backend.ListObjects(ctx, "", fmt.Sprintf("streams/%s/", streamIDB.String()))
-	if err != nil {
-		t.Fatalf("ListObjects for stream B failed: %v", err)
+	var entriesB []objectstore.ObjectEntry
+	for entry, err := range backend.ListObjects(ctx, "", fmt.Sprintf("streams/%s/", streamIDB.String())) {
+		if err != nil {
+			t.Fatalf("ListObjects for stream B failed: %v", err)
+		}
+		entriesB = append(entriesB, entry)
 	}
 	if len(entriesB) != 0 {
 		t.Fatalf("expected 0 sealed objects for idle stream B, got %d (%v)", len(entriesB), entriesB)
@@ -109,16 +115,15 @@ func TestPeriodicPerStreamSealing(t *testing.T) {
 		t.Fatalf("SealStream 2 failed: %v", err)
 	}
 
-	entriesA2, err := backend.ListObjects(ctx, "", fmt.Sprintf("streams/%s/", streamIDA.String()))
-	if err != nil {
-		t.Fatalf("ListObjects 2 failed: %v", err)
-	}
-	if len(entriesA2) != 2 {
-		t.Fatalf("expected 2 sealed objects for stream A, got %d (%v)", len(entriesA2), entriesA2)
-	}
 	var keysA2 []string
-	for _, entry := range entriesA2 {
+	for entry, err := range backend.ListObjects(ctx, "", fmt.Sprintf("streams/%s/", streamIDA.String())) {
+		if err != nil {
+			t.Fatalf("ListObjects 2 failed: %v", err)
+		}
 		keysA2 = append(keysA2, entry.Key)
+	}
+	if len(keysA2) != 2 {
+		t.Fatalf("expected 2 sealed objects for stream A, got %d (%v)", len(keysA2), keysA2)
 	}
 	sort.Strings(keysA2)
 	expectedKeyA2 := wal.FormatStreamObjectKey(streamIDA, 11, 15)

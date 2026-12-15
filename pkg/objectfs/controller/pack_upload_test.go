@@ -387,9 +387,12 @@ func TestSync_UploadsPackUnderVolumePrefix(t *testing.T) {
 		t.Fatalf("Fsync failed: %v", err)
 	}
 
-	entries, err := backend.ListObjects(ctx, "", "packs/"+volumeID+"/")
-	if err != nil {
-		t.Fatalf("ListObjects failed: %v", err)
+	var entries []blob.ObjectEntry
+	for entry, err := range backend.ListObjects(ctx, "", "packs/"+volumeID+"/") {
+		if err != nil {
+			t.Fatalf("ListObjects failed: %v", err)
+		}
+		entries = append(entries, entry)
 	}
 	if len(entries) != 1 {
 		t.Fatalf("expected 1 pack under packs/%s/, got %v", volumeID, entries)
@@ -448,9 +451,15 @@ func TestFileChunk_RecordsPackTime(t *testing.T) {
 	}
 	latestPackKeyTime := func(wantCount int) int64 {
 		t.Helper()
-		entries, err := backend.ListObjects(ctx, "", "packs/"+volumeID+"/")
-		if err != nil || len(entries) != wantCount {
-			t.Fatalf("ListObjects packs = %d, err=%v; want %d", len(entries), err, wantCount)
+		var entries []blob.ObjectEntry
+		for entry, err := range backend.ListObjects(ctx, "", "packs/"+volumeID+"/") {
+			if err != nil {
+				t.Fatalf("ListObjects failed: %v", err)
+			}
+			entries = append(entries, entry)
+		}
+		if len(entries) != wantCount {
+			t.Fatalf("ListObjects packs = %d; want %d", len(entries), wantCount)
 		}
 		var nanoseconds int64
 		if _, err := fmt.Sscanf(strings.TrimPrefix(entries[wantCount-1].Key, "packs/"+volumeID+"/"), "%d-", &nanoseconds); err != nil {
