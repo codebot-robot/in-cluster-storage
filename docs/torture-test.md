@@ -21,11 +21,11 @@ Three concurrent workloads run for a configurable duration (default: 10 minutes 
 
 2. **Metadata Churn Generator (Node 1):**
    - Continuously performs `mkdir`, create, `rename`, `unlink`, and `symlink` operations across a nested tree in `/data/churn/`.
-   - Files verified cross-node (`file1.bin`, `file2_renamed.bin`) are written with `conv=fsync` and explicitly fsynced after rename (`sync`).
-   - Synchronizes directory metadata via directory `sync` and records expected tree state strictly after `sync` returns. Expected hashes are recorded only from files that were fsynced.
+   - Files verified cross-node (`file1.bin`, `file2_renamed.bin`) are generated and hashed in container-local `/tmp` first, then copied to `/data` with `conv=fsync` and explicitly fsynced after rename (`sync`).
+   - Synchronizes directory metadata via directory `sync` and records the pre-computed expected hashes strictly after `sync` returns.
 
 3. **Cross-Node Readers (Node 2):**
-   - A writer on Node 1 writes checkpointed files with `dd conv=fsync` and records expected SHA256 hashes to a durability manifest.
+   - A writer on Node 1 generates each checkpointed file in container-local `/tmp`, computes its expected SHA256 hash there, copies it to `/data` with `dd conv=fsync`, and records the expected hash in a durability manifest only after `fsync` returns.
    - Node 2 reads each checkpointed file back using `dd` and `sha256sum` (via plain `read(2)`, avoiding `splice`/`sendfile` stale EOF per #278) and compares against the manifest.
    - Cross-node churn verification: Node 2 verifies that the synced directories and files in `/data/churn` exist and match the SHA256 hashes recorded on Node 1. Cross-node content checks are made only on fsynced files; data closed without fsync becomes visible on other nodes asynchronously, once the sync-on-close pack is uploaded and the metadata is durable; the 30 s background interval is the fallback, not the bound.
 
