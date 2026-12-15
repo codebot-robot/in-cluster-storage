@@ -329,7 +329,7 @@ type Server struct {
 	flushWg     sync.WaitGroup
 
 	checkpointMu      sync.Mutex
-	checkpointWaiters map[string]chan uint64
+	checkpointWaiters map[string]checkpointWaiter
 
 	exclusiveHoldsMu sync.RWMutex
 	exclusiveHolds   map[string]*ExclusiveHold
@@ -611,7 +611,7 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) *Server {
 		backend:           backend,
 		blobStore:         blob.NewStore(backend, 0),
 		broadcaster:       NewEventBroadcaster(),
-		checkpointWaiters: make(map[string]chan uint64),
+		checkpointWaiters: make(map[string]checkpointWaiter),
 		exclusiveHolds:    make(map[string]*ExclusiveHold),
 		exclusiveLeaseTTL: 30 * time.Second,
 		syncTimeout:       10 * time.Minute,
@@ -1574,8 +1574,9 @@ func (s *Server) WatchVolume(req *pb.WatchVolumeRequest, stream pb.ObjectFSContr
 		}
 	}
 
-	ch := s.broadcaster.Subscribe(req.GetVolumeId())
-	defer s.broadcaster.Unsubscribe(req.GetVolumeId(), ch)
+	volumeID := req.GetVolumeId()
+	ch := s.broadcaster.Subscribe(volumeID)
+	defer s.broadcaster.Unsubscribe(volumeID, ch)
 
 	// Read the position after subscribing so that any change committed in between
 	// is both at or below the bookmark and will still be delivered to this subscriber;
@@ -1588,6 +1589,24 @@ func (s *Server) WatchVolume(req *pb.WatchVolumeRequest, stream pb.ObjectFSContr
 		return fmt.Errorf("failed to send bookmark: %w", err)
 	}
 
+	// Deliver checkpoint requests that were already pending when this watcher
+	// subscribed. Reading after Subscribe ensures a concurrent Checkpoint is
+	// either seen here or delivered on ch; sentPending drops duplicates when both occur.
+	pendingRequestIDs := s.pendingCheckpointRequests(volumeID)
+	var sentPending map[string]struct{}
+	if len(pendingRequestIDs) > 0 {
+		sentPending = make(map[string]struct{}, len(pendingRequestIDs))
+		for _, requestID := range pendingRequestIDs {
+			if err := stream.Send(&pb.WatchVolumeResponse{
+				EventType:           pb.WatchEventType_EVENT_CHECKPOINT_REQUEST,
+				CheckpointRequestId: requestID,
+			}); err != nil {
+				return fmt.Errorf("failed to send pending checkpoint request: %w", err)
+			}
+			sentPending[requestID] = struct{}{}
+		}
+	}
+
 	ctx := stream.Context()
 	for {
 		select {
@@ -1598,6 +1617,12 @@ func (s *Server) WatchVolume(req *pb.WatchVolumeRequest, stream pb.ObjectFSContr
 		case event, ok := <-ch:
 			if !ok {
 				return nil
+			}
+			if event.GetEventType() == pb.WatchEventType_EVENT_CHECKPOINT_REQUEST {
+				if _, alreadySent := sentPending[event.GetCheckpointRequestId()]; alreadySent {
+					delete(sentPending, event.GetCheckpointRequestId())
+					continue
+				}
 			}
 			if err := stream.Send(event); err != nil {
 				return fmt.Errorf("failed to send event: %w", err)
@@ -2195,6 +2220,24 @@ func (s *Server) GetVolumeStats(ctx context.Context, req *pb.GetVolumeStatsReque
 		})
 }
 
+type checkpointWaiter struct {
+	volumeID string
+	position chan uint64
+}
+
+func (s *Server) pendingCheckpointRequests(volumeID string) []string {
+	s.checkpointMu.Lock()
+	defer s.checkpointMu.Unlock()
+
+	var requestIDs []string
+	for requestID, waiter := range s.checkpointWaiters {
+		if waiter.volumeID == volumeID {
+			requestIDs = append(requestIDs, requestID)
+		}
+	}
+	return requestIDs
+}
+
 // Checkpoint requests an immediate checkpoint commit on an exclusive-local volume and waits
 // for the mounting node daemon to acknowledge it. Only exclusive-local mounts act on the event;
 // FUSE mounts ignore it.
@@ -2203,10 +2246,13 @@ func (s *Server) Checkpoint(ctx context.Context, req *pb.CheckpointRequest) (*pb
 	return withVolume(ctx, s, volumeID,
 		func(_ *Volume) (*pb.CheckpointResponse, error) {
 			requestID := uuid.NewString()
-			ch := make(chan uint64, 1)
+			position := make(chan uint64, 1)
 
 			s.checkpointMu.Lock()
-			s.checkpointWaiters[requestID] = ch
+			s.checkpointWaiters[requestID] = checkpointWaiter{
+				volumeID: volumeID,
+				position: position,
+			}
 			s.checkpointMu.Unlock()
 
 			defer func() {
@@ -2226,9 +2272,9 @@ func (s *Server) Checkpoint(ctx context.Context, req *pb.CheckpointRequest) (*pb
 			defer timer.Stop()
 
 			select {
-			case pos := <-ch:
+			case streamPosition := <-position:
 				return &pb.CheckpointResponse{
-					StreamPosition: pos,
+					StreamPosition: streamPosition,
 				}, nil
 			case <-timer.C:
 				return nil, status.Errorf(codes.DeadlineExceeded, "checkpoint timed out after 60s waiting for exclusive-local mount acknowledgement on volume %s", volumeID)
@@ -2245,15 +2291,19 @@ func (s *Server) AckCheckpoint(ctx context.Context, req *pb.AckCheckpointRequest
 	}
 
 	s.checkpointMu.Lock()
-	ch, ok := s.checkpointWaiters[req.GetRequestId()]
+	waiter, ok := s.checkpointWaiters[req.GetRequestId()]
 	if ok {
+		if waiter.volumeID != req.GetVolumeId() {
+			s.checkpointMu.Unlock()
+			return nil, status.Errorf(codes.InvalidArgument, "checkpoint request %s is for volume %s, not %s", req.GetRequestId(), waiter.volumeID, req.GetVolumeId())
+		}
 		delete(s.checkpointWaiters, req.GetRequestId())
 	}
 	s.checkpointMu.Unlock()
 
 	if ok {
 		select {
-		case ch <- req.GetStreamPosition():
+		case waiter.position <- req.GetStreamPosition():
 		default:
 		}
 	}
