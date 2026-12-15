@@ -41,6 +41,11 @@ import (
 // to match the controller's 60s wait for AckCheckpoint.
 const requestedCheckpointTimeout = 60 * time.Second
 
+const (
+	checkpointIntervalFile = "checkpoint_interval"
+	targetPathFile         = "target_path"
+)
+
 func isExclusiveLocalDir(volumeDir string) bool {
 	if fi, err := os.Stat(filepath.Join(volumeDir, "upper")); err == nil && fi.IsDir() {
 		return true
@@ -252,11 +257,27 @@ func (d *objectFSDriver) publishExclusiveLocal(ctx context.Context, req *csi.Nod
 		return nil, fmt.Errorf("failed to create work path %s: %w", workPath, err)
 	}
 
+	// Parse checkpointInterval from volume context (e.g. "10s", "1m"). Default off (0).
+	var checkpointInterval time.Duration
+	if intervalString, ok := req.GetVolumeContext()["checkpointInterval"]; ok && intervalString != "" {
+		if parsed, parseErr := time.ParseDuration(intervalString); parseErr == nil && parsed > 0 {
+			checkpointInterval = parsed
+		} else if parseErr != nil {
+			log.Info("invalid checkpointInterval", "checkpointInterval", intervalString, "err", parseErr)
+		}
+	}
+
 	if err := os.WriteFile(filepath.Join(volumeDir, "mode"), []byte("exclusive-local"), 0644); err != nil {
 		return nil, fmt.Errorf("failed to write mode file: %w", err)
 	}
 	if err := os.WriteFile(filepath.Join(volumeDir, "volume_id"), []byte(volumeID), 0644); err != nil {
 		return nil, fmt.Errorf("failed to write volume_id file: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(volumeDir, checkpointIntervalFile), []byte(checkpointInterval.String()), 0644); err != nil {
+		return nil, fmt.Errorf("failed to write checkpoint_interval file: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(volumeDir, targetPathFile), []byte(targetPath), 0644); err != nil {
+		return nil, fmt.Errorf("failed to write target_path file: %w", err)
 	}
 
 	if err := d.materialiseVolume(ctx, client, volumeID, lowerPath); err != nil {
@@ -281,16 +302,18 @@ func (d *objectFSDriver) publishExclusiveLocal(ctx context.Context, req *csi.Nod
 		}
 	}
 
-	// Parse checkpointInterval from volume context (e.g. "10s", "1m"). Default off (0).
-	var checkpointInterval time.Duration
-	if intervalStr, ok := req.GetVolumeContext()["checkpointInterval"]; ok && intervalStr != "" {
-		if dur, pErr := time.ParseDuration(intervalStr); pErr == nil && dur > 0 {
-			checkpointInterval = dur
-		} else if pErr != nil {
-			log.Info("invalid checkpointInterval", "checkpointInterval", intervalStr, "err", pErr)
-		}
-	}
+	d.registerExclusiveLocalMount(client, volumeID, targetPath, volumeDir, lowerPath, upperPath, mountID, checkpointInterval)
+	publishSuccess = true
 
+	log.Info("successfully mounted ObjectFS exclusive-local volume", "target", targetPath)
+	return &csi.NodePublishVolumeResponse{}, nil
+}
+
+func (d *objectFSDriver) registerExclusiveLocalMount(
+	client pb.ObjectFSControllerClient,
+	volumeID, targetPath, volumeDir, lowerPath, upperPath, mountID string,
+	checkpointInterval time.Duration,
+) {
 	var syncWg sync.WaitGroup
 	mountLogger := scoped.Log(context.Background()).WithValues("volume", volumeID, "target", targetPath)
 	watchCtx, cancel := context.WithCancel(scoped.WithLog(context.Background(), mountLogger))
@@ -328,11 +351,111 @@ func (d *objectFSDriver) publishExclusiveLocal(ctx context.Context, req *csi.Nod
 		renewCancel: renewCancel,
 		renewWg:     &renewWg,
 	}
-	publishSuccess = true
 	d.mu.Unlock()
+}
 
-	log.Info("successfully mounted ObjectFS exclusive-local volume", "target", targetPath)
-	return &csi.NodePublishVolumeResponse{}, nil
+func readTrimmedFile(ctx context.Context, path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			scoped.Log(ctx).Info("failed to read volume metadata file", "path", path, "err", err)
+		}
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+func readCheckpointInterval(ctx context.Context, volumeDir string) time.Duration {
+	raw := readTrimmedFile(ctx, filepath.Join(volumeDir, checkpointIntervalFile))
+	if raw == "" {
+		return 0
+	}
+	interval, err := time.ParseDuration(raw)
+	if err != nil || interval < 0 {
+		scoped.Log(ctx).Info("invalid persisted checkpoint_interval, defaulting to 0", "checkpointInterval", raw, "err", err)
+		return 0
+	}
+	return interval
+}
+
+// readoptExclusiveLocalMounts walks the cache directory for exclusive-local
+// volumes whose target path is still mounted, re-acquires each exclusive hold,
+// and restarts the checkpoint and hold-renewal loops. Mounts whose hold is
+// owned by another node (codes.Aborted) are not adopted; unpublish behaves as
+// before this change. On transient errors the mount is still adopted so the
+// renewal loop can re-establish the hold once the controller is reachable.
+func (d *objectFSDriver) readoptExclusiveLocalMounts(ctx context.Context) (err error) {
+	ctx, span := scoped.StartSpan(ctx, spanReadoptExclusiveLocal)
+	defer scoped.EndSpan(span, &err)
+
+	entries, err := os.ReadDir(d.cacheDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("read cache dir %s: %w", d.cacheDir, err)
+	}
+
+	var client pb.ObjectFSControllerClient
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		volumeID := entry.Name()
+		volumeDir := filepath.Join(d.cacheDir, volumeID)
+		if readTrimmedFile(ctx, filepath.Join(volumeDir, "mode")) != "exclusive-local" {
+			continue
+		}
+		targetPath := readTrimmedFile(ctx, filepath.Join(volumeDir, targetPathFile))
+		if targetPath == "" {
+			continue
+		}
+		notMount, mountErr := isNotMountPoint(targetPath)
+		if mountErr != nil {
+			scoped.Log(ctx).Info("failed to check mount point during re-adoption", "volume", volumeID, "target", targetPath, "err", mountErr)
+			continue
+		}
+		if notMount {
+			continue
+		}
+
+		if client == nil {
+			client, err = d.getClient(ctx)
+			if err != nil {
+				return fmt.Errorf("failed to get controller client: %w", err)
+			}
+		}
+
+		mountLogger := scoped.Log(ctx).WithValues("volume", volumeID, "target", targetPath)
+		mountCtx := scoped.WithLog(ctx, mountLogger)
+
+		acquireCtx, acquireCancel := context.WithTimeout(mountCtx, d.rpcTimeout)
+		acquireRequest := &pb.AcquireExclusiveRequest{
+			VolumeId: volumeID,
+			NodeId:   d.nodeID,
+			MountId:  targetPath,
+		}
+		acquireResponse, acquireErr := grpcutil.Retry(acquireCtx, func(ctx context.Context) (*pb.AcquireExclusiveResponse, error) {
+			return client.AcquireExclusive(ctx, acquireRequest)
+		})
+		acquireCancel()
+		if acquireErr != nil {
+			if status.Code(acquireErr) == codes.Aborted {
+				mountLogger.Error(acquireErr, "skipping re-adoption of exclusive-local mount: hold is owned by another node")
+				continue
+			}
+			mountLogger.Info("failed to re-acquire exclusive hold at startup; adopting mount so renewal loop can re-establish hold", "err", acquireErr)
+		}
+
+		checkpointInterval := readCheckpointInterval(mountCtx, volumeDir)
+		d.registerExclusiveLocalMount(client, volumeID, targetPath, volumeDir, filepath.Join(volumeDir, "lower"), filepath.Join(volumeDir, "upper"), targetPath, checkpointInterval)
+		if acquireErr == nil {
+			mountLogger.Info("re-adopted exclusive-local mount",
+				"checkpointInterval", checkpointInterval,
+				"leaseExpiry", acquireResponse.GetHold().GetLeaseExpiry().AsTime().Format(time.RFC3339))
+		}
+	}
+	return nil
 }
 
 func (d *objectFSDriver) startExclusiveLocalSync(
@@ -631,9 +754,6 @@ func (d *objectFSDriver) unpublishExclusiveLocal(ctx context.Context, req *csi.N
 	}
 
 	// 8. Now that ReleaseExclusive has completed, stop the background renew ticker.
-	// Note: If the daemon restarted between publish and unpublish, mountInfo is nil so only
-	// the synchronous renew at the start of unpublish protects the hold during the final
-	// checkpoint (giving it 30s). Full daemon restart recovery across unpublish is tracked in #132.
 	if mountInfo != nil && mountInfo.renewCancel != nil {
 		mountInfo.renewCancel()
 		if mountInfo.renewWg != nil {
