@@ -135,7 +135,7 @@ type ObjectFSControllerClient interface {
 	// DeleteVolume records a deletion marker for a volume in the object store
 	// and unloads the volume on this controller. Nothing is removed from the object store.
 	DeleteVolume(ctx context.Context, in *DeleteVolumeRequest, opts ...grpc.CallOption) (*DeleteVolumeResponse, error)
-	// CompactPacks merges small blob packs under blobs/ into one larger pack, leaving inputs in place.
+	// CompactPacks merges a run of neighbouring small packs for one volume under packs/<volume>/ into one pack and deletes the inputs once the output is verified.
 	CompactPacks(ctx context.Context, in *CompactPacksRequest, opts ...grpc.CallOption) (*CompactPacksResponse, error)
 }
 
@@ -643,7 +643,7 @@ type ObjectFSControllerServer interface {
 	// DeleteVolume records a deletion marker for a volume in the object store
 	// and unloads the volume on this controller. Nothing is removed from the object store.
 	DeleteVolume(context.Context, *DeleteVolumeRequest) (*DeleteVolumeResponse, error)
-	// CompactPacks merges small blob packs under blobs/ into one larger pack, leaving inputs in place.
+	// CompactPacks merges a run of neighbouring small packs for one volume under packs/<volume>/ into one pack and deletes the inputs once the output is verified.
 	CompactPacks(context.Context, *CompactPacksRequest) (*CompactPacksResponse, error)
 	mustEmbedUnimplementedObjectFSControllerServer()
 }

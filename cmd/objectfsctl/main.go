@@ -250,6 +250,7 @@ func newBlobsGetCommand(opts *options) *cobra.Command {
 
 type blobsCompactOptions struct {
 	*options
+	volumeID          string
 	maxInputPackBytes int64
 	targetPackBytes   int64
 }
@@ -258,9 +259,12 @@ func newBlobsCompactCommand(opts *options) *cobra.Command {
 	compactOptions := &blobsCompactOptions{options: opts}
 	command := &cobra.Command{
 		Use:   "compact",
-		Short: "Compact small blob packs into one larger pack",
+		Short: "Compact small blob packs of a volume into one larger pack",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, args []string) error {
+			if compactOptions.volumeID == "" {
+				return fmt.Errorf("--volume is required")
+			}
 			if !command.Flags().Changed("max-input-pack-bytes") {
 				return fmt.Errorf("--max-input-pack-bytes is required")
 			}
@@ -275,6 +279,7 @@ func newBlobsCompactCommand(opts *options) *cobra.Command {
 			defer errutil.CloseAndLog(connection, "server connection")
 
 			response, err := client.CompactPacks(command.Context(), &pb.CompactPacksRequest{
+				VolumeId:          compactOptions.volumeID,
 				MaxInputPackBytes: compactOptions.maxInputPackBytes,
 				TargetPackBytes:   compactOptions.targetPackBytes,
 			})
@@ -309,6 +314,7 @@ func newBlobsCompactCommand(opts *options) *cobra.Command {
 			return printErr
 		},
 	}
+	command.Flags().StringVar(&compactOptions.volumeID, "volume", "", "Volume ID whose packs under packs/<volume>/ should be compacted (required)")
 	command.Flags().Int64Var(&compactOptions.maxInputPackBytes, "max-input-pack-bytes", 0, "Compact packs strictly smaller than this size in bytes (required)")
 	command.Flags().Int64Var(&compactOptions.targetPackBytes, "target-pack-bytes", 0, "Target size in bytes of the compacted output pack (required)")
 	return command

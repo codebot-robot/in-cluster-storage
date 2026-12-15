@@ -6525,6 +6525,7 @@ type CompactPacksRequest struct {
 	state             protoimpl.MessageState `protogen:"open.v1"`
 	MaxInputPackBytes int64                  `protobuf:"varint,1,opt,name=max_input_pack_bytes,json=maxInputPackBytes,proto3" json:"max_input_pack_bytes,omitempty"`
 	TargetPackBytes   int64                  `protobuf:"varint,2,opt,name=target_pack_bytes,json=targetPackBytes,proto3" json:"target_pack_bytes,omitempty"`
+	VolumeId          string                 `protobuf:"bytes,3,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
@@ -6571,6 +6572,13 @@ func (x *CompactPacksRequest) GetTargetPackBytes() int64 {
 		return x.TargetPackBytes
 	}
 	return 0
+}
+
+func (x *CompactPacksRequest) GetVolumeId() string {
+	if x != nil {
+		return x.VolumeId
+	}
+	return ""
 }
 
 type CompactPacksResponse struct {
@@ -7148,10 +7156,11 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x05force\x18\x02 \x01(\bR\x05force\"V\n" +
 	"\x14RepairVolumeResponse\x12\x19\n" +
 	"\bold_path\x18\x01 \x01(\tR\aoldPath\x12#\n" +
-	"\rnew_watermark\x18\x02 \x01(\x04R\fnewWatermark\"r\n" +
+	"\rnew_watermark\x18\x02 \x01(\x04R\fnewWatermark\"\x8f\x01\n" +
 	"\x13CompactPacksRequest\x12/\n" +
 	"\x14max_input_pack_bytes\x18\x01 \x01(\x03R\x11maxInputPackBytes\x12*\n" +
-	"\x11target_pack_bytes\x18\x02 \x01(\x03R\x0ftargetPackBytes\"\xcd\x01\n" +
+	"\x11target_pack_bytes\x18\x02 \x01(\x03R\x0ftargetPackBytes\x12\x1b\n" +
+	"\tvolume_id\x18\x03 \x01(\tR\bvolumeId\"\xcd\x01\n" +
 	"\x14CompactPacksResponse\x12&\n" +
 	"\x0finput_pack_keys\x18\x01 \x03(\tR\rinputPackKeys\x12&\n" +
 	"\x0foutput_pack_key\x18\x02 \x01(\tR\routputPackKey\x12!\n" +

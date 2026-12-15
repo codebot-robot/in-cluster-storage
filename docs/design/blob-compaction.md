@@ -76,7 +76,7 @@ Take a run of packs of one volume that are neighbours in time (sorted by range s
 
 1. Choose a run of adjacent packs.
 2. Write the output pack. Its range overlaps its inputs' ranges until they are removed; a lookup may use either.
-3. Delete the inputs after a grace period (the rule #310 sets for garbage collection), or record them as dead first.
+3. Delete the inputs once the output pack's table has been read back from the object store and checked.
 
 A crash after step 2 leaves duplicates and nothing else; the next pass finds a pack whose range contains other packs' ranges and whose table holds their blobs, and finishes the job. Nothing is deleted until a pack covering the same range is durable.
 
@@ -118,6 +118,6 @@ Each is one pull request; later ones depend on earlier ones. The nightly torture
 3. The pack time in `GetManifest` responses and in the `GetBlob` request.
 4. Lookup by range for references that carry a pack time; fallback for those that do not. `GetBlob` has no volume today and will need one to look under a volume's pack prefix.
 5. Compaction of neighbouring ranges of one volume (changing `Store.CompactPacks`' selection and order), with the re-list-and-retry rule.
-6. Deleting inputs after the grace period.
+6. Deleting inputs once the output pack has been read back and checked.
 7. Background compaction in the controller.
 8. The index over the pack-time column, and garbage collection by range.

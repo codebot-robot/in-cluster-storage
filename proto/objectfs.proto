@@ -77,7 +77,7 @@ service ObjectFSController {
   // DeleteVolume records a deletion marker for a volume in the object store
   // and unloads the volume on this controller. Nothing is removed from the object store.
   rpc DeleteVolume(DeleteVolumeRequest) returns (DeleteVolumeResponse);
-  // CompactPacks merges small blob packs under blobs/ into one larger pack, leaving inputs in place.
+  // CompactPacks merges a run of neighbouring small packs for one volume under packs/<volume>/ into one pack and deletes the inputs once the output is verified.
   rpc CompactPacks(CompactPacksRequest) returns (CompactPacksResponse);
 }
 
@@ -818,6 +818,7 @@ message RepairVolumeResponse {
 message CompactPacksRequest {
   int64 max_input_pack_bytes = 1;
   int64 target_pack_bytes = 2;
+  string volume_id = 3;
 }
 
 message CompactPacksResponse {
