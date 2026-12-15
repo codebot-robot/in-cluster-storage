@@ -2271,6 +2271,100 @@ func TestListVolumesExcludesDeleted(t *testing.T) {
 	}
 }
 
+type contentHashRaceBackend struct {
+	ObjectStorageBackend
+	mu         sync.Mutex
+	versions   map[string]string
+	raceKey    string
+	beforeRead func()
+}
+
+func (b *contentHashRaceBackend) ListObjects(ctx context.Context, volumeID, prefix string) ([]blob.ObjectEntry, error) {
+	entries, err := b.ObjectStorageBackend.ListObjects(ctx, volumeID, prefix)
+	b.mu.Lock()
+	for i := range entries {
+		if version, ok := b.versions[entries[i].Key]; ok {
+			entries[i].Version = version
+		}
+	}
+	b.mu.Unlock()
+	return entries, err
+}
+
+func (b *contentHashRaceBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) (string, error) {
+	b.mu.Lock()
+	var hook func()
+	if b.raceKey == key {
+		hook, b.raceKey, b.beforeRead = b.beforeRead, "", nil
+	}
+	b.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	if _, err := b.ObjectStorageBackend.GetObject(ctx, volumeID, key, offset, length, writer); err != nil {
+		return "", err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.versions[key], nil
+}
+
+func TestListVolumesCatalogCache(t *testing.T) {
+	ctx := t.Context()
+	raceBackend := &contentHashRaceBackend{ObjectStorageBackend: NewMemoryBackend(), versions: make(map[string]string)}
+	backend := newRecordingBackend(raceBackend)
+	server := NewTestServer(t, backend)
+
+	putObject := func(volumeID, body string) {
+		t.Helper()
+		key := volumeInfoObjectKey(volumeID)
+		if _, err := backend.PutObject(ctx, "", key, blob.NewByteStreamFromBytes([]byte(body))); err != nil {
+			t.Fatalf("PutObject(%s) failed: %v", volumeID, err)
+		}
+		raceBackend.mu.Lock()
+		raceBackend.versions[key] = fmt.Sprintf("%x", sha256.Sum256([]byte(body)))
+		raceBackend.mu.Unlock()
+	}
+	assertListing := func(wantVolumes, wantReadKeys []string) {
+		t.Helper()
+		response, err := server.ListVolumes(ctx, &pb.ListVolumesRequest{})
+		if err != nil {
+			t.Fatalf("ListVolumes failed: %v", err)
+		}
+		gotVolumes := make([]string, len(response.GetVolumes()))
+		for i, info := range response.GetVolumes() {
+			gotVolumes[i] = info.GetVolumeId()
+		}
+		if !slices.Equal(gotVolumes, wantVolumes) {
+			t.Fatalf("ListVolumes volumes = %v, want %v", gotVolumes, wantVolumes)
+		}
+		if gotKeys := backend.takeGetKeys(); !slices.Equal(gotKeys, wantReadKeys) {
+			t.Fatalf("GetObject keys = %v, want %v", gotKeys, wantReadKeys)
+		}
+	}
+
+	putObject("vol-a", `{}`)
+	putObject("vol-b", `{}`)
+
+	// Two listings in a row read each object once; rewriting vol-a reads only vol-a.
+	assertListing([]string{"vol-a", "vol-b"}, []string{volumeInfoObjectKey("vol-a"), volumeInfoObjectKey("vol-b")})
+	assertListing([]string{"vol-a", "vol-b"}, nil)
+
+	putObject("vol-a", `{"deletedAt":"2026-12-14T00:00:00Z"}`)
+	assertListing([]string{"vol-b"}, []string{volumeInfoObjectKey("vol-a")})
+
+	// Object changing A -> B between list and read, then back to A, must not serve B under A's version.
+	putObject("vol-c", `{}`)
+	raceBackend.mu.Lock()
+	raceBackend.raceKey = volumeInfoObjectKey("vol-c")
+	raceBackend.beforeRead = func() { putObject("vol-c", `{"deletedAt":"2026-12-14T00:00:00Z"}`) }
+	raceBackend.mu.Unlock()
+	assertListing([]string{"vol-b"}, []string{volumeInfoObjectKey("vol-c")})
+
+	putObject("vol-c", `{}`)
+	assertListing([]string{"vol-b", "vol-c"}, []string{volumeInfoObjectKey("vol-c")})
+}
+
 func TestSnapshotsServicePagination(t *testing.T) {
 	ctx := t.Context()
 	backend := NewMemoryBackend()

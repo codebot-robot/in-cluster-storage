@@ -50,6 +50,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"k8s.io/klog/v2"
 )
@@ -245,9 +246,14 @@ const (
 	spanVolumeOpen           = "objectfs.volume.open"
 	spanStagingDrainSync     = "objectfs.controller.staging_drain.sync"
 	spanPackCacheEvictorPass = "objectfs.controller.pack_cache_evictor.pass"
+	spanListVolumes          = "objectfs.controller.list_volumes"
 
 	attributeEvictorPacks = "objectfs.pack_cache_evictor.packs"
 	attributeEvictorBytes = "objectfs.pack_cache_evictor.bytes"
+
+	attributeListVolumesObjectsListed    = "objectfs.list_volumes.objects_listed"
+	attributeListVolumesObjectsRead      = "objectfs.list_volumes.objects_read"
+	attributeListVolumesObjectsFromCache = "objectfs.list_volumes.objects_from_cache"
 )
 
 var errPackCacheBytesUnderflow = errors.New("local pack cache bytes underflow")
@@ -341,6 +347,16 @@ type Server struct {
 	// volumeInfoMu serializes read-modify-write updates to volumes/<id>/volumeinfo.json.
 	// Leaf lock: never acquire s.mu or any Volume lock while holding volumeInfoMu.
 	volumeInfoMu sync.Mutex
+
+	// catalogCacheMu protects catalogCache.
+	// Leaf lock: never acquire any other lock or perform store I/O while holding it.
+	catalogCacheMu sync.Mutex
+	catalogCache   map[string]cachedVolumeInfo
+}
+
+type cachedVolumeInfo struct {
+	version string
+	info    *pb.VolumeInfo
 }
 
 // ExclusiveHold tracks an active exclusive-local hold on a volume.
@@ -1781,9 +1797,20 @@ func parseSnapshotTime(name string) time.Time {
 	return time.Time{}
 }
 
-func (s *Server) ListVolumes(ctx context.Context, req *pb.ListVolumesRequest) (*pb.ListVolumesResponse, error) {
+func (s *Server) ListVolumes(ctx context.Context, req *pb.ListVolumesRequest) (response *pb.ListVolumesResponse, err error) {
+	ctx, span := scoped.StartSpan(ctx, spanListVolumes)
+	var objectsListed, objectsRead, objectsFromCache int64
+	defer func() {
+		span.SetAttributes(
+			attribute.Int64(attributeListVolumesObjectsListed, objectsListed),
+			attribute.Int64(attributeListVolumesObjectsRead, objectsRead),
+			attribute.Int64(attributeListVolumesObjectsFromCache, objectsFromCache),
+		)
+		scoped.EndSpan(span, &err)
+	}()
+
 	volMap := make(map[string]struct{})
-	hasCatalogInfo := make(map[string]bool)
+	catalogVersions := make(map[string]string)
 
 	s.mu.RLock()
 	for id := range s.volumes {
@@ -1800,15 +1827,17 @@ func (s *Server) ListVolumes(ctx context.Context, req *pb.ListVolumesRequest) (*
 			return nil, status.Errorf(codes.Internal, "failed to list volumes from backend: %v", err)
 		}
 		for _, obj := range objects {
+			objectsListed++
 			trimmed := strings.TrimPrefix(obj.Key, "volumes/")
 			volumeID, _, _ := strings.Cut(trimmed, "/")
 			if volumeID != "" {
 				volMap[volumeID] = struct{}{}
 				if obj.Key == volumeInfoObjectKey(volumeID) {
-					hasCatalogInfo[volumeID] = true
+					catalogVersions[volumeID] = obj.Version
 				}
 			}
 		}
+		s.pruneCatalogCache(catalogVersions)
 	}
 
 	var allVols []string
@@ -1830,15 +1859,20 @@ func (s *Server) ListVolumes(ctx context.Context, req *pb.ListVolumesRequest) (*
 		if fromVolumeID != "" && id <= fromVolumeID {
 			continue
 		}
-		if hasCatalogInfo[id] {
-			deleted, err := s.isVolumeDeleted(ctx, id)
+		if version, ok := catalogVersions[id]; ok {
+			info, fromCache, err := s.readVolumeInfo(ctx, id, version)
 			if err != nil {
 				if rpcError := checkRPCErr(err); rpcError != nil {
 					return nil, rpcError
 				}
 				return nil, status.Errorf(codes.Internal, "failed to check volume catalogue info for %s: %v", id, err)
 			}
-			if deleted {
+			if fromCache {
+				objectsFromCache++
+			} else {
+				objectsRead++
+			}
+			if info.GetDeletedAt() != nil {
 				continue
 			}
 		}
@@ -2019,35 +2053,70 @@ func volumeInfoObjectKey(volumeID string) string {
 	return fmt.Sprintf("volumes/%s/volumeinfo.json", volumeID)
 }
 
-func (s *Server) readVolumeInfo(ctx context.Context, volumeID string) (*pb.VolumeInfo, error) {
+func (s *Server) readVolumeInfo(ctx context.Context, volumeID, expectedVersion string) (*pb.VolumeInfo, bool, error) {
 	if s.backend == nil {
-		return &pb.VolumeInfo{}, nil
+		return &pb.VolumeInfo{}, false, nil
+	}
+	if expectedVersion != "" {
+		s.catalogCacheMu.Lock()
+		entry, ok := s.catalogCache[volumeID]
+		var cached *pb.VolumeInfo
+		if ok && entry.version == expectedVersion {
+			cached = proto.CloneOf(entry.info)
+		}
+		s.catalogCacheMu.Unlock()
+		if cached != nil {
+			return cached, true, nil
+		}
 	}
 	var encoded bytes.Buffer
-	_, err := s.backend.GetObject(ctx, "", volumeInfoObjectKey(volumeID), 0, 0, &encoded)
+	readVersion, err := s.backend.GetObject(ctx, "", volumeInfoObjectKey(volumeID), 0, 0, &encoded)
 	if err != nil {
 		if errors.Is(err, objectstore.ErrNotFound) {
-			return &pb.VolumeInfo{}, nil
+			s.catalogCacheMu.Lock()
+			delete(s.catalogCache, volumeID)
+			s.catalogCacheMu.Unlock()
+			return &pb.VolumeInfo{}, false, nil
 		}
-		return nil, err
+		return nil, false, err
 	}
 	info := &pb.VolumeInfo{}
 	if err := protojson.Unmarshal(encoded.Bytes(), info); err != nil {
-		return nil, fmt.Errorf("failed to decode volume catalogue info %s: %w", volumeInfoObjectKey(volumeID), err)
+		return nil, false, fmt.Errorf("failed to decode volume catalogue info %s: %w", volumeInfoObjectKey(volumeID), err)
 	}
-	return info, nil
+	if expectedVersion != "" && readVersion != "" {
+		s.putCachedVolumeInfo(volumeID, readVersion, info)
+	}
+	return info, false, nil
 }
 
-func (s *Server) isVolumeDeleted(ctx context.Context, volumeID string) (bool, error) {
-	info, err := s.readVolumeInfo(ctx, volumeID)
-	if err != nil {
-		return false, err
+func (s *Server) putCachedVolumeInfo(volumeID, version string, info *pb.VolumeInfo) {
+	if version == "" {
+		return
 	}
-	return info.GetDeletedAt() != nil, nil
+	s.catalogCacheMu.Lock()
+	defer s.catalogCacheMu.Unlock()
+	if s.catalogCache == nil {
+		s.catalogCache = make(map[string]cachedVolumeInfo)
+	}
+	s.catalogCache[volumeID] = cachedVolumeInfo{
+		version: version,
+		info:    proto.CloneOf(info),
+	}
+}
+
+func (s *Server) pruneCatalogCache(listed map[string]string) {
+	s.catalogCacheMu.Lock()
+	defer s.catalogCacheMu.Unlock()
+	for volumeID := range s.catalogCache {
+		if version, ok := listed[volumeID]; !ok || version == "" {
+			delete(s.catalogCache, volumeID)
+		}
+	}
 }
 
 func (s *Server) readVolumeInfoForOpen(ctx context.Context, volumeID string) (*pb.VolumeInfo, error) {
-	info, err := s.readVolumeInfo(ctx, volumeID)
+	info, _, err := s.readVolumeInfo(ctx, volumeID, "")
 	if err != nil {
 		return nil, fmt.Errorf("failed to check volume catalogue info for %s: %w", volumeID, err)
 	}
@@ -2101,7 +2170,7 @@ func (s *Server) updateVolumeInfo(ctx context.Context, volumeID string, mutate f
 	s.volumeInfoMu.Lock()
 	defer s.volumeInfoMu.Unlock()
 
-	info, err := s.readVolumeInfo(ctx, volumeID)
+	info, _, err := s.readVolumeInfo(ctx, volumeID, "")
 	if err != nil {
 		return err
 	}
@@ -2120,9 +2189,11 @@ func (s *Server) updateVolumeInfo(ctx context.Context, volumeID string, mutate f
 	}
 	stream := blob.NewByteStreamFromBytes(encoded)
 	defer errutil.CloseAndLog(stream, "volume catalogue info")
-	if _, err := s.backend.PutObject(ctx, "", volumeInfoObjectKey(volumeID), stream); err != nil {
+	version, err := s.backend.PutObject(ctx, "", volumeInfoObjectKey(volumeID), stream)
+	if err != nil {
 		return fmt.Errorf("failed to write volume catalogue info for %s: %w", volumeID, err)
 	}
+	s.putCachedVolumeInfo(volumeID, version, info)
 	return nil
 }
 
