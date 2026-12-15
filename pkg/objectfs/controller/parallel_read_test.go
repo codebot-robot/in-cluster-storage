@@ -25,6 +25,7 @@ import (
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 )
 
 type sleepingBackend struct {
@@ -40,7 +41,7 @@ func newSleepingBackend(base ObjectStorageBackend, sleepDuration time.Duration) 
 	}
 }
 
-func (b *sleepingBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) (string, error) {
+func (b *sleepingBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) (objectstore.ObjectVersion, error) {
 	b.getCalls.Add(1)
 	if b.sleepDuration > 0 {
 		time.Sleep(b.sleepDuration)
@@ -63,7 +64,7 @@ func newGatedGetBackend(base ObjectStorageBackend, entered, release chan struct{
 	}
 }
 
-func (b *gatedGetBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) (string, error) {
+func (b *gatedGetBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) (objectstore.ObjectVersion, error) {
 	if strings.HasPrefix(key, "volumes/") {
 		return b.ObjectStorageBackend.GetObject(ctx, volumeID, key, offset, length, writer)
 	}
@@ -76,7 +77,7 @@ func (b *gatedGetBackend) GetObject(ctx context.Context, volumeID, key string, o
 		select {
 		case <-b.release:
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return objectstore.ObjectVersion{}, ctx.Err()
 		}
 	}
 	return b.ObjectStorageBackend.GetObject(ctx, volumeID, key, offset, length, writer)

@@ -62,7 +62,7 @@ func newRecordingBackend(base ObjectStorageBackend) *recordingBackend {
 	}
 }
 
-func (b *recordingBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) (string, error) {
+func (b *recordingBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) (blob.ObjectVersion, error) {
 	b.mu.Lock()
 	b.getKeys = append(b.getKeys, key)
 	if strings.HasSuffix(key, ".pack") {
@@ -83,11 +83,11 @@ func (b *recordingBackend) setGate(gateEntered, gateRelease chan struct{}) {
 	b.gateRelease = gateRelease
 }
 
-func (b *recordingBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (string, error) {
+func (b *recordingBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (blob.ObjectVersion, error) {
 	b.mu.Lock()
 	if b.failPut {
 		b.mu.Unlock()
-		return "", fmt.Errorf("injected PutObject failure")
+		return blob.ObjectVersion{}, fmt.Errorf("injected PutObject failure")
 	}
 	isPack := strings.HasSuffix(key, ".pack") || strings.Contains(key, "blobs/")
 	if isPack {
@@ -105,7 +105,7 @@ func (b *recordingBackend) PutObject(ctx context.Context, volumeID, key string, 
 		select {
 		case <-gateRelease:
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return blob.ObjectVersion{}, ctx.Err()
 		}
 	}
 	return b.ObjectStorageBackend.PutObject(ctx, volumeID, key, stream)
@@ -1144,7 +1144,7 @@ type gatedBackend struct {
 	putCalls int
 }
 
-func (b *gatedBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (string, error) {
+func (b *gatedBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (blob.ObjectVersion, error) {
 	b.mu.Lock()
 	b.putCalls++
 	callNum := b.putCalls
@@ -1294,12 +1294,12 @@ type blockingPutBackend struct {
 	blockCh chan struct{}
 }
 
-func (b *blockingPutBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (string, error) {
+func (b *blockingPutBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (blob.ObjectVersion, error) {
 	select {
 	case <-b.blockCh:
 		return b.ObjectStorageBackend.PutObject(ctx, volumeID, key, stream)
 	case <-ctx.Done():
-		return "", ctx.Err()
+		return blob.ObjectVersion{}, ctx.Err()
 	}
 }
 
@@ -2875,10 +2875,10 @@ func (s *flushHookStream) Flush(ctx context.Context) error {
 
 type putObjectHookBackend struct {
 	ObjectStorageBackend
-	onPutObject func(ctx context.Context, volumeID, key string, stream blob.ByteStream) (string, error)
+	onPutObject func(ctx context.Context, volumeID, key string, stream blob.ByteStream) (blob.ObjectVersion, error)
 }
 
-func (b *putObjectHookBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (string, error) {
+func (b *putObjectHookBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (blob.ObjectVersion, error) {
 	if b.onPutObject != nil {
 		return b.onPutObject(ctx, volumeID, key, stream)
 	}
@@ -2943,13 +2943,13 @@ func TestStageAndSync_EmptySyncFinishPreservesConcurrentSync(t *testing.T) {
 	realUploadContinue := make(chan struct{})
 	var realUploadArmed atomic.Bool
 	realUploadArmed.Store(true)
-	backend.onPutObject = func(putCtx context.Context, volumeID, key string, byteStream blob.ByteStream) (string, error) {
+	backend.onPutObject = func(putCtx context.Context, volumeID, key string, byteStream blob.ByteStream) (blob.ObjectVersion, error) {
 		if realUploadArmed.CompareAndSwap(true, false) {
 			realUploadStarted <- struct{}{}
 			select {
 			case <-realUploadContinue:
 			case <-putCtx.Done():
-				return "", putCtx.Err()
+				return blob.ObjectVersion{}, putCtx.Err()
 			}
 		}
 		return backend.ObjectStorageBackend.PutObject(putCtx, volumeID, key, byteStream)

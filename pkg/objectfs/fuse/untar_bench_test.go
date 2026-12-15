@@ -41,7 +41,7 @@ type untarCountingBackend struct {
 	packKeys []string
 }
 
-func (b *untarCountingBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (string, error) {
+func (b *untarCountingBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (blob.ObjectVersion, error) {
 	b.mu.Lock()
 	if strings.HasSuffix(key, ".pack") || strings.Contains(key, "blobs/") {
 		b.packKeys = append(b.packKeys, key)

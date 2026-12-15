@@ -362,8 +362,8 @@ type Server struct {
 }
 
 type cachedVolumeInfo struct {
-	version string
-	info    *pb.VolumeInfo
+	changeTag string
+	info      *pb.VolumeInfo
 }
 
 // ExclusiveHold tracks an active exclusive-local hold on a volume.
@@ -1834,7 +1834,7 @@ func (s *Server) ListVolumes(ctx context.Context, req *pb.ListVolumesRequest) (r
 	}()
 
 	volMap := make(map[string]struct{})
-	catalogVersions := make(map[string]string)
+	catalogChangeTags := make(map[string]string)
 
 	s.mu.RLock()
 	for id := range s.volumes {
@@ -1857,11 +1857,11 @@ func (s *Server) ListVolumes(ctx context.Context, req *pb.ListVolumesRequest) (r
 			if volumeID != "" {
 				volMap[volumeID] = struct{}{}
 				if obj.Key == volumeInfoObjectKey(volumeID) {
-					catalogVersions[volumeID] = obj.Version
+					catalogChangeTags[volumeID] = obj.ChangeTag
 				}
 			}
 		}
-		s.pruneCatalogCache(catalogVersions)
+		s.pruneCatalogCache(catalogChangeTags)
 	}
 
 	var allVols []string
@@ -1883,8 +1883,8 @@ func (s *Server) ListVolumes(ctx context.Context, req *pb.ListVolumesRequest) (r
 		if fromVolumeID != "" && id <= fromVolumeID {
 			continue
 		}
-		if version, ok := catalogVersions[id]; ok {
-			info, fromCache, err := s.readVolumeInfo(ctx, id, version)
+		if changeTag, ok := catalogChangeTags[id]; ok {
+			info, fromCache, err := s.readVolumeInfo(ctx, id, changeTag)
 			if err != nil {
 				if rpcError := checkRPCErr(err); rpcError != nil {
 					return nil, rpcError
@@ -2077,15 +2077,15 @@ func volumeInfoObjectKey(volumeID string) string {
 	return fmt.Sprintf("volumes/%s/volumeinfo.json", volumeID)
 }
 
-func (s *Server) readVolumeInfo(ctx context.Context, volumeID, expectedVersion string) (*pb.VolumeInfo, bool, error) {
+func (s *Server) readVolumeInfo(ctx context.Context, volumeID, expectedChangeTag string) (*pb.VolumeInfo, bool, error) {
 	if s.backend == nil {
 		return &pb.VolumeInfo{}, false, nil
 	}
-	if expectedVersion != "" {
+	if expectedChangeTag != "" {
 		s.catalogCacheMu.Lock()
 		entry, ok := s.catalogCache[volumeID]
 		var cached *pb.VolumeInfo
-		if ok && entry.version == expectedVersion {
+		if ok && entry.changeTag == expectedChangeTag {
 			cached = proto.CloneOf(entry.info)
 		}
 		s.catalogCacheMu.Unlock()
@@ -2094,7 +2094,7 @@ func (s *Server) readVolumeInfo(ctx context.Context, volumeID, expectedVersion s
 		}
 	}
 	var encoded bytes.Buffer
-	readVersion, err := s.backend.GetObject(ctx, "", volumeInfoObjectKey(volumeID), 0, 0, &encoded)
+	version, err := s.backend.GetObject(ctx, "", volumeInfoObjectKey(volumeID), 0, 0, &encoded)
 	if err != nil {
 		if errors.Is(err, objectstore.ErrNotFound) {
 			s.catalogCacheMu.Lock()
@@ -2108,14 +2108,14 @@ func (s *Server) readVolumeInfo(ctx context.Context, volumeID, expectedVersion s
 	if err := protojson.Unmarshal(encoded.Bytes(), info); err != nil {
 		return nil, false, fmt.Errorf("failed to decode volume catalogue info %s: %w", volumeInfoObjectKey(volumeID), err)
 	}
-	if expectedVersion != "" && readVersion != "" {
-		s.putCachedVolumeInfo(volumeID, readVersion, info)
+	if expectedChangeTag != "" && version.ChangeTag != "" {
+		s.putCachedVolumeInfo(volumeID, version.ChangeTag, info)
 	}
 	return info, false, nil
 }
 
-func (s *Server) putCachedVolumeInfo(volumeID, version string, info *pb.VolumeInfo) {
-	if version == "" {
+func (s *Server) putCachedVolumeInfo(volumeID, changeTag string, info *pb.VolumeInfo) {
+	if changeTag == "" {
 		return
 	}
 	s.catalogCacheMu.Lock()
@@ -2124,8 +2124,8 @@ func (s *Server) putCachedVolumeInfo(volumeID, version string, info *pb.VolumeIn
 		s.catalogCache = make(map[string]cachedVolumeInfo)
 	}
 	s.catalogCache[volumeID] = cachedVolumeInfo{
-		version: version,
-		info:    proto.CloneOf(info),
+		changeTag: changeTag,
+		info:      proto.CloneOf(info),
 	}
 }
 
@@ -2133,7 +2133,7 @@ func (s *Server) pruneCatalogCache(listed map[string]string) {
 	s.catalogCacheMu.Lock()
 	defer s.catalogCacheMu.Unlock()
 	for volumeID := range s.catalogCache {
-		if version, ok := listed[volumeID]; !ok || version == "" {
+		if changeTag, ok := listed[volumeID]; !ok || changeTag == "" {
 			delete(s.catalogCache, volumeID)
 		}
 	}
@@ -2220,7 +2220,7 @@ func (s *Server) updateVolumeInfo(ctx context.Context, volumeID string, mutate f
 	if err != nil {
 		return fmt.Errorf("failed to write volume catalogue info for %s: %w", volumeID, err)
 	}
-	s.putCachedVolumeInfo(volumeID, version, info)
+	s.putCachedVolumeInfo(volumeID, version.ChangeTag, info)
 	return nil
 }
 

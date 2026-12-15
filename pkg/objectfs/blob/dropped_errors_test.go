@@ -58,9 +58,9 @@ type faultyPutBackend struct {
 	putErr  error
 }
 
-func (b *faultyPutBackend) PutObject(ctx context.Context, volumeID, key string, stream ByteStream) (string, error) {
+func (b *faultyPutBackend) PutObject(ctx context.Context, volumeID, key string, stream ByteStream) (ObjectVersion, error) {
 	if b.failPut.Load() {
-		return "", b.putErr
+		return ObjectVersion{}, b.putErr
 	}
 	return b.ObjectStorageBackend.PutObject(ctx, volumeID, key, stream)
 }
@@ -240,9 +240,9 @@ func (b *faultyReadBackend) ListObjects(ctx context.Context, volumeID, prefix st
 	return b.ObjectStorageBackend.ListObjects(ctx, volumeID, prefix)
 }
 
-func (b *faultyReadBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) (string, error) {
+func (b *faultyReadBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) (ObjectVersion, error) {
 	if b.getErr != nil {
-		return "", b.getErr
+		return ObjectVersion{}, b.getErr
 	}
 	return b.ObjectStorageBackend.GetObject(ctx, volumeID, key, offset, length, writer)
 }

@@ -19,6 +19,7 @@ package filesystemstorage
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -71,68 +72,74 @@ func (b *Backend) objectPath(volumeID, key string) string {
 	return filepath.Join(b.rootDir, filepath.FromSlash(k))
 }
 
-func (b *Backend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (string, error) {
+func (b *Backend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (blob.ObjectVersion, error) {
 	targetPath := b.objectPath(volumeID, key)
 	dir := filepath.Dir(targetPath)
 	if err := os.MkdirAll(dir, 0755); err != nil {
-		return "", fmt.Errorf("failed to create directory %s: %w", dir, err)
+		return blob.ObjectVersion{}, fmt.Errorf("failed to create directory %s: %w", dir, err)
 	}
 
 	tempFile, err := tempfile.Create(dir, ".tmp-upload-*")
 	if err != nil {
-		return "", fmt.Errorf("failed to create temp file in %s: %w", dir, err)
+		return blob.ObjectVersion{}, fmt.Errorf("failed to create temp file in %s: %w", dir, err)
 	}
 	defer tempFile.CloseAndLog(ctx)
 
 	if err := stream.Rewind(); err != nil {
-		return "", fmt.Errorf("failed to rewind stream: %w", err)
+		return blob.ObjectVersion{}, fmt.Errorf("failed to rewind stream: %w", err)
 	}
 
 	hasher := sha256.New()
 	multiWriter := io.MultiWriter(tempFile, hasher)
 	if _, err := io.Copy(multiWriter, stream); err != nil {
-		return "", fmt.Errorf("failed to write object data: %w", err)
+		return blob.ObjectVersion{}, fmt.Errorf("failed to write object data: %w", err)
 	}
 
 	if err := tempFile.Sync(); err != nil {
-		return "", fmt.Errorf("failed to fsync temp file: %w", err)
+		return blob.ObjectVersion{}, fmt.Errorf("failed to fsync temp file: %w", err)
 	}
 
 	if err := tempFile.RenameTo(targetPath); err != nil {
-		return "", fmt.Errorf("failed to rename temp file to %s: %w", targetPath, err)
+		return blob.ObjectVersion{}, fmt.Errorf("failed to rename temp file to %s: %w", targetPath, err)
 	}
 
 	if err := tempFile.Close(); err != nil {
-		return "", fmt.Errorf("failed to close temp file: %w", err)
+		return blob.ObjectVersion{}, fmt.Errorf("failed to close temp file: %w", err)
 	}
 
-	etag := fmt.Sprintf("%x", hasher.Sum(nil))
-	return etag, nil
+	return blob.ObjectVersion{
+		SHA256: hex.EncodeToString(hasher.Sum(nil)),
+	}, nil
 }
 
-func (b *Backend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) (string, error) {
+func (b *Backend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) (blob.ObjectVersion, error) {
 	targetPath := b.objectPath(volumeID, key)
 	f, err := os.Open(targetPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return "", fmt.Errorf("object %s not found in volume %s: %w: %w", key, volumeID, storeerrors.ErrNotFound, err)
+			return blob.ObjectVersion{}, fmt.Errorf("object %s not found in volume %s: %w: %w", key, volumeID, storeerrors.ErrNotFound, err)
 		}
-		return "", err
+		return blob.ObjectVersion{}, err
 	}
 	defer errutil.CloseAndLog(f, "backend object file")
 
 	st, err := f.Stat()
 	if err != nil {
-		return "", err
+		return blob.ObjectVersion{}, err
 	}
 
+	ranged := offset > 0 || length > 0
 	total := st.Size()
 	if offset >= total {
-		return "", nil
+		if ranged {
+			return blob.ObjectVersion{}, nil
+		}
+		emptySum := sha256.Sum256(nil)
+		return blob.ObjectVersion{SHA256: hex.EncodeToString(emptySum[:])}, nil
 	}
 	if offset > 0 {
 		if _, err := f.Seek(offset, io.SeekStart); err != nil {
-			return "", err
+			return blob.ObjectVersion{}, err
 		}
 	}
 
@@ -141,8 +148,17 @@ func (b *Backend) GetObject(ctx context.Context, volumeID, key string, offset, l
 		length = total - offset
 	}
 
-	_, err = io.CopyN(w, f, length)
-	return "", err
+	if ranged {
+		if _, err := io.CopyN(w, f, length); err != nil {
+			return blob.ObjectVersion{}, err
+		}
+		return blob.ObjectVersion{}, nil
+	}
+	hasher := sha256.New()
+	if _, err := io.CopyN(io.MultiWriter(w, hasher), f, length); err != nil {
+		return blob.ObjectVersion{}, err
+	}
+	return blob.ObjectVersion{SHA256: hex.EncodeToString(hasher.Sum(nil))}, nil
 }
 
 func (b *Backend) DeleteObject(ctx context.Context, volumeID, key string) error {

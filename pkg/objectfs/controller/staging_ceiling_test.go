@@ -669,7 +669,7 @@ type firstPutFailsBackend struct {
 	failedOnce  sync.Once
 }
 
-func (b *firstPutFailsBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (string, error) {
+func (b *firstPutFailsBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (blob.ObjectVersion, error) {
 	var shouldFail bool
 	b.failedOnce.Do(func() {
 		shouldFail = true
@@ -685,10 +685,10 @@ func (b *firstPutFailsBackend) PutObject(ctx context.Context, volumeID, key stri
 			select {
 			case <-b.gateRelease:
 			case <-ctx.Done():
-				return "", ctx.Err()
+				return blob.ObjectVersion{}, ctx.Err()
 			}
 		}
-		return "", errors.New("injected backend upload error")
+		return blob.ObjectVersion{}, errors.New("injected backend upload error")
 	}
 	return b.recordingBackend.PutObject(ctx, volumeID, key, stream)
 }
@@ -1000,7 +1000,7 @@ func newTokenGateBackend(base ObjectStorageBackend) *tokenGateBackend {
 	}
 }
 
-func (b *tokenGateBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (string, error) {
+func (b *tokenGateBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (blob.ObjectVersion, error) {
 	isPack := strings.HasSuffix(key, ".pack") || strings.Contains(key, "blobs/")
 	if isPack {
 		b.uploadEntered <- struct{}{}
@@ -1008,7 +1008,7 @@ func (b *tokenGateBackend) PutObject(ctx context.Context, volumeID, key string, 
 		case <-b.uploadTokens:
 		case <-b.releaseAll:
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return blob.ObjectVersion{}, ctx.Err()
 		}
 	}
 	return b.recordingBackend.PutObject(ctx, volumeID, key, stream)
@@ -1272,14 +1272,14 @@ type failPacksCountingBackend struct {
 	uploadAttempts int
 }
 
-func (b *failPacksCountingBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (string, error) {
+func (b *failPacksCountingBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (blob.ObjectVersion, error) {
 	b.mu.Lock()
 	isPack := strings.HasSuffix(key, ".pack") || strings.Contains(key, "blobs/")
 	if isPack {
 		b.uploadAttempts++
 		if b.failPacks {
 			b.mu.Unlock()
-			return "", errors.New("injected backend upload error")
+			return blob.ObjectVersion{}, errors.New("injected backend upload error")
 		}
 	}
 	b.mu.Unlock()

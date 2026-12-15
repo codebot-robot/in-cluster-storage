@@ -355,9 +355,9 @@ type faultyPutBackend struct {
 	failPut atomic.Bool
 }
 
-func (b *faultyPutBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (string, error) {
+func (b *faultyPutBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (objectstore.ObjectVersion, error) {
 	if b.failPut.Load() && !strings.HasPrefix(key, "streams/") {
-		return "", errors.New("injected backend put failure")
+		return objectstore.ObjectVersion{}, errors.New("injected backend put failure")
 	}
 	return b.Backend.PutObject(ctx, volumeID, key, stream)
 }
@@ -525,9 +525,9 @@ func (b *snapshotFaultBackend) ListObjects(ctx context.Context, volumeID, prefix
 	return b.Backend.ListObjects(ctx, volumeID, prefix)
 }
 
-func (b *snapshotFaultBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) (string, error) {
+func (b *snapshotFaultBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) (objectstore.ObjectVersion, error) {
 	if b.failGet.Load() {
-		return "", fmt.Errorf("injected get failure: %w", objectstore.ErrUnavailable)
+		return objectstore.ObjectVersion{}, fmt.Errorf("injected get failure: %w", objectstore.ErrUnavailable)
 	}
 	return b.Backend.GetObject(ctx, volumeID, key, offset, length, writer)
 }
@@ -621,12 +621,12 @@ type snapshotSyncFaultBackend struct {
 	snapshotPuts atomic.Int32
 }
 
-func (b *snapshotSyncFaultBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (string, error) {
+func (b *snapshotSyncFaultBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (objectstore.ObjectVersion, error) {
 	if strings.HasPrefix(key, "streams/") && strings.Contains(key, "/snapshots/") {
 		b.snapshotPuts.Add(1)
 	}
 	if b.failPackPut.Load() && !strings.HasPrefix(key, "streams/") {
-		return "", fmt.Errorf("injected pack upload failure: %w", objectstore.ErrUnavailable)
+		return objectstore.ObjectVersion{}, fmt.Errorf("injected pack upload failure: %w", objectstore.ErrUnavailable)
 	}
 	return b.Backend.PutObject(ctx, volumeID, key, stream)
 }

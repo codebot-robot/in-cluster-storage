@@ -43,13 +43,13 @@ type unavailablePutBackend struct {
 	putFailed   chan struct{}
 }
 
-func (b *unavailablePutBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (string, error) {
+func (b *unavailablePutBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (objectstore.ObjectVersion, error) {
 	if b.unavailable.Load() {
 		select {
 		case b.putFailed <- struct{}{}:
 		default:
 		}
-		return "", fmt.Errorf("simulated object store outage: %w", objectstore.ErrUnavailable)
+		return objectstore.ObjectVersion{}, fmt.Errorf("simulated object store outage: %w", objectstore.ErrUnavailable)
 	}
 	return b.ObjectStorageBackend.PutObject(ctx, volumeID, key, stream)
 }

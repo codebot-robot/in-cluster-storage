@@ -18,6 +18,8 @@ package inmemorystorage
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"sort"
@@ -31,16 +33,16 @@ import (
 )
 
 type memoryObject struct {
-	data    []byte
-	modTime time.Time
-	version string
+	data      []byte
+	modTime   time.Time
+	changeTag string
 }
 
 // Backend is an in-memory implementation of ObjectStorageBackend.
 type Backend struct {
-	mu          sync.RWMutex
-	nextVersion uint64
-	objects     map[string]memoryObject // key: volumeID + "/" + key
+	mu            sync.RWMutex
+	nextChangeTag uint64
+	objects       map[string]memoryObject // key: volumeID + "/" + key
 }
 
 // New creates a new in-memory object storage backend.
@@ -62,52 +64,68 @@ func (backend *Backend) storageKey(volumeID, key string) string {
 	return fmt.Sprintf("%s/%s", volumeID, key)
 }
 
-func (backend *Backend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (string, error) {
+func (backend *Backend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (blob.ObjectVersion, error) {
 	backend.mu.Lock()
 	defer backend.mu.Unlock()
 
 	storageKey := backend.storageKey(volumeID, key)
 	if err := stream.Rewind(); err != nil {
-		return "", err
+		return blob.ObjectVersion{}, err
 	}
-	buf, err := io.ReadAll(stream)
+	data, err := io.ReadAll(stream)
 	if err != nil {
-		return "", err
+		return blob.ObjectVersion{}, err
 	}
-	backend.nextVersion++
-	version := strconv.FormatUint(backend.nextVersion, 10)
+	sum := sha256.Sum256(data)
+	backend.nextChangeTag++
+	changeTag := strconv.FormatUint(backend.nextChangeTag, 10)
 	backend.objects[storageKey] = memoryObject{
-		data:    buf,
-		modTime: time.Now().UTC(),
-		version: version,
+		data:      data,
+		modTime:   time.Now().UTC(),
+		changeTag: changeTag,
 	}
 
-	return version, nil
+	return blob.ObjectVersion{
+		SHA256:    hex.EncodeToString(sum[:]),
+		ChangeTag: changeTag,
+	}, nil
 }
 
-func (backend *Backend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) (string, error) {
+func (backend *Backend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) (blob.ObjectVersion, error) {
 	backend.mu.RLock()
 	defer backend.mu.RUnlock()
 
 	storageKey := backend.storageKey(volumeID, key)
 	obj, ok := backend.objects[storageKey]
 	if !ok {
-		return "", fmt.Errorf("object %s not found in volume %s: %w", key, volumeID, storeerrors.ErrNotFound)
+		return blob.ObjectVersion{}, fmt.Errorf("object %s not found in volume %s: %w", key, volumeID, storeerrors.ErrNotFound)
 	}
 
+	ranged := offset > 0 || length > 0
 	total := int64(len(obj.data))
 	if offset >= total {
-		return obj.version, nil
+		version := blob.ObjectVersion{ChangeTag: obj.changeTag}
+		if !ranged {
+			emptySum := sha256.Sum256(nil)
+			version.SHA256 = hex.EncodeToString(emptySum[:])
+		}
+		return version, nil
 	}
 	end := offset + length
 	if length <= 0 || end > total {
 		end = total
 	}
 
-	if _, err := w.Write(obj.data[offset:end]); err != nil {
-		return "", err
+	slice := obj.data[offset:end]
+	if _, err := w.Write(slice); err != nil {
+		return blob.ObjectVersion{}, err
 	}
-	return obj.version, nil
+	version := blob.ObjectVersion{ChangeTag: obj.changeTag}
+	if !ranged {
+		sum := sha256.Sum256(slice)
+		version.SHA256 = hex.EncodeToString(sum[:])
+	}
+	return version, nil
 }
 
 func (backend *Backend) DeleteObject(ctx context.Context, volumeID, key string) error {
@@ -136,7 +154,7 @@ func (backend *Backend) ListObjects(ctx context.Context, volumeID, prefix string
 				Key:          storageKey,
 				Size:         int64(len(obj.data)),
 				LastModified: obj.modTime,
-				Version:      obj.version,
+				ChangeTag:    obj.changeTag,
 			})
 		}
 	}

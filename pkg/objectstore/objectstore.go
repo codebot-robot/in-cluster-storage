@@ -48,21 +48,27 @@ var (
 	ErrUnavailable = storeerrors.ErrUnavailable
 )
 
+// ObjectVersion identifies the content and change tag reported by PutObject and GetObject.
+type ObjectVersion = blob.ObjectVersion
+
 // ObjectEntry represents an object entry returned by ListObjects.
 type ObjectEntry = blob.ObjectEntry
 
 // Backend defines the common interface for object storage persistence.
 type Backend interface {
 	// PutObject atomically uploads the provided byte stream to the object store at the given key
-	// scoped to volumeID. It returns an ETag or generation identifier for the written object.
-	PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (etag string, err error)
+	// scoped to volumeID. It returns the SHA-256 of the written bytes and the store's change tag
+	// for the written object (matching ObjectEntry.ChangeTag, or empty when unknown).
+	PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (ObjectVersion, error)
 
 	// GetObject retrieves the object (or a byte range if offset/length > 0) and writes its contents to w.
-	// It returns the opaque version identifier of the object read (matching PutObject and
-	// ObjectEntry.Version), or an empty string when the backend does not report one.
+	// A whole-object read (offset == 0 and length == 0) returns the content SHA-256; a ranged read
+	// (offset > 0 or length > 0) does not hash and leaves SHA256 empty. It also returns the store's
+	// change tag (matching PutObject and ObjectEntry.ChangeTag, or empty when the backend does not
+	// report one or for a read at or past the end of the object).
 	// If the object does not exist, an error is returned. If offset is at or beyond the end of the object,
 	// zero bytes are written without error.
-	GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) (version string, err error)
+	GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) (ObjectVersion, error)
 
 	// DeleteObject deletes the object located at the given key scoped to volumeID.
 	// If the object does not exist, DeleteObject succeeds idempotently.

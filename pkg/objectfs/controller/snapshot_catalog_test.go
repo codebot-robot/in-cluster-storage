@@ -75,10 +75,10 @@ func (b *catalogTestBackend) setFault(rule *faultRule, contains string, err erro
 	*rule = faultRule{contains: contains, err: err, once: once}
 }
 
-func (b *catalogTestBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) (string, error) {
+func (b *catalogTestBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) (objectstore.ObjectVersion, error) {
 	b.getCount.Add(1)
 	if err := b.checkFault(&b.failGet, key); err != nil {
-		return "", err
+		return objectstore.ObjectVersion{}, err
 	}
 	return b.Backend.GetObject(ctx, volumeID, key, offset, length, w)
 }
@@ -91,9 +91,9 @@ func (b *catalogTestBackend) ListObjects(ctx context.Context, volumeID, prefix s
 	return b.Backend.ListObjects(ctx, volumeID, prefix)
 }
 
-func (b *catalogTestBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (string, error) {
+func (b *catalogTestBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (objectstore.ObjectVersion, error) {
 	if err := b.checkFault(&b.failPut, key); err != nil {
-		return "", err
+		return objectstore.ObjectVersion{}, err
 	}
 	return b.Backend.PutObject(ctx, volumeID, key, stream)
 }
