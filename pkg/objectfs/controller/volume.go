@@ -1835,7 +1835,6 @@ var metadataStreamTypes = []metadataStreamType{
 	{message: &pb.Content{}, keyFields: []int32{1}},
 	{message: &pb.VolumeStats{}, keyFields: []int32{1}},
 	{message: &pb.XAttr{}, keyFields: pb.XAttrPrimaryKey.FieldNumbers()},
-	{message: &pb.VolumeInfo{}, keyFields: pb.VolumeInfoPrimaryKey.FieldNumbers()},
 }
 
 func registerMetadataTypes(writer *sds.Writer) error {
@@ -2856,8 +2855,6 @@ func (v *Volume) scanLimitSQLiteRowsLocked(ctx context.Context, tx *sds.Tx, type
 				pk = pb.FileChunkPrimaryKey
 			case "objectfs.v1alpha1.XAttr":
 				pk = pb.XAttrPrimaryKey
-			case VolumeInfoTypeName:
-				pk = pb.VolumeInfoPrimaryKey
 			}
 			if pk != nil {
 				k, err := pk.Extract(msg)
