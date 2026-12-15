@@ -483,23 +483,46 @@ goroutine 42 [sleep]:
 }
 
 func TestOutageTracker_RecordResult(t *testing.T) {
+	base := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
 	cases := []struct {
-		name    string
-		out     string
-		err     error
-		wantEIO int
+		name           string
+		setup          func(*outageTracker)
+		now            time.Time
+		out            string
+		err            error
+		wantEIO        int
+		wantUnexpected int
 	}{
 		{
 			name:    "musl I/O error counted",
+			setup:   func(tracker *outageTracker) { tracker.startOutageAt(base) },
 			out:     "dd: /data/ckpt/f_1.bin: I/O error\ncommand terminated with exit code 1",
 			err:     fmt.Errorf("exit status 1"),
 			wantEIO: 1,
 		},
 		{
-			name:    "non-EIO error ignored",
-			out:     "sha256sum: can't open '/data/churn/dir_1/file1.bin': No such file or directory",
-			err:     fmt.Errorf("exit status 1"),
-			wantEIO: 0,
+			name:           "non-EIO error inside outage recorded",
+			setup:          func(tracker *outageTracker) { tracker.startOutageAt(base) },
+			out:            "sha256sum: can't open '/data/churn/dir_1/file1.bin': No such file or directory",
+			err:            fmt.Errorf("exit status 1"),
+			wantUnexpected: 1,
+		},
+		{
+			name:           "non-EIO error outside outage recorded",
+			out:            "sha256sum: can't open '/data/churn/dir_1/file1.bin': No such file or directory",
+			err:            fmt.Errorf("exit status 1"),
+			wantUnexpected: 1,
+		},
+		{
+			name: "EIO after recovery bound recorded",
+			setup: func(tracker *outageTracker) {
+				tracker.startOutageAt(base)
+				tracker.endOutageAt(base.Add(10*time.Second), 5*time.Second)
+			},
+			now:            base.Add(16 * time.Second),
+			out:            "dd: /data/ckpt/f_1.bin: I/O error",
+			err:            fmt.Errorf("exit status 1"),
+			wantUnexpected: 1,
 		},
 		{
 			name:    "nil error ignored",
@@ -512,10 +535,20 @@ func TestOutageTracker_RecordResult(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var tracker outageTracker
-			tracker.StartOutage()
-			tracker.RecordResult("step", tc.out, tc.err)
-			if tracker.eioDuringOutage != tc.wantEIO || tracker.eioOutsideOutage != 0 {
-				t.Fatalf("got (during=%d, outside=%d), want (during=%d, outside=0)", tracker.eioDuringOutage, tracker.eioOutsideOutage, tc.wantEIO)
+			if tc.setup != nil {
+				tc.setup(&tracker)
+			}
+			now := tc.now
+			if now.IsZero() {
+				now = base
+			}
+			detail := tracker.recordResultAt(now, "step", tc.out, tc.err)
+			if tracker.eioDuringOutage != tc.wantEIO || len(tracker.unexpectedErrors) != tc.wantUnexpected {
+				t.Fatalf("got (during=%d, unexpected=%d), want (during=%d, unexpected=%d)",
+					tracker.eioDuringOutage, len(tracker.unexpectedErrors), tc.wantEIO, tc.wantUnexpected)
+			}
+			if (detail != "") != (tc.wantUnexpected > 0) {
+				t.Fatalf("got detail=%q, wantUnexpected=%d", detail, tc.wantUnexpected)
 			}
 		})
 	}

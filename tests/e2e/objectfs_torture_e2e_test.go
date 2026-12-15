@@ -47,7 +47,6 @@ type outageTracker struct {
 	recoveryWindowEnd time.Time
 	completedWindows  []outageWindow
 	eioDuringOutage   int
-	eioOutsideOutage  int
 	unexpectedErrors  []string
 }
 
@@ -137,9 +136,16 @@ func (ot *outageTracker) IsInOutageWindow() bool {
 	return false
 }
 
-func (ot *outageTracker) RecordResult(stepName, out string, err error) {
+// RecordResult classifies a workload step error against the current outage
+// window. Only EIO during an outage window (plus recovery bound) is tolerated;
+// any other error is recorded as unexpected and returned for logging.
+func (ot *outageTracker) RecordResult(stepName, out string, err error) string {
+	return ot.recordResultAt(time.Now(), stepName, out, err)
+}
+
+func (ot *outageTracker) recordResultAt(now time.Time, stepName, out string, err error) string {
 	if err == nil {
-		return
+		return ""
 	}
 	isEIO := strings.Contains(err.Error(), "Input/output error") ||
 		strings.Contains(out, "Input/output error") ||
@@ -150,16 +156,14 @@ func (ot *outageTracker) RecordResult(stepName, out string, err error) {
 
 	ot.mu.Lock()
 	defer ot.mu.Unlock()
-	if isEIO {
-		now := time.Now()
-		inWindow := ot.inOutage || (!ot.outageEnd.IsZero() && now.Before(ot.recoveryWindowEnd))
-		if inWindow {
-			ot.eioDuringOutage++
-		} else {
-			ot.eioOutsideOutage++
-			ot.unexpectedErrors = append(ot.unexpectedErrors, fmt.Sprintf("%s at %s: %v (out: %s)", stepName, now.Format(time.RFC3339), err, strings.TrimSpace(out)))
-		}
+	inWindow := ot.inOutage || (!ot.outageEnd.IsZero() && now.Before(ot.recoveryWindowEnd))
+	if inWindow && isEIO {
+		ot.eioDuringOutage++
+		return ""
 	}
+	detail := fmt.Sprintf("%s at %s (in_outage=%t): %v (out: %s)", stepName, now.Format(time.RFC3339), inWindow, err, strings.TrimSpace(out))
+	ot.unexpectedErrors = append(ot.unexpectedErrors, detail)
+	return detail
 }
 
 func runInPodWithDeadline(ctx context.Context, h *Harness, pod, stepName string, timeout time.Duration, tracker *outageTracker, cmd ...string) (string, error) {
@@ -1053,6 +1057,21 @@ spec:
 		}
 	}
 
+	handleStepError := func(stepName, output string, err error) bool {
+		if testCtx.Err() != nil {
+			return true
+		}
+		if strings.Contains(err.Error(), "HANG_DETECTED") {
+			dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
+			recordFatal(fmt.Errorf("Invariant 1 violated: %v", err))
+			return true
+		}
+		if detail := tracker.RecordResult(stepName, output, err); detail != "" {
+			t.Logf("[%s] Unexpected workload error: %s", time.Now().Format("15:04:05"), detail)
+		}
+		return false
+	}
+
 	// -------------------------------------------------------------------------
 	// Workload 2: Metadata churn on Node 1 (untar-plus-rename-plus-delete)
 	//
@@ -1071,6 +1090,8 @@ spec:
 
 	var churnMu sync.RWMutex
 	var latestChurn *churnState
+	var churnVerifyingStep int
+	var churnSteps int
 
 	if _, err := h.RunInPod(pod1Name, "default", "/bin/sh", "-c", "rm -rf /data/churn /tmp/churn_src && mkdir -p /data/churn /tmp/churn_src"); err != nil {
 		t.Fatalf("Failed to initialize /data/churn on %s: %v", pod1Name, err)
@@ -1082,6 +1103,7 @@ spec:
 	go func() {
 		defer churnWg.Done()
 		step := 0
+		var pendingChurnDeletes []int
 		for {
 			select {
 			case <-churnStop:
@@ -1089,6 +1111,26 @@ spec:
 			default:
 			}
 			step++
+			pendingChurnDeletes = append(pendingChurnDeletes, step)
+
+			churnMu.RLock()
+			pinnedStep := churnVerifyingStep
+			latestStep := 0
+			if latestChurn != nil {
+				latestStep = latestChurn.step
+			}
+			churnMu.RUnlock()
+
+			var removeCommands strings.Builder
+			var remainingDeletes []int
+			for _, candidate := range pendingChurnDeletes {
+				if candidate <= step-3 && candidate != pinnedStep && candidate != latestStep {
+					fmt.Fprintf(&removeCommands, "rm -rf /data/churn/dir_%d\n", candidate)
+				} else {
+					remainingDeletes = append(remainingDeletes, candidate)
+				}
+			}
+
 			stepName := fmt.Sprintf("churn_step_%d", step)
 			churnCmd := fmt.Sprintf(`
 set -e
@@ -1101,29 +1143,23 @@ h2=$(sha256sum "$src2" | awk '{print $1}')
 mkdir -p /data/churn/dir_%d/sub
 dd if="$src1" of=/data/churn/dir_%d/file1.bin bs=1k conv=fsync status=none
 dd if="$src2" of=/data/churn/dir_%d/sub/file2.bin bs=2k conv=fsync status=none
-ln -s file1.bin /data/churn/dir_%d/sym1 2>/dev/null || true
+ln -s file1.bin /data/churn/dir_%d/sym1
 mv /data/churn/dir_%d/sub/file2.bin /data/churn/dir_%d/sub/file2_renamed.bin
 sync /data/churn/dir_%d/sub/file2_renamed.bin
-if [ %d -gt 3 ]; then
-  old=%d
-  rm -rf /data/churn/dir_$old
-fi
-sync /data/churn
+%ssync /data/churn
 rm -f "$src1" "$src2"
 echo "$h1 $h2"
-`, step, step, step, step, step, step, step, step, step-3)
+`, step, step, step, step, step, step, step, removeCommands.String())
 
 			out, err := runInPodWithDeadline(testCtx, h, pod1Name, stepName, stepDeadline, tracker, "/bin/sh", "-c", churnCmd)
-			tracker.RecordResult(stepName, out, err)
 			if err != nil {
-				if strings.Contains(err.Error(), "HANG_DETECTED") {
-					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-					recordFatal(fmt.Errorf("Invariant 1 violated: %v", err))
+				if handleStepError(stepName, out, err) {
 					return
 				}
 				time.Sleep(500 * time.Millisecond)
 				continue
 			}
+			pendingChurnDeletes = remainingDeletes
 
 			fields := strings.Fields(strings.TrimSpace(out))
 			if len(fields) != 2 || len(fields[0]) != 64 || len(fields[1]) != 64 {
@@ -1138,6 +1174,7 @@ echo "$h1 $h2"
 				file2Hash: fields[1],
 			}
 			churnMu.Unlock()
+			churnSteps++
 			time.Sleep(200 * time.Millisecond)
 		}
 	}()
@@ -1152,6 +1189,8 @@ echo "$h1 $h2"
 
 	var manifestMu sync.RWMutex
 	manifest := make(map[string]string)
+	var manifestEntries []durabilityEntry
+	var writerSteps int
 
 	if _, err := h.RunInPod(pod1Name, "default", "/bin/sh", "-c", "rm -rf /data/ckpt /tmp/ckpt_src && mkdir -p /data/ckpt /tmp/ckpt_src"); err != nil {
 		t.Fatalf("Failed to initialize /data/ckpt on %s: %v", pod1Name, err)
@@ -1184,11 +1223,8 @@ echo "$hash"
 `, fullPath)
 
 			out, err := runInPodWithDeadline(testCtx, h, pod1Name, stepName, stepDeadline, tracker, "/bin/sh", "-c", writeCmd)
-			tracker.RecordResult(stepName, out, err)
 			if err != nil {
-				if strings.Contains(err.Error(), "HANG_DETECTED") {
-					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-					recordFatal(fmt.Errorf("Invariant 1 violated: %v", err))
+				if handleStepError(stepName, out, err) {
 					return
 				}
 				time.Sleep(500 * time.Millisecond)
@@ -1203,17 +1239,22 @@ echo "$hash"
 			}
 			manifestMu.Lock()
 			manifest[relPath] = hash
+			manifestEntries = append(manifestEntries, durabilityEntry{path: relPath, hash: hash})
 			manifestMu.Unlock()
+			writerSteps++
 			time.Sleep(300 * time.Millisecond)
 		}
 	}()
+
+	var readerCheckpointSteps int
+	var readerChurnSteps int
 
 	readerStop := make(chan struct{})
 	var readerWg sync.WaitGroup
 	readerWg.Add(1)
 	go func() {
 		defer readerWg.Done()
-		checkedIndex := 0
+		checkedCheckpoints := make(map[string]bool)
 		for {
 			select {
 			case <-readerStop:
@@ -1224,25 +1265,19 @@ echo "$hash"
 			// 1. Cross-node reader: read manifest files via dd & sha256sum (plain read(2), not cat #278)
 			manifestMu.RLock()
 			var toCheck []durabilityEntry
-			keys := make([]string, 0, len(manifest))
-			for k := range manifest {
-				keys = append(keys, k)
-			}
-			for i := checkedIndex; i < len(keys); i++ {
-				k := keys[i]
-				toCheck = append(toCheck, durabilityEntry{path: k, hash: manifest[k]})
+			for _, entry := range manifestEntries {
+				if !checkedCheckpoints[entry.path] {
+					toCheck = append(toCheck, entry)
+				}
 			}
 			manifestMu.RUnlock()
 
 			for _, entry := range toCheck {
 				stepName := fmt.Sprintf("reader_check_%s", entry.path)
-				readCmd := fmt.Sprintf("dd if=/data/%s of=/tmp/reader.bin bs=4k status=none && sha256sum /tmp/reader.bin | awk '{print $1}'", entry.path)
+				readCmd := fmt.Sprintf("set -e\ndd if=/data/%s of=/tmp/reader.bin bs=4k status=none\nh=$(sha256sum /tmp/reader.bin)\necho \"${h%% *}\"", entry.path)
 				out, err := runInPodWithDeadline(testCtx, h, pod2Name, stepName, stepDeadline, tracker, "/bin/sh", "-c", readCmd)
-				tracker.RecordResult(stepName, out, err)
 				if err != nil {
-					if strings.Contains(err.Error(), "HANG_DETECTED") {
-						dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-						recordFatal(fmt.Errorf("Invariant 1 violated: %v", err))
+					if handleStepError(stepName, out, err) {
 						return
 					}
 					continue
@@ -1253,13 +1288,17 @@ echo "$hash"
 					recordFatal(fmt.Errorf("Invariant 3 violated (Cross-node durability): %s expected %s, got %s", entry.path, entry.hash, gotHash))
 					return
 				}
-				checkedIndex++
+				checkedCheckpoints[entry.path] = true
+				readerCheckpointSteps++
 			}
 
 			// 2. Cross-node reader: verify committed churn tree against recorded expected state
-			churnMu.RLock()
+			churnMu.Lock()
 			snapChurn := latestChurn
-			churnMu.RUnlock()
+			if snapChurn != nil {
+				churnVerifyingStep = snapChurn.step
+			}
+			churnMu.Unlock()
 
 			if snapChurn != nil {
 				stepName := fmt.Sprintf("reader_churn_verify_step_%d", snapChurn.step)
@@ -1271,14 +1310,17 @@ echo "$hash"
 
 				verifyCmd := fmt.Sprintf(`
 set -e
+stat %s >/dev/null
 [ -d %s ]
 h1=$(sha256sum %s) && h1=${h1%% *}
 h2=$(sha256sum %s) && h2=${h2%% *}
 echo "$h1 $h2"
-`, checkDir, f1Path, f2Path)
+`, checkDir, checkDir, f1Path, f2Path)
 
 				out, err := runInPodWithDeadline(testCtx, h, pod2Name, stepName, stepDeadline, tracker, "/bin/sh", "-c", verifyCmd)
-				tracker.RecordResult(stepName, out, err)
+				churnMu.Lock()
+				churnVerifyingStep = 0
+				churnMu.Unlock()
 				if err == nil {
 					fields := strings.Fields(strings.TrimSpace(out))
 					if len(fields) == 2 {
@@ -1292,10 +1334,11 @@ echo "$h1 $h2"
 							recordFatal(fmt.Errorf("Invariant 3 / Churn verification failed: %s expected hash %s, got %s", f2Path, expectedF2, fields[1]))
 							return
 						}
+						readerChurnSteps++
+					} else if handleStepError(stepName, out, fmt.Errorf("unexpected churn verify output (%d fields)", len(fields))) {
+						return
 					}
-				} else if strings.Contains(err.Error(), "HANG_DETECTED") {
-					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-					recordFatal(fmt.Errorf("Invariant 1 violated: %v", err))
+				} else if handleStepError(stepName, out, err) {
 					return
 				}
 			}
@@ -1602,14 +1645,23 @@ disruptionLoop:
 
 	// -------------------------------------------------------------------------
 	// Invariant 4: Bounded failure during outages (EIO only during outage window)
+	// and shell workload progress
 	// -------------------------------------------------------------------------
-	t.Logf("Checking Invariant 4 (Bounded failure during outages)...")
-	t.Logf("Outage EIO count: %d during outage window (expected), %d outside outage window", tracker.eioDuringOutage, tracker.eioOutsideOutage)
-	if tracker.eioOutsideOutage > 0 {
+	t.Logf("Checking Invariant 4 (Bounded failure during outages and shell workload progress)...")
+	t.Logf("Shell workload summary: churn=%d writer=%d reader_checkpoints=%d reader_churn=%d eio_during_outage=%d unexpected_errors=%d",
+		churnSteps, writerSteps, readerCheckpointSteps, readerChurnSteps, tracker.eioDuringOutage, len(tracker.unexpectedErrors))
+	if len(tracker.unexpectedErrors) > 0 {
 		dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-		t.Fatalf("Invariant 4 violated: observed %d EIO errors outside outage window:\n%s", tracker.eioOutsideOutage, strings.Join(tracker.unexpectedErrors, "\n"))
+		t.Fatalf("Invariant 4 violated: observed %d unexpected shell workload errors:\n%s",
+			len(tracker.unexpectedErrors), strings.Join(tracker.unexpectedErrors, "\n"))
 	}
-	t.Logf("Invariant 4: PASS (all EIO errors strictly bounded to outage window)")
+	minSteps := max(1, int(duration/time.Minute))
+	if churnSteps < minSteps || writerSteps < minSteps || readerCheckpointSteps < minSteps || readerChurnSteps < minSteps {
+		dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
+		t.Fatalf("Invariant 4 violated: shell workload progress below minimum %d for %v (churn=%d, writer=%d, reader_checkpoints=%d, reader_churn=%d)",
+			minSteps, duration, churnSteps, writerSteps, readerCheckpointSteps, readerChurnSteps)
+	}
+	t.Logf("Invariant 4: PASS (all errors strictly EIO within outage windows; all shell workloads met progress minimum)")
 
 	// -------------------------------------------------------------------------
 	// Take final snapshot and create fresh mount verifier pod
@@ -1679,6 +1731,10 @@ spec:
 			t.Fatalf("Invariant 3 violated: file %s hash mismatch on fresh mount: expected %s, got %s", relPath, expectedHash, gotHash)
 		}
 		durabilityChecked++
+	}
+	if durabilityChecked == 0 {
+		dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
+		t.Fatalf("Invariant 3 violated: verified 0 checkpointed files on fresh cross-node mount")
 	}
 	t.Logf("Invariant 3: PASS (%d checkpointed files verified with exact matching hashes on fresh cross-node mount; snapshot restore path pending #320)", durabilityChecked)
 
