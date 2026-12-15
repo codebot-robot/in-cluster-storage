@@ -7827,7 +7827,6 @@ func TestMetadataStreamRegisteredTypeIDs(t *testing.T) {
 		"objectfs.v1alpha1.Content":     19,
 		"objectfs.v1alpha1.VolumeStats": 20,
 		"objectfs.v1alpha1.XAttr":       21,
-		"objectfs.v1alpha1.VolumeInfo":  22,
 	}
 
 	reg := vol.metadataStream.Registry()
@@ -7840,6 +7839,12 @@ func TestMetadataStreamRegisteredTypeIDs(t *testing.T) {
 		if def.GetId() != wantID {
 			t.Errorf("type %s has ID %d, want pinned ID %d (new types must be appended, never inserted)", typeName, def.GetId(), wantID)
 		}
+	}
+	if definition, _, ok := reg.LookupByName(VolumeInfoTypeName); ok {
+		t.Errorf("type %s should not be registered on new volumes, got ID %d", VolumeInfoTypeName, definition.GetId())
+	}
+	if definition, _, ok := vol.metadataView.Index().Registry().LookupByName(VolumeInfoTypeName); ok {
+		t.Errorf("type %s should not be registered in index registry on new volumes, got ID %d", VolumeInfoTypeName, definition.GetId())
 	}
 }
 

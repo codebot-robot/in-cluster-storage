@@ -36,6 +36,9 @@ import (
 
 func insertLegacyVolumeInfoRow(t *testing.T, vol *Volume, volumeID string) {
 	t.Helper()
+	if _, err := vol.metadataStream.RegisterType(&pb.VolumeInfo{}, pb.VolumeInfoPrimaryKey.FieldNumbers()...); err != nil {
+		t.Fatalf("register legacy VolumeInfo failed: %v", err)
+	}
 	tx := vol.metadataStream.Begin()
 	if _, err := tx.Insert(t.Context(), &pb.VolumeInfo{VolumeId: volumeID, ConsistencyMode: pb.ConsistencyMode_CLOSE_TO_OPEN}); err != nil {
 		t.Fatalf("insert legacy VolumeInfo failed: %v", err)
