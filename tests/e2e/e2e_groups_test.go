@@ -823,3 +823,47 @@ func TestOTelDisabledWhenArtifactsUnset(t *testing.T) {
 		t.Fatalf("otelArtifactsDirectory = %q; want %q", gotDirectory, wantDirectory)
 	}
 }
+
+func TestParseFsxOperations(t *testing.T) {
+	cases := []struct {
+		log  string
+		want int64
+	}{
+		{"Seed set to 42\n200 read\t0x0 thru 0x10\nAll 12955 operations completed A-OK!\n", 12955},
+		{"200 write\t0x0 thru 0x10\nREAD BAD DATA\nLOG DUMP (1423 total operations):\n1(1 mod 256): WRITE\n", 1423},
+		{"800 mapread\t0x0 thru 0x10\nsignal 15\ntestcalls = 1049\n", 1049},
+		{"200 read\t0x0 thru 0x10\n600 punch\tfrom 0x0 to 0x10\nfsx: domapwrite: ftruncate: Input/output error\n", 600},
+		{"Seed set to 42\n/data/fsx_n1_0.bin: Input/output error\n", 0},
+	}
+	for _, testCase := range cases {
+		if got := parseFsxOperations(testCase.log); got != testCase.want {
+			t.Errorf("parseFsxOperations(%q) = %d; want %d", testCase.log, got, testCase.want)
+		}
+	}
+}
+
+func TestLastLinesAndWriteFsxArtifact(t *testing.T) {
+	if got := lastLines("", 5); got != "" {
+		t.Fatalf("lastLines empty = %q; want empty", got)
+	}
+	if got := lastLines("a\nb\n", 5); got != "a\nb" {
+		t.Fatalf("lastLines shorter = %q; want %q", got, "a\nb")
+	}
+	if got := lastLines("1\n2\n3\n4\n", 2); got != "3\n4" {
+		t.Fatalf("lastLines truncated = %q; want %q", got, "3\n4")
+	}
+
+	artifactsDirectory := t.TempDir()
+	t.Setenv("ARTIFACTS", artifactsDirectory)
+	wantDirectory := filepath.Join(artifactsDirectory, "torture-fsx-logs")
+	for _, want := range []struct{ name, body string }{
+		{"fsx_n1_0.log", "All 42 operations completed A-OK!\n"},
+		{"fsx_n1_0.bin.fsxops", "write 0x0 0x10 0x0\n"},
+	} {
+		path := writeFsxArtifact(t, "/unused", want.name, want.body)
+		data, err := os.ReadFile(path)
+		if filepath.Dir(path) != wantDirectory || filepath.Base(path) != want.name || err != nil || string(data) != want.body {
+			t.Fatalf("writeFsxArtifact(%s) = %q (%q, err=%v); want %s", want.name, path, string(data), err, filepath.Join(wantDirectory, want.name))
+		}
+	}
+}
