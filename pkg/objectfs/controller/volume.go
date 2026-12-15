@@ -4750,7 +4750,7 @@ func (v *Volume) GetManifest(ctx context.Context, inodeID uint64) (*pb.GetManife
 
 	var chunkSHAs []string
 	var chunkPackTimes []int64
-	if total > 0 {
+	if total > 0 && len(inlineData) == 0 {
 		numChunks := int((total + int64(cs) - 1) / int64(cs))
 		chunkSHAs = make([]string, numChunks)
 		chunkPackTimes = make([]int64, numChunks)
