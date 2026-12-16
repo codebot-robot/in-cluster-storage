@@ -86,7 +86,7 @@ func (v *Volume) hasPendingInodeDataLocked(inodeID uint64) bool {
 		return true
 	}
 	if v.currentSync != nil {
-		_, inFlight := v.currentSync.syncingInodes[inodeID]
+		_, inFlight := v.currentSync.frozenFiles[inodeID]
 		return inFlight
 	}
 	return false

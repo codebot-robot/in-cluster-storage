@@ -24,7 +24,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -134,10 +133,16 @@ type syncWaiter struct {
 
 // syncOperation describes the currently running in-flight sync operation.
 type syncOperation struct {
-	trigger       pb.FsyncRequest_SyncTrigger
-	commitSeq     uint64
-	startTime     time.Time
-	syncingInodes map[uint64]struct{}
+	trigger   pb.FsyncRequest_SyncTrigger
+	commitSeq uint64
+	startTime time.Time
+	// frozenFiles holds the stagedFile pointers moved out of Volume.stagedFiles
+	// when this sync started. Immutable while the sync is in flight; see stagedFile.
+	frozenFiles map[uint64]*stagedFile
+	// discarded is set by Close under stagingMu once it has released frozenFiles'
+	// stagedBytes and pack references, telling finishRealSync not to discard again
+	// or fold frozenFiles back on error.
+	discarded bool
 }
 
 // stagedChunkReference references a chunk payload stored in an incremental v2 packfile.
@@ -149,6 +154,22 @@ type stagedChunkReference struct {
 
 // stagedFile holds the unsynced staged chunk references, size, and mtime for one inode.
 // Guarded by Volume.stagingMu.
+//
+// Lifecycle of an inode's staged data:
+//   - Open (Volume.stagedFiles): writes append chunks to the inode's open stagedFile.
+//   - Frozen (syncOperation.frozenFiles): when a sync starts (executeSyncLocked), it
+//     freezes each target inode by moving its *stagedFile pointer out of Volume.stagedFiles
+//     onto the running syncOperation. Once frozen, the struct and its chunks map are
+//     immutable for the duration of the sync; concurrent writes start a fresh open
+//     stagedFile in Volume.stagedFiles and layer reads as open -> frozen -> committed row.
+//     Frozen chunks remain counted in Volume.stagedBytes and pack liveReferences until
+//     discarded (so a chunk overwritten during a sync is counted twice until the sync ends).
+//   - Finished (finishRealSync): on success, frozenFiles are discarded (releasing their
+//     stagedBytes and pack liveReferences) without touching Volume.stagedFiles. On failure,
+//     frozenFiles are folded back under Volume.stagedFiles (open wins per chunk) so a
+//     later sync retries them. If Close runs mid-sync, it releases frozen accounting
+//     immediately and marks syncOperation.discarded so finishRealSync neither discards
+//     again nor folds back.
 type stagedFile struct {
 	chunks map[int]stagedChunkReference
 	size   int64
@@ -168,6 +189,18 @@ func (f *stagedFile) chunk(index int) (stagedChunkReference, bool) {
 	}
 	reference, ok := f.chunks[index]
 	return reference, ok
+}
+
+func (f *stagedFile) hasChunkInRange(firstChunk, lastChunk int64) bool {
+	if f == nil {
+		return false
+	}
+	for index := range f.chunks {
+		if int64(index) >= firstChunk && int64(index) <= lastChunk {
+			return true
+		}
+	}
+	return false
 }
 
 // packState represents the upload lifecycle of a staged packfile.
@@ -392,9 +425,11 @@ type Volume struct {
 	cancelUpload    context.CancelFunc
 
 	// Lock order: mu must be acquired before stagingMu. Nothing may acquire mu (for reading or writing) while holding stagingMu.
-	stagingMu     sync.Mutex
-	stagingEpoch  int64
-	stagingSeq    uint64
+	stagingMu    sync.Mutex
+	stagingEpoch int64
+	stagingSeq   uint64
+	// stagedFiles holds the open (not yet syncing) stagedFile per inode.
+	// In-flight sync data lives on currentSync.frozenFiles; see stagedFile.
 	stagedFiles   map[uint64]*stagedFile
 	stagedBytes   int64
 	lastSyncError map[uint64]error
@@ -888,30 +923,18 @@ func (v *Volume) dropPackReferenceLocked(packID uint64) {
 // If v.currentSync matches operation, it clears v.currentSync (see Volume.currentSync
 // for the single-operation rule).
 //
-// On failure (err != nil, with pos = 0):
-// Staged chunk references remain in v.stagedFiles for retry, and err is recorded in
-// v.lastSyncError for each inode in snapshotFiles. Note that if the failure occurred
-// during the durability wait, packfiles have already been uploaded and metadata records
-// committed to the WAL stream and applied in memory; because chunk references remain
-// staged, a subsequent retry will append them again.
-//
-// On success (err == nil):
-// For each chunk in snapshotFiles whose reference in v.stagedFiles has
-// not been overwritten by a newer write, it drops the reference via dropStagedChunkLocked
-// (lowering v.stagedBytes and the packfile's live references). It clears any prior
-// v.lastSyncError for those inodes.
+// Unless Close already discarded the operation's frozen state:
+//   - On failure (err != nil, with pos = 0): frozen staged files are folded back under
+//     v.stagedFiles (open wins per chunk) and err is recorded in v.lastSyncError for each
+//     frozen inode. Note that if the failure occurred during the durability wait, packfiles
+//     have already been uploaded and metadata records committed to the WAL stream and applied
+//     in memory; folding them back means a subsequent retry will append them again.
+//   - On success (err == nil): the frozen staged files are discarded (lowering v.stagedBytes
+//     and packfile live references) without touching v.stagedFiles, and any prior
+//     v.lastSyncError for those inodes is cleared.
 //
 // Finally, it delegates to completeWaitersAndRearmLocked under v.stagingMu.
-//
-// Parameters:
-//   - operation: the syncOperation installed in v.currentSync when the sync began.
-//   - snapshotSeq: staging sequence number cutoff; waiters with waiter.seq <= snapshotSeq
-//     matching inodeFilter are completed.
-//   - err: the sync error (pack upload, metadata append, or commit wait), or nil on success.
-//   - snapshotFiles: the staged files that were snapshot and processed by this sync.
-//   - pos: the WAL commit sequence number achieved by the sync (0 on failure), reported to waiters.
-//   - inodeFilter: optional set of target inode IDs restricting waiter completion (nil matches all).
-func (v *Volume) finishRealSync(operation *syncOperation, snapshotSeq uint64, err error, snapshotFiles map[uint64]*stagedFile, pos uint64, inodeFilter map[uint64]struct{}) error {
+func (v *Volume) finishRealSync(operation *syncOperation, snapshotSeq uint64, err error, pos uint64, inodeFilter map[uint64]struct{}) error {
 	v.stagingMu.Lock()
 	defer v.stagingMu.Unlock()
 
@@ -920,18 +943,14 @@ func (v *Volume) finishRealSync(operation *syncOperation, snapshotSeq uint64, er
 		v.currentSync = nil
 	}
 
-	if err != nil {
-		for sIno := range snapshotFiles {
-			v.lastSyncError[sIno] = err
-		}
-	} else {
-		for ino, file := range snapshotFiles {
-			for index, reference := range file.chunks {
-				if currentReference, ok := v.stagedFiles[ino].chunk(index); ok && currentReference == reference {
-					v.dropStagedChunkLocked(ino, index)
-				}
+	if !operation.discarded {
+		if err != nil {
+			v.foldFrozenFilesLocked(operation.frozenFiles, err)
+		} else {
+			v.discardStagedFilesLocked(operation.frozenFiles)
+			for ino := range operation.frozenFiles {
+				delete(v.lastSyncError, ino)
 			}
-			delete(v.lastSyncError, ino)
 		}
 	}
 
@@ -1262,7 +1281,7 @@ func (v *Volume) FsyncWithEpoch(ctx context.Context, inodeID uint64, blocking bo
 
 	// Non-blocking sync request
 	if trigger == pb.FsyncRequest_SYNC_TRIGGER_CLOSE {
-		if v.stagedFiles[inodeID].chunkCount() == 0 {
+		if !v.hasPendingInodeDataLocked(inodeID) {
 			pos := v.Position()
 			v.stagingMu.Unlock()
 			if err := v.waitForSequence(ctx, pos); err != nil {
@@ -1295,7 +1314,7 @@ func (v *Volume) FsyncWithEpoch(ctx context.Context, inodeID uint64, blocking bo
 	}
 
 	// Periodic or unspecified non-blocking sync request
-	if len(v.stagedFiles) == 0 {
+	if len(v.stagedFiles) == 0 && v.currentSync == nil {
 		pos := v.Position()
 		v.stagingMu.Unlock()
 		return epoch, pos, nil
@@ -1447,14 +1466,14 @@ func (v *Volume) uploadPacks(ctx context.Context, packIDsToUpload []uint64) (int
 
 func (v *Volume) appendSyncRecordsLocked(
 	ctx context.Context,
-	snapshotFiles map[uint64]*stagedFile,
+	frozenFiles map[uint64]*stagedFile,
 	packTimes map[uint64]int64,
 ) (uint64, int64, []*pb.EntryAttr, error) {
 	appendCtx, span := scoped.StartSpan(ctx, spanVolumeSyncAppend)
 	defer span.End()
 
-	chunkShas := make(map[uint64]map[int]string, len(snapshotFiles))
-	for ino, file := range snapshotFiles {
+	chunkShas := make(map[uint64]map[int]string, len(frozenFiles))
+	for ino, file := range frozenFiles {
 		chunkShas[ino] = make(map[int]string, len(file.chunks))
 		if file.size <= v.maxInlineLen && len(file.chunks) <= 1 {
 			continue
@@ -1469,8 +1488,8 @@ func (v *Volume) appendSyncRecordsLocked(
 
 	// Read phase: load all inodes before buffering any mutations in tx.
 	// Skip inodes deleted (ENOENT) while pack uploads were in flight.
-	nodes := make(map[uint64]*CachedInode, len(snapshotFiles))
-	for ino := range snapshotFiles {
+	nodes := make(map[uint64]*CachedInode, len(frozenFiles))
+	for ino := range frozenFiles {
 		node, err := v.getOrLoadInodeLocked(appendCtx, tx, ino)
 		if errors.Is(err, syscall.ENOENT) {
 			scoped.Log(appendCtx).Info("skipping staged chunks for deleted inode during sync", "volume", v.volumeID, "inode", ino)
@@ -1485,7 +1504,7 @@ func (v *Volume) appendSyncRecordsLocked(
 		return v.lastCommitSeq.Load(), 0, nil, nil
 	}
 
-	for ino, file := range snapshotFiles {
+	for ino, file := range frozenFiles {
 		node := nodes[ino]
 		if node == nil {
 			continue
@@ -1599,7 +1618,7 @@ func (v *Volume) appendSyncRecordsLocked(
 		return 0, 0, nil, fmt.Errorf("failed to commit sync transaction: %w", err)
 	}
 
-	for ino := range snapshotFiles {
+	for ino := range frozenFiles {
 		node := nodes[ino]
 		if node == nil {
 			continue
@@ -1655,9 +1674,9 @@ func (v *Volume) waitForCommit(ctx context.Context, waitFn func(context.Context)
 //
 // Staged data and waiters (snapshotSeq and inodeFilter):
 // At the start of the sync, snapshotSeq captures v.stagingSeq. If inodeFilter is non-nil, only
-// staged chunks for inodes in inodeFilter are snapshotted; if nil, all staged chunks are taken.
-// Waiters with waiter.seq <= snapshotSeq matching inodeFilter (all waiters when nil) are completed
-// when the sync finishes.
+// staged files for inodes in inodeFilter are frozen by moving them out of v.stagedFiles; if nil,
+// all staged files are moved. Waiters with waiter.seq <= snapshotSeq matching inodeFilter (all
+// waiters when nil) are completed when the sync finishes.
 //
 // Outcome and error handling:
 //   - Early failure: If the volume is closed or a sync is already in flight (v.currentSync != nil),
@@ -1671,9 +1690,9 @@ func (v *Volume) waitForCommit(ctx context.Context, waitFn func(context.Context)
 //     it delegates to finishEmptySync with the error and pos = 0.
 //   - Completion: On success or later failure (pack upload, metadata append, or durability wait),
 //     it delegates to finishRealSync. On a failed durability wait, packfiles are uploaded and
-//     metadata records already committed and applied in memory while chunk references remain staged
-//     in v.stagedFiles, so a subsequent retry will append them again. See finishRealSync and
-//     completeWaitersAndRearmLocked for details on chunk retirement, pack eviction, lastSyncError,
+//     metadata records already committed and applied in memory while frozen chunk references are
+//     folded back into v.stagedFiles, so a subsequent retry will append them again. See finishRealSync
+//     and completeWaitersAndRearmLocked for details on chunk retirement, pack eviction, lastSyncError,
 //     waiter notification, timer re-arming, and syncCond broadcast.
 //
 // Empty syncs:
@@ -1734,21 +1753,24 @@ func (v *Volume) executeSyncLocked(ctx context.Context, trigger pb.FsyncRequest_
 	}
 
 	snapshotSeq := v.stagingSeq
-	snapshotFiles := make(map[uint64]*stagedFile)
-	for ino, file := range v.stagedFiles {
-		if inodeFilter != nil {
-			if _, ok := inodeFilter[ino]; !ok {
-				continue
+	// Freeze target inodes by moving their *stagedFile pointers out of the open map
+	// onto this sync so concurrent writes start a new open stagedFile instead of
+	// mutating what the sync is uploading and committing.
+	var frozenFiles map[uint64]*stagedFile
+	if inodeFilter == nil {
+		frozenFiles = v.stagedFiles
+		v.stagedFiles = make(map[uint64]*stagedFile)
+	} else {
+		frozenFiles = make(map[uint64]*stagedFile, len(inodeFilter))
+		for ino := range inodeFilter {
+			if file, ok := v.stagedFiles[ino]; ok {
+				frozenFiles[ino] = file
+				delete(v.stagedFiles, ino)
 			}
-		}
-		snapshotFiles[ino] = &stagedFile{
-			chunks: maps.Clone(file.chunks),
-			size:   file.size,
-			mtime:  file.mtime,
 		}
 	}
 
-	if len(snapshotFiles) == 0 {
+	if len(frozenFiles) == 0 {
 		snapSeq := v.stagingSeq
 		pos := v.Position()
 		v.stagingMu.Unlock()
@@ -1764,18 +1786,14 @@ func (v *Volume) executeSyncLocked(ctx context.Context, trigger pb.FsyncRequest_
 	}
 
 	totalChunks := 0
-	for _, file := range snapshotFiles {
+	for _, file := range frozenFiles {
 		totalChunks += len(file.chunks)
 	}
 
-	syncingInodes := make(map[uint64]struct{}, len(snapshotFiles))
-	for ino := range snapshotFiles {
-		syncingInodes[ino] = struct{}{}
-	}
 	operation := &syncOperation{
-		trigger:       trigger,
-		startTime:     syncStartTime,
-		syncingInodes: syncingInodes,
+		trigger:     trigger,
+		startTime:   syncStartTime,
+		frozenFiles: frozenFiles,
 	}
 	v.currentSync = operation
 
@@ -1796,14 +1814,14 @@ func (v *Volume) executeSyncLocked(ctx context.Context, trigger pb.FsyncRequest_
 
 	syncBytes, syncPacks, err := v.uploadPacks(syncCtx, packIDsToUpload)
 	if err != nil {
-		return 0, v.finishRealSync(operation, snapshotSeq, err, snapshotFiles, 0, inodeFilter)
+		return 0, v.finishRealSync(operation, snapshotSeq, err, 0, inodeFilter)
 	}
 
 	v.mu.Lock()
-	commitSeq, recordsAppended, modifiedAttrs, err := v.appendSyncRecordsLocked(syncCtx, snapshotFiles, packTimes)
+	commitSeq, recordsAppended, modifiedAttrs, err := v.appendSyncRecordsLocked(syncCtx, frozenFiles, packTimes)
 	if err != nil {
 		v.mu.Unlock()
-		return 0, v.finishRealSync(operation, snapshotSeq, err, snapshotFiles, 0, inodeFilter)
+		return 0, v.finishRealSync(operation, snapshotSeq, err, 0, inodeFilter)
 	}
 
 	walDurability := v.effective.walDurability
@@ -1815,7 +1833,7 @@ func (v *Volume) executeSyncLocked(ctx context.Context, trigger pb.FsyncRequest_
 	v.stagingMu.Unlock()
 
 	if err := v.waitForCommit(syncCtx, waitFn, requirePermanent); err != nil {
-		return 0, v.finishRealSync(operation, snapshotSeq, err, snapshotFiles, 0, inodeFilter)
+		return 0, v.finishRealSync(operation, snapshotSeq, err, 0, inodeFilter)
 	}
 
 	for _, attr := range modifiedAttrs {
@@ -1829,7 +1847,7 @@ func (v *Volume) executeSyncLocked(ctx context.Context, trigger pb.FsyncRequest_
 
 	syncDuration := time.Since(syncStartTime)
 	klog.Infof("ObjectFS volume %s sync completed in %v (%d records appended, %d chunks, %d inodes, commitSeq=%d)",
-		v.volumeID, syncDuration, recordsAppended, totalChunks, len(snapshotFiles), commitSeq)
+		v.volumeID, syncDuration, recordsAppended, totalChunks, len(frozenFiles), commitSeq)
 
 	syncSpan.SetAttributes(
 		attribute.Int64(attributeSyncBytes, syncBytes),
@@ -1837,7 +1855,7 @@ func (v *Volume) executeSyncLocked(ctx context.Context, trigger pb.FsyncRequest_
 		attribute.Int64(attributeSyncPacks, syncPacks),
 	)
 
-	return commitSeq, v.finishRealSync(operation, snapshotSeq, nil, snapshotFiles, commitSeq, inodeFilter)
+	return commitSeq, v.finishRealSync(operation, snapshotSeq, nil, commitSeq, inodeFilter)
 }
 
 type metadataStreamType struct {
@@ -2512,6 +2530,13 @@ func (v *Volume) Close() error {
 	// Close discards the staged state as a whole so the count and the staged files stay in step.
 	for inodeID := range v.stagedFiles {
 		v.dropStagedChunksLocked(inodeID)
+	}
+	// Also release accounting for any in-flight sync's frozen files (without mutating
+	// frozenFiles, which appendSyncRecordsLocked may still be reading) and mark it
+	// discarded so finishRealSync will neither double-subtract nor fold back on error.
+	if v.currentSync != nil && !v.currentSync.discarded {
+		v.discardStagedFilesLocked(v.currentSync.frozenFiles)
+		v.currentSync.discarded = true
 	}
 	if removeErr := v.removeStagingDirLocked(context.Background()); removeErr != nil {
 		klog.Warningf("failed removing staging directory: %v", removeErr)
@@ -5048,17 +5073,50 @@ func (v *Volume) setStagedChunkLocked(inodeID uint64, index int, reference stage
 	}
 }
 
-func (v *Volume) dropStagedChunkLocked(inodeID uint64, index int) {
-	file, ok := v.stagedFiles[inodeID]
-	if !ok {
-		return
+// frozenFileLocked returns the immutable stagedFile currently being synced for
+// inodeID, or nil if no sync is in flight for that inode. Requires v.stagingMu held.
+func (v *Volume) frozenFileLocked(inodeID uint64) *stagedFile {
+	if v.currentSync == nil {
+		return nil
 	}
-	if existing, ok := file.chunks[index]; ok {
-		v.subtractStagedBytesLocked(int64(existing.Length))
-		delete(file.chunks, index)
-		v.dropPackReferenceLocked(existing.PackID)
-		if len(file.chunks) == 0 {
-			delete(v.stagedFiles, inodeID)
+	return v.currentSync.frozenFiles[inodeID]
+}
+
+// discardStagedFilesLocked releases staged byte and pack-reference accounting
+// for files without mutating the map or its entries. Requires v.stagingMu held.
+func (v *Volume) discardStagedFilesLocked(files map[uint64]*stagedFile) {
+	for _, file := range files {
+		for _, reference := range file.chunks {
+			v.subtractStagedBytesLocked(int64(reference.Length))
+			v.dropPackReferenceLocked(reference.PackID)
+		}
+	}
+}
+
+// foldFrozenFilesLocked folds frozen staged data from a failed sync back under
+// the open stagedFiles map (open wins per chunk) and records err in lastSyncError.
+// Requires v.stagingMu held.
+func (v *Volume) foldFrozenFilesLocked(frozenFiles map[uint64]*stagedFile, err error) {
+	for ino, frozen := range frozenFiles {
+		v.lastSyncError[ino] = err
+		open := v.stagedFiles[ino]
+		if open == nil {
+			v.stagedFiles[ino] = frozen
+			continue
+		}
+		for index, reference := range frozen.chunks {
+			if _, exists := open.chunks[index]; exists {
+				v.subtractStagedBytesLocked(int64(reference.Length))
+				v.dropPackReferenceLocked(reference.PackID)
+			} else {
+				open.chunks[index] = reference
+			}
+		}
+		if frozen.size > open.size {
+			open.size = frozen.size
+		}
+		if open.mtime.IsZero() {
+			open.mtime = frozen.mtime
 		}
 	}
 }
@@ -5166,15 +5224,23 @@ func (v *Volume) writeFileAttempt(ctx context.Context, inodeID uint64, offset in
 		return 0, 0, time.Time{}, 0, nil, tail, nil
 	}
 
-	staged := v.stagedFiles[inodeID]
+	// Layer staged state in priority order: committed row -> frozen sync -> open writes.
+	open := v.stagedFiles[inodeID]
+	frozen := v.frozenFileLocked(inodeID)
 	currentSize := inodeRow.GetSize()
-	if staged != nil && staged.size > currentSize {
-		currentSize = staged.size
+	if frozen != nil && frozen.size > currentSize {
+		currentSize = frozen.size
+	}
+	if open != nil && open.size > currentSize {
+		currentSize = open.size
 	}
 	if dataLength == 0 {
 		modifiedTime := inodeRow.GetMtime().AsTime()
-		if staged != nil && !staged.mtime.IsZero() {
-			modifiedTime = staged.mtime
+		if frozen != nil && !frozen.mtime.IsZero() {
+			modifiedTime = frozen.mtime
+		}
+		if open != nil && !open.mtime.IsZero() {
+			modifiedTime = open.mtime
 		}
 		return 0, currentSize, modifiedTime, v.stagingEpoch, nil, nil, nil
 	}
@@ -5196,7 +5262,10 @@ func (v *Volume) writeFileAttempt(ctx context.Context, inodeID uint64, offset in
 	baseChunks := make(map[int][]byte)
 	var missing []chunkBlobRequest
 	for i := startChunk; i <= endChunk; i++ {
-		if _, ok := staged.chunk(i); ok {
+		if _, ok := open.chunk(i); ok {
+			continue
+		}
+		if _, ok := frozen.chunk(i); ok {
 			continue
 		}
 		chunkStart := int64(i) * chunkSize
@@ -5230,19 +5299,34 @@ func (v *Volume) writeFileAttempt(ctx context.Context, inodeID uint64, offset in
 		return 0, 0, time.Time{}, 0, missing, nil, nil
 	}
 
-	// If there's inline data committed on the base inode and chunk 0 is not yet
-	// staged, ensure base inline data is transferred to staged chunk 0.
-	// Check FileChunk(ino, 0) directly rather than inferring inline status from
-	// file size: TruncateFile extending an inline file keeps the inline row at
-	// index 0 while raising Inode.Size above maxInlineLen.
-	if inodeRow.GetSize() > 0 {
-		if _, ok := v.stagedFiles[inodeID].chunk(0); !ok {
-			chunk0, found, err := v.getFileChunkLocked(ctx, nil, inodeRow.GetIno(), 0)
-			if err != nil {
-				return 0, 0, time.Time{}, 0, nil, nil, fmt.Errorf("read chunk: inode %d chunk 0: %w", inodeRow.GetIno(), err)
+	// If a write does not touch chunk 0 (e.g. grows an inline file past the
+	// inline limit) and chunk 0 is not in the open stagedFile, restage inline
+	// chunk 0 so the next non-inline sync replaces the inline FileChunk row
+	// with a hash-backed chunk row. Check the frozen sync before the committed
+	// row; check FileChunk(ino, 0) directly rather than inferring inline status
+	// from Inode.Size (TruncateFile extending an inline file keeps the inline row).
+	if startChunk > 0 {
+		if _, ok := open.chunk(0); !ok {
+			var inlineChunk0 []byte
+			if frozenReference, ok := frozen.chunk(0); ok {
+				if frozen.size <= v.maxInlineLen && len(frozen.chunks) <= 1 {
+					var err error
+					inlineChunk0, err = v.readStagedChunkBytesLocked(ctx, frozenReference)
+					if err != nil {
+						return 0, 0, time.Time{}, 0, nil, nil, fmt.Errorf("failed reading frozen inline chunk 0: %w", err)
+					}
+				}
+			} else if inodeRow.GetSize() > 0 {
+				chunk0, found, err := v.getFileChunkLocked(ctx, nil, inodeRow.GetIno(), 0)
+				if err != nil {
+					return 0, 0, time.Time{}, 0, nil, nil, fmt.Errorf("read chunk: inode %d chunk 0: %w", inodeRow.GetIno(), err)
+				}
+				if found {
+					inlineChunk0 = chunk0.GetInlineData()
+				}
 			}
-			if found && len(chunk0.GetInlineData()) > 0 {
-				reference, err := v.appendChunkLocked(ctx, chunk0.GetInlineData())
+			if len(inlineChunk0) > 0 {
+				reference, err := v.appendChunkLocked(ctx, inlineChunk0)
 				if err != nil {
 					return 0, 0, time.Time{}, 0, nil, nil, err
 				}
@@ -5277,12 +5361,19 @@ func (v *Volume) writeFileAttempt(ctx context.Context, inodeID uint64, offset in
 			expectedChunkLength = calculatedSize - int64(i)*chunkSize
 		}
 
+		// Resolve base bytes for a partial chunk from open -> frozen -> committed row.
 		var chunkData []byte
 		if existing, ok := v.stagedFiles[inodeID].chunk(i); ok {
 			var err error
 			chunkData, err = v.readStagedChunkBytesLocked(ctx, existing)
 			if err != nil {
 				return 0, 0, time.Time{}, 0, nil, nil, fmt.Errorf("failed reading staged chunk %d: %w", i, err)
+			}
+		} else if frozenReference, ok := frozen.chunk(i); ok {
+			var err error
+			chunkData, err = v.readStagedChunkBytesLocked(ctx, frozenReference)
+			if err != nil {
+				return 0, 0, time.Time{}, 0, nil, nil, fmt.Errorf("failed reading frozen chunk %d: %w", i, err)
 			}
 		} else if baseData, ok := baseChunks[i]; ok && len(baseData) > 0 {
 			chunkData = baseData
@@ -5605,16 +5696,8 @@ func (v *Volume) hasStagedChunkInRange(inodeID uint64, firstChunk, lastChunk int
 	if err := v.rejectMutationLocked(); err != nil {
 		return false, err
 	}
-	file := v.stagedFiles[inodeID]
-	if file == nil {
-		return false, nil
-	}
-	for index := range file.chunks {
-		if int64(index) >= firstChunk && int64(index) <= lastChunk {
-			return true, nil
-		}
-	}
-	return false, nil
+	return v.stagedFiles[inodeID].hasChunkInRange(firstChunk, lastChunk) ||
+		v.frozenFileLocked(inodeID).hasChunkInRange(firstChunk, lastChunk), nil
 }
 
 // punchHoleAttempt performs one lock-protected attempt of PunchHole using
@@ -6518,7 +6601,7 @@ func (v *Volume) drainPendingInode(ctx context.Context, inodeID uint64) (string,
 			return waitReason, err
 		}
 		if v.currentSync != nil {
-			if _, inFlight := v.currentSync.syncingInodes[inodeID]; inFlight {
+			if _, inFlight := v.currentSync.frozenFiles[inodeID]; inFlight {
 				waitReason = "in_flight_inode_sync"
 			} else {
 				waitReason = "in_flight_volume_sync"

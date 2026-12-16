@@ -91,6 +91,9 @@ func assertStagedDataIntact(t *testing.T, volume *Volume) {
 	volume.mu.Unlock()
 	volume.stagingMu.Lock()
 	stagedFiles, stagingDir := len(volume.stagedFiles), volume.stagingDir
+	if volume.currentSync != nil {
+		stagedFiles += len(volume.currentSync.frozenFiles)
+	}
 	volume.stagingMu.Unlock()
 	if closed || stagedFiles == 0 || volume.StagedBytes() == 0 {
 		t.Fatalf("expected open volume with staged data, got closed=%v files=%d bytes=%d", closed, stagedFiles, volume.StagedBytes())
