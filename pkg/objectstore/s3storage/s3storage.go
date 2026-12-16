@@ -18,6 +18,9 @@ package s3storage
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -134,41 +137,56 @@ func (b *Backend) relativeKey(fullKey string) string {
 	return strings.TrimPrefix(strings.TrimPrefix(fullKey, b.prefix), "/")
 }
 
-func (b *Backend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (string, error) {
+func (b *Backend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (blob.ObjectVersion, error) {
 	if err := stream.Rewind(); err != nil {
-		return "", fmt.Errorf("failed to rewind stream: %w", err)
+		return blob.ObjectVersion{}, fmt.Errorf("failed to rewind stream: %w", err)
 	}
+
+	hasher := sha256.New()
+	if _, err := io.Copy(hasher, stream); err != nil {
+		return blob.ObjectVersion{}, fmt.Errorf("failed to hash stream: %w", err)
+	}
+	if err := stream.Rewind(); err != nil {
+		return blob.ObjectVersion{}, fmt.Errorf("failed to rewind stream: %w", err)
+	}
+	sum := hasher.Sum(nil)
 
 	s3Key := b.fullKey(volumeID, key)
 	length := stream.Length()
 
 	input := &s3.PutObjectInput{
-		Bucket:        aws.String(b.bucket),
-		Key:           aws.String(s3Key),
-		Body:          stream,
-		ContentLength: aws.Int64(length),
+		Bucket:            aws.String(b.bucket),
+		Key:               aws.String(s3Key),
+		Body:              stream,
+		ContentLength:     aws.Int64(length),
+		ChecksumAlgorithm: s3types.ChecksumAlgorithmSha256,
+		ChecksumSHA256:    aws.String(base64.StdEncoding.EncodeToString(sum)),
 	}
 
 	out, err := b.client.PutObject(ctx, input)
 	if err != nil {
-		return "", fmt.Errorf("failed to put s3 object %s: %w", s3Key, classifyError(ctx, err))
+		return blob.ObjectVersion{}, fmt.Errorf("failed to put s3 object %s: %w", s3Key, classifyError(ctx, err))
 	}
 
-	etag := ""
+	var changeTag string
 	if out.ETag != nil {
-		etag = strings.Trim(*out.ETag, "\"")
+		changeTag = strings.Trim(*out.ETag, "\"")
 	}
-	return etag, nil
+	return blob.ObjectVersion{
+		SHA256:    hex.EncodeToString(sum),
+		ChangeTag: changeTag,
+	}, nil
 }
 
-func (b *Backend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) (string, error) {
+func (b *Backend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) (blob.ObjectVersion, error) {
 	s3Key := b.fullKey(volumeID, key)
 	input := &s3.GetObjectInput{
 		Bucket: aws.String(b.bucket),
 		Key:    aws.String(s3Key),
 	}
 
-	if offset > 0 || length > 0 {
+	ranged := offset > 0 || length > 0
+	if ranged {
 		var rangeHeader string
 		if length > 0 {
 			rangeHeader = fmt.Sprintf("bytes=%d-%d", offset, offset+length-1)
@@ -182,29 +200,37 @@ func (b *Backend) GetObject(ctx context.Context, volumeID, key string, offset, l
 	if err != nil {
 		var noSuchKeyError *s3types.NoSuchKey
 		if errors.As(err, &noSuchKeyError) {
-			return "", fmt.Errorf("object %s not found in volume %s: %w: %w", key, volumeID, storeerrors.ErrNotFound, err)
+			return blob.ObjectVersion{}, fmt.Errorf("object %s not found in volume %s: %w: %w", key, volumeID, storeerrors.ErrNotFound, err)
 		}
 		var apiError smithy.APIError
 		if errors.As(err, &apiError) {
 			if apiError.ErrorCode() == "NoSuchKey" || apiError.ErrorCode() == "NotFound" {
-				return "", fmt.Errorf("object %s not found in volume %s: %w: %w", key, volumeID, storeerrors.ErrNotFound, err)
+				return blob.ObjectVersion{}, fmt.Errorf("object %s not found in volume %s: %w: %w", key, volumeID, storeerrors.ErrNotFound, err)
 			}
 			// HTTP 416 Requested Range Not Satisfiable: offset >= size -> 0 bytes
 			if apiError.ErrorCode() == "InvalidRange" {
-				return "", nil
+				return blob.ObjectVersion{}, nil
 			}
 		}
-		return "", fmt.Errorf("failed to get s3 object %s: %w", s3Key, classifyError(ctx, err))
+		return blob.ObjectVersion{}, fmt.Errorf("failed to get s3 object %s: %w", s3Key, classifyError(ctx, err))
 	}
 	defer errutil.CloseAndLog(out.Body, "s3 response body")
 
-	if _, err := io.Copy(w, out.Body); err != nil {
-		return "", fmt.Errorf("failed to stream s3 object %s: %w", s3Key, classifyError(ctx, err))
-	}
-	var version string
+	var version blob.ObjectVersion
 	if out.ETag != nil {
-		version = strings.Trim(*out.ETag, "\"")
+		version.ChangeTag = strings.Trim(*out.ETag, "\"")
 	}
+	if ranged {
+		if _, err := io.Copy(w, out.Body); err != nil {
+			return blob.ObjectVersion{}, fmt.Errorf("failed to stream s3 object %s: %w", s3Key, classifyError(ctx, err))
+		}
+		return version, nil
+	}
+	hasher := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(w, hasher), out.Body); err != nil {
+		return blob.ObjectVersion{}, fmt.Errorf("failed to stream s3 object %s: %w", s3Key, classifyError(ctx, err))
+	}
+	version.SHA256 = hex.EncodeToString(hasher.Sum(nil))
 	return version, nil
 }
 
@@ -257,15 +283,15 @@ func (backend *Backend) ListObjects(ctx context.Context, volumeID, prefix string
 				if objectItem.LastModified != nil {
 					lastModified = *objectItem.LastModified
 				}
-				var version string
+				var changeTag string
 				if objectItem.ETag != nil {
-					version = strings.Trim(*objectItem.ETag, "\"")
+					changeTag = strings.Trim(*objectItem.ETag, "\"")
 				}
 				matches = append(matches, blob.ObjectEntry{
 					Key:          backend.relativeKey(*objectItem.Key),
 					Size:         objectSize,
 					LastModified: lastModified,
-					Version:      version,
+					ChangeTag:    changeTag,
 				})
 			}
 		}

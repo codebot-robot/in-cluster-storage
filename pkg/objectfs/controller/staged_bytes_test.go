@@ -162,7 +162,7 @@ type blockingUploadBackend struct {
 	releaseUpload chan struct{}
 }
 
-func (b *blockingUploadBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (string, error) {
+func (b *blockingUploadBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (blob.ObjectVersion, error) {
 	isPack := strings.Contains(key, "blobs/") || strings.HasSuffix(key, ".pack")
 	result, err := b.ObjectStorageBackend.PutObject(ctx, volumeID, key, stream)
 	if isPack {

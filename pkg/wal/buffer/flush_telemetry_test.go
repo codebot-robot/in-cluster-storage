@@ -44,9 +44,9 @@ type putErrorBackend struct {
 	putError atomic.Pointer[error]
 }
 
-func (b *putErrorBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (string, error) {
+func (b *putErrorBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (objectstore.ObjectVersion, error) {
 	if err := b.putError.Load(); err != nil {
-		return "", *err
+		return objectstore.ObjectVersion{}, *err
 	}
 	return b.Backend.PutObject(ctx, volumeID, key, stream)
 }

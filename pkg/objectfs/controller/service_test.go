@@ -2274,7 +2274,7 @@ func TestListVolumesExcludesDeleted(t *testing.T) {
 type contentHashRaceBackend struct {
 	ObjectStorageBackend
 	mu         sync.Mutex
-	versions   map[string]string
+	changeTags map[string]string
 	raceKey    string
 	beforeRead func()
 }
@@ -2283,15 +2283,15 @@ func (b *contentHashRaceBackend) ListObjects(ctx context.Context, volumeID, pref
 	entries, err := b.ObjectStorageBackend.ListObjects(ctx, volumeID, prefix)
 	b.mu.Lock()
 	for i := range entries {
-		if version, ok := b.versions[entries[i].Key]; ok {
-			entries[i].Version = version
+		if changeTag, ok := b.changeTags[entries[i].Key]; ok {
+			entries[i].ChangeTag = changeTag
 		}
 	}
 	b.mu.Unlock()
 	return entries, err
 }
 
-func (b *contentHashRaceBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) (string, error) {
+func (b *contentHashRaceBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) (blob.ObjectVersion, error) {
 	b.mu.Lock()
 	var hook func()
 	if b.raceKey == key {
@@ -2301,17 +2301,19 @@ func (b *contentHashRaceBackend) GetObject(ctx context.Context, volumeID, key st
 	if hook != nil {
 		hook()
 	}
-	if _, err := b.ObjectStorageBackend.GetObject(ctx, volumeID, key, offset, length, writer); err != nil {
-		return "", err
+	version, err := b.ObjectStorageBackend.GetObject(ctx, volumeID, key, offset, length, writer)
+	if err != nil {
+		return blob.ObjectVersion{}, err
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.versions[key], nil
+	version.ChangeTag = b.changeTags[key]
+	b.mu.Unlock()
+	return version, nil
 }
 
 func TestListVolumesCatalogCache(t *testing.T) {
 	ctx := t.Context()
-	raceBackend := &contentHashRaceBackend{ObjectStorageBackend: NewMemoryBackend(), versions: make(map[string]string)}
+	raceBackend := &contentHashRaceBackend{ObjectStorageBackend: NewMemoryBackend(), changeTags: make(map[string]string)}
 	backend := newRecordingBackend(raceBackend)
 	server := NewTestServer(t, backend)
 
@@ -2322,7 +2324,7 @@ func TestListVolumesCatalogCache(t *testing.T) {
 			t.Fatalf("PutObject(%s) failed: %v", volumeID, err)
 		}
 		raceBackend.mu.Lock()
-		raceBackend.versions[key] = fmt.Sprintf("%x", sha256.Sum256([]byte(body)))
+		raceBackend.changeTags[key] = fmt.Sprintf("%x", sha256.Sum256([]byte(body)))
 		raceBackend.mu.Unlock()
 	}
 	assertListing := func(wantVolumes, wantReadKeys []string) {
@@ -2353,7 +2355,7 @@ func TestListVolumesCatalogCache(t *testing.T) {
 	putObject("vol-a", `{"deletedAt":"2026-12-14T00:00:00Z"}`)
 	assertListing([]string{"vol-b"}, []string{volumeInfoObjectKey("vol-a")})
 
-	// Object changing A -> B between list and read, then back to A, must not serve B under A's version.
+	// Object changing A -> B between list and read, then back to A, must not serve B under A's change tag.
 	putObject("vol-c", `{}`)
 	raceBackend.mu.Lock()
 	raceBackend.raceKey = volumeInfoObjectKey("vol-c")
@@ -5420,7 +5422,7 @@ func newChunkFaultBackend(base ObjectStorageBackend) *chunkFaultBackend {
 	}
 }
 
-func (b *chunkFaultBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (string, error) {
+func (b *chunkFaultBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (blob.ObjectVersion, error) {
 	b.mu.Lock()
 	if strings.HasSuffix(key, ".pack") || strings.Contains(key, "blobs/") {
 		b.packFiles = append(b.packFiles, key)
@@ -5441,14 +5443,14 @@ func (b *chunkFaultBackend) setFailAll(fail bool) {
 	b.failAll = fail
 }
 
-func (b *chunkFaultBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) (string, error) {
+func (b *chunkFaultBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) (blob.ObjectVersion, error) {
 	b.mu.Lock()
 	failAll := b.failAll
 	failPack := b.failPacks[key]
 	b.mu.Unlock()
 
 	if failAll || failPack {
-		return "", fmt.Errorf("simulated object get failure for key: %s", key)
+		return blob.ObjectVersion{}, fmt.Errorf("simulated object get failure for key: %s", key)
 	}
 	return b.ObjectStorageBackend.GetObject(ctx, volumeID, key, offset, length, w)
 }

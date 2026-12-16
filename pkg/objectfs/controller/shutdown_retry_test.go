@@ -49,7 +49,7 @@ func newSwitchableUploadBackend(t *testing.T) *switchableUploadBackend {
 	return backend
 }
 
-func (b *switchableUploadBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (string, error) {
+func (b *switchableUploadBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (blob.ObjectVersion, error) {
 	if strings.HasSuffix(key, ".pack") || strings.Contains(key, "blobs/") {
 		b.attempts.Add(1)
 		select {
@@ -62,11 +62,11 @@ func (b *switchableUploadBackend) PutObject(ctx context.Context, volumeID, key s
 			case <-timer.C:
 			case <-ctx.Done():
 				timer.Stop()
-				return "", ctx.Err()
+				return blob.ObjectVersion{}, ctx.Err()
 			}
 		}
 		if b.failUploads.Load() {
-			return "", errors.New("injected upload failure")
+			return blob.ObjectVersion{}, errors.New("injected upload failure")
 		}
 	}
 	return b.ObjectStorageBackend.PutObject(ctx, volumeID, key, stream)

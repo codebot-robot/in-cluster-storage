@@ -84,20 +84,35 @@ var ErrNotFound = errors.New("blob not found")
 // backing object for an indexed pack or blob is never mistaken for an absent blob.
 var ErrObjectNotFound = errors.New("object not found")
 
+// ObjectVersion identifies the content and change tag of an object
+// reported by PutObject and GetObject.
+type ObjectVersion struct {
+	// SHA256 is the lowercase hex-encoded SHA-256 digest of the object
+	// bytes written by PutObject or read by a whole-object GetObject
+	// (offset == 0 and length == 0). Empty for ranged GetObject reads.
+	SHA256 string
+	// ChangeTag is an opaque store-provided tag (S3 ETag, GCS generation,
+	// or backend equivalent) matching ObjectEntry.ChangeTag, used only to
+	// detect whether an object has changed since a previous read or listing.
+	// Empty means unknown.
+	ChangeTag string
+}
+
 // ObjectEntry represents an object entry returned by ListObjects.
 type ObjectEntry struct {
 	Key          string
 	Size         int64
 	LastModified time.Time
-	// Version is an opaque object version identifier returned by the store
-	// (S3 ETag, GCS generation, or backend equivalent). Empty means unknown.
-	Version string
+	// ChangeTag is an opaque store-provided tag (S3 ETag, GCS generation,
+	// or backend equivalent) used only to detect whether the object has
+	// changed since it was last read. Empty means unknown.
+	ChangeTag string
 }
 
 // ObjectStorageBackend is the interface required for blob persistence.
 type ObjectStorageBackend interface {
-	PutObject(ctx context.Context, volumeID, key string, stream ByteStream) (etag string, err error)
-	GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) (version string, err error)
+	PutObject(ctx context.Context, volumeID, key string, stream ByteStream) (ObjectVersion, error)
+	GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) (ObjectVersion, error)
 	DeleteObject(ctx context.Context, volumeID, key string) error
 	GetRedirectURL(ctx context.Context, volumeID, key string) (string, error)
 	ListObjects(ctx context.Context, volumeID, prefix string) ([]ObjectEntry, error)

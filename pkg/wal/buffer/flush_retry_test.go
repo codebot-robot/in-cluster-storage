@@ -44,18 +44,18 @@ type flushFaultBackend struct {
 	successTimes []time.Time
 }
 
-func (b *flushFaultBackend) PutObject(ctx context.Context, volumeID, key string, data blob.ByteStream) (string, error) {
+func (b *flushFaultBackend) PutObject(ctx context.Context, volumeID, key string, data blob.ByteStream) (objectstore.ObjectVersion, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.failPuts.Load() {
 		b.failedPuts++
-		return "", fmt.Errorf("put %s: %w", key, objectstore.ErrUnavailable)
+		return objectstore.ObjectVersion{}, fmt.Errorf("put %s: %w", key, objectstore.ErrUnavailable)
 	}
-	etag, err := b.Backend.PutObject(ctx, volumeID, key, data)
+	version, err := b.Backend.PutObject(ctx, volumeID, key, data)
 	if err == nil {
 		b.successTimes = append(b.successTimes, time.Now())
 	}
-	return etag, err
+	return version, err
 }
 
 func (b *flushFaultBackend) stats() (failedPuts int, successTimes []time.Time) {

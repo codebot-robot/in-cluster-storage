@@ -18,6 +18,8 @@ package conformance
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"fmt"
 	"sort"
 	"testing"
 
@@ -27,10 +29,10 @@ import (
 
 // Options configures backend-specific expectations in RunBackendTests.
 type Options struct {
-	// ExpectVersion requires ListObjects entries and GetObject to report a
-	// non-empty version matching PutObject and changing across same-size
-	// overwrites. When false, both must leave the version empty ("unknown").
-	ExpectVersion bool
+	// ExpectChangeTag requires PutObject, GetObject, and ListObjects to report a
+	// non-empty ChangeTag matching across operations and changing on same-size
+	// overwrites. When false, all three must leave ChangeTag empty ("unknown").
+	ExpectChangeTag bool
 }
 
 // RunBackendTests executes the full conformance suite against a Backend implementation.
@@ -42,20 +44,25 @@ func RunBackendTests(t *testing.T, b objectstore.Backend, options Options) {
 		content := []byte("Hello, ObjectStore Conformance Testing!")
 		stream := blob.NewByteStreamFromBytes(content)
 
-		etag, err := b.PutObject(ctx, "", key, stream)
+		putVersion, err := b.PutObject(ctx, "", key, stream)
 		if err != nil {
 			t.Fatalf("PutObject failed: %v", err)
 		}
-		if etag == "" {
-			t.Errorf("Expected non-empty ETag")
+		wantSHA256 := fmt.Sprintf("%x", sha256.Sum256(content))
+		if putVersion.SHA256 != wantSHA256 || options.ExpectChangeTag != (putVersion.ChangeTag != "") {
+			t.Errorf("PutObject version = %+v, want SHA256=%q non-empty ChangeTag=%v", putVersion, wantSHA256, options.ExpectChangeTag)
 		}
 
 		var buf bytes.Buffer
-		if _, err := b.GetObject(ctx, "", key, 0, 0, &buf); err != nil {
+		getVersion, err := b.GetObject(ctx, "", key, 0, 0, &buf)
+		if err != nil {
 			t.Fatalf("GetObject failed: %v", err)
 		}
 		if !bytes.Equal(buf.Bytes(), content) {
 			t.Fatalf("GetObject content mismatch: got %q, want %q", buf.String(), string(content))
+		}
+		if getVersion.SHA256 != wantSHA256 || getVersion.ChangeTag != putVersion.ChangeTag {
+			t.Errorf("GetObject version = %+v, want SHA256=%q ChangeTag=%q", getVersion, wantSHA256, putVersion.ChangeTag)
 		}
 	})
 
@@ -70,8 +77,10 @@ func RunBackendTests(t *testing.T, b objectstore.Backend, options Options) {
 
 		// 1. Prefix range
 		var buf1 bytes.Buffer
-		if _, err := b.GetObject(ctx, "", key, 0, 10, &buf1); err != nil {
+		if version, err := b.GetObject(ctx, "", key, 0, 10, &buf1); err != nil {
 			t.Fatalf("GetObject [0:10] failed: %v", err)
+		} else if version.SHA256 != "" {
+			t.Errorf("GetObject [0:10] SHA256 = %q, want empty", version.SHA256)
 		}
 		if buf1.String() != "0123456789" {
 			t.Fatalf("GetObject [0:10] got %q, want %q", buf1.String(), "0123456789")
@@ -79,8 +88,10 @@ func RunBackendTests(t *testing.T, b objectstore.Backend, options Options) {
 
 		// 2. Middle range
 		var buf2 bytes.Buffer
-		if _, err := b.GetObject(ctx, "", key, 10, 5, &buf2); err != nil {
+		if version, err := b.GetObject(ctx, "", key, 10, 5, &buf2); err != nil {
 			t.Fatalf("GetObject [10:15] failed: %v", err)
+		} else if version.SHA256 != "" {
+			t.Errorf("GetObject [10:15] SHA256 = %q, want empty", version.SHA256)
 		}
 		if buf2.String() != "ABCDE" {
 			t.Fatalf("GetObject [10:15] got %q, want %q", buf2.String(), "ABCDE")
@@ -88,8 +99,10 @@ func RunBackendTests(t *testing.T, b objectstore.Backend, options Options) {
 
 		// 3. Tail range (offset to EOF)
 		var buf3 bytes.Buffer
-		if _, err := b.GetObject(ctx, "", key, 26, 0, &buf3); err != nil {
+		if version, err := b.GetObject(ctx, "", key, 26, 0, &buf3); err != nil {
 			t.Fatalf("GetObject [26:] failed: %v", err)
+		} else if version.SHA256 != "" {
+			t.Errorf("GetObject [26:] SHA256 = %q, want empty", version.SHA256)
 		}
 		if buf3.String() != "QRSTUVWXYZ" {
 			t.Fatalf("GetObject [26:] got %q, want %q", buf3.String(), "QRSTUVWXYZ")
@@ -97,8 +110,10 @@ func RunBackendTests(t *testing.T, b objectstore.Backend, options Options) {
 
 		// 4. Past EOF range
 		var buf4 bytes.Buffer
-		if _, err := b.GetObject(ctx, "", key, int64(len(content)+50), 10, &buf4); err != nil {
+		if version, err := b.GetObject(ctx, "", key, int64(len(content)+50), 10, &buf4); err != nil {
 			t.Fatalf("GetObject past EOF failed: %v", err)
+		} else if version.SHA256 != "" {
+			t.Errorf("GetObject past EOF SHA256 = %q, want empty", version.SHA256)
 		}
 		if buf4.Len() != 0 {
 			t.Fatalf("GetObject past EOF got %d bytes, want 0", buf4.Len())
@@ -251,12 +266,12 @@ func RunBackendTests(t *testing.T, b objectstore.Backend, options Options) {
 		if firstEntry.LastModified.IsZero() {
 			t.Errorf("expected non-zero LastModified for first entry")
 		}
-		if options.ExpectVersion {
-			if firstEntry.Version == "" || firstEntry.Version != firstVersion {
-				t.Errorf("first entry Version = %q, want non-empty %q", firstEntry.Version, firstVersion)
+		if options.ExpectChangeTag {
+			if firstEntry.ChangeTag == "" || firstEntry.ChangeTag != firstVersion.ChangeTag {
+				t.Errorf("first entry ChangeTag = %q, want non-empty %q", firstEntry.ChangeTag, firstVersion.ChangeTag)
 			}
-		} else if firstEntry.Version != "" {
-			t.Errorf("first entry Version = %q, want empty", firstEntry.Version)
+		} else if firstEntry.ChangeTag != "" {
+			t.Errorf("first entry ChangeTag = %q, want empty", firstEntry.ChangeTag)
 		}
 
 		var readBuf bytes.Buffer
@@ -264,12 +279,12 @@ func RunBackendTests(t *testing.T, b objectstore.Backend, options Options) {
 		if err != nil {
 			t.Fatalf("GetObject %s failed: %v", firstKey, err)
 		}
-		if options.ExpectVersion {
-			if firstReadVersion == "" || firstReadVersion != firstVersion || firstReadVersion != firstEntry.Version {
-				t.Errorf("GetObject(%s) version = %q, want %q (list=%q)", firstKey, firstReadVersion, firstVersion, firstEntry.Version)
+		if options.ExpectChangeTag {
+			if firstReadVersion.ChangeTag == "" || firstReadVersion.ChangeTag != firstVersion.ChangeTag || firstReadVersion.ChangeTag != firstEntry.ChangeTag {
+				t.Errorf("GetObject(%s) ChangeTag = %q, want %q (list=%q)", firstKey, firstReadVersion.ChangeTag, firstVersion.ChangeTag, firstEntry.ChangeTag)
 			}
-		} else if firstReadVersion != "" {
-			t.Errorf("GetObject(%s) version = %q, want empty", firstKey, firstReadVersion)
+		} else if firstReadVersion.ChangeTag != "" {
+			t.Errorf("GetObject(%s) ChangeTag = %q, want empty", firstKey, firstReadVersion.ChangeTag)
 		}
 
 		if secondEntry.Key != secondKey {
@@ -281,39 +296,39 @@ func RunBackendTests(t *testing.T, b objectstore.Backend, options Options) {
 		if secondEntry.LastModified.IsZero() {
 			t.Errorf("expected non-zero LastModified for second entry")
 		}
-		if options.ExpectVersion {
-			if secondEntry.Version == "" || secondEntry.Version != secondVersion {
-				t.Errorf("second entry Version = %q, want non-empty %q", secondEntry.Version, secondVersion)
+		if options.ExpectChangeTag {
+			if secondEntry.ChangeTag == "" || secondEntry.ChangeTag != secondVersion.ChangeTag {
+				t.Errorf("second entry ChangeTag = %q, want non-empty %q", secondEntry.ChangeTag, secondVersion.ChangeTag)
 			}
-		} else if secondEntry.Version != "" {
-			t.Errorf("second entry Version = %q, want empty", secondEntry.Version)
+		} else if secondEntry.ChangeTag != "" {
+			t.Errorf("second entry ChangeTag = %q, want empty", secondEntry.ChangeTag)
 		}
 
 		if firstEntry.LastModified.After(secondEntry.LastModified) {
 			t.Errorf("expected LastModified ordered: first (%v) after second (%v)", firstEntry.LastModified, secondEntry.LastModified)
 		}
 
-		if options.ExpectVersion {
-			// Rewriting with same-length different content must yield a new version in listings and reads.
-			updatedContent := []byte("FIRST object content")
-			updatedVersion, err := b.PutObject(ctx, "", firstKey, blob.NewByteStreamFromBytes(updatedContent))
-			if err != nil {
-				t.Fatalf("overwrite PutObject %s failed: %v", firstKey, err)
-			}
+		// Rewriting with same-length different content must change SHA256 and, when supported, ChangeTag.
+		updatedContent := []byte("FIRST object content")
+		updatedVersion, err := b.PutObject(ctx, "", firstKey, blob.NewByteStreamFromBytes(updatedContent))
+		if err != nil {
+			t.Fatalf("overwrite PutObject %s failed: %v", firstKey, err)
+		}
+		readBuf.Reset()
+		updatedReadVersion, err := b.GetObject(ctx, "", firstKey, 0, 0, &readBuf)
+		if err != nil {
+			t.Fatalf("GetObject(%s) after overwrite failed: %v", firstKey, err)
+		}
+		if want := fmt.Sprintf("%x", sha256.Sum256(updatedContent)); updatedVersion.SHA256 != want || updatedReadVersion.SHA256 != want || updatedVersion.SHA256 == firstVersion.SHA256 {
+			t.Errorf("overwritten %s SHA256 put=%q get=%q, want %q (distinct from %q)", firstKey, updatedVersion.SHA256, updatedReadVersion.SHA256, want, firstVersion.SHA256)
+		}
+		if options.ExpectChangeTag {
 			entriesAfter, err := b.ListObjects(ctx, "", firstKey)
 			if err != nil || len(entriesAfter) != 1 {
 				t.Fatalf("ListObjects(%s) after overwrite: entries=%v err=%v", firstKey, entriesAfter, err)
 			}
-			if entriesAfter[0].Version == "" || entriesAfter[0].Version != updatedVersion || entriesAfter[0].Version == firstVersion {
-				t.Errorf("overwritten entry Version = %q (put=%q), want distinct from %q", entriesAfter[0].Version, updatedVersion, firstVersion)
-			}
-			readBuf.Reset()
-			updatedReadVersion, err := b.GetObject(ctx, "", firstKey, 0, 0, &readBuf)
-			if err != nil {
-				t.Fatalf("GetObject(%s) after overwrite failed: %v", firstKey, err)
-			}
-			if updatedReadVersion == "" || updatedReadVersion != updatedVersion || updatedReadVersion != entriesAfter[0].Version || updatedReadVersion == firstReadVersion {
-				t.Errorf("GetObject(%s) after overwrite version = %q (put=%q, list=%q), want distinct from %q", firstKey, updatedReadVersion, updatedVersion, entriesAfter[0].Version, firstReadVersion)
+			if tag := entriesAfter[0].ChangeTag; tag == "" || tag != updatedVersion.ChangeTag || tag != updatedReadVersion.ChangeTag || tag == firstVersion.ChangeTag {
+				t.Errorf("overwritten %s ChangeTag list=%q put=%q get=%q, want non-empty and distinct from %q", firstKey, tag, updatedVersion.ChangeTag, updatedReadVersion.ChangeTag, firstVersion.ChangeTag)
 			}
 		}
 	})

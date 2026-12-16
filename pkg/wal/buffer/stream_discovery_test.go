@@ -64,9 +64,9 @@ func (b *streamListingFaultBackend) ListObjects(ctx context.Context, volumeID, p
 }
 
 // GetObject returns ErrUnavailable for per-stream objects while failStreamGet is enabled.
-func (b *streamListingFaultBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) (string, error) {
+func (b *streamListingFaultBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) (objectstore.ObjectVersion, error) {
 	if b.failStreamGet.Load() && isPerStreamKey(key) {
-		return "", fmt.Errorf("get: %w", objectstore.ErrUnavailable)
+		return objectstore.ObjectVersion{}, fmt.Errorf("get: %w", objectstore.ErrUnavailable)
 	}
 	return b.Backend.GetObject(ctx, volumeID, key, offset, length, writer)
 }

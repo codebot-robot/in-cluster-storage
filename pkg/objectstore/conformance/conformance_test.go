@@ -43,7 +43,7 @@ import (
 
 func TestMemoryBackendConformance(t *testing.T) {
 	b := inmemorystorage.New()
-	RunBackendTests(t, b, Options{ExpectVersion: true})
+	RunBackendTests(t, b, Options{ExpectChangeTag: true})
 }
 
 func TestFSBackendConformance(t *testing.T) {
@@ -52,7 +52,7 @@ func TestFSBackendConformance(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to initialize FSBackend: %v", err)
 	}
-	RunBackendTests(t, b, Options{ExpectVersion: false})
+	RunBackendTests(t, b, Options{ExpectChangeTag: false})
 }
 
 func TestS3BackendConformance(t *testing.T) {
@@ -81,7 +81,7 @@ func TestS3BackendConformance(t *testing.T) {
 		t.Fatalf("Failed to initialize S3 backend: %v", err)
 	}
 
-	RunBackendTests(t, b, Options{ExpectVersion: true})
+	RunBackendTests(t, b, Options{ExpectChangeTag: true})
 }
 
 func TestGCSBackendConformance(t *testing.T) {
@@ -99,7 +99,7 @@ func TestGCSBackendConformance(t *testing.T) {
 		t.Fatalf("Failed to initialize GCS backend: %v", err)
 	}
 
-	RunBackendTests(t, b, Options{ExpectVersion: true})
+	RunBackendTests(t, b, Options{ExpectChangeTag: true})
 }
 
 // startFakeS3 builds the fakes3 binary from the sibling module in this repo,

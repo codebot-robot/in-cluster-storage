@@ -623,9 +623,9 @@ type faultyBackend struct {
 	failStreamPut bool
 }
 
-func (f *faultyBackend) PutObject(ctx context.Context, bucket, key string, stream blob.ByteStream) (string, error) {
+func (f *faultyBackend) PutObject(ctx context.Context, bucket, key string, stream blob.ByteStream) (objectstore.ObjectVersion, error) {
 	if f.failStreamPut && strings.Contains(key, "streams/") && !strings.Contains(key, "wal/segments/") {
-		return "", errors.New("injected stream upload failure")
+		return objectstore.ObjectVersion{}, errors.New("injected stream upload failure")
 	}
 	return f.Backend.PutObject(ctx, bucket, key, stream)
 }
@@ -865,7 +865,7 @@ type countingSegmentBackend struct {
 	readSegmentCalls atomic.Int64
 }
 
-func (c *countingSegmentBackend) GetObject(ctx context.Context, bucket, key string, offset, count int64, w io.Writer) (string, error) {
+func (c *countingSegmentBackend) GetObject(ctx context.Context, bucket, key string, offset, count int64, w io.Writer) (objectstore.ObjectVersion, error) {
 	if strings.HasPrefix(key, SegmentsPrefix) {
 		c.readSegmentCalls.Add(1)
 	}

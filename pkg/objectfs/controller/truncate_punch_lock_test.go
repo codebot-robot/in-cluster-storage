@@ -27,6 +27,7 @@ import (
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 )
 
 const lockTestChunkSize = 64 * 1024
@@ -38,10 +39,10 @@ type hookGetBackend struct {
 
 func (b *hookGetBackend) setOnGet(hook func(context.Context) error) { b.onGet.Store(&hook) }
 
-func (b *hookGetBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) (string, error) {
+func (b *hookGetBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) (objectstore.ObjectVersion, error) {
 	if hook := b.onGet.Load(); hook != nil && *hook != nil {
 		if err := (*hook)(ctx); err != nil {
-			return "", err
+			return objectstore.ObjectVersion{}, err
 		}
 	}
 	return b.ObjectStorageBackend.GetObject(ctx, volumeID, key, offset, length, writer)

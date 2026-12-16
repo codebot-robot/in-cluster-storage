@@ -18,6 +18,8 @@ package gcsstorage
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -131,37 +133,42 @@ func (b *Backend) relativeKey(fullKey string) string {
 	return strings.TrimPrefix(strings.TrimPrefix(fullKey, b.prefix), "/")
 }
 
-func (b *Backend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (string, error) {
+func (b *Backend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (blob.ObjectVersion, error) {
 	if err := stream.Rewind(); err != nil {
-		return "", fmt.Errorf("failed to rewind stream: %w", err)
+		return blob.ObjectVersion{}, fmt.Errorf("failed to rewind stream: %w", err)
 	}
 
 	gcsKey := b.fullKey(volumeID, key)
 	obj := b.client.Bucket(b.bucket).Object(gcsKey)
 	w := obj.NewWriter(ctx)
 
-	if _, err := io.Copy(w, stream); err != nil {
+	hasher := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(w, hasher), stream); err != nil {
 		errutil.CloseAndLog(w, "gcs writer")
-		return "", fmt.Errorf("failed to write gcs object %s: %w", gcsKey, classifyError(ctx, err))
+		return blob.ObjectVersion{}, fmt.Errorf("failed to write gcs object %s: %w", gcsKey, classifyError(ctx, err))
 	}
 	if err := w.Close(); err != nil {
-		return "", fmt.Errorf("failed to close gcs writer %s: %w", gcsKey, classifyError(ctx, err))
+		return blob.ObjectVersion{}, fmt.Errorf("failed to close gcs writer %s: %w", gcsKey, classifyError(ctx, err))
 	}
 
-	attributes := w.Attrs()
-	if attributes == nil {
-		return "", nil
+	var changeTag string
+	if attributes := w.Attrs(); attributes != nil && attributes.Generation != 0 {
+		changeTag = fmt.Sprintf("%d", attributes.Generation)
 	}
-	return fmt.Sprintf("%d", attributes.Generation), nil
+	return blob.ObjectVersion{
+		SHA256:    hex.EncodeToString(hasher.Sum(nil)),
+		ChangeTag: changeTag,
+	}, nil
 }
 
-func (b *Backend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) (string, error) {
+func (b *Backend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, w io.Writer) (blob.ObjectVersion, error) {
 	gcsKey := b.fullKey(volumeID, key)
 	obj := b.client.Bucket(b.bucket).Object(gcsKey)
 
+	ranged := offset > 0 || length > 0
 	var r *storage.Reader
 	var err error
-	if offset > 0 || length > 0 {
+	if ranged {
 		readLen := length
 		if readLen <= 0 {
 			readLen = -1
@@ -173,19 +180,27 @@ func (b *Backend) GetObject(ctx context.Context, volumeID, key string, offset, l
 
 	if err != nil {
 		if errors.Is(err, storage.ErrObjectNotExist) {
-			return "", fmt.Errorf("object %s not found in volume %s: %w: %w", key, volumeID, storeerrors.ErrNotFound, err)
+			return blob.ObjectVersion{}, fmt.Errorf("object %s not found in volume %s: %w: %w", key, volumeID, storeerrors.ErrNotFound, err)
 		}
-		return "", fmt.Errorf("failed to get gcs object %s: %w", gcsKey, classifyError(ctx, err))
+		return blob.ObjectVersion{}, fmt.Errorf("failed to get gcs object %s: %w", gcsKey, classifyError(ctx, err))
 	}
 	defer errutil.CloseAndLog(r, "gcs reader")
 
-	if _, err := io.Copy(w, r); err != nil {
-		return "", fmt.Errorf("failed to stream gcs object %s: %w", gcsKey, classifyError(ctx, err))
-	}
-	var version string
+	var version blob.ObjectVersion
 	if r.Attrs.Generation != 0 {
-		version = fmt.Sprintf("%d", r.Attrs.Generation)
+		version.ChangeTag = fmt.Sprintf("%d", r.Attrs.Generation)
 	}
+	if ranged {
+		if _, err := io.Copy(w, r); err != nil {
+			return blob.ObjectVersion{}, fmt.Errorf("failed to stream gcs object %s: %w", gcsKey, classifyError(ctx, err))
+		}
+		return version, nil
+	}
+	hasher := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(w, hasher), r); err != nil {
+		return blob.ObjectVersion{}, fmt.Errorf("failed to stream gcs object %s: %w", gcsKey, classifyError(ctx, err))
+	}
+	version.SHA256 = hex.EncodeToString(hasher.Sum(nil))
 	return version, nil
 }
 
@@ -227,15 +242,15 @@ func (backend *Backend) ListObjects(ctx context.Context, volumeID, prefix string
 		if err != nil {
 			return nil, fmt.Errorf("failed to list gcs objects with prefix %s: %w", fullPrefix, classifyError(ctx, err))
 		}
-		var version string
+		var changeTag string
 		if attrs.Generation != 0 {
-			version = fmt.Sprintf("%d", attrs.Generation)
+			changeTag = fmt.Sprintf("%d", attrs.Generation)
 		}
 		matches = append(matches, blob.ObjectEntry{
 			Key:          backend.relativeKey(attrs.Name),
 			Size:         attrs.Size,
 			LastModified: attrs.Updated,
-			Version:      version,
+			ChangeTag:    changeTag,
 		})
 	}
 	return matches, nil
