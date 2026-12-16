@@ -320,3 +320,53 @@ func TestNodeCacheGenerationsSurviveEviction(t *testing.T) {
 		t.Fatalf("Chunk 1 should have been dropped due to stale generation")
 	}
 }
+
+func TestNodeCachePutChunkStalenessPerInode(t *testing.T) {
+	cache := NewNodeCache(1 << 30)
+	now := time.Now()
+	const inodeA uint64 = 50
+	const inodeB uint64 = 51
+	chunkSize := uint32(16)
+	totalSize := int64(32)
+	chunkData := []byte("0123456789abcdef")
+
+	// Read of inode B (absent from cache) overlaps a truncate of inode A: chunk must be stored.
+	readGeneration := cache.GetGeneration(inodeB)
+	cache.Truncate(inodeA, 8, now)
+	cache.PutChunk(inodeB, 0, chunkSize, totalSize, chunkData, now, readGeneration)
+
+	storedChunk, ok := cache.GetChunk(inodeB, 0)
+	if !ok {
+		t.Fatalf("expected chunk 0 of inode %d to be stored after truncate of inode %d", inodeB, inodeA)
+	}
+	if string(storedChunk) != string(chunkData) {
+		t.Fatalf("got chunk %q, want %q", string(storedChunk), string(chunkData))
+	}
+	if size, ok := cache.GetSize(inodeB); !ok || size != totalSize {
+		t.Fatalf("got size (%d, %v), want (%d, true)", size, ok, totalSize)
+	}
+
+	// Read of inode B overlaps a write to inode B: chunk must be dropped.
+	staleReadGeneration := cache.GetGeneration(inodeB)
+	cache.WriteAt(inodeB, 0, []byte("updated"), totalSize, now)
+	cache.PutChunk(inodeB, 1, chunkSize, totalSize, chunkData, now, staleReadGeneration)
+
+	if _, ok := cache.GetChunk(inodeB, 1); ok {
+		t.Fatalf("expected stale chunk 1 of inode %d to be dropped after overlapping write", inodeB)
+	}
+
+	// Read of inode B overlaps a truncate of inode B followed by eviction: chunk must still be dropped.
+	staleAfterTruncateGeneration := cache.GetGeneration(inodeB)
+	truncateGeneration := cache.Truncate(inodeB, 4, now)
+	cache.MarkSizeClean(inodeB, truncateGeneration)
+	_, dirtyGenerations, _, _, _ := cache.GetDirtyChunks(inodeB)
+	for index, generation := range dirtyGenerations {
+		cache.MarkChunkClean(inodeB, index, generation)
+	}
+	cache.InvalidateIfNotDirty(inodeB)
+	cache.PutChunk(inodeB, 0, chunkSize, totalSize, chunkData, now, staleAfterTruncateGeneration)
+
+	if _, ok := cache.GetChunk(inodeB, 0); ok {
+		t.Fatalf("expected stale chunk 0 of inode %d to be dropped after truncate and eviction", inodeB)
+	}
+}

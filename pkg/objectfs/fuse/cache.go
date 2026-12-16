@@ -23,16 +23,19 @@ import (
 
 const DefaultChunkSize uint32 = 64 * 1024
 
-// Generation represents a monotonically increasing cache-wide sequence number
+// Generation represents a monotonically increasing per-inode sequence number
 // used to order local file mutations and asynchronous completions.
 //
 // The node cache has to support concurrent reads, writes and truncates on one
 // file, plus asynchronous completions (read replies, flush acknowledgements,
 // truncate acknowledgements, watch invalidations) whose arrival order does not
 // match the order in which the operations took effect. We therefore linearise
-// on a cache-wide monotonic Generation: every local mutation takes the next value,
-// every in-flight operation records the generation it was issued against, and a
-// completion is applied only if nothing newer has happened to the state it touches.
+// on a per-inode monotonic Generation: every local mutation on an inode takes
+// that inode's next value, every in-flight operation records the generation it
+// was issued against, and a completion is applied only if nothing newer has
+// happened to that inode's state. Generations live per inode on NodeCache so
+// they survive entry eviction without mutations to one inode invalidating reads
+// of another.
 // Locally-mutated state that has not yet been acknowledged by the controller is
 // authoritative over anything the controller reports in the meantime.
 type Generation uint64
@@ -48,7 +51,6 @@ type CachedEntry struct {
 	ChunkSize   uint32
 	Chunks      map[int][]byte
 	DirtyChunks map[int]Generation
-	Generation  Generation
 	SizeGen     Generation
 }
 
@@ -64,11 +66,11 @@ func (e *CachedEntry) Dirty() bool {
 type NodeCache struct {
 	mu             sync.RWMutex
 	entries        map[uint64]*CachedEntry
+	generations    map[uint64]Generation
 	knownPositions map[uint64]uint64
 	maxBytes       int64
 	curBytes       int64
 	dirtyBytes     int64
-	curGen         Generation
 }
 
 func NewNodeCache(maxBytes int64) *NodeCache {
@@ -77,9 +79,15 @@ func NewNodeCache(maxBytes int64) *NodeCache {
 	}
 	return &NodeCache{
 		entries:        make(map[uint64]*CachedEntry),
+		generations:    make(map[uint64]Generation),
 		knownPositions: make(map[uint64]uint64),
 		maxBytes:       maxBytes,
 	}
+}
+
+func (c *NodeCache) nextGenerationLocked(inode uint64) Generation {
+	c.generations[inode]++
+	return c.generations[inode]
 }
 
 // KnownPosition returns the highest known position for the given inode.
@@ -220,10 +228,7 @@ func (c *NodeCache) GetGeneration(inode uint64) Generation {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	if entry, ok := c.entries[inode]; ok {
-		return entry.Generation
-	}
-	return c.curGen
+	return c.generations[inode]
 }
 
 func (c *NodeCache) PutChunk(inode uint64, chunkIdx int, chunkSize uint32, totalSize int64, data []byte, modTime time.Time, gen Generation) {
@@ -234,15 +239,11 @@ func (c *NodeCache) PutChunk(inode uint64, chunkIdx int, chunkSize uint32, total
 		chunkSize = DefaultChunkSize
 	}
 
-	entry, ok := c.entries[inode]
-	currentGen := c.curGen
-	if ok {
-		currentGen = entry.Generation
-	}
-	if gen < currentGen {
+	if gen < c.generations[inode] {
 		return
 	}
 
+	entry, ok := c.entries[inode]
 	if !ok {
 		entry = &CachedEntry{
 			Inode:       inode,
@@ -252,7 +253,6 @@ func (c *NodeCache) PutChunk(inode uint64, chunkIdx int, chunkSize uint32, total
 			ChunkSize:   chunkSize,
 			Chunks:      make(map[int][]byte),
 			DirtyChunks: make(map[int]Generation),
-			Generation:  gen,
 		}
 		c.entries[inode] = entry
 	}
@@ -501,7 +501,6 @@ func (c *NodeCache) Put(inode uint64, data []byte, modTime time.Time, sha256 str
 		ChunkSize:   DefaultChunkSize,
 		Chunks:      make(map[int][]byte),
 		DirtyChunks: make(map[int]Generation),
-		Generation:  c.curGen,
 	}
 
 	cs := int64(DefaultChunkSize)
@@ -539,8 +538,7 @@ func (c *NodeCache) WriteAt(inode uint64, offset int64, data []byte, knownSize i
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	c.curGen++
-	gen := c.curGen
+	gen := c.nextGenerationLocked(inode)
 
 	entry, ok := c.entries[inode]
 	if !ok {
@@ -564,8 +562,6 @@ func (c *NodeCache) WriteAt(inode uint64, offset int64, data []byte, knownSize i
 	if entry.ChunkSize == 0 {
 		entry.ChunkSize = DefaultChunkSize
 	}
-
-	entry.Generation = gen
 
 	cs := int64(entry.ChunkSize)
 	newSize := offset + int64(len(data))
@@ -635,8 +631,7 @@ func (c *NodeCache) Truncate(inode uint64, size int64, modTime time.Time) Genera
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	c.curGen++
-	gen := c.curGen
+	gen := c.nextGenerationLocked(inode)
 
 	entry, ok := c.entries[inode]
 	if !ok {
@@ -648,14 +643,12 @@ func (c *NodeCache) Truncate(inode uint64, size int64, modTime time.Time) Genera
 			ChunkSize:   DefaultChunkSize,
 			Chunks:      make(map[int][]byte),
 			DirtyChunks: make(map[int]Generation),
-			Generation:  gen,
 			SizeGen:     gen,
 		}
 		c.entries[inode] = entry
 		return gen
 	}
 
-	entry.Generation = gen
 	entry.SizeGen = gen
 
 	cs := int64(entry.ChunkSize)
@@ -707,15 +700,13 @@ func (c *NodeCache) PunchHole(inode uint64, offset, length int64, keepSize bool,
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	c.curGen++
-	gen := c.curGen
+	gen := c.nextGenerationLocked(inode)
 
 	entry, ok := c.entries[inode]
 	if !ok {
 		return gen
 	}
 
-	entry.Generation = gen
 	cs := int64(entry.ChunkSize)
 	if cs == 0 {
 		cs = int64(DefaultChunkSize)
