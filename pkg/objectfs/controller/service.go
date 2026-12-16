@@ -792,7 +792,7 @@ func (s *Server) createVolumeInstanceLocked(ctx context.Context, volumeID string
 }
 
 func (s *Server) openVolumeLocked(ctx context.Context, volumeID string) (volume *Volume, err error) {
-	openCtx, span := scoped.StartSpan(context.WithoutCancel(ctx), spanVolumeOpen, attribute.String(attributeVolume, volumeID))
+	openCtx, span := scoped.StartSpan(context.WithoutCancel(ctx), spanVolumeOpen, scoped.VolumeID(volumeID))
 	defer scoped.EndSpan(span, &err)
 
 	volumeInfo, err := s.readVolumeInfoForOpen(openCtx, volumeID)
@@ -3052,7 +3052,7 @@ func (s *Server) drainLoop(ctx context.Context) error {
 // and reports the outcome back to drainLoop.
 // Requires no locks held upon entry.
 func (s *Server) runDrainVolumeSync(ctx context.Context, volume *Volume, volumeID string, drainDone chan<- volumeDrainResult) {
-	ctx, span := scoped.StartSpan(ctx, spanStagingDrainSync, attribute.String(attributeVolume, volumeID))
+	ctx, span := scoped.StartSpan(ctx, spanStagingDrainSync, scoped.VolumeID(volumeID))
 	syncErr := volume.runCoalesceSync()
 	if syncErr != nil {
 		span.SetStatus(otelcodes.Error, syncErr.Error())

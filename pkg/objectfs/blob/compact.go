@@ -40,7 +40,6 @@ import (
 const (
 	spanCompactPacks = "blob.CompactPacks"
 
-	attributeCompactVolumeID          = "blob.compact.volume_id"
 	attributeCompactMaxInputPackBytes = "blob.compact.max_input_pack_bytes"
 	attributeCompactTargetPackBytes   = "blob.compact.target_pack_bytes"
 	attributeCompactCandidates        = "blob.compact.candidates"
@@ -90,7 +89,7 @@ type compactInputPack struct {
 // index and deletes the input packs. Legacy packs under blobs/ are left alone.
 func (s *Store) CompactPacks(ctx context.Context, options CompactPacksOptions) (CompactPacksResult, error) {
 	ctx, span := scoped.StartSpan(ctx, spanCompactPacks,
-		attribute.String(attributeCompactVolumeID, options.VolumeID),
+		scoped.VolumeID(options.VolumeID),
 		attribute.Int64(attributeCompactMaxInputPackBytes, options.MaxInputPackBytes),
 		attribute.Int64(attributeCompactTargetPackBytes, options.TargetPackBytes),
 	)

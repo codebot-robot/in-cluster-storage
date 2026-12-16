@@ -29,6 +29,7 @@ import (
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
+	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"go.opentelemetry.io/otel/attribute"
 	otelcodes "go.opentelemetry.io/otel/codes"
 	"google.golang.org/grpc/codes"
@@ -900,7 +901,7 @@ func TestStagingDrain_FailedSyncAfterEpisodeEndsDoesNotStaleSkip(t *testing.T) {
 	syncSpans := spans.waitForSpans(t, spanStagingDrainSync, syncsBefore+1)
 	failedSync := syncSpans[syncsBefore]
 	syncAttributes := attribute.NewSet(failedSync.Attributes()...)
-	gotVolume, okVolume := syncAttributes.Value(attributeVolume)
+	gotVolume, okVolume := syncAttributes.Value(scoped.VolumeIDKey)
 	if !okVolume || gotVolume.AsString() != volumeHighID ||
 		failedSync.Status().Code != otelcodes.Error ||
 		!strings.Contains(failedSync.Status().Description, "injected backend upload error") ||

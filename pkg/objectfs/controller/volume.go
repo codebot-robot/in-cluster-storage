@@ -84,7 +84,6 @@ const (
 	spanVolumeOpenReplay       = "objectfs.volume.open.replay"
 	spanVolumeOpenCleanOrphans = "objectfs.volume.open.clean_orphans"
 
-	attributeVolume      = "objectfs.volume"
 	attributeSyncTrigger = "objectfs.sync.trigger"
 	// attributeSyncBytes measures the bytes of the packs this sync made durable.
 	// With upload-at-seal, most packs in a sync's set were uploaded by the uploader
@@ -1707,7 +1706,7 @@ func (v *Volume) executeSyncLocked(ctx context.Context, trigger pb.FsyncRequest_
 	syncCtx, syncSpan := scoped.StartSpan(
 		ctx,
 		spanVolumeSync,
-		attribute.String(attributeVolume, v.volumeID),
+		scoped.VolumeID(v.volumeID),
 		attribute.String(attributeSyncTrigger, trigger.String()),
 	)
 	defer syncSpan.End()
