@@ -23,6 +23,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"maps"
+	"math"
 	"math/rand"
 	"net/url"
 	"os"
@@ -1185,7 +1186,9 @@ spec:
 	for i := 0; i < kPerNode; i++ {
 		for nodeIndex, podName := range []string{pod1Name, pod2Name} {
 			nodeNumber := nodeIndex + 1
-			seed := rng.Int63()
+			// fsx stores -S in a C int, rejects negative values with exit 90,
+			// and replaces 0 with time/pid, so constrain seeds to 1..math.MaxInt32.
+			seed := 1 + rng.Int63n(math.MaxInt32)
 			name := fmt.Sprintf("fsx_n%d_%d", nodeNumber, i)
 			fileName := fmt.Sprintf("/data/%s.bin", name)
 			fsxList = append(fsxList, fsxInstance{name: name, pod: podName, instance: i, seed: seed, fileName: fileName})
