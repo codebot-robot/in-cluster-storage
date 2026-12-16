@@ -2050,7 +2050,7 @@ func (fs *ObjectFS) Write(cancel <-chan struct{}, input *fuse.WriteIn, data []by
 	origLen := uint32(len(data))
 	knownSize, hasSize := fs.cache.GetSize(input.NodeId)
 	if !hasSize {
-		ctx, cancelFunc := fs.makeContext(cancel)
+		ctx, cancelFunc := fs.makeSyncContext(cancel)
 		request := &pb.GetAttrRequest{
 			VolumeId: fs.volumeID,
 			Inode:    input.NodeId,
