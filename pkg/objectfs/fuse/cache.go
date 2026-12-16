@@ -532,7 +532,10 @@ func (c *NodeCache) GetSize(inode uint64) (int64, bool) {
 	return entry.Size, true
 }
 
-func (c *NodeCache) WriteAt(inode uint64, offset int64, data []byte, modTime time.Time) int64 {
+// WriteAt writes data at offset into the cached entry for inode and marks touched chunks dirty.
+// If no cache entry exists yet, knownSize seeds its initial size so writes inside an uncached
+// file cannot shrink the cached size below the file's actual size.
+func (c *NodeCache) WriteAt(inode uint64, offset int64, data []byte, knownSize int64, modTime time.Time) int64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -543,7 +546,7 @@ func (c *NodeCache) WriteAt(inode uint64, offset int64, data []byte, modTime tim
 	if !ok {
 		entry = &CachedEntry{
 			Inode:       inode,
-			Size:        0,
+			Size:        knownSize,
 			ModTime:     modTime,
 			LastRead:    time.Now(),
 			ChunkSize:   DefaultChunkSize,

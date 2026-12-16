@@ -68,9 +68,9 @@ func TestNodeCacheWriteAndDirtyTracking(t *testing.T) {
 	cache := NewNodeCache(1024)
 
 	// Write locally at offset 0
-	cache.WriteAt(100, 0, []byte("hello "), time.Now())
+	cache.WriteAt(100, 0, []byte("hello "), 0, time.Now())
 	// Write locally at offset 6
-	cache.WriteAt(100, 6, []byte("world!"), time.Now())
+	cache.WriteAt(100, 6, []byte("world!"), 6, time.Now())
 
 	entry, ok := cache.Get(100)
 	if !ok {
@@ -158,7 +158,7 @@ func TestNodeCacheSparseGetRangeAndWriteAt(t *testing.T) {
 	cache := NewNodeCache(1024 * 1024)
 
 	// Write at offset 10 with length 5 on an empty file -> creates hole of 10 zeroes
-	cache.WriteAt(300, 10, []byte("world"), time.Now())
+	cache.WriteAt(300, 10, []byte("world"), 0, time.Now())
 	data, ok := cache.GetRange(300, 0, 15)
 	if !ok {
 		t.Fatalf("GetRange failed on sparse write")
@@ -181,14 +181,14 @@ func TestNodeCacheFlushRaceWriteGeneration(t *testing.T) {
 	ino := uint64(10)
 	now := time.Now()
 
-	c.WriteAt(ino, 0, []byte("version-1"), now)
+	c.WriteAt(ino, 0, []byte("version-1"), 0, now)
 	dirty, gens, _, _, ok := c.GetDirtyChunks(ino)
 	if !ok || len(dirty) != 1 {
 		t.Fatalf("Expected 1 dirty chunk for version-1")
 	}
 
 	// Concurrent write arrives while flusher is uploading version-1
-	c.WriteAt(ino, 0, []byte("version-2"), now)
+	c.WriteAt(ino, 0, []byte("version-2"), 9, now)
 
 	// Flusher finishes uploading version-1 and calls MarkChunkClean with version-1 generation
 	for idx := range dirty {
@@ -231,7 +231,7 @@ func TestNodeCacheStaleReadSizeAfterTruncate(t *testing.T) {
 	c.PutChunk(ino, 0x81, DefaultChunkSize, 0x8110df, make([]byte, 0x10df), now, readGen)
 
 	// Op 114: in-place write well inside file
-	c.WriteAt(ino, 0x1e7c27, make([]byte, 0xcdf4), now)
+	c.WriteAt(ino, 0x1e7c27, make([]byte, 0xcdf4), 0x71046a, now)
 
 	entry, ok := c.GetDirty(ino)
 	if !ok {
@@ -264,7 +264,7 @@ func TestNodeCacheReadRacingTruncateRPC(t *testing.T) {
 	c.MarkSizeClean(ino, truncGen)
 
 	// Subsequent in-place write
-	c.WriteAt(ino, 0, []byte("x"), now)
+	c.WriteAt(ino, 0, []byte("x"), cs/2, now)
 
 	entry, ok := c.GetDirty(ino)
 	if !ok {
@@ -285,7 +285,7 @@ func TestNodeCacheGenerationsSurviveEviction(t *testing.T) {
 	cs := int64(DefaultChunkSize)
 
 	// Writes advance generation
-	c.WriteAt(ino, 0, []byte("initial-data"), now)
+	c.WriteAt(ino, 0, []byte("initial-data"), 0, now)
 	readGen := c.GetGeneration(ino)
 
 	// Truncate and mark size clean
@@ -304,7 +304,7 @@ func TestNodeCacheGenerationsSurviveEviction(t *testing.T) {
 	}
 
 	// Inode is recreated by a new write (advancing cache-wide generation)
-	c.WriteAt(ino, 0, []byte("new"), now)
+	c.WriteAt(ino, 0, []byte("new"), 3, now)
 
 	// Stale PutChunk from before eviction arrives carrying readGen
 	c.PutChunk(ino, 1, DefaultChunkSize, 2*cs, make([]byte, cs), now, readGen)
