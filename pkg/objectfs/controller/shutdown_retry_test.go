@@ -90,10 +90,10 @@ func assertStagedDataIntact(t *testing.T, volume *Volume) {
 	closed := volume.closed
 	volume.mu.Unlock()
 	volume.stagingMu.Lock()
-	stagedChunks, stagingDir := len(volume.stagedChunks), volume.stagingDir
+	stagedFiles, stagingDir := len(volume.stagedFiles), volume.stagingDir
 	volume.stagingMu.Unlock()
-	if closed || stagedChunks == 0 || volume.StagedBytes() == 0 {
-		t.Fatalf("expected open volume with staged data, got closed=%v chunks=%d bytes=%d", closed, stagedChunks, volume.StagedBytes())
+	if closed || stagedFiles == 0 || volume.StagedBytes() == 0 {
+		t.Fatalf("expected open volume with staged data, got closed=%v files=%d bytes=%d", closed, stagedFiles, volume.StagedBytes())
 	}
 	if _, err := os.Stat(stagingDir); err != nil {
 		t.Fatalf("expected staging directory %s intact: %v", stagingDir, err)

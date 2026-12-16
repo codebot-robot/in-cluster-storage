@@ -352,8 +352,13 @@ func TestTruncateAndPunchHoleAttempts_NoMutationWhenBlobsMissing(t *testing.T) {
 		}
 		size, chunks := node.Row.GetSize(), maps.Clone(node.Chunks)
 		volume.stagingMu.Lock()
-		staged := maps.Clone(volume.stagedChunks[inode])
-		stagedSize, stagedMtime := volume.stagedSizes[inode], volume.stagedMtimes[inode]
+		var staged map[int]stagedChunkReference
+		var stagedSize int64
+		var stagedMtime time.Time
+		if file := volume.stagedFiles[inode]; file != nil {
+			staged = maps.Clone(file.chunks)
+			stagedSize, stagedMtime = file.size, file.mtime
+		}
 		volume.stagingMu.Unlock()
 		volume.mu.Unlock()
 		return size, chunks, staged, stagedSize, stagedMtime

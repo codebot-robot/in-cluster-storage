@@ -189,7 +189,7 @@ func TestSyncBarrier_EmptyFilteredSyncWaitsOnNewestCommitSequence(t *testing.T) 
 	}
 	stagedInodeID := createResponse.GetAttr().GetInode().GetIno()
 
-	// Stage chunk data on stagedInodeID so len(v.stagedChunks) > 0.
+	// Stage chunk data on stagedInodeID so len(v.stagedFiles) > 0.
 	writeResponse, err := server.WriteFile(ctx, &pb.WriteFileRequest{
 		VolumeId:  volumeID,
 		Inode:     stagedInodeID,
@@ -215,8 +215,8 @@ func TestSyncBarrier_EmptyFilteredSyncWaitsOnNewestCommitSequence(t *testing.T) 
 	stream.waitCount.Store(0)
 	stream.lastWaitSequence.Store(0)
 
-	// Inode filter targets an inode with nothing staged, so len(v.stagedChunks) > 0
-	// but len(snapshotChunks) == 0, exercising executeSyncLocked's second early return.
+	// Inode filter targets an inode with nothing staged, so len(v.stagedFiles) > 0
+	// but len(snapshotFiles) == 0, exercising executeSyncLocked's second early return.
 	volume.stagingMu.Lock()
 	volume.waitForSyncIdleLocked()
 	unfilteredInodeID := stagedInodeID + 1000
@@ -350,7 +350,7 @@ func TestSyncBarrier_EmptySyncFlushFailureReturnsError(t *testing.T) {
 		}
 		stagedInodeID := createResponse.GetAttr().GetInode().GetIno()
 
-		// Stage chunk data on stagedInodeID so len(v.stagedChunks) > 0.
+		// Stage chunk data on stagedInodeID so len(v.stagedFiles) > 0.
 		writeResponse, err := server.WriteFile(ctx, &pb.WriteFileRequest{
 			VolumeId:  volumeID,
 			Inode:     stagedInodeID,
