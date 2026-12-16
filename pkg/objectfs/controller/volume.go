@@ -772,10 +772,10 @@ func (v *Volume) initMetadataViewLocked(ctx context.Context, customIndex sds.Loc
 }
 
 func NewVolume(volumeID string, backend ObjectStorageBackend, broadcaster *EventBroadcaster, opts ...VolumeOption) (*Volume, error) {
-	var blobStore *blob.Store
-	if backend != nil {
-		blobStore = blob.NewStore(backend, 0)
+	if backend == nil {
+		return nil, errors.New("volume requires an object storage backend")
 	}
+	blobStore := blob.NewStore(backend, 0)
 
 	f, err := sds.GetIndexFactory("sqlite")
 	if err != nil {
@@ -6701,10 +6701,6 @@ func (v *Volume) ResolvePath(ctx context.Context, p string) (uint64, error) {
 }
 
 func (v *Volume) flushToBackendLocked(ctx context.Context) error {
-	if v.backend == nil {
-		return nil
-	}
-
 	if v.stream.ReplicationLevel() == walclient.Permanent {
 		flushCtx := ctx
 		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
@@ -6721,7 +6717,7 @@ func (v *Volume) flushToBackendLocked(ctx context.Context) error {
 		}
 	}
 
-	if snap, ok := v.metadataView.Index().(sds.Snapshotter); ok && v.backend != nil {
+	if snap, ok := v.metadataView.Index().(sds.Snapshotter); ok {
 		if err := v.flushOverlayLocked(ctx); err != nil {
 			return err
 		}
@@ -7037,21 +7033,19 @@ func (v *Volume) rebuildIndex(ctx context.Context) (sds.LocalIndex, uint64, erro
 	)
 
 	// 1. Try to restore latest snapshot from object storage
-	if v.backend != nil {
-		snapKey, _, err := v.indexFactory.FindLatestSnapshot(ctx, v.backend, v.streamID.String(), 0)
+	snapKey, _, err := v.indexFactory.FindLatestSnapshot(ctx, v.backend, v.streamID.String(), 0)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to find latest snapshot: %w", err)
+	}
+	if snapKey != "" {
+		restoredIdx, rPos, err := v.indexFactory.RestoreSnapshot(ctx, v.backend, v.streamID.String(), snapKey, v.localStorageDir)
 		if err != nil {
-			return nil, 0, fmt.Errorf("failed to find latest snapshot: %w", err)
+			return nil, 0, fmt.Errorf("failed to restore latest snapshot: %w", err)
 		}
-		if snapKey != "" {
-			restoredIdx, rPos, err := v.indexFactory.RestoreSnapshot(ctx, v.backend, v.streamID.String(), snapKey, v.localStorageDir)
-			if err != nil {
-				return nil, 0, fmt.Errorf("failed to restore latest snapshot: %w", err)
-			}
-			if restoredIdx != nil {
-				rebuiltIdx = restoredIdx
-				snapPos = rPos
-				snapshotKey = snapKey
-			}
+		if restoredIdx != nil {
+			rebuiltIdx = restoredIdx
+			snapPos = rPos
+			snapshotKey = snapKey
 		}
 	}
 
@@ -7064,7 +7058,7 @@ func (v *Volume) rebuildIndex(ctx context.Context) (sds.LocalIndex, uint64, erro
 		snapPos = 0
 	}
 	v.replayStartPos = snapPos
-	if v.backend != nil && snapPos > 0 {
+	if snapPos > 0 {
 		v.replaySnapshotLocation = snapshotKey
 	}
 
@@ -7344,7 +7338,7 @@ func (v *Volume) restoreSnapshotLocked(ctx context.Context) (initialized bool, e
 
 	var remoteSnapKey string
 	var remoteSnapPos uint64
-	if v.backend != nil && v.indexFactory != nil {
+	if v.indexFactory != nil {
 		snapKey, rPos, err := v.indexFactory.FindLatestSnapshot(ctx, v.backend, v.streamID.String(), 0)
 		if err != nil {
 			return false, fmt.Errorf("failed to find latest snapshot: %w", err)
@@ -7386,7 +7380,7 @@ func (v *Volume) restoreSnapshotLocked(ctx context.Context) (initialized bool, e
 	}
 
 	// 2. Otherwise restore latest published snapshot
-	if !initialized && remoteSnapKey != "" && v.backend != nil {
+	if !initialized && remoteSnapKey != "" {
 		if v.metadataView != nil {
 			errutil.CloseAndLog(v.metadataView, "metadata view")
 			v.metadataView = nil
@@ -7708,10 +7702,6 @@ func (v *Volume) writeSnapshotPointer(ctx context.Context, name string) (string,
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
-	if v.backend == nil {
-		return "", 0, fmt.Errorf("no backend configured")
-	}
-
 	snap, ok := v.metadataView.Index().(sds.Snapshotter)
 	if !ok {
 		return "", 0, fmt.Errorf("volume metadata index does not support snapshots")
@@ -7854,7 +7844,7 @@ func (v *Volume) listSnapshotsWithMissingLocked(ctx context.Context) ([]*sdsv1.S
 		if ptr.GetRestoredFrom() != "" {
 			continue
 		}
-		if v.backend != nil && ptr.GetLocation() != "" && (ptr.GetName() != path.Base(ptr.GetLocation()) || ptr.GetClonedFrom() != "") {
+		if ptr.GetLocation() != "" && (ptr.GetName() != path.Base(ptr.GetLocation()) || ptr.GetClonedFrom() != "") {
 			unnamed := proto.CloneOf(ptr)
 			unnamed.Name = path.Base(ptr.GetLocation())
 			unnamed.ClonedFrom = ""
@@ -7866,7 +7856,7 @@ func (v *Volume) listSnapshotsWithMissingLocked(ctx context.Context) ([]*sdsv1.S
 
 	var res []*sdsv1.SnapshotPointer
 	var catalog map[string]*sdsv1.SnapshotPointer
-	if v.backend != nil && v.indexFactory != nil {
+	if v.indexFactory != nil {
 		format := v.indexFactory.Format()
 		prefix := fmt.Sprintf("streams/%s/snapshots/%s/", v.streamID.String(), format)
 		var entries []objectstore.ObjectEntry
@@ -7951,7 +7941,7 @@ func (v *Volume) lookupSnapshotLocked(ctx context.Context, snapshotName string, 
 		return nil, fmt.Errorf("%w: %q", ErrSnapshotNotFound, snapshotName)
 	}
 	var pointer *sdsv1.SnapshotPointer
-	if v.backend != nil && isValidSnapshotName(snapshotName) {
+	if isValidSnapshotName(snapshotName) {
 		entry, err := v.getSnapshotCatalogEntryLocked(ctx, snapshotName)
 		if err == nil {
 			pointer = entry
@@ -7974,7 +7964,7 @@ func (v *Volume) lookupSnapshotLocked(ctx context.Context, snapshotName string, 
 	if pointer == nil {
 		return nil, fmt.Errorf("%w: %q", ErrSnapshotNotFound, snapshotName)
 	}
-	if requireObject && v.backend != nil && pointer.GetLocation() != "" {
+	if requireObject && pointer.GetLocation() != "" {
 		if _, err := v.backend.GetObject(ctx, "", pointer.GetLocation(), 0, 1, io.Discard); err != nil {
 			if errors.Is(err, objectstore.ErrNotFound) {
 				return nil, fmt.Errorf("%w: snapshot %q object %q is missing", ErrSnapshotObjectMissing, snapshotName, pointer.GetLocation())
@@ -8085,12 +8075,12 @@ func (v *Volume) DeleteSnapshot(ctx context.Context, name string) error {
 		return ErrSnapshotInUse
 	}
 
-	if v.backend != nil && targetPointer.GetLocation() != "" {
+	if targetPointer.GetLocation() != "" {
 		if err := v.backend.DeleteObject(ctx, "", targetPointer.GetLocation()); err != nil {
 			return fmt.Errorf("failed to delete snapshot object %s: %w", targetPointer.GetLocation(), err)
 		}
 	}
-	if v.backend != nil && targetInCatalog {
+	if targetInCatalog {
 		if err := v.backend.DeleteObject(ctx, "", v.snapshotCatalogKeyLocked(targetPointer.GetName())); err != nil {
 			return fmt.Errorf("failed to delete snapshot catalogue entry for %q: %w", name, err)
 		}
@@ -8151,9 +8141,6 @@ func (v *Volume) writeRestoreRecord(ctx context.Context, snapshotName string) (*
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
-	if v.backend == nil {
-		return nil, 0, fmt.Errorf("no backend configured")
-	}
 	if v.indexFactory == nil {
 		return nil, 0, fmt.Errorf("no index factory configured")
 	}
@@ -8278,9 +8265,6 @@ func (v *Volume) InitFromSnapshot(ctx context.Context, sourceVolumeID, snapshotN
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
-	if v.backend == nil {
-		return fmt.Errorf("no backend configured")
-	}
 	if v.indexFactory == nil {
 		return fmt.Errorf("no index factory configured")
 	}
