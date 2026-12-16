@@ -113,13 +113,17 @@ func TestMetadataDurability_SurvivesControllerRestart(t *testing.T) {
 	}
 
 	volumeWithDefaultMode := "volume-default-mode"
-	if _, err := firstServer.getOrCreateVolume(t.Context(), volumeWithDefaultMode); err != nil {
+	defaultVolume, err := firstServer.getOrCreateVolume(t.Context(), volumeWithDefaultMode)
+	if err != nil {
 		t.Fatalf("getOrCreateVolume failed for %s: %v", volumeWithDefaultMode, err)
 	}
+	if defaultVolume.MetadataDurability() != pb.MetadataDurability_BARRIER {
+		t.Fatalf("default volume durability expected BARRIER, got %v", defaultVolume.MetadataDurability())
+	}
 
-	// Verify before restart: stored value beats default, nothing stored uses default.
+	// Verify before restart: ListVolumes reports stored value; unset stays unspecified.
 	assertVolumeDurabilityInList(ctx, t, firstServer, volumeWithStoredMode, pb.MetadataDurability_OPERATION)
-	assertVolumeDurabilityInList(ctx, t, firstServer, volumeWithDefaultMode, pb.MetadataDurability_BARRIER)
+	assertVolumeDurabilityInList(ctx, t, firstServer, volumeWithDefaultMode, pb.MetadataDurability_METADATA_DURABILITY_UNSPECIFIED)
 
 	if err := firstServer.Close(); err != nil {
 		t.Fatalf("firstServer.Close failed: %v", err)
@@ -149,9 +153,9 @@ func TestMetadataDurability_SurvivesControllerRestart(t *testing.T) {
 		t.Fatalf("default volume durability expected BARRIER, got %v", restartedDefaultVolume.MetadataDurability())
 	}
 
-	// Verify after restart: stored mode survived (OPERATION beats BARRIER default), default volume used controller default (BARRIER).
+	// Verify after restart: ListVolumes reports stored mode; unset stays unspecified.
 	assertVolumeDurabilityInList(ctx, t, secondServer, volumeWithStoredMode, pb.MetadataDurability_OPERATION)
-	assertVolumeDurabilityInList(ctx, t, secondServer, volumeWithDefaultMode, pb.MetadataDurability_BARRIER)
+	assertVolumeDurabilityInList(ctx, t, secondServer, volumeWithDefaultMode, pb.MetadataDurability_METADATA_DURABILITY_UNSPECIFIED)
 }
 
 // TestMetadataDurability_PreExistingFieldsSurviveReadModifyWrite verifies that writing

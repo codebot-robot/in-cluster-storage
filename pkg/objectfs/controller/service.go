@@ -1877,60 +1877,69 @@ func (s *Server) ListVolumes(ctx context.Context, req *pb.ListVolumesRequest) (r
 		limit = int(req.GetLimit())
 	}
 
-	var filtered []string
+	var volumeInfos []*pb.VolumeInfo
 	endOfData := true
-	for _, id := range allVols {
-		if fromVolumeID != "" && id <= fromVolumeID {
+	for _, volumeID := range allVols {
+		if fromVolumeID != "" && volumeID <= fromVolumeID {
 			continue
 		}
-		if changeTag, ok := catalogChangeTags[id]; ok {
-			info, fromCache, err := s.readVolumeInfo(ctx, id, changeTag)
-			if err != nil {
-				if rpcError := checkRPCErr(err); rpcError != nil {
+		info := &pb.VolumeInfo{VolumeId: volumeID}
+		if changeTag, ok := catalogChangeTags[volumeID]; ok {
+			catalogInfo, fromCache, readError := s.readVolumeInfo(ctx, volumeID, changeTag)
+			var decodeError *volumeInfoDecodeError
+			switch {
+			case errors.As(readError, &decodeError):
+				objectsRead++
+				info.Degraded = &pb.Degraded{Code: pb.Degraded_CATALOG_UNREADABLE, Message: decodeError.err.Error()}
+			case readError != nil:
+				if rpcError := checkRPCErr(readError); rpcError != nil {
 					return nil, rpcError
 				}
-				return nil, status.Errorf(codes.Internal, "failed to check volume catalogue info for %s: %v", id, err)
-			}
-			if fromCache {
-				objectsFromCache++
-			} else {
-				objectsRead++
-			}
-			if info.GetDeletedAt() != nil {
-				continue
+				return nil, status.Errorf(codes.Internal, "failed to check volume catalogue info for %s: %v", volumeID, readError)
+			default:
+				if fromCache {
+					objectsFromCache++
+				} else {
+					objectsRead++
+				}
+				if catalogInfo.GetDeletedAt() != nil {
+					continue
+				}
+				if validationError := validateVolumeInfo(catalogInfo); validationError != nil {
+					info.Degraded = &pb.Degraded{Code: pb.Degraded_CATALOG_UNREADABLE, Message: validationError.Error()}
+				} else {
+					catalogInfo.VolumeId = volumeID
+					catalogInfo.Degraded = nil
+					info = catalogInfo
+				}
 			}
 		}
-		if limit > 0 && len(filtered) == limit {
+		if limit > 0 && len(volumeInfos) == limit {
 			endOfData = false
 			break
 		}
-		filtered = append(filtered, id)
+		volumeInfos = append(volumeInfos, info)
 	}
 
-	var volInfos []*pb.VolumeInfo
 	s.mu.RLock()
-	for _, id := range filtered {
-		info := &pb.VolumeInfo{
-			VolumeId: id,
+	for _, info := range volumeInfos {
+		if info.GetDegraded() != nil {
+			continue
 		}
-		if volume, ok := s.volumes[id]; ok {
-			info.ConsistencyMode = volume.StoredConsistencyMode()
-			info.MetadataDurability = volume.MetadataDurability()
-			info.WalDurability = volume.WalDurability()
-			if deg := volume.Degraded(); deg != nil {
+		if volume, ok := s.volumes[info.GetVolumeId()]; ok {
+			if degraded := volume.Degraded(); degraded != nil {
 				info.Degraded = &pb.Degraded{
 					Code:    pb.Degraded_WAL_STREAM_DEGRADED,
-					Message: deg.Error(),
-					Since:   timestamppb.New(deg.At),
+					Message: degraded.Error(),
+					Since:   timestamppb.New(degraded.At),
 				}
 			}
 		}
-		volInfos = append(volInfos, info)
 	}
 	s.mu.RUnlock()
 
 	return &pb.ListVolumesResponse{
-		Volumes:   volInfos,
+		Volumes:   volumeInfos,
 		EndOfData: endOfData,
 	}, nil
 }
@@ -2073,6 +2082,19 @@ func (s *Server) DeleteSnapshot(ctx context.Context, request *pb.DeleteSnapshotR
 	return &pb.DeleteSnapshotResponse{}, nil
 }
 
+type volumeInfoDecodeError struct {
+	key string
+	err error
+}
+
+func (e *volumeInfoDecodeError) Error() string {
+	return fmt.Sprintf("failed to decode volume catalogue info %s: %v", e.key, e.err)
+}
+
+func (e *volumeInfoDecodeError) Unwrap() error {
+	return e.err
+}
+
 func volumeInfoObjectKey(volumeID string) string {
 	return fmt.Sprintf("volumes/%s/volumeinfo.json", volumeID)
 }
@@ -2106,7 +2128,10 @@ func (s *Server) readVolumeInfo(ctx context.Context, volumeID, expectedChangeTag
 	}
 	info := &pb.VolumeInfo{}
 	if err := protojson.Unmarshal(encoded.Bytes(), info); err != nil {
-		return nil, false, fmt.Errorf("failed to decode volume catalogue info %s: %w", volumeInfoObjectKey(volumeID), err)
+		s.catalogCacheMu.Lock()
+		delete(s.catalogCache, volumeID)
+		s.catalogCacheMu.Unlock()
+		return nil, false, &volumeInfoDecodeError{key: volumeInfoObjectKey(volumeID), err: err}
 	}
 	if expectedChangeTag != "" && version.ChangeTag != "" {
 		s.putCachedVolumeInfo(volumeID, version.ChangeTag, info)
@@ -2139,6 +2164,21 @@ func (s *Server) pruneCatalogCache(listed map[string]string) {
 	}
 }
 
+func validateVolumeInfo(info *pb.VolumeInfo) error {
+	if mode := info.GetConsistencyMode(); mode != pb.ConsistencyMode_CONSISTENCY_MODE_UNSPECIFIED && mode != pb.ConsistencyMode_STANDARD && mode != pb.ConsistencyMode_CLOSE_TO_OPEN {
+		return fmt.Errorf("unsupported consistency mode %v", mode)
+	}
+	if mode := info.GetMetadataDurability(); mode != pb.MetadataDurability_METADATA_DURABILITY_UNSPECIFIED && mode != pb.MetadataDurability_BARRIER && mode != pb.MetadataDurability_OPERATION {
+		return fmt.Errorf("unsupported metadata durability %v", mode)
+	}
+	if durability := info.GetWalDurability(); durability != pb.WalDurability_WAL_DURABILITY_UNSPECIFIED {
+		if _, err := waldurability.ToLevel(durability); err != nil {
+			return fmt.Errorf("unsupported WAL durability: %w", err)
+		}
+	}
+	return nil
+}
+
 func (s *Server) readVolumeInfoForOpen(ctx context.Context, volumeID string) (info *pb.VolumeInfo, err error) {
 	ctx, span := scoped.StartSpan(ctx, spanVolumeOpenCatalogue)
 	defer scoped.EndSpan(span, &err)
@@ -2150,16 +2190,8 @@ func (s *Server) readVolumeInfoForOpen(ctx context.Context, volumeID string) (in
 	if info.GetDeletedAt() != nil {
 		return nil, status.Errorf(codes.NotFound, "volume %s has been deleted", volumeID)
 	}
-	if mode := info.GetConsistencyMode(); mode != pb.ConsistencyMode_CONSISTENCY_MODE_UNSPECIFIED && mode != pb.ConsistencyMode_STANDARD && mode != pb.ConsistencyMode_CLOSE_TO_OPEN {
-		return nil, fmt.Errorf("unsupported consistency mode %v for volume %s", mode, volumeID)
-	}
-	if mode := info.GetMetadataDurability(); mode != pb.MetadataDurability_METADATA_DURABILITY_UNSPECIFIED && mode != pb.MetadataDurability_BARRIER && mode != pb.MetadataDurability_OPERATION {
-		return nil, fmt.Errorf("unsupported metadata durability %v for volume %s", mode, volumeID)
-	}
-	if durability := info.GetWalDurability(); durability != pb.WalDurability_WAL_DURABILITY_UNSPECIFIED {
-		if _, err := waldurability.ToLevel(durability); err != nil {
-			return nil, fmt.Errorf("unsupported WAL durability for volume %s: %w", volumeID, err)
-		}
+	if err := validateVolumeInfo(info); err != nil {
+		return nil, fmt.Errorf("invalid volume catalogue info for %s: %w", volumeID, err)
 	}
 	return info, nil
 }

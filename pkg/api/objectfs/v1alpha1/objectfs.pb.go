@@ -476,6 +476,7 @@ type Degraded_Code int32
 const (
 	Degraded_DEGRADED_CODE_UNSPECIFIED Degraded_Code = 0
 	Degraded_WAL_STREAM_DEGRADED       Degraded_Code = 1
+	Degraded_CATALOG_UNREADABLE        Degraded_Code = 2
 )
 
 // Enum value maps for Degraded_Code.
@@ -483,10 +484,12 @@ var (
 	Degraded_Code_name = map[int32]string{
 		0: "DEGRADED_CODE_UNSPECIFIED",
 		1: "WAL_STREAM_DEGRADED",
+		2: "CATALOG_UNREADABLE",
 	}
 	Degraded_Code_value = map[string]int32{
 		"DEGRADED_CODE_UNSPECIFIED": 0,
 		"WAL_STREAM_DEGRADED":       1,
+		"CATALOG_UNREADABLE":        2,
 	}
 )
 
@@ -6961,14 +6964,15 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x19chunk_pack_time_unix_nano\x18\a \x03(\x03R\x15chunkPackTimeUnixNano\"P\n" +
 	"\x12ListVolumesRequest\x12\x14\n" +
 	"\x05limit\x18\x01 \x01(\x05R\x05limit\x12$\n" +
-	"\x0efrom_volume_id\x18\x02 \x01(\tR\ffromVolumeId\"\xcc\x01\n" +
+	"\x0efrom_volume_id\x18\x02 \x01(\tR\ffromVolumeId\"\xe4\x01\n" +
 	"\bDegraded\x124\n" +
 	"\x04code\x18\x01 \x01(\x0e2 .objectfs.v1alpha1.Degraded.CodeR\x04code\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage\x120\n" +
-	"\x05since\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\x05since\">\n" +
+	"\x05since\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\x05since\"V\n" +
 	"\x04Code\x12\x1d\n" +
 	"\x19DEGRADED_CODE_UNSPECIFIED\x10\x00\x12\x17\n" +
-	"\x13WAL_STREAM_DEGRADED\x10\x01\"\xed\x03\n" +
+	"\x13WAL_STREAM_DEGRADED\x10\x01\x12\x16\n" +
+	"\x12CATALOG_UNREADABLE\x10\x02\"\xed\x03\n" +
 	"\n" +
 	"VolumeInfo\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x127\n" +

@@ -558,6 +558,7 @@ message Degraded {
   enum Code {
     DEGRADED_CODE_UNSPECIFIED = 0;
     WAL_STREAM_DEGRADED = 1;
+    CATALOG_UNREADABLE = 2;
   }
 
   Code code = 1;
