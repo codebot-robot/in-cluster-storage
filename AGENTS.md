@@ -241,5 +241,6 @@ New and touched code logs through `scoped.Log(ctx)` with key/value pairs (`log.I
 
 - **One span per operation worth timing on its own;** no span per call on a hot path.
 - **A metric instrument is the exception:** for a path too hot to trace per call, or for state that must be visible while no operation runs. Choose it by OpenTelemetry's instrument-selection procedure, give it attributes from small fixed sets only, and create it through `pkg/scoped`.
+- **Well-known attributes** live in `pkg/scoped/attributes.go`, with one key and helper per value class (for example `scoped.VolumeID(volumeID)`), so a trace query can find every span that touches the same volume across packages. A value of a well-known class is recorded only through its helper; a new class gets a helper in the same change.
 - **Names** follow OpenTelemetry's naming rules: lowercase, dotted from the component inward, declared as constants.
 - **A number that will be summed or graphed is not a log line.**

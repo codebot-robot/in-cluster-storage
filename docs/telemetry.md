@@ -53,7 +53,8 @@ From OpenTelemetry's semantic-convention naming rules:
 - Lowercase, namespaced with dots from the component inward, words inside a component joined with underscores: `blob.refresh.packs_listed`.
 - No unit in the name unless it would be ambiguous without one; the unit is set on the instrument.
 - No `_total` suffix on counters. UpDownCounter names are not pluralised.
-- Attribute and span names are declared as constants beside the code that sets them.
+- Well-known value classes (such as a volume ID) have one key and helper in `pkg/scoped/attributes.go` (`scoped.VolumeID`) so a trace query finds every span touching the same volume across packages. Record a value of a well-known class only through its helper; add a helper in the same change when introducing a new class.
+- Operation-specific attribute and span names are declared as constants beside the code that sets them.
 
 ## Log lines
 
