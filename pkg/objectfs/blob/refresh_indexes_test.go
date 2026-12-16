@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -55,7 +56,7 @@ func newCountingRefreshBackend(inner ObjectStorageBackend) *countingRefreshBacke
 	}
 }
 
-func (b *countingRefreshBackend) ListObjects(ctx context.Context, volumeID, prefix string) ([]ObjectEntry, error) {
+func (b *countingRefreshBackend) ListObjects(ctx context.Context, volumeID, prefix string) iter.Seq2[ObjectEntry, error] {
 	b.listCalls.Add(1)
 	return b.ObjectStorageBackend.ListObjects(ctx, volumeID, prefix)
 }
@@ -257,8 +258,10 @@ type failingListBackend struct {
 	listErr error
 }
 
-func (b *failingListBackend) ListObjects(ctx context.Context, volumeID, prefix string) ([]ObjectEntry, error) {
-	return nil, b.listErr
+func (b *failingListBackend) ListObjects(ctx context.Context, volumeID, prefix string) iter.Seq2[ObjectEntry, error] {
+	return func(yield func(ObjectEntry, error) bool) {
+		yield(ObjectEntry{}, b.listErr)
+	}
 }
 
 func TestRefreshIndexes_Span(t *testing.T) {

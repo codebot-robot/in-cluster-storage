@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"os"
 	"path"
 	"path/filepath"
@@ -36,7 +37,7 @@ type countingBackend struct {
 	getCalls  atomic.Int64
 }
 
-func (b *countingBackend) ListObjects(ctx context.Context, volumeID, prefix string) ([]ObjectEntry, error) {
+func (b *countingBackend) ListObjects(ctx context.Context, volumeID, prefix string) iter.Seq2[ObjectEntry, error] {
 	b.listCalls.Add(1)
 	return b.ObjectStorageBackend.ListObjects(ctx, volumeID, prefix)
 }

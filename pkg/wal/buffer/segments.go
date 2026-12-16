@@ -53,12 +53,6 @@ func ListSegmentsFromBackend(ctx context.Context, backend objectstore.Backend) (
 		scoped.EndSpan(span, &err)
 	}()
 
-	entries, err := backend.ListObjects(ctx, "", SegmentsPrefix)
-	if err != nil {
-		return nil, 0, fmt.Errorf("failed to list segments under %s: %w", SegmentsPrefix, err)
-	}
-	objectsListed = int64(len(entries))
-
 	type segEntry struct {
 		key      string
 		firstPos uint64
@@ -68,12 +62,16 @@ func ListSegmentsFromBackend(ctx context.Context, backend objectstore.Backend) (
 	var validEntries []segEntry
 	var maxLastPos uint64
 
-	for _, entry := range entries {
+	for entry, listErr := range backend.ListObjects(ctx, "", SegmentsPrefix) {
+		if listErr != nil {
+			return nil, 0, fmt.Errorf("failed to list segments under %s: %w", SegmentsPrefix, listErr)
+		}
+		objectsListed++
 		if !strings.HasPrefix(entry.Key, SegmentsPrefix) || !strings.HasSuffix(entry.Key, ".wal") {
 			continue
 		}
-		firstPos, lastPos, err := wal.ParseSegmentPath(entry.Key)
-		if err != nil {
+		firstPos, lastPos, parseErr := wal.ParseSegmentPath(entry.Key)
+		if parseErr != nil {
 			continue
 		}
 		validEntries = append(validEntries, segEntry{

@@ -21,6 +21,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"iter"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -39,14 +40,16 @@ type countingBlockableBackend struct {
 	releaseList chan struct{}
 }
 
-func (b *countingBlockableBackend) ListObjects(ctx context.Context, volumeID, prefix string) ([]objectstore.ObjectEntry, error) {
+func (b *countingBlockableBackend) ListObjects(ctx context.Context, volumeID, prefix string) iter.Seq2[objectstore.ObjectEntry, error] {
 	if prefix == "blobs/" {
 		b.listCalls.Add(1)
 		if b.releaseList != nil {
 			<-b.releaseList
 		}
 		if b.failList.Load() {
-			return nil, objectstore.ErrUnavailable
+			return func(yield func(objectstore.ObjectEntry, error) bool) {
+				yield(objectstore.ObjectEntry{}, objectstore.ErrUnavailable)
+			}
 		}
 	}
 	return b.ObjectStorageBackend.ListObjects(ctx, volumeID, prefix)

@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -120,25 +121,31 @@ func (backend *testMemoryBackend) GetRedirectURL(ctx context.Context, volumeID, 
 	return "", nil
 }
 
-func (backend *testMemoryBackend) ListObjects(ctx context.Context, volumeID, prefix string) ([]ObjectEntry, error) {
-	backend.mu.RLock()
-	defer backend.mu.RUnlock()
+func (backend *testMemoryBackend) ListObjects(ctx context.Context, volumeID, prefix string) iter.Seq2[ObjectEntry, error] {
+	return func(yield func(ObjectEntry, error) bool) {
+		backend.mu.RLock()
+		fullPrefix := backend.storageKey(volumeID, prefix)
+		var matches []ObjectEntry
+		for storageKey, object := range backend.objects {
+			if strings.HasPrefix(storageKey, fullPrefix) {
+				matches = append(matches, ObjectEntry{
+					Key:          storageKey,
+					Size:         int64(len(object.data)),
+					LastModified: object.modTime,
+				})
+			}
+		}
+		backend.mu.RUnlock()
 
-	fullPrefix := backend.storageKey(volumeID, prefix)
-	var matches []ObjectEntry
-	for storageKey, obj := range backend.objects {
-		if strings.HasPrefix(storageKey, fullPrefix) {
-			matches = append(matches, ObjectEntry{
-				Key:          storageKey,
-				Size:         int64(len(obj.data)),
-				LastModified: obj.modTime,
-			})
+		sort.Slice(matches, func(firstIndex, secondIndex int) bool {
+			return matches[firstIndex].Key < matches[secondIndex].Key
+		})
+		for _, entry := range matches {
+			if !yield(entry, nil) {
+				return
+			}
 		}
 	}
-	sort.Slice(matches, func(firstIndex, secondIndex int) bool {
-		return matches[firstIndex].Key < matches[secondIndex].Key
-	})
-	return matches, nil
 }
 
 func TestTestMemoryBackendListObjectsMetadata(t *testing.T) {
@@ -159,9 +166,12 @@ func TestTestMemoryBackendListObjectsMetadata(t *testing.T) {
 		t.Fatalf("PutObject %s failed: %v", secondKey, err)
 	}
 
-	entries, err := backend.ListObjects(ctx, "", prefix)
-	if err != nil {
-		t.Fatalf("ListObjects failed: %v", err)
+	var entries []ObjectEntry
+	for entry, err := range backend.ListObjects(ctx, "", prefix) {
+		if err != nil {
+			t.Fatalf("ListObjects failed: %v", err)
+		}
+		entries = append(entries, entry)
 	}
 	if len(entries) != 2 {
 		t.Fatalf("expected 2 entries, got %d", len(entries))
@@ -1817,12 +1827,14 @@ type refreshCountingBackend struct {
 	releaseList   chan struct{}
 }
 
-func (b *refreshCountingBackend) ListObjects(ctx context.Context, volumeID, prefix string) ([]ObjectEntry, error) {
+func (b *refreshCountingBackend) ListObjects(ctx context.Context, volumeID, prefix string) iter.Seq2[ObjectEntry, error] {
 	b.listCalls.Add(1)
 	select {
 	case <-b.releaseList:
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return func(yield func(ObjectEntry, error) bool) {
+			yield(ObjectEntry{}, ctx.Err())
+		}
 	}
 	return b.ObjectStorageBackend.ListObjects(ctx, volumeID, prefix)
 }

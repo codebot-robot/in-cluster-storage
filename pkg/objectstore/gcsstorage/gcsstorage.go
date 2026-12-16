@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"net/http"
 	"strings"
 	"time"
@@ -227,33 +228,37 @@ func (b *Backend) GetRedirectURL(ctx context.Context, volumeID, key string) (str
 	return url, nil
 }
 
-func (backend *Backend) ListObjects(ctx context.Context, volumeID, prefix string) ([]blob.ObjectEntry, error) {
-	fullPrefix := backend.fullKey(volumeID, prefix)
-	query := &storage.Query{
-		Prefix: fullPrefix,
+func (backend *Backend) ListObjects(ctx context.Context, volumeID, prefix string) iter.Seq2[blob.ObjectEntry, error] {
+	return func(yield func(blob.ObjectEntry, error) bool) {
+		fullPrefix := backend.fullKey(volumeID, prefix)
+		query := &storage.Query{
+			Prefix: fullPrefix,
+		}
+		objectIterator := backend.client.Bucket(backend.bucket).Objects(ctx, query)
+		for {
+			attributes, err := objectIterator.Next()
+			if errors.Is(err, iterator.Done) {
+				return
+			}
+			if err != nil {
+				yield(blob.ObjectEntry{}, fmt.Errorf("failed to list gcs objects with prefix %s: %w", fullPrefix, classifyError(ctx, err)))
+				return
+			}
+			var changeTag string
+			if attributes.Generation != 0 {
+				changeTag = fmt.Sprintf("%d", attributes.Generation)
+			}
+			entry := blob.ObjectEntry{
+				Key:          backend.relativeKey(attributes.Name),
+				Size:         attributes.Size,
+				LastModified: attributes.Updated,
+				ChangeTag:    changeTag,
+			}
+			if !yield(entry, nil) {
+				return
+			}
+		}
 	}
-	objectIterator := backend.client.Bucket(backend.bucket).Objects(ctx, query)
-	var matches []blob.ObjectEntry
-	for {
-		attrs, err := objectIterator.Next()
-		if errors.Is(err, iterator.Done) {
-			break
-		}
-		if err != nil {
-			return nil, fmt.Errorf("failed to list gcs objects with prefix %s: %w", fullPrefix, classifyError(ctx, err))
-		}
-		var changeTag string
-		if attrs.Generation != 0 {
-			changeTag = fmt.Sprintf("%d", attrs.Generation)
-		}
-		matches = append(matches, blob.ObjectEntry{
-			Key:          backend.relativeKey(attrs.Name),
-			Size:         attrs.Size,
-			LastModified: attrs.Updated,
-			ChangeTag:    changeTag,
-		})
-	}
-	return matches, nil
 }
 
 func classifyError(ctx context.Context, err error) error {

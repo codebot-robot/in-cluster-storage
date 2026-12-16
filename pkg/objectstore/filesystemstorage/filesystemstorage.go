@@ -23,8 +23,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
@@ -173,39 +175,77 @@ func (b *Backend) GetRedirectURL(ctx context.Context, volumeID, key string) (str
 	return "", ErrNotSupported
 }
 
-func (backend *Backend) ListObjects(ctx context.Context, volumeID, prefix string) ([]blob.ObjectEntry, error) {
-	fullPrefix := backend.storageKey(volumeID, prefix)
-	var matches []blob.ObjectEntry
-
-	err := filepath.Walk(backend.rootDir, func(path string, fileInfo os.FileInfo, walkErr error) error {
-		if walkErr != nil {
-			if os.IsNotExist(walkErr) {
-				return nil
-			}
-			return walkErr
-		}
-		if fileInfo.IsDir() {
-			return nil
-		}
-		if strings.HasPrefix(fileInfo.Name(), ".tmp-upload-") {
-			return nil
-		}
-		relativeFilePath, err := filepath.Rel(backend.rootDir, path)
-		if err != nil {
-			return err
-		}
-		relativeSlashPath := filepath.ToSlash(relativeFilePath)
-		if strings.HasPrefix(relativeSlashPath, fullPrefix) {
-			matches = append(matches, blob.ObjectEntry{
-				Key:          relativeSlashPath,
-				Size:         fileInfo.Size(),
-				LastModified: fileInfo.ModTime(),
-			})
-		}
-		return nil
-	})
-	if err != nil && !os.IsNotExist(err) {
-		return nil, err
+func dirEntrySortKey(entry os.DirEntry) string {
+	if entry.IsDir() {
+		return entry.Name() + "/"
 	}
-	return matches, nil
+	return entry.Name()
+}
+
+func (backend *Backend) ListObjects(ctx context.Context, volumeID, prefix string) iter.Seq2[blob.ObjectEntry, error] {
+	return func(yield func(blob.ObjectEntry, error) bool) {
+		fullPrefix := backend.storageKey(volumeID, prefix)
+
+		var walkDir func(directoryPath, directoryPrefix string) bool
+		walkDir = func(directoryPath, directoryPrefix string) bool {
+			if err := ctx.Err(); err != nil {
+				yield(blob.ObjectEntry{}, err)
+				return false
+			}
+			dirEntries, err := os.ReadDir(directoryPath)
+			if err != nil {
+				if os.IsNotExist(err) {
+					return true
+				}
+				yield(blob.ObjectEntry{}, err)
+				return false
+			}
+			slices.SortFunc(dirEntries, func(first, second os.DirEntry) int {
+				return strings.Compare(dirEntrySortKey(first), dirEntrySortKey(second))
+			})
+			for _, dirEntry := range dirEntries {
+				if err := ctx.Err(); err != nil {
+					yield(blob.ObjectEntry{}, err)
+					return false
+				}
+				name := dirEntry.Name()
+				if dirEntry.IsDir() {
+					subPrefix := directoryPrefix + name + "/"
+					if !strings.HasPrefix(subPrefix, fullPrefix) && !strings.HasPrefix(fullPrefix, subPrefix) {
+						continue
+					}
+					if !walkDir(filepath.Join(directoryPath, name), subPrefix) {
+						return false
+					}
+					continue
+				}
+				if strings.HasPrefix(name, ".tmp-upload-") {
+					continue
+				}
+				key := directoryPrefix + name
+				if !strings.HasPrefix(key, fullPrefix) {
+					continue
+				}
+				fileInfo, err := dirEntry.Info()
+				if err != nil {
+					if os.IsNotExist(err) {
+						continue
+					}
+					yield(blob.ObjectEntry{}, err)
+					return false
+				}
+				entry := blob.ObjectEntry{
+					Key:          key,
+					Size:         fileInfo.Size(),
+					LastModified: fileInfo.ModTime(),
+				}
+				if !yield(entry, nil) {
+					return false
+				}
+			}
+			return true
+		}
+
+		walkDir(backend.rootDir, "")
+	}
 }

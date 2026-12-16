@@ -119,9 +119,12 @@ func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (
 	if options.TargetPackBytes > int64(math.MaxUint32)-options.MaxInputPackBytes {
 		return CompactPacksResult{}, 0, fmt.Errorf("%w: target pack bytes (%d) plus max input pack bytes (%d) exceeds uint32 pack offset limit", ErrInvalidCompactOptions, options.TargetPackBytes, options.MaxInputPackBytes)
 	}
-	objects, err := s.backend.ListObjects(ctx, "", "packs/"+options.VolumeID+"/")
-	if err != nil {
-		return CompactPacksResult{}, 0, fmt.Errorf("list packs for volume %s: %w", options.VolumeID, err)
+	var objects []ObjectEntry
+	for object, err := range s.backend.ListObjects(ctx, "", "packs/"+options.VolumeID+"/") {
+		if err != nil {
+			return CompactPacksResult{}, 0, fmt.Errorf("list packs for volume %s: %w", options.VolumeID, err)
+		}
+		objects = append(objects, object)
 	}
 	s.mu.RLock()
 	packs := make([]compactCandidate, 0, len(objects))
@@ -157,7 +160,7 @@ func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (
 		return packFile, nil
 	}
 
-	packs, err = s.deleteCoveredPacks(ctx, packs, loadTable)
+	packs, err := s.deleteCoveredPacks(ctx, packs, loadTable)
 	if err != nil {
 		return result, 0, err
 	}

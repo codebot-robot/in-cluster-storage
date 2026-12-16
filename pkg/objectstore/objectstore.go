@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"net/url"
 	"path/filepath"
 	"strings"
@@ -80,8 +81,11 @@ type Backend interface {
 	// or no signing credentials are configured, it returns ErrNotSupported (or empty string for memory backend).
 	GetRedirectURL(ctx context.Context, volumeID, key string) (string, error)
 
-	// ListObjects returns relative object entries matching the given prefix within the volumeID scope.
-	ListObjects(ctx context.Context, volumeID, prefix string) ([]ObjectEntry, error)
+	// ListObjects yields relative object entries matching the given prefix within the volumeID scope
+	// in ascending lexicographical key order. Breaking out of the range loop stops listing before
+	// fetching further pages. After an error is yielded the sequence ends, and a cancelled context
+	// ends it with the context's error. Ranging over the returned sequence a second time lists again.
+	ListObjects(ctx context.Context, volumeID, prefix string) iter.Seq2[ObjectEntry, error]
 }
 
 // StorageKey resolves the full relative key within the storage root for a given volumeID and key.
