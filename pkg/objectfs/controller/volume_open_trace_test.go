@@ -22,6 +22,7 @@ import (
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/inmemorystorage"
+	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
 	"go.opentelemetry.io/otel"
@@ -72,7 +73,7 @@ func TestVolumeOpenTracing(t *testing.T) {
 	for _, span := range exporter.GetSpans() {
 		switch span.Name {
 		case spanVolumeOpen:
-			if volumeAttr, ok := findSpanAttribute(span.Attributes, attributeVolume); ok && volumeAttr.AsString() == volumeID {
+			if volumeAttr, ok := findSpanAttribute(span.Attributes, scoped.VolumeIDKey); ok && volumeAttr.AsString() == volumeID {
 				openSpans = append(openSpans, span)
 			}
 		case "wal.client.hello":
@@ -119,7 +120,7 @@ func TestVolumeOpenTracing(t *testing.T) {
 	var failedOpen []tracetest.SpanStub
 	for _, span := range exporter.GetSpans() {
 		if span.Name == spanVolumeOpen {
-			if volumeAttr, ok := findSpanAttribute(span.Attributes, attributeVolume); ok && volumeAttr.AsString() == failedVolumeID {
+			if volumeAttr, ok := findSpanAttribute(span.Attributes, scoped.VolumeIDKey); ok && volumeAttr.AsString() == failedVolumeID {
 				failedOpen = append(failedOpen, span)
 			}
 		}

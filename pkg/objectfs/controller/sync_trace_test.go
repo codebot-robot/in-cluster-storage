@@ -22,15 +22,16 @@ import (
 	"testing"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
-func findSpanAttribute(attributes []attribute.KeyValue, key string) (attribute.Value, bool) {
+func findSpanAttribute(attributes []attribute.KeyValue, key attribute.Key) (attribute.Value, bool) {
 	for _, attributeItem := range attributes {
-		if string(attributeItem.Key) == key {
+		if attributeItem.Key == key {
 			return attributeItem.Value, true
 		}
 	}
@@ -130,12 +131,12 @@ func TestVolumeSyncTracing(t *testing.T) {
 	}
 
 	// Verify parent attributes
-	volumeAttribute, ok := findSpanAttribute(parentSpan.Attributes, attributeVolume)
+	volumeAttribute, ok := findSpanAttribute(parentSpan.Attributes, scoped.VolumeIDKey)
 	if !ok {
-		t.Fatalf("missing attribute %s", attributeVolume)
+		t.Fatalf("missing attribute %s", scoped.VolumeIDKey)
 	}
 	if volumeAttribute.AsString() != volumeID {
-		t.Errorf("%s = %q, want %q", attributeVolume, volumeAttribute.AsString(), volumeID)
+		t.Errorf("%s = %q, want %q", scoped.VolumeIDKey, volumeAttribute.AsString(), volumeID)
 	}
 
 	triggerAttribute, ok := findSpanAttribute(parentSpan.Attributes, attributeSyncTrigger)
