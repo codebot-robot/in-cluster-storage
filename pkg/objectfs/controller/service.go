@@ -1842,26 +1842,24 @@ func (s *Server) ListVolumes(ctx context.Context, req *pb.ListVolumesRequest) (r
 	}
 	s.mu.RUnlock()
 
-	if s.backend != nil {
-		for object, err := range s.backend.ListObjects(ctx, "", "volumes/") {
-			if err != nil {
-				if rpcError := checkRPCErr(err); rpcError != nil {
-					return nil, rpcError
-				}
-				return nil, status.Errorf(codes.Internal, "failed to list volumes from backend: %v", err)
+	for object, err := range s.backend.ListObjects(ctx, "", "volumes/") {
+		if err != nil {
+			if rpcError := checkRPCErr(err); rpcError != nil {
+				return nil, rpcError
 			}
-			objectsListed++
-			trimmed := strings.TrimPrefix(object.Key, "volumes/")
-			volumeID, _, _ := strings.Cut(trimmed, "/")
-			if volumeID != "" {
-				volMap[volumeID] = struct{}{}
-				if object.Key == volumeInfoObjectKey(volumeID) {
-					catalogChangeTags[volumeID] = object.ChangeTag
-				}
+			return nil, status.Errorf(codes.Internal, "failed to list volumes from backend: %v", err)
+		}
+		objectsListed++
+		trimmed := strings.TrimPrefix(object.Key, "volumes/")
+		volumeID, _, _ := strings.Cut(trimmed, "/")
+		if volumeID != "" {
+			volMap[volumeID] = struct{}{}
+			if object.Key == volumeInfoObjectKey(volumeID) {
+				catalogChangeTags[volumeID] = object.ChangeTag
 			}
 		}
-		s.pruneCatalogCache(catalogChangeTags)
 	}
+	s.pruneCatalogCache(catalogChangeTags)
 
 	var allVols []string
 	for id := range volMap {
@@ -2042,17 +2040,15 @@ func (s *Server) findVolume(ctx context.Context, volumeID string) (*Volume, erro
 	if exists {
 		return volume, nil
 	}
-	if s.backend != nil {
-		found := false
-		for _, err := range s.backend.ListObjects(ctx, "", fmt.Sprintf("volumes/%s/", volumeID)) {
-			if err != nil {
-				return nil, status.Errorf(codes.Internal, "failed to check volume in backend: %v", err)
-			}
-			found = true
+	found := false
+	for _, err := range s.backend.ListObjects(ctx, "", fmt.Sprintf("volumes/%s/", volumeID)) {
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "failed to check volume in backend: %v", err)
 		}
-		if found {
-			return s.getOrCreateVolume(ctx, volumeID)
-		}
+		found = true
+	}
+	if found {
+		return s.getOrCreateVolume(ctx, volumeID)
 	}
 	return nil, status.Errorf(codes.NotFound, "volume %s not found", volumeID)
 }
@@ -2102,9 +2098,6 @@ func volumeInfoObjectKey(volumeID string) string {
 }
 
 func (s *Server) readVolumeInfo(ctx context.Context, volumeID, expectedChangeTag string) (*pb.VolumeInfo, bool, error) {
-	if s.backend == nil {
-		return &pb.VolumeInfo{}, false, nil
-	}
 	if expectedChangeTag != "" {
 		s.catalogCacheMu.Lock()
 		entry, ok := s.catalogCache[volumeID]
@@ -2224,10 +2217,6 @@ func (v *Volume) updateVolumeInfoSetting(ctx context.Context, mutate func(*pb.Vo
 // logic can live in one place. mutate runs under s.volumeInfoMu (a leaf lock) and
 // must not acquire s.mu or any Volume lock; returning changed=false skips the write.
 func (s *Server) updateVolumeInfo(ctx context.Context, volumeID string, mutate func(*pb.VolumeInfo) (bool, error)) error {
-	if s.backend == nil {
-		return errors.New("no backend configured")
-	}
-
 	s.volumeInfoMu.Lock()
 	defer s.volumeInfoMu.Unlock()
 
