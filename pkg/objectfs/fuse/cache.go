@@ -51,7 +51,6 @@ type CachedEntry struct {
 	ChunkSize   uint32
 	Chunks      map[int][]byte
 	DirtyChunks map[int]Generation
-	Generation  Generation
 	SizeGen     Generation
 }
 
@@ -87,9 +86,6 @@ func NewNodeCache(maxBytes int64) *NodeCache {
 }
 
 func (c *NodeCache) nextGenerationLocked(inode uint64) Generation {
-	if c.generations == nil {
-		c.generations = make(map[uint64]Generation)
-	}
 	c.generations[inode]++
 	return c.generations[inode]
 }
@@ -243,8 +239,7 @@ func (c *NodeCache) PutChunk(inode uint64, chunkIdx int, chunkSize uint32, total
 		chunkSize = DefaultChunkSize
 	}
 
-	currentGeneration := c.generations[inode]
-	if gen < currentGeneration {
+	if gen < c.generations[inode] {
 		return
 	}
 
@@ -258,7 +253,6 @@ func (c *NodeCache) PutChunk(inode uint64, chunkIdx int, chunkSize uint32, total
 			ChunkSize:   chunkSize,
 			Chunks:      make(map[int][]byte),
 			DirtyChunks: make(map[int]Generation),
-			Generation:  currentGeneration,
 		}
 		c.entries[inode] = entry
 	}
@@ -507,7 +501,6 @@ func (c *NodeCache) Put(inode uint64, data []byte, modTime time.Time, sha256 str
 		ChunkSize:   DefaultChunkSize,
 		Chunks:      make(map[int][]byte),
 		DirtyChunks: make(map[int]Generation),
-		Generation:  c.generations[inode],
 	}
 
 	cs := int64(DefaultChunkSize)
@@ -569,8 +562,6 @@ func (c *NodeCache) WriteAt(inode uint64, offset int64, data []byte, knownSize i
 	if entry.ChunkSize == 0 {
 		entry.ChunkSize = DefaultChunkSize
 	}
-
-	entry.Generation = gen
 
 	cs := int64(entry.ChunkSize)
 	newSize := offset + int64(len(data))
@@ -652,14 +643,12 @@ func (c *NodeCache) Truncate(inode uint64, size int64, modTime time.Time) Genera
 			ChunkSize:   DefaultChunkSize,
 			Chunks:      make(map[int][]byte),
 			DirtyChunks: make(map[int]Generation),
-			Generation:  gen,
 			SizeGen:     gen,
 		}
 		c.entries[inode] = entry
 		return gen
 	}
 
-	entry.Generation = gen
 	entry.SizeGen = gen
 
 	cs := int64(entry.ChunkSize)
@@ -718,7 +707,6 @@ func (c *NodeCache) PunchHole(inode uint64, offset, length int64, keepSize bool,
 		return gen
 	}
 
-	entry.Generation = gen
 	cs := int64(entry.ChunkSize)
 	if cs == 0 {
 		cs = int64(DefaultChunkSize)
