@@ -2048,41 +2048,39 @@ func (fs *ObjectFS) Read(cancel <-chan struct{}, input *fuse.ReadIn, buf []byte)
 
 func (fs *ObjectFS) Write(cancel <-chan struct{}, input *fuse.WriteIn, data []byte) (uint32, fuse.Status) {
 	origLen := uint32(len(data))
-	if input.WriteFlags&fuse.WRITE_CACHE != 0 {
-		clientSize, hasSize := fs.cache.GetSize(input.NodeId)
-		if !hasSize {
-			ctx, cancelFunc := fs.makeContext(cancel)
-			request := &pb.GetAttrRequest{
-				VolumeId: fs.volumeID,
-				Inode:    input.NodeId,
-			}
-			resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.GetAttrResponse, error) {
-				return fs.client.GetAttr(ctx, request)
-			})
-			cancelFunc()
-			if err != nil {
-				return 0, fs.grpcErrorToStatus(ctx, "Write:GetAttr", err)
-			}
-			if resp.GetError() != 0 {
-				return 0, fuse.Status(resp.GetError())
-			}
-			if resp.GetAttr() == nil || resp.GetAttr().GetInode() == nil {
-				return 0, fuse.EIO
-			}
-			clientSize = resp.GetAttr().GetInode().GetSize()
-			hasSize = true
+	knownSize, hasSize := fs.cache.GetSize(input.NodeId)
+	if !hasSize {
+		ctx, cancelFunc := fs.makeSyncContext(cancel)
+		request := &pb.GetAttrRequest{
+			VolumeId: fs.volumeID,
+			Inode:    input.NodeId,
 		}
-		if hasSize {
-			if int64(input.Offset) >= clientSize {
-				// Mapped page writeback completely beyond EOF (e.g. truncated page) is discarded.
-				fs.Logger().V(4).Info("Write: discarding WRITE_CACHE write beyond EOF", "inode", input.NodeId, "offset", input.Offset, "length", len(data), "clientSize", clientSize)
-				return origLen, fuse.OK
-			}
-			if int64(input.Offset)+int64(len(data)) > clientSize {
-				// Page-aligned writeback must not grow the file beyond EOF.
-				fs.Logger().V(4).Info("Write: clamping WRITE_CACHE write to EOF", "inode", input.NodeId, "offset", input.Offset, "length", len(data), "clientSize", clientSize)
-				data = data[:clientSize-int64(input.Offset)]
-			}
+		resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.GetAttrResponse, error) {
+			return fs.client.GetAttr(ctx, request)
+		})
+		cancelFunc()
+		if err != nil {
+			return 0, fs.grpcErrorToStatus(ctx, "Write:GetAttr", err)
+		}
+		if resp.GetError() != 0 {
+			return 0, fuse.Status(resp.GetError())
+		}
+		if resp.GetAttr() == nil || resp.GetAttr().GetInode() == nil {
+			return 0, fuse.EIO
+		}
+		knownSize = resp.GetAttr().GetInode().GetSize()
+	}
+
+	if input.WriteFlags&fuse.WRITE_CACHE != 0 {
+		if int64(input.Offset) >= knownSize {
+			// Mapped page writeback completely beyond EOF (e.g. truncated page) is discarded.
+			fs.Logger().V(4).Info("Write: discarding WRITE_CACHE write beyond EOF", "inode", input.NodeId, "offset", input.Offset, "length", len(data), "clientSize", knownSize)
+			return origLen, fuse.OK
+		}
+		if int64(input.Offset)+int64(len(data)) > knownSize {
+			// Page-aligned writeback must not grow the file beyond EOF.
+			fs.Logger().V(4).Info("Write: clamping WRITE_CACHE write to EOF", "inode", input.NodeId, "offset", input.Offset, "length", len(data), "clientSize", knownSize)
+			data = data[:knownSize-int64(input.Offset)]
 		}
 	}
 
@@ -2104,8 +2102,11 @@ func (fs *ObjectFS) Write(cancel <-chan struct{}, input *fuse.WriteIn, data []by
 		}
 
 		if wStart > chunkStart || wEnd < chunkEnd {
-			clientSize, hasSize := fs.cache.GetSize(input.NodeId)
-			if hasSize && chunkStart >= clientSize {
+			currentSize := knownSize
+			if cachedSize, ok := fs.cache.GetSize(input.NodeId); ok {
+				currentSize = cachedSize
+			}
+			if chunkStart >= currentSize {
 				continue
 			}
 			if _, ok := fs.cache.GetChunk(input.NodeId, int(i)); !ok {
@@ -2135,6 +2136,9 @@ func (fs *ObjectFS) Write(cancel <-chan struct{}, input *fuse.WriteIn, data []by
 	}
 
 	if fs.cache.WouldDirtyOverflow(int64(len(data))) {
+		if cachedSize, ok := fs.cache.GetSize(input.NodeId); ok {
+			knownSize = cachedSize
+		}
 		syncCtx, cancelFunc := fs.makeSyncContext(cancel)
 		if err := fs.syncVolumeBlocking(syncCtx, pb.FsyncRequest_SYNC_TRIGGER_BEFORE_OPERATION); err != nil {
 			cancelFunc()
@@ -2144,7 +2148,7 @@ func (fs *ObjectFS) Write(cancel <-chan struct{}, input *fuse.WriteIn, data []by
 	}
 
 	// Buffer write locally and mark dirty per chunk
-	fs.cache.WriteAt(input.NodeId, int64(input.Offset), data, time.Now())
+	fs.cache.WriteAt(input.NodeId, int64(input.Offset), data, knownSize, time.Now())
 	return origLen, fuse.OK
 }
 
