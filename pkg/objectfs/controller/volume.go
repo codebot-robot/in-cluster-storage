@@ -137,7 +137,9 @@ type syncOperation struct {
 	commitSeq uint64
 	startTime time.Time
 	// frozenFiles holds the stagedFile pointers moved out of Volume.stagedFiles
-	// when this sync started. Immutable while the sync is in flight; see stagedFile.
+	// when this sync started. "Frozen" means immutable for the life of the sync:
+	// no write changes them, and this sync uploads and commits them as recorded
+	// (see stagedFile).
 	frozenFiles map[uint64]*stagedFile
 	// discarded is set by Close under stagingMu once it has released frozenFiles'
 	// stagedBytes and pack references, telling finishRealSync not to discard again
@@ -155,21 +157,20 @@ type stagedChunkReference struct {
 // stagedFile holds the unsynced staged chunk references, size, and mtime for one inode.
 // Guarded by Volume.stagingMu.
 //
-// Lifecycle of an inode's staged data:
-//   - Open (Volume.stagedFiles): writes append chunks to the inode's open stagedFile.
-//   - Frozen (syncOperation.frozenFiles): when a sync starts (executeSyncLocked), it
-//     freezes each target inode by moving its *stagedFile pointer out of Volume.stagedFiles
-//     onto the running syncOperation. Once frozen, the struct and its chunks map are
-//     immutable for the duration of the sync; concurrent writes start a fresh open
-//     stagedFile in Volume.stagedFiles and layer reads as open -> frozen -> committed row.
-//     Frozen chunks remain counted in Volume.stagedBytes and pack liveReferences until
-//     discarded (so a chunk overwritten during a sync is counted twice until the sync ends).
-//   - Finished (finishRealSync): on success, frozenFiles are discarded (releasing their
-//     stagedBytes and pack liveReferences) without touching Volume.stagedFiles. On failure,
-//     frozenFiles are folded back under Volume.stagedFiles (open wins per chunk) so a
-//     later sync retries them. If Close runs mid-sync, it releases frozen accounting
-//     immediately and marks syncOperation.discarded so finishRealSync neither discards
-//     again nor folds back.
+// A file's not-yet-committed data moves through three states:
+//   - OPEN (Volume.stagedFiles): writes add chunks and update size and mtime here.
+//   - FROZEN (syncOperation.frozenFiles): when a sync starts, the *stagedFile is moved,
+//     not copied, onto the running sync. No write ever changes it again; the sync
+//     uploads its packs and writes its rows exactly as recorded, while any concurrent
+//     write starts a new open stagedFile.
+//   - COMMITTED (or back to OPEN): on sync success, the frozen file is dropped and the
+//     committed rows are the truth; on sync failure, foldFrozenFilesLocked folds it
+//     back under the open stagedFile so the next sync retries it.
+//
+// The file is moved rather than copied so a write during the upload cannot alter what
+// the sync commits, and to avoid copying then comparing chunk references at finish to
+// decide what to drop (which lost data when a concurrent write grew an inline file
+// past the inline limit).
 type stagedFile struct {
 	chunks map[int]stagedChunkReference
 	size   int64
@@ -5067,6 +5068,8 @@ func (v *Volume) setStagedChunkLocked(inodeID uint64, index int, reference stage
 		v.dropPackReferenceLocked(existing.PackID)
 	}
 	file.chunks[index] = reference
+	// A chunk overwritten while an earlier copy is frozen in an in-flight sync
+	// is counted twice against the staging ceiling until that sync finishes.
 	v.addStagedBytesLocked(int64(reference.Length))
 	if info, ok := v.packs[reference.PackID]; ok {
 		info.liveReferences++
@@ -5093,8 +5096,16 @@ func (v *Volume) discardStagedFilesLocked(files map[uint64]*stagedFile) {
 	}
 }
 
-// foldFrozenFilesLocked folds frozen staged data from a failed sync back under
-// the open stagedFiles map (open wins per chunk) and records err in lastSyncError.
+// foldFrozenFilesLocked merges a failed sync's frozen files back under the open
+// entries in v.stagedFiles so the next sync retries them, and records err in
+// v.lastSyncError. When an inode also has an open entry:
+//   - chunks: open wins per chunk because a later write supersedes an earlier one
+//     (the superseded frozen chunk's accounting is released);
+//   - size: the larger size wins because staged data only grows a file (a truncate
+//     waits for pending staged data before shrinking it);
+//   - mtime: open's modification time wins if set (else frozen) because a later
+//     write supersedes an earlier one.
+//
 // Requires v.stagingMu held.
 func (v *Volume) foldFrozenFilesLocked(frozenFiles map[uint64]*stagedFile, err error) {
 	for ino, frozen := range frozenFiles {
@@ -5224,7 +5235,9 @@ func (v *Volume) writeFileAttempt(ctx context.Context, inodeID uint64, offset in
 		return 0, 0, time.Time{}, 0, nil, tail, nil
 	}
 
-	// Layer staged state in priority order: committed row -> frozen sync -> open writes.
+	// Read size, modification time, and partial-chunk base bytes newest first:
+	// open staged data, then frozen data in the running sync, then the committed
+	// row. Frozen data is newer than the committed row until the sync commits.
 	open := v.stagedFiles[inodeID]
 	frozen := v.frozenFileLocked(inodeID)
 	currentSize := inodeRow.GetSize()
