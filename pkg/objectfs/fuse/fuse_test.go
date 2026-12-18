@@ -2178,7 +2178,7 @@ func TestStartWatcherReconnectResync(t *testing.T) {
 	// Populate clean entry in cache
 	cache.Put(100, []byte("cached-clean-data"), time.Now(), "")
 	// Populate dirty entry in cache
-	cache.WriteAt(200, 0, []byte("dirty-data"), 0, time.Now())
+	cache.WriteAt(200, 0, []byte("dirty-data"), 0, ChunkBase{}, time.Now())
 
 	watchCtx, cancelWatch := context.WithCancel(t.Context())
 	defer cancelWatch()
@@ -2396,7 +2396,7 @@ func TestFUSESetAttrTruncateFailsWhenFlushFails(t *testing.T) {
 
 	// Stage a dirty write in cache
 	const fileID = uint64(10)
-	cache.WriteAt(fileID, 0, []byte("dirty-data"), 0, time.Now())
+	cache.WriteAt(fileID, 0, []byte("dirty-data"), 0, ChunkBase{}, time.Now())
 
 	// SetAttr with FATTR_SIZE must fail because pre-truncate sync fails
 	var setAttrOut fuse.AttrOut
@@ -3063,7 +3063,7 @@ func TestSyncFileToServiceCoalescesContiguousChunks(t *testing.T) {
 	for i := range data {
 		data[i] = byte(i % 251)
 	}
-	cache.WriteAt(fileID, 0, data, 0, time.Now())
+	cache.WriteAt(fileID, 0, data, 0, ChunkBase{}, time.Now())
 
 	ctx := t.Context()
 	if err := fs.syncAndFsync(ctx, fileID, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST); err != nil {
@@ -3114,9 +3114,9 @@ func TestSyncFileToServiceNonContiguousRuns(t *testing.T) {
 	d01 := make([]byte, 2*cs)
 	d4 := make([]byte, cs)
 	d78 := make([]byte, 2*cs)
-	cache.WriteAt(fileID, 0, d01, 0, time.Now())
-	cache.WriteAt(fileID, 4*cs, d4, 2*cs, time.Now())
-	cache.WriteAt(fileID, 7*cs, d78, 5*cs, time.Now())
+	cache.WriteAt(fileID, 0, d01, 0, ChunkBase{}, time.Now())
+	cache.WriteAt(fileID, 4*cs, d4, 2*cs, ChunkBase{}, time.Now())
+	cache.WriteAt(fileID, 7*cs, d78, 5*cs, ChunkBase{}, time.Now())
 
 	ctx := t.Context()
 	if err := fs.syncAndFsync(ctx, fileID, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST); err != nil {
@@ -3172,7 +3172,7 @@ func TestSyncFileToServiceSplitsAt32ChunksAnd2MiB(t *testing.T) {
 	for i := range data {
 		data[i] = byte((i * 17) & 0xFF)
 	}
-	cache.WriteAt(fileID, 0, data, 0, time.Now())
+	cache.WriteAt(fileID, 0, data, 0, ChunkBase{}, time.Now())
 
 	ctx := t.Context()
 	if err := fs.syncAndFsync(ctx, fileID, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST); err != nil {
@@ -3219,9 +3219,9 @@ func TestSyncFileToServicePartialChunkBoundary(t *testing.T) {
 
 	const cs = int64(DefaultChunkSize)
 	// Write 100 bytes at offset 0 (chunk 0 is partial)
-	cache.WriteAt(fileID, 0, make([]byte, 100), 0, time.Now())
+	cache.WriteAt(fileID, 0, make([]byte, 100), 0, ChunkBase{}, time.Now())
 	// Then write 64KB at offset cs (chunk 1)
-	cache.WriteAt(fileID, cs, make([]byte, cs), 100, time.Now())
+	cache.WriteAt(fileID, cs, make([]byte, cs), 100, ChunkBase{}, time.Now())
 
 	ctx := t.Context()
 	if err := fs.syncAndFsync(ctx, fileID, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST); err != nil {
@@ -3265,7 +3265,7 @@ func TestSyncFileToServiceRPCFailureLeavesChunksDirty(t *testing.T) {
 	fileID := createOut.EntryOut.NodeId
 
 	const cs = int64(DefaultChunkSize)
-	cache.WriteAt(fileID, 0, make([]byte, 2*cs), 0, time.Now())
+	cache.WriteAt(fileID, 0, make([]byte, 2*cs), 0, ChunkBase{}, time.Now())
 
 	ctx := t.Context()
 	err := fs.syncAndFsync(ctx, fileID, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST)
@@ -3314,12 +3314,12 @@ func TestSyncFileToServiceConcurrentWritePreservesDirtyGeneration(t *testing.T) 
 	c1v1 := bytes.Repeat([]byte("B"), int(cs))
 	c1v2 := bytes.Repeat([]byte("C"), int(cs))
 
-	cache.WriteAt(fileID, 0, append(c0v1, c1v1...), 0, time.Now())
+	cache.WriteAt(fileID, 0, append(c0v1, c1v1...), 0, ChunkBase{}, time.Now())
 
 	// When WriteFile is invoked by syncAndFsync, race a new write to chunk 1
 	writeHook = func() {
 		// Mutate chunk 1 to version 2
-		cache.WriteAt(fileID, cs, c1v2, 2*cs, time.Now())
+		cache.WriteAt(fileID, cs, c1v2, 2*cs, ChunkBase{}, time.Now())
 		writeHook = nil // only race once
 	}
 
@@ -3368,7 +3368,7 @@ func TestSyncFileToServiceRetriesFailedTruncateAndClearsSizeGen(t *testing.T) {
 
 	// Write 100 bytes and sync cleanly
 	initialData := bytes.Repeat([]byte("A"), 100)
-	cache.WriteAt(fileID, 0, initialData, 0, time.Now())
+	cache.WriteAt(fileID, 0, initialData, 0, ChunkBase{}, time.Now())
 	if err := fs.syncAndFsync(t.Context(), fileID, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST); err != nil {
 		t.Fatalf("Initial syncAndFsync failed: %v", err)
 	}
@@ -3446,7 +3446,7 @@ func TestSyncFileToServiceOrderingDirtySizeBeforeChunksAndDropsBeyondEOF(t *test
 	// Write chunk 0 (0..64KB) and chunk 1 (64KB..128KB) in cache
 	c0 := bytes.Repeat([]byte("0"), int(cs))
 	c1 := bytes.Repeat([]byte("1"), int(cs))
-	cache.WriteAt(fileID, 0, append(c0, c1...), 0, time.Now())
+	cache.WriteAt(fileID, 0, append(c0, c1...), 0, ChunkBase{}, time.Now())
 
 	// Fail the next TruncateFile so SetAttr leaves SizeGen set
 	rec.failTruncateCount = 1
@@ -5482,7 +5482,7 @@ func TestWatchEventDecisionLogic(t *testing.T) {
 
 	// 2. Dirty skip: local writer wins locally (#222/#263).
 	// If inode is dirty, skip all notifications and do not touch cache/manifest.
-	cache.WriteAt(200, 0, []byte("dirty-data"), 0, time.Now())
+	cache.WriteAt(200, 0, []byte("dirty-data"), 0, ChunkBase{}, time.Now())
 	fs.manifests[200] = &fileManifest{inode: 200}
 	events = nil
 	handleWatchEvent(ctx, &pb.WatchVolumeResponse{
@@ -7860,4 +7860,191 @@ func TestWriteInsideSyncedFilePreservesSize(t *testing.T) {
 	if got := response.GetAttr().GetInode().GetSize(); got != initialSize {
 		t.Fatalf("controller size after fallocate: got 0x%x, want 0x%x", got, initialSize)
 	}
+}
+
+type readFileHookClient struct {
+	pb.ObjectFSControllerClient
+	onReadFile func(request *pb.ReadFileRequest)
+}
+
+func (c *readFileHookClient) ReadFile(ctx context.Context, request *pb.ReadFileRequest, opts ...grpc.CallOption) (*pb.ReadFileResponse, error) {
+	if c.onReadFile != nil {
+		c.onReadFile(request)
+	}
+	return c.ObjectFSControllerClient.ReadFile(ctx, request, opts...)
+}
+
+func TestWriteAcrossTwoChunksPreservesBase(t *testing.T) {
+	const (
+		chunkSize   = int(DefaultChunkSize)
+		fileSize    = 2 * chunkSize
+		writeOffset = 45056 // 0xb000: partly inside chunk 0
+		writeLength = 32768 // 0x8000: spans into chunk 1 (45056..77824)
+	)
+
+	cases := []struct {
+		name       string
+		interleave func(t *testing.T, baseClient pb.ObjectFSControllerClient, volumeID string, rawFS *ObjectFS, cache *NodeCache, fileA, fileB uint64, expected []byte)
+	}{
+		{
+			name: "OtherFileSync",
+			interleave: func(t *testing.T, _ pb.ObjectFSControllerClient, _ string, rawFS *ObjectFS, _ *NodeCache, _, fileB uint64, _ []byte) {
+				if _, status := rawFS.Write(nil, &fuse.WriteIn{
+					InHeader: fuse.InHeader{NodeId: fileB},
+					Offset:   0,
+				}, []byte("other-file-update")); status != fuse.OK {
+					t.Errorf("other-file Write failed: %v", status)
+				}
+				if status := rawFS.Fsync(nil, &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: fileB}}); status != fuse.OK {
+					t.Errorf("other-file Fsync failed: %v", status)
+				}
+			},
+		},
+		{
+			name: "WatchInvalidation",
+			interleave: func(t *testing.T, baseClient pb.ObjectFSControllerClient, volumeID string, _ *ObjectFS, cache *NodeCache, fileA, _ uint64, expected []byte) {
+				remoteUpdate := bytes.Repeat([]byte{0x5a}, 4096)
+				writeResponse, err := baseClient.WriteFile(t.Context(), &pb.WriteFileRequest{
+					VolumeId:  volumeID,
+					Inode:     fileA,
+					Offset:    0,
+					Data:      remoteUpdate,
+					WriteMode: pb.WriteMode_FSYNC,
+				})
+				if err != nil || writeResponse.GetError() != 0 {
+					t.Errorf("remote WriteFile failed: err=%v errno=%d", err, writeResponse.GetError())
+					return
+				}
+				fsyncResponse, err := baseClient.Fsync(t.Context(), &pb.FsyncRequest{
+					VolumeId: volumeID,
+					Inode:    fileA,
+					Blocking: true,
+					Trigger:  pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST,
+				})
+				if err != nil || fsyncResponse.GetError() != 0 {
+					t.Errorf("remote Fsync failed: err=%v errno=%d", err, fsyncResponse.GetError())
+					return
+				}
+				copy(expected[:len(remoteUpdate)], remoteUpdate)
+				cache.InvalidateIfNotDirty(fileA)
+			},
+		},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			baseClient, cleanup := createTestClient(t)
+			defer cleanup()
+
+			diskCache, err := NewDiskBlobCache(t.Context(), t.TempDir(), 16*1024*1024)
+			if err != nil {
+				t.Fatalf("NewDiskBlobCache failed: %v", err)
+			}
+			defer func() {
+				if err := diskCache.Close(); err != nil {
+					t.Errorf("diskCache.Close failed: %v", err)
+				}
+			}()
+
+			volumeID := "vol-write-two-chunks-" + testCase.name
+			cache := NewNodeCache(4 * 1024 * 1024)
+			hookClient := &readFileHookClient{ObjectFSControllerClient: baseClient}
+			rawFS := NewObjectFS(hookClient, volumeID, pb.WriteMode_FSYNC, cache)
+			rawFS.SetDiskBlobCache(diskCache)
+
+			createFile := func(name string) uint64 {
+				var out fuse.CreateOut
+				if status := rawFS.Create(nil, &fuse.CreateIn{
+					InHeader: fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID},
+					Mode:     0644,
+				}, name, &out); status != fuse.OK {
+					t.Fatalf("Create %s failed: %v", name, status)
+				}
+				return out.EntryOut.NodeId
+			}
+
+			fileA := createFile("a.bin")
+			fileB := createFile("b.bin")
+
+			initial := make([]byte, fileSize)
+			for i := range initial {
+				initial[i] = byte(i%251 + 1)
+			}
+			if written, status := rawFS.Write(nil, &fuse.WriteIn{
+				InHeader: fuse.InHeader{NodeId: fileA},
+				Offset:   0,
+			}, initial); status != fuse.OK || int(written) != len(initial) {
+				t.Fatalf("initial Write failed: written=%d status=%v", written, status)
+			}
+			if status := rawFS.Fsync(nil, &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: fileA}}); status != fuse.OK {
+				t.Fatalf("initial Fsync failed: %v", status)
+			}
+
+			patch := bytes.Repeat([]byte{0xcc}, writeLength)
+			expected := make([]byte, fileSize)
+			copy(expected, initial)
+			copy(expected[writeOffset:writeOffset+writeLength], patch)
+
+			injected := false
+			hookClient.onReadFile = func(request *pb.ReadFileRequest) {
+				if !injected && request.GetInode() == fileA && request.GetOffset() == int64(chunkSize) {
+					injected = true
+					testCase.interleave(t, baseClient, volumeID, rawFS, cache, fileA, fileB, expected)
+				}
+			}
+
+			if written, status := rawFS.Write(nil, &fuse.WriteIn{
+				InHeader: fuse.InHeader{NodeId: fileA},
+				Offset:   writeOffset,
+			}, patch); status != fuse.OK || int(written) != len(patch) {
+				t.Fatalf("spanning Write failed: written=%d status=%v", written, status)
+			}
+			if !injected {
+				t.Fatalf("interleaving hook did not fire during second base read")
+			}
+
+			readBuffer := make([]byte, fileSize)
+			readResult, status := rawFS.Read(nil, &fuse.ReadIn{
+				InHeader: fuse.InHeader{NodeId: fileA},
+				Offset:   0,
+				Size:     uint32(fileSize),
+			}, readBuffer)
+			if status != fuse.OK {
+				t.Fatalf("Read after Write failed: %v", status)
+			}
+			nodeBytes, bytesStatus := readResult.Bytes(readBuffer)
+			if bytesStatus != fuse.OK {
+				t.Fatalf("ReadResult.Bytes failed: %v", bytesStatus)
+			}
+			if !bytes.Equal(nodeBytes, expected) {
+				t.Fatalf("node read mismatch after spanning write (first differing byte at offset %d)", firstDiffOffset(nodeBytes, expected))
+			}
+
+			if status := rawFS.Fsync(nil, &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: fileA}}); status != fuse.OK {
+				t.Fatalf("Fsync after spanning Write failed: %v", status)
+			}
+			controllerResponse, err := baseClient.ReadFile(t.Context(), &pb.ReadFileRequest{
+				VolumeId: volumeID,
+				Inode:    fileA,
+				Offset:   0,
+				Size:     int64(fileSize),
+			})
+			if err != nil || controllerResponse.GetError() != 0 {
+				t.Fatalf("controller ReadFile failed: err=%v errno=%d", err, controllerResponse.GetError())
+			}
+			if !bytes.Equal(controllerResponse.GetData(), expected) {
+				t.Fatalf("controller read mismatch after Fsync (first differing byte at offset %d)", firstDiffOffset(controllerResponse.GetData(), expected))
+			}
+		})
+	}
+}
+
+func firstDiffOffset(got, want []byte) int {
+	limit := min(len(got), len(want))
+	for i := range limit {
+		if got[i] != want[i] {
+			return i
+		}
+	}
+	return limit
 }

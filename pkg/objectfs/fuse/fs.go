@@ -2047,7 +2047,25 @@ func (fs *ObjectFS) Read(cancel <-chan struct{}, input *fuse.ReadIn, buf []byte)
 }
 
 func (fs *ObjectFS) Write(cancel <-chan struct{}, input *fuse.WriteIn, data []byte) (uint32, fuse.Status) {
+	if len(data) == 0 {
+		return 0, fuse.OK
+	}
+	for {
+		select {
+		case <-cancel:
+			return 0, fuse.EINTR
+		default:
+		}
+		written, status, applied := fs.writeAttempt(cancel, input, data)
+		if applied || status != fuse.OK {
+			return written, status
+		}
+	}
+}
+
+func (fs *ObjectFS) writeAttempt(cancel <-chan struct{}, input *fuse.WriteIn, data []byte) (uint32, fuse.Status, bool) {
 	origLen := uint32(len(data))
+	baseGeneration := fs.cache.GetGeneration(input.NodeId)
 	knownSize, hasSize := fs.cache.GetSize(input.NodeId)
 	if !hasSize {
 		ctx, cancelFunc := fs.makeSyncContext(cancel)
@@ -2060,13 +2078,13 @@ func (fs *ObjectFS) Write(cancel <-chan struct{}, input *fuse.WriteIn, data []by
 		})
 		cancelFunc()
 		if err != nil {
-			return 0, fs.grpcErrorToStatus(ctx, "Write:GetAttr", err)
+			return 0, fs.grpcErrorToStatus(ctx, "Write:GetAttr", err), false
 		}
 		if resp.GetError() != 0 {
-			return 0, fuse.Status(resp.GetError())
+			return 0, fuse.Status(resp.GetError()), false
 		}
 		if resp.GetAttr() == nil || resp.GetAttr().GetInode() == nil {
-			return 0, fuse.EIO
+			return 0, fuse.EIO, false
 		}
 		knownSize = resp.GetAttr().GetInode().GetSize()
 	}
@@ -2075,63 +2093,12 @@ func (fs *ObjectFS) Write(cancel <-chan struct{}, input *fuse.WriteIn, data []by
 		if int64(input.Offset) >= knownSize {
 			// Mapped page writeback completely beyond EOF (e.g. truncated page) is discarded.
 			fs.Logger().V(4).Info("Write: discarding WRITE_CACHE write beyond EOF", "inode", input.NodeId, "offset", input.Offset, "length", len(data), "clientSize", knownSize)
-			return origLen, fuse.OK
+			return origLen, fuse.OK, true
 		}
 		if int64(input.Offset)+int64(len(data)) > knownSize {
 			// Page-aligned writeback must not grow the file beyond EOF.
 			fs.Logger().V(4).Info("Write: clamping WRITE_CACHE write to EOF", "inode", input.NodeId, "offset", input.Offset, "length", len(data), "clientSize", knownSize)
 			data = data[:knownSize-int64(input.Offset)]
-		}
-	}
-
-	// If any chunk touched by write is not fully overwritten and not in cache, load existing chunk content into cache first
-	cs := int64(DefaultChunkSize)
-	startChunk := int64(input.Offset) / cs
-	endChunk := (int64(input.Offset) + int64(len(data)) - 1) / cs
-
-	for i := startChunk; i <= endChunk; i++ {
-		chunkStart := i * cs
-		chunkEnd := chunkStart + cs
-		wStart := int64(input.Offset)
-		if wStart < chunkStart {
-			wStart = chunkStart
-		}
-		wEnd := int64(input.Offset) + int64(len(data))
-		if wEnd > chunkEnd {
-			wEnd = chunkEnd
-		}
-
-		if wStart > chunkStart || wEnd < chunkEnd {
-			currentSize := knownSize
-			if cachedSize, ok := fs.cache.GetSize(input.NodeId); ok {
-				currentSize = cachedSize
-			}
-			if chunkStart >= currentSize {
-				continue
-			}
-			if _, ok := fs.cache.GetChunk(input.NodeId, int(i)); !ok {
-				ctx, cancelFunc := fs.makeSyncContext(cancel)
-				readGen := fs.cache.GetGeneration(input.NodeId)
-				request := &pb.ReadFileRequest{
-					VolumeId: fs.volumeID,
-					Inode:    input.NodeId,
-					Offset:   chunkStart,
-					Size:     cs,
-				}
-				resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.ReadFileResponse, error) {
-					return fs.client.ReadFile(ctx, request)
-				})
-				cancelFunc()
-				if err != nil {
-					return 0, fs.grpcErrorToStatus(ctx, "Write:ReadFile", err)
-				}
-				if resp.GetError() != 0 {
-					return 0, fuse.Status(resp.GetError())
-				}
-				if len(resp.GetData()) > 0 {
-					fs.cache.PutChunk(input.NodeId, int(i), DefaultChunkSize, resp.GetTotalSize(), resp.GetData(), time.Now(), readGen)
-				}
-			}
 		}
 	}
 
@@ -2142,14 +2109,69 @@ func (fs *ObjectFS) Write(cancel <-chan struct{}, input *fuse.WriteIn, data []by
 		syncCtx, cancelFunc := fs.makeSyncContext(cancel)
 		if err := fs.syncVolumeBlocking(syncCtx, pb.FsyncRequest_SYNC_TRIGGER_BEFORE_OPERATION); err != nil {
 			cancelFunc()
-			return 0, fs.grpcErrorToStatus(syncCtx, "Write.Sync", err)
+			return 0, fs.grpcErrorToStatus(syncCtx, "Write.Sync", err), false
 		}
 		cancelFunc()
 	}
 
-	// Buffer write locally and mark dirty per chunk
-	fs.cache.WriteAt(input.NodeId, int64(input.Offset), data, knownSize, time.Now())
-	return origLen, fuse.OK
+	// Collect existing content for any partly written chunk inside the file locally
+	// rather than parking clean chunks in the shared cache where concurrent invalidation can drop them.
+	const chunkSize = int64(DefaultChunkSize)
+	offset := int64(input.Offset)
+	dataLength := int64(len(data))
+	startChunk := offset / chunkSize
+	endChunk := (offset + dataLength - 1) / chunkSize
+	var baseChunks map[int][]byte
+
+	for i := startChunk; i <= endChunk; i++ {
+		chunkStart := i * chunkSize
+		currentSize := knownSize
+		if cachedSize, ok := fs.cache.GetSize(input.NodeId); ok {
+			currentSize = cachedSize
+		}
+		if _, needsBase := chunkNeedsBase(chunkStart, chunkSize, currentSize, offset, dataLength); !needsBase {
+			continue
+		}
+		if baseChunks == nil {
+			baseChunks = make(map[int][]byte)
+		}
+		if cachedChunk, ok := fs.cache.GetChunk(input.NodeId, int(i)); ok {
+			baseChunks[int(i)] = cachedChunk
+			continue
+		}
+
+		ctx, cancelFunc := fs.makeSyncContext(cancel)
+		request := &pb.ReadFileRequest{
+			VolumeId: fs.volumeID,
+			Inode:    input.NodeId,
+			Offset:   chunkStart,
+			Size:     chunkSize,
+		}
+		response, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.ReadFileResponse, error) {
+			return fs.client.ReadFile(ctx, request)
+		})
+		cancelFunc()
+		if err != nil {
+			return 0, fs.grpcErrorToStatus(ctx, "Write:ReadFile", err), false
+		}
+		if response.GetError() != 0 {
+			return 0, fuse.Status(response.GetError()), false
+		}
+		baseChunks[int(i)] = response.GetData()
+		if !hasSize && response.GetTotalSize() > knownSize {
+			knownSize = response.GetTotalSize()
+		}
+	}
+
+	// Buffer write locally and mark dirty per chunk.
+	base := ChunkBase{
+		Chunks:     baseChunks,
+		Generation: baseGeneration,
+	}
+	if _, ok := fs.cache.WriteAt(input.NodeId, offset, data, knownSize, base, time.Now()); !ok {
+		return 0, fuse.OK, false
+	}
+	return origLen, fuse.OK, true
 }
 
 // MaxSyncRunChunks is the maximum number of contiguous chunks coalesced into a single WriteFile RPC.
