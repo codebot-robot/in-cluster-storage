@@ -1323,7 +1323,32 @@ func TestDivergentLocalTailAboveWitnessWatermarkDiscarded(t *testing.T) {
 	}
 }
 
-func TestWait_FailsWhenRecordDiscardedDueToDivergence(t *testing.T) {
+func copyWriterLocks(t *testing.T, sourceDataDir, destinationDataDir string) {
+	t.Helper()
+	sourceLocksDir := filepath.Join(sourceDataDir, "writer-locks")
+	entries, err := os.ReadDir(sourceLocksDir)
+	if err != nil {
+		t.Fatalf("read writer-locks dir %s: %v", sourceLocksDir, err)
+	}
+	destLocksDir := filepath.Join(destinationDataDir, "writer-locks")
+	if err := os.MkdirAll(destLocksDir, 0o755); err != nil {
+		t.Fatalf("mkdir writer-locks dir %s: %v", destLocksDir, err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(sourceLocksDir, entry.Name()))
+		if err != nil {
+			t.Fatalf("read writer-lock file %s: %v", entry.Name(), err)
+		}
+		if err := os.WriteFile(filepath.Join(destLocksDir, entry.Name()), data, 0o644); err != nil {
+			t.Fatalf("write writer-lock file %s: %v", entry.Name(), err)
+		}
+	}
+}
+
+func TestWait_FailsWhenFencedOnReconnect(t *testing.T) {
 	backend1 := inmemorystorage.New()
 	handle1 := startBufferServer(t, backend1, t.TempDir())
 	addr := handle1.addr
@@ -1372,8 +1397,7 @@ func TestWait_FailsWhenRecordDiscardedDueToDivergence(t *testing.T) {
 	// Give the goroutine a moment to enter waitFor and register its waiter
 	time.Sleep(50 * time.Millisecond)
 
-	// 5. Seed the divergent record BEFORE anything listens on the shared address.
-	// Start server 2 on an ephemeral port, write and witness-ack divergent record 1 through streamB, and stop it.
+	// 5. Seed a different writer's epoch and record BEFORE anything listens on the shared address.
 	backend2 := inmemorystorage.New()
 	srv2DataDir := t.TempDir()
 	seedHandle := startBufferServer(t, backend2, srv2DataDir)
@@ -1393,30 +1417,37 @@ func TestWait_FailsWhenRecordDiscardedDueToDivergence(t *testing.T) {
 	_ = streamB.Close()
 	seedHandle.StopGraceful()
 
-	// 6. Now start server 2 on the original address with the seeded backend and data dir.
-	// Startup recovery carries the local segment / backend, so witness 1 with the divergent
-	// payload is immediately in HelloAck when stream reconnects.
+	// 6. Start server 2 on the original address with the seeded backend and data dir.
 	handle2 := startBufferServerOnAddr(t, backend2, srv2DataDir, addr)
 	defer handle2.StopGraceful()
 
-	// 7. When stream reconnects, handleHelloAck observes divergence at witnessHead=1
-	// and discards local records 2 and 3. The in-flight waiter for seq 3 MUST fail promptly!
+	// 7. When stream reconnects with its server-issued epoch, server 2 refuses it with Fenced.
+	// The in-flight waiter for seq 3 MUST fail promptly with ErrFenced.
 	select {
 	case err := <-waitErrCh:
-		if err == nil {
-			t.Fatalf("expected error from in-flight waiter for discarded sequence, got nil")
+		if !errors.Is(err, ErrFenced) {
+			t.Fatalf("expected ErrFenced, got: %v", err)
 		}
-		if !errors.Is(err, ErrRecordDiscarded) {
-			t.Fatalf("expected ErrRecordDiscarded, got: %v", err)
+		var fencedErr *FencedError
+		if !errors.As(err, &fencedErr) {
+			t.Fatalf("expected *FencedError, got: %v", err)
+		}
+		if fencedErr.StreamID != streamID || fencedErr.WriterEpoch == 0 || fencedErr.AcceptedEpoch == 0 || fencedErr.WriterEpoch == fencedErr.AcceptedEpoch {
+			t.Fatalf("unexpected FencedError fields: %+v", fencedErr)
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatalf("in-flight waiter for discarded sequence hung!")
+		t.Fatalf("in-flight waiter for fenced handle hung!")
 	}
 
-	// 8. Any new call to Wait for the discarded sequence must also fail immediately with ErrRecordDiscarded
-	err = stream.Wait(ctx, seq3, Witness, false)
-	if err == nil || !errors.Is(err, ErrRecordDiscarded) {
-		t.Fatalf("expected subsequent Wait for discarded sequence to return ErrRecordDiscarded, got: %v", err)
+	// 8. Subsequent Wait, Append, and Flush calls must also fail immediately with ErrFenced.
+	if err := stream.Wait(ctx, seq3, Witness, false); !errors.Is(err, ErrFenced) {
+		t.Fatalf("expected subsequent Wait to return ErrFenced, got: %v", err)
+	}
+	if _, err := stream.Append(ctx, []byte("after-fence")); !errors.Is(err, ErrFenced) {
+		t.Fatalf("expected subsequent Append to return ErrFenced, got: %v", err)
+	}
+	if err := stream.Flush(ctx); !errors.Is(err, ErrFenced) {
+		t.Fatalf("expected subsequent Flush to return ErrFenced, got: %v", err)
 	}
 }
 
@@ -1518,10 +1549,13 @@ func TestClientReconnectAfterBufferCrash(t *testing.T) {
 	// Crash stop buffer service WITHOUT Close()
 	handle1.StopWithoutClose()
 
-	// Restart buffer service on the SAME address with empty data dir (failover to another worker node).
+	// Restart buffer service on the SAME address with durable writer-locks preserved
+	// (so the server confirms the handle's epoch) but without local unflushed segments.
 	// Restarted buffer recovers segments 1..5 from backend, so its initial witness watermark is 5.
 	// The client has local records 6..10 above this witness head.
-	handle2 := startBufferServerOnAddr(t, backend, t.TempDir(), addr)
+	bufDir2 := t.TempDir()
+	copyWriterLocks(t, bufDir1, bufDir2)
+	handle2 := startBufferServerOnAddr(t, backend, bufDir2, addr)
 	defer handle2.StopGraceful()
 
 	// Wait for client to reconnect, replay unacknowledged records 6..10, and advance witness ack.
@@ -1906,8 +1940,12 @@ func TestWaitPermanentAcrossBufferRestart(t *testing.T) {
 		t.Fatalf("context cancelled waiting for flush RPC attempt: %v", ctx.Err())
 	}
 
-	// 4. Start buffer 2 on the same address with an empty data directory (successor flush interval is 10s)
-	handle2 := startBufferServerOnAddr(t, backend, t.TempDir(), address)
+	// 4. Start buffer 2 on the same address with durable writer-locks preserved
+	// (so the server confirms the handle's epoch) and no local unflushed segments
+	// (successor flush interval is 10s).
+	bufferDirectory2 := t.TempDir()
+	copyWriterLocks(t, bufferDirectory1, bufferDirectory2)
+	handle2 := startBufferServerOnAddr(t, backend, bufferDirectory2, address)
 	defer handle2.StopGraceful()
 
 	// Wait(Permanent) must complete well inside the 10s flush interval
