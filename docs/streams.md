@@ -102,7 +102,7 @@ volumes/<pvc>/stream.id       PVC to stream pointers
 1. **Client Library (`pkg/wal/client`):**
    - Embedded in writer pods or node daemons.
    - Manages a local `ClientSegmentStore` on node storage (`/data/wal/stream-<stream_id>-*.wal`).
-   - Appends records locally with `fsync`, guarantees per-stream strictly increasing sequence numbers (`stream_seq`), and handles automatic backpressure if un-flushed data exceeds `maxRetainedBytes`.
+   - Appends records locally (deferring `fsync` to `Wait`/`Flush`), guarantees per-stream strictly increasing sequence numbers (`stream_seq`), and handles automatic backpressure if un-flushed data exceeds `maxRetainedBytes`.
    - Maintains a background streaming gRPC connection to `wal-buffer`, replaying unacknowledged records after disconnections or server restarts.
    - Automatically cleans up local segment files once object storage acknowledges durability (`DeleteSegmentsBeforeS3Ack`).
 
@@ -138,7 +138,7 @@ Streams defines three progressive durability levels:
 Client Appends Payload
        │
        ▼
-1. Write & Fsync to local client segment ────> Returns localSeq immediately (Mode 1)
+1. Write to local client segment ────> Returns localSeq; Wait(..., Local) fsyncs (Mode 1)
        │
        ▼
 2. Send AppendRecord over gRPC stream
@@ -156,6 +156,64 @@ Client Appends Payload
 ### Client API Reference
 
 See [`pkg/wal/client/client.go`](../pkg/wal/client/client.go) for Go client definitions (`Stream` interface, `Open`, `Append`, `Wait`, `Flush`, `Watermarks`, and `Close`).
+
+---
+
+## Crash-Safety & Failure Assumptions
+
+This section states the crash-safety contract enforced by the current implementation in `pkg/wal`, `pkg/wal/client`, and `pkg/wal/buffer`, including what is *not* guaranteed. Higher layers (SDS, ObjectFS) should rely only on the guarantees documented here.
+
+### Durability Guarantees vs. Failure Modes
+
+`Append` writes a `WALC` record to the client's local segment file **without calling `fsync`** and queues it for asynchronous replication. `Wait` (at `Local`, `Witness`, or `Permanent`) and `Flush` call `fsync` on the client's active local segment file (unless `WithoutFsync()` was configured for tests) before waiting on any remote watermark. `Witness` waits for `wal-buffer` to assign a global `position` and `fsync` the batch to `--data-dir` (`LogSegmentStore.AppendBatch`). `Permanent` waits for `Witness` first, then waits for `wal-buffer` to upload an immutable shared-log segment (`streams/wal/segments/<first_pos>-<last_pos>.wal`) via `PutObject`.
+
+| Acknowledgement | Client crash, local WAL dir preserved | Client crash, local WAL dir lost | `wal-buffer` `SIGKILL`, `--data-dir` preserved | `wal-buffer` `SIGKILL`, `--data-dir` lost |
+| :--- | :--- | :--- | :--- | :--- |
+| **Un-`Wait`ed `Append`** | Survives process crash while OS page cache survives; **not** guaranteed across node crash/power loss (no `fsync`). | **Not guaranteed** (lost unless background sender already replicated and `wal-buffer` committed it). | Survives on client; replayed on reconnect. | Survives on client; replayed on reconnect. |
+| **`Local`** | **Guaranteed** on local disk (`fsync`ed); replayed on reopen unless another writer diverged the stream on `wal-buffer`. | **Not guaranteed** (lost unless already witnessed by `wal-buffer`). | Survives on client; replayed on reconnect. | Survives on client; replayed on reconnect. |
+| **`Witness`** | **Guaranteed** on `wal-buffer` `--data-dir` (and client local disk). | **Guaranteed** on `wal-buffer` `--data-dir` until flushed to object storage. | **Guaranteed**: recovered from `--data-dir` on startup and queued for startup flush. | **Not guaranteed** on `wal-buffer` alone; recovers only to `s3_acked_stream_seq`. Survives only if a client still has the record locally and replays it; **lost** if both `--data-dir` and client local WAL dir are lost before flush. |
+| **`Permanent`** | **Guaranteed** in object storage. | **Guaranteed** in object storage. | **Guaranteed** in object storage. | **Guaranteed** in object storage. |
+
+Additional failure-mode behavior:
+
+- **Buffer local write/fsync failure:** `LogSegmentStore.AppendBatch` makes up to 4 attempts total (`WriteAt` + `fsync` at the same offset: initial attempt plus up to 3 retries, 10 ms apart). If all attempts fail, `wal-buffer` stops fatally without advancing `witnessSeq` or acknowledging the batch.
+- **Buffer data-directory lock:** `wal-buffer` acquires an exclusive advisory `flock` on `<data-dir>/lock` (waiting up to `--data-dir-lock-timeout`, default `30s`) so two server processes do not serve the same directory simultaneously. This lock is host-local and does not coordinate across nodes sharing a network filesystem.
+- **Torn trailing writes on disk:**
+  - *Client segments (`stream-<id>-*.wal`):* On open, `NewClientSegmentStore` scans every segment file. If a trailing record is truncated, fails magic/length checks, or fails its CRC32C checksum, it copies the file to `<file>.<unix-nano>.recover`, truncates to the last valid record boundary, and `fsync`s. Empty or 0-record files are removed. A torn or invalid 16-byte `OFWL` segment header is **not** auto-repaired and causes `Open` to fail.
+  - *Buffer local segments (`log-*.wal`):* On startup, `NewLogSegmentStore` repairs torn trailing writes **only in the newest** segment file (truncated/corrupt trailing record -> `.recover` backup, truncate, and `fsync`; torn `OFWL` header -> `.recover` backup and remove; 0-record file -> remove). Older `log-*.wal` files are opened read-only without repair, so corruption or truncation in an older file fails `wal-buffer` startup instead of silently dropping committed history.
+  - *Flushed object-storage segments:* Read strictly without tail repair; any truncated or corrupt record fails startup or `Tail`.
+- **Object storage unavailability:**
+  - *At `wal-buffer` startup:* `NewServerWithRetry` refuses to start serving until it can list `streams/wal/segments/` and read uncovered segments to establish `last_flushed_position` and stream watermarks. While the backend returns `objectstore.ErrUnavailable`, it retries with exponential backoff (`1s` doubling to `15s`); any other error fails startup immediately. The best-effort startup flush of a recovered local-only tail logs a warning on failure and lets the server start, retrying in the background flush loop.
+  - *During normal operation:* Failed shared-log flushes requeue `unflushedRecords` in order and retry every `5s` (`flushRetry`), while returning errors to explicit `Flush` RPC callers. `Append`, `Local`, and `Witness` acks continue for streams already discovered in `wal-buffer`, bounded by client `maxRetainedBytes` backpressure (default `256 MB`, since `s3Seq` stops advancing) and `wal-buffer` memory/disk capacity. `Permanent` waits block or fail until object storage recovers and a flush succeeds. `StreamStore.listings` caches each stream's remote listing for the lifetime of the `wal-buffer` process (including across idle stream eviction), so only a stream not yet successfully listed in this process calls `ListObjects` on `streams/<stream_id>/`; on `objectstore.ErrUnavailable`, `wal-buffer` refuses `Hello` with `codes.Unavailable` (1 s resend hint, which also fails `client.Open` immediately) rather than treating the stream as empty. `Tail` requests that must read historical objects from object storage fail during the outage.
+
+### Single-Writer Assumption & Current Boundaries
+
+The stream layer assumes **at most one active writer per `stream_id`**. On `wal-buffer`, any incoming `Append` record with `stream_seq <= witnessSeq` is treated as an idempotent retry (silently dropped without comparing payloads, triggering an `Ack`), and any record with `stream_seq > witnessSeq + 1` is rejected as a sequence gap (`codes.InvalidArgument`).
+
+How single-writer ownership is coordinated today:
+
+- **Writer-lock holder file & grace period:** `pkg/wal/client` generates one random UUID per process (`client_id`) sent in `Hello.client_id`. When `client_id` is non-empty, `wal-buffer` persists the holder to `<data-dir>/writer-locks/<stream_id>` (temp file, `fsync`, atomic rename, directory `fsync`). While a holder is attached, another `client_id` is immediately refused with `codes.Unavailable` (and `Open` fails immediately instead of retrying).
+- **Clean release vs. crash/disconnect:** Calling `Stream.Close()` half-closes the `Append` RPC (`CloseSend()`, bounded by a `2s` release timeout). Once `wal-buffer` drains `inFlight` records and observes clean EOF, it clears the holder and removes the holder file immediately so a replacement writer can attach without waiting. Any unclean disconnect (crash, network drop, or `Close` timeout) sets `lastSessionEnd` at disconnect and keeps the holder reserved until both `--writer-lock-grace` (default `15s`) has elapsed and any remaining `inFlight` commits have drained. The same `client_id` may reconnect during the grace period (`HelloAck.resumed = true`), while other clients are refused. After a `wal-buffer` restart with `--data-dir` preserved, a loaded holder file gets one grace period counted from server startup.
+- **Client-side divergence handling (`ErrRecordDiscarded`):** On `HelloAck(witnessHead, s3Seq)`:
+  - If `witnessHead > localSeq`, the client advances `localSeq = witnessHead` and does not resend stale local records `<= witnessHead`.
+  - If `witnessHead > 0 && localSeq > witnessHead` and the client still retains a local record at `witnessHead`, it tails `wal-buffer` at `witnessHead` and compares payloads. On mismatch, it truncates the local segment store after `witnessHead` (`TruncateAfter`, persisted before updating memory), trims retained records above `witnessHead`, resets `localSeq = witnessHead`, and fails in-flight and subsequent `Wait` calls for sequences `> witnessHead` with `ErrRecordDiscarded`. If `TruncateAfter` fails, the stream enters `Degraded` (`DegradedError`), rejects operations, and retries truncation in the background (`1s` to `1m`) before re-verifying.
+
+Current gaps and limits (not enforced by the stream layer today):
+
+- **No durable fencing across `--data-dir` loss:** Writer-lock holder files live only in `wal-buffer`'s local `--data-dir`, not in object storage; losing `--data-dir` discards all active grace-period reservations.
+- **Grace period is not permanent fencing:** After the grace period expires, a replacement writer can attach, but an old partitioned writer is not permanently fenced. If the replacement later closes or expires, the old writer can reconnect and append if its next `stream_seq` matches `witnessSeq + 1`.
+- **Epoch fencing is not yet wired end-to-end:** `wal-buffer` implements monotonic `Hello.epoch` checking (`codes.FailedPrecondition` for lower epochs, plus discarding lower-epoch `inFlight` items at commit), but `epoch` is held only in memory (resets to `0` on restart or idle stream eviction) and `pkg/wal/client` currently always sends `epoch = 0`.
+- **Empty `client_id` and same-process handles:** A raw gRPC caller omitting `client_id` bypasses the writer lock; two `Stream` handles opened in the same process share one `client_id` and are both admitted by the lock.
+- **Divergence check scope:** The client-side check inspects only the single record at `witnessHead` when `witnessHead > 0`, `localSeq > witnessHead`, and `witnessHead` is still in `retainedRecords`. It does not surface `ErrRecordDiscarded` when `witnessHead == 0`, when `witnessHead >= localSeq` (stale local records `<= witnessHead` are silently skipped), when `witnessHead` was already GC'd from `retainedRecords`, or when the payloads at `witnessHead` happen to be byte-identical.
+
+### Recovery & Tail Invariants
+
+Callers can rely on the following invariants across restarts:
+
+- **`stream_seq` monotonicity and contiguity:** Valid sequences start at `1` (`0` is rejected with `codes.InvalidArgument`). During group commit (`planBatchLocked`), `wal-buffer` accepts a record only if `stream_seq == accepted + 1`, drops `<= accepted` as idempotent duplicates, and refuses `> accepted + 1` as a sequence gap (`codes.InvalidArgument`, terminating that session). Committed stream history is therefore strictly increasing and contiguous (`1..N`) unless explicitly trimmed.
+- **Provisional global `position` above `last_flushed_position`:** Global `position` is monotonic within a server run and fixed once `position <= last_flushed_position`. Positions `> last_flushed_position` are provisional: preserved across a `wal-buffer` restart when `--data-dir` survives, but reset to `last_flushed_position` and reassigned on replay if `--data-dir` is lost before flush. Unfiltered `Tail` (`stream_id` unset) clamps `from_position > last_flushed_position + 1` down to `last_flushed_position + 1` and reports the effective start in `resumed_from`.
+- **Deduplication expectations:** A healthy `wal-buffer` deduplicates incoming retries (`stream_seq <= witnessSeq`) before committing, and `StreamStore.Recover` processes object-storage segments before local segments (first occurrence wins). Unfiltered `Tail` consumers **must** deduplicate by `(stream_id, stream_seq)` across reconnects/restarts because position clamping and provisional position reassignment can redeliver records. Per-stream `Tail` (`stream_id` set, or `client.TailStream`) resumes by `from_stream_seq` (strictly yielding `stream_seq > from_stream_seq` in order), which is immune to global position reassignment and avoids duplicates when the caller advances `from_stream_seq`.
+- **Immutable flushed segments:** Uploaded shared-log segments (`streams/wal/segments/<first_pos>-<last_pos>.wal`) and sealed per-stream files (`streams/<uuid>/from<from>-to<to>.wal`) are written once via `PutObject` and never mutated in place. Shared-log segments are deleted by aggregated segment GC only after every record they contain is covered by uploaded sealed per-stream files. Sealed per-stream files are not deleted automatically; they are removed only via explicit `TrimStreamHistory`, which clamps deletion to `snapshotSeq` (and does nothing if `snapshotSeq == 0`).
 
 ---
 
