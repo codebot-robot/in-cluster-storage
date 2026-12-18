@@ -2301,6 +2301,9 @@ func TestSequenceGapRefusalIsTerminal(t *testing.T) {
 	if _, appendError := gapStream.Append(ctx, []byte("after-refusal")); status.Code(appendError) != codes.InvalidArgument || !strings.Contains(appendError.Error(), "sequence gap") {
 		t.Fatalf("Append after refusal = %v (code %v), want InvalidArgument sequence gap", appendError, status.Code(appendError))
 	}
+	if fenced := gapStream.Fenced(); fenced != nil {
+		t.Fatalf("expected Fenced() == nil for non-fenced InvalidArgument refusal, got %v", fenced)
+	}
 
 	select {
 	case <-gapStream.(*streamImpl).replicationDone:

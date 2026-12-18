@@ -163,6 +163,8 @@ type Stream interface {
 	Tail(ctx context.Context, fromSeq uint64) (iter.Seq2[uint64, []byte], error)
 	// Degraded returns any fatal, unrecoverable stream error encountered by the stream.
 	Degraded() *DegradedError
+	// Fenced returns the FencedError if this stream handle was terminally fenced by a newer writer epoch, or nil otherwise.
+	Fenced() *FencedError
 	Close() error
 }
 
@@ -279,6 +281,7 @@ type syncWaiter struct {
 type streamState interface {
 	UnusableError() error
 	DegradedError() *DegradedError
+	FencedError() *FencedError
 }
 
 // stateConnecting means no HelloAck has been received, so the buffer cannot
@@ -287,6 +290,7 @@ type stateConnecting struct{}
 
 func (stateConnecting) UnusableError() error          { return nil }
 func (stateConnecting) DegradedError() *DegradedError { return nil }
+func (stateConnecting) FencedError() *FencedError     { return nil }
 
 // stateVerifying means a HelloAck has been received (or degraded truncation
 // just succeeded) and the local records are not yet reconciled with the buffer.
@@ -295,6 +299,7 @@ type stateVerifying struct{}
 
 func (stateVerifying) UnusableError() error          { return nil }
 func (stateVerifying) DegradedError() *DegradedError { return nil }
+func (stateVerifying) FencedError() *FencedError     { return nil }
 
 // stateReady means the local records agree with the buffer and the server has
 // granted this handle writer epoch. It persists across reconnects.
@@ -304,6 +309,7 @@ type stateReady struct {
 
 func (stateReady) UnusableError() error          { return nil }
 func (stateReady) DegradedError() *DegradedError { return nil }
+func (stateReady) FencedError() *FencedError     { return nil }
 
 // stateDegraded means the local truncate failed and every call fails with err
 // until the background truncate retry succeeds.
@@ -314,6 +320,7 @@ type stateDegraded struct {
 
 func (s stateDegraded) UnusableError() error          { return s.err }
 func (s stateDegraded) DegradedError() *DegradedError { return s.err }
+func (stateDegraded) FencedError() *FencedError       { return nil }
 
 // stateRefused is terminal until Close: the stream server refused this handle
 // with a non-retryable error, every call fails with err, and the replication
@@ -324,15 +331,24 @@ type stateRefused struct {
 
 func (s stateRefused) UnusableError() error        { return s.err }
 func (stateRefused) DegradedError() *DegradedError { return nil }
+func (s stateRefused) FencedError() *FencedError {
+	var fencedError *FencedError
+	if errors.As(s.err, &fencedError) {
+		return fencedError
+	}
+	return nil
+}
 
-// stateClosed is terminal: Close has been called. degraded carries the prior
-// degraded error, if any, so Degraded() still reports it after Close.
+// stateClosed is terminal: Close has been called. degraded and fenced carry the
+// prior error, if any, so Degraded() and Fenced() still report them after Close.
 type stateClosed struct {
 	degraded *DegradedError
+	fenced   *FencedError
 }
 
 func (stateClosed) UnusableError() error            { return ErrClosed }
 func (s stateClosed) DegradedError() *DegradedError { return s.degraded }
+func (s stateClosed) FencedError() *FencedError     { return s.fenced }
 
 type streamImpl struct {
 	dir      string
@@ -844,6 +860,13 @@ func (s *streamImpl) Degraded() *DegradedError {
 	return s.state.DegradedError()
 }
 
+// Fenced returns the FencedError if this stream handle was terminally fenced by a newer writer epoch, or nil otherwise.
+func (s *streamImpl) Fenced() *FencedError {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.state.FencedError()
+}
+
 // setStateLocked moves the stream to next, wakes Append callers blocked on the
 // state, and returns the previous state. stateClosed is terminal: once closed
 // the state never changes. stateRefused only transitions to stateClosed.
@@ -982,7 +1005,10 @@ func (s *streamImpl) setDegradedLocked(ctx context.Context, cause error, truncat
 // so the server releases the writer lock, then stopping background tasks and closing local store.
 func (s *streamImpl) Close() error {
 	s.mu.Lock()
-	previous := s.setStateLocked(stateClosed{degraded: s.state.DegradedError()})
+	previous := s.setStateLocked(stateClosed{
+		degraded: s.state.DegradedError(),
+		fenced:   s.state.FencedError(),
+	})
 	if _, closed := previous.(stateClosed); closed {
 		s.mu.Unlock()
 		return nil

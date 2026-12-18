@@ -245,9 +245,16 @@ func assertHandleTerminallyFenced(t *testing.T, ctx context.Context, stream Stre
 	if degraded := stream.Degraded(); degraded != nil {
 		t.Fatalf("expected Degraded() == nil on fenced handle, got %v", degraded)
 	}
+	fencedFromStream := stream.Fenced()
+	if fencedFromStream == nil {
+		t.Fatalf("expected Fenced() != nil on fenced handle")
+	}
 
 	_, appendErr := stream.Append(ctx, []byte("post-fence-write"))
 	fencedErr := assertFencedError(t, appendErr, streamID)
+	if fencedFromStream != fencedErr {
+		t.Fatalf("Fenced() = %v, want %v", fencedFromStream, fencedErr)
+	}
 
 	if waitErr := stream.Wait(ctx, waitSeq, Witness, false); !errors.Is(waitErr, ErrFenced) {
 		t.Fatalf("expected post-fence Wait(%d) to fail with ErrFenced, got: %v", waitSeq, waitErr)
@@ -262,6 +269,9 @@ func assertHandleTerminallyFenced(t *testing.T, ctx context.Context, stream Stre
 	}
 	if elapsed := time.Since(closeStart); elapsed >= 500*time.Millisecond {
 		t.Fatalf("Close on fenced handle waited too long (%v)", elapsed)
+	}
+	if afterClose := stream.Fenced(); afterClose != fencedErr {
+		t.Fatalf("Fenced() after Close = %v, want %v", afterClose, fencedErr)
 	}
 	return fencedErr
 }
