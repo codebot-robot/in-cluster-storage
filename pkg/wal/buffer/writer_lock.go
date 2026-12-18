@@ -19,9 +19,12 @@ package buffer
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
@@ -29,28 +32,31 @@ import (
 	"github.com/google/uuid"
 )
 
-// writerLockStore manages persistence of stream writer lock holders across restarts and idle evictions.
-type writerLockStore interface {
-	// load reads the stream's writer lock holder from disk. If the file does not exist,
-	// it returns an empty holder string and nil error. If the file is unreadable or corrupt,
-	// it returns an error describing the failure.
-	load(streamID uuid.UUID) (string, error)
-
-	// save writes the clientID as a hex-encoded string followed by a newline to directory/<streamID>
-	// using a temporary file, fsync, atomic rename, and directory fsync.
-	save(streamID uuid.UUID, clientID string) error
-
-	// remove deletes the stream's writer lock holder file from disk, treating a missing file as success.
-	remove(streamID uuid.UUID) error
+// writerLockRecord holds the durable writer lock state for one stream.
+type writerLockRecord struct {
+	epoch  uint64
+	holder string
 }
 
-// diskWriterLockStore persists writer lock holders as small files under <dataDir>/writer-locks/<streamID>.
+// writerLockStore manages persistence of stream writer lock state across restarts and idle evictions.
+type writerLockStore interface {
+	// load reads the stream's writer lock record from disk. If the file does not exist,
+	// it returns the zero record and nil error. If the file is unreadable or corrupt,
+	// it returns an error describing the failure.
+	load(streamID uuid.UUID) (writerLockRecord, error)
+
+	// save writes record to directory/<streamID> using a temporary file, fsync,
+	// atomic rename, and directory fsync.
+	save(streamID uuid.UUID, record writerLockRecord) error
+}
+
+// diskWriterLockStore persists writer lock state as small files under <dataDir>/writer-locks/<streamID>.
 type diskWriterLockStore struct {
-	// directory is the directory where stream writer lock holder files are stored.
+	// directory is the directory where stream writer lock files are stored.
 	directory string
 }
 
-// newDiskWriterLockStore creates a writerLockStore that persists writer lock holder files in directory.
+// newDiskWriterLockStore creates a writerLockStore that persists writer lock files in directory.
 func newDiskWriterLockStore(directory string) writerLockStore {
 	return &diskWriterLockStore{directory: directory}
 }
@@ -60,42 +66,71 @@ var (
 	_ writerLockStore = (*diskWriterLockStore)(nil)
 	_                 = (*diskWriterLockStore).load
 	_                 = (*diskWriterLockStore).save
-	_                 = (*diskWriterLockStore).remove
 )
 
-// load reads the stream's writer lock holder from disk. If the file does not exist,
-// it returns an empty holder string and nil error. If the file is unreadable or corrupt,
+// encodeWriterLockRecord serializes a writer lock record as "<epoch> <hex-holder>\n".
+// An empty holder is encoded as "<epoch> \n".
+func encodeWriterLockRecord(record writerLockRecord) []byte {
+	return []byte(strconv.FormatUint(record.epoch, 10) + " " + hex.EncodeToString([]byte(record.holder)) + "\n")
+}
+
+// decodeWriterLockRecord parses a writer lock file encoded as "<epoch> <hex-holder>\n",
+// or the legacy holder-only format "<hex-holder>\n" (decoded with epoch 0).
+func decodeWriterLockRecord(data []byte) (writerLockRecord, error) {
+	if !bytes.HasSuffix(data, []byte("\n")) {
+		return writerLockRecord{}, errors.New("missing trailing newline")
+	}
+	line := string(data[:len(data)-1])
+	if len(line) == 0 {
+		return writerLockRecord{}, errors.New("empty file")
+	}
+
+	epochText, holderHex, hasSpace := strings.Cut(line, " ")
+	if !hasSpace {
+		decoded, err := hex.DecodeString(line)
+		if err != nil {
+			return writerLockRecord{}, err
+		}
+		if len(decoded) == 0 {
+			return writerLockRecord{}, errors.New("empty client ID")
+		}
+		return writerLockRecord{holder: string(decoded)}, nil
+	}
+
+	epoch, err := strconv.ParseUint(epochText, 10, 64)
+	if err != nil {
+		return writerLockRecord{}, fmt.Errorf("invalid epoch: %w", err)
+	}
+	decoded, err := hex.DecodeString(holderHex)
+	if err != nil {
+		return writerLockRecord{}, fmt.Errorf("invalid holder: %w", err)
+	}
+	return writerLockRecord{epoch: epoch, holder: string(decoded)}, nil
+}
+
+// load reads the stream's writer lock record from disk. If the file does not exist,
+// it returns the zero record and nil error. If the file is unreadable or corrupt,
 // it returns an error with the file path describing the failure.
-func (s *diskWriterLockStore) load(streamID uuid.UUID) (string, error) {
+func (s *diskWriterLockStore) load(streamID uuid.UUID) (writerLockRecord, error) {
 	filePath := filepath.Join(s.directory, streamID.String())
 	data, err := os.ReadFile(filePath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return "", nil
+			return writerLockRecord{}, nil
 		}
-		return "", fmt.Errorf("reading writer lock holder file %s: %w", filePath, err)
+		return writerLockRecord{}, fmt.Errorf("reading writer lock file %s: %w", filePath, err)
 	}
 
-	if !bytes.HasSuffix(data, []byte("\n")) {
-		return "", fmt.Errorf("writer lock holder file %s is corrupt: missing trailing newline", filePath)
-	}
-	line := data[:len(data)-1]
-	if len(line) == 0 {
-		return "", fmt.Errorf("writer lock holder file %s is corrupt: empty file", filePath)
-	}
-	decoded, err := hex.DecodeString(string(line))
+	record, err := decodeWriterLockRecord(data)
 	if err != nil {
-		return "", fmt.Errorf("writer lock holder file %s is corrupt: %w", filePath, err)
+		return writerLockRecord{}, fmt.Errorf("writer lock file %s is corrupt: %w", filePath, err)
 	}
-	if len(decoded) == 0 {
-		return "", fmt.Errorf("writer lock holder file %s is corrupt: empty client ID", filePath)
-	}
-	return string(decoded), nil
+	return record, nil
 }
 
-// save writes the clientID as a hex-encoded string followed by a newline to directory/<streamID>
-// using a temporary file, fsync, atomic rename, and directory fsync.
-func (s *diskWriterLockStore) save(streamID uuid.UUID, clientID string) error {
+// save writes record to directory/<streamID> using a temporary file, fsync,
+// atomic rename, and directory fsync.
+func (s *diskWriterLockStore) save(streamID uuid.UUID, record writerLockRecord) error {
 	if err := os.MkdirAll(s.directory, 0755); err != nil {
 		return err
 	}
@@ -106,8 +141,7 @@ func (s *diskWriterLockStore) save(streamID uuid.UUID, clientID string) error {
 	}
 	defer errutil.CloseAndLog(tempFile, "temporary holder file")
 
-	content := hex.EncodeToString([]byte(clientID)) + "\n"
-	if _, err := tempFile.Write([]byte(content)); err != nil {
+	if _, err := tempFile.Write(encodeWriterLockRecord(record)); err != nil {
 		return err
 	}
 
@@ -137,78 +171,62 @@ func (s *diskWriterLockStore) save(streamID uuid.UUID, clientID string) error {
 	return nil
 }
 
-// remove deletes the stream's writer lock holder file from disk, treating a missing file as success.
-// No fsync is performed: a file that reappears after a crash costs a different client one grace
-// period and never produces two holders.
-func (s *diskWriterLockStore) remove(streamID uuid.UUID) error {
-	filePath := filepath.Join(s.directory, streamID.String())
-	if err := os.Remove(filePath); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("removing writer lock holder file %s: %w", filePath, err)
-	}
-	return nil
-}
-
-// holderFile tracks what one stream's writer lock holder file is known to contain, so the
-// file is read once after the stream state is created and written only when the holder changes.
+// holderFile tracks what one stream's writer lock file is known to contain, so the
+// file is read once after the stream state is created and written only when the record changes.
 type holderFile struct {
-	// mu serialises attaching sessions and holder removals of one stream and guards
+	// mu serialises attaching sessions and holder clears of one stream and guards
 	// the fields below. It is held across the file I/O.
 	// Lock order: holderFile.mu, then Server.mu, then streamState.mu.
 	mu sync.Mutex
 	// loaded reports whether the file has been read since the stream state was created.
 	loaded bool
-	// contents is the client ID the file names; empty when there is no file.
-	contents string
-	// saveFailed reports that the last save failed, so the file may name either the client in
-	// contents or the client that save was for. The next save always writes.
+	// contents is the record the file is known to contain; zero when no file exists.
+	contents writerLockRecord
+	// saveFailed reports that the last save failed, so the file may contain either the record in
+	// contents or the record that save was for. The next save always writes.
 	saveFailed bool
 }
 
-// loadLocked reads the stream's writer lock holder file once from store.
+// loadLocked reads the stream's writer lock file once from store.
 // If the file was already loaded, it returns the known contents and firstLoad=false without reading disk.
 // Requires f.mu to be held.
-func (f *holderFile) loadLocked(store writerLockStore, streamID uuid.UUID) (holder string, firstLoad bool, err error) {
+func (f *holderFile) loadLocked(store writerLockStore, streamID uuid.UUID) (record writerLockRecord, firstLoad bool, err error) {
 	if f.loaded {
 		return f.contents, false, nil
 	}
 	recorded, err := store.load(streamID)
 	if err != nil {
-		return "", false, err
+		return writerLockRecord{}, false, err
 	}
 	f.loaded = true
 	f.contents = recorded
 	return recorded, true, nil
 }
 
-// needsSaveLocked reports whether the holder file needs to be saved for clientID.
-// It returns true if the last save failed or if the file contents differ from clientID.
+// needsSaveLocked reports whether the writer lock file needs to be saved for record.
+// It returns true if the last save failed or if the file contents differ from record.
 // Requires f.mu to be held.
-func (f *holderFile) needsSaveLocked(clientID string) bool {
-	return f.saveFailed || f.contents != clientID
+func (f *holderFile) needsSaveLocked(record writerLockRecord) bool {
+	return f.saveFailed || f.contents != record
 }
 
-// saveLocked writes clientID as the stream's writer lock holder to store.
+// saveLocked writes record as the stream's writer lock state to store.
 // It sets saveFailed on error; on success clears it and sets contents.
 // Requires f.mu to be held.
-func (f *holderFile) saveLocked(store writerLockStore, streamID uuid.UUID, clientID string) error {
-	if err := store.save(streamID, clientID); err != nil {
+func (f *holderFile) saveLocked(store writerLockStore, streamID uuid.UUID, record writerLockRecord) error {
+	if err := store.save(streamID, record); err != nil {
 		f.saveFailed = true
 		return err
 	}
 	f.saveFailed = false
-	f.contents = clientID
+	f.contents = record
 	return nil
 }
 
-// clearLocked removes the stream's writer lock holder file from store.
-// On success it records that the file names nobody; on failure it leaves the last recorded holder
-// in place so a later grant to another client still rewrites the file.
+// clearLocked clears the stream's writer lock holder in store while keeping its recorded epoch.
+// On success it records the cleared holder; on failure it marks saveFailed and leaves the last
+// recorded contents in place so a later save or eviction pass rewrites the file.
 // Requires f.mu to be held.
 func (f *holderFile) clearLocked(store writerLockStore, streamID uuid.UUID) error {
-	if err := store.remove(streamID); err != nil {
-		return err
-	}
-	f.saveFailed = false
-	f.contents = ""
-	return nil
+	return f.saveLocked(store, streamID, writerLockRecord{epoch: f.contents.epoch})
 }
