@@ -420,6 +420,34 @@ func lastLines(content string, maxLines int) string {
 	return strings.Join(lines[len(lines)-maxLines:], "\n")
 }
 
+// fsxErrorBlock returns fsx's failure details printed immediately before
+// "LOG DUMP (" (such as READ BAD DATA offset/good/bad tables, size errors,
+// or syscall errors), or the trailing lines when no log dump is present.
+func fsxErrorBlock(logOutput string) string {
+	if before, _, found := strings.Cut(logOutput, "\nLOG DUMP ("); found {
+		if block := lastLines(before, 50); block != "" {
+			return block
+		}
+	}
+	return lastLines(logOutput, 50)
+}
+
+func formatFsxFailureDetail(instance fsxInstance, exitDescription, logOutput, operationsDump string) string {
+	var builder strings.Builder
+	fmt.Fprintf(&builder, "%s (%s, seed=%d, file=%s, exit=%s):",
+		instance.name, instance.pod, instance.seed, instance.fileName, exitDescription)
+	errorBlock := fsxErrorBlock(logOutput)
+	tail := lastLines(logOutput, 50)
+	if errorBlock != "" && errorBlock != tail {
+		fmt.Fprintf(&builder, "\n--- error block ---\n%s", errorBlock)
+	}
+	fmt.Fprintf(&builder, "\n--- last log lines ---\n%s", tail)
+	if strings.TrimSpace(operationsDump) != "" {
+		fmt.Fprintf(&builder, "\n--- %s ---\n%s", filepath.Base(instance.operationsFile()), strings.TrimRight(operationsDump, "\n"))
+	}
+	return builder.String()
+}
+
 func waitForFsxExit(h *Harness, instance fsxInstance, deadline time.Time) (int, bool, bool) {
 	checkCommand := fmt.Sprintf(
 		"if [ -s %s ]; then cat %s; elif kill -0 \"$(cat %s 2>/dev/null)\" 2>/dev/null; then echo RUNNING; else echo MISSING; fi",
@@ -1040,14 +1068,23 @@ func TestObjectFSTortureE2E(t *testing.T) {
 
 	var fsxList []fsxInstance
 	var savedFsxLogs []string
+	var fsxArtifactsSaved bool
+	recordFsxArtifact := func(remotePath, content string) {
+		if content == "" {
+			return
+		}
+		if path := writeFsxArtifact(t, h.GetGitRoot(), filepath.Base(remotePath), content); path != "" {
+			savedFsxLogs = append(savedFsxLogs, path)
+		}
+	}
 	saveFsxArtifacts := func() {
+		if fsxArtifactsSaved {
+			return
+		}
+		fsxArtifactsSaved = true
 		for _, instance := range fsxList {
 			for _, remotePath := range []string{instance.logFile(), instance.operationsFile()} {
-				if content := readOptionalPodFile(t, h, instance.pod, remotePath); content != "" {
-					if path := writeFsxArtifact(t, h.GetGitRoot(), filepath.Base(remotePath), content); path != "" {
-						savedFsxLogs = append(savedFsxLogs, path)
-					}
-				}
+				recordFsxArtifact(remotePath, readOptionalPodFile(t, h, instance.pod, remotePath))
 			}
 		}
 		if len(savedFsxLogs) > 0 {
@@ -1803,6 +1840,7 @@ disruptionLoop:
 			}
 		}
 		logOutput := readOptionalPodFile(t, h, instance.pod, instance.logFile())
+		recordFsxArtifact(instance.logFile(), logOutput)
 
 		exitDescription := "unknown"
 		if hasExitCode {
@@ -1814,13 +1852,18 @@ disruptionLoop:
 		t.Logf("fsx summary: instance=%s pod=%s seed=%d exit=%s ran_to_end=%t last=%q",
 			instance.name, instance.pod, instance.seed, exitDescription, ranToEnd, lastLines(logOutput, 1))
 		if !ranToEnd {
-			detail := fmt.Sprintf("%s (%s, seed=%d, file=%s, exit=%s):\n--- last log lines ---\n%s",
-				instance.name, instance.pod, instance.seed, instance.fileName, exitDescription, lastLines(logOutput, 50))
-			if operationsDump := readOptionalPodFile(t, h, instance.pod, instance.operationsFile()); strings.TrimSpace(operationsDump) != "" {
-				detail += fmt.Sprintf("\n--- %s ---\n%s", filepath.Base(instance.operationsFile()), strings.TrimRight(operationsDump, "\n"))
+			operationsDump := readOptionalPodFile(t, h, instance.pod, instance.operationsFile())
+			recordFsxArtifact(instance.operationsFile(), operationsDump)
+			if errorBlock := fsxErrorBlock(logOutput); errorBlock != "" {
+				t.Logf("fsx error block (%s, %s, seed=%d, file=%s, exit=%s):\n%s",
+					instance.name, instance.pod, instance.seed, instance.fileName, exitDescription, errorBlock)
 			}
-			fsxFailures = append(fsxFailures, detail)
+			fsxFailures = append(fsxFailures, formatFsxFailureDetail(instance, exitDescription, logOutput, operationsDump))
 		}
+	}
+	fsxArtifactsSaved = true
+	if len(savedFsxLogs) > 0 {
+		t.Logf("[%s] Saved %d fsx artifact(s) to %s", time.Now().Format("15:04:05"), len(savedFsxLogs), tortureFsxLogDirectory(h.GetGitRoot()))
 	}
 	if len(fsxFailures) > 0 {
 		dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)

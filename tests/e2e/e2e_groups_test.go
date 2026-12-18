@@ -890,3 +890,50 @@ func TestCompareContainerStates(t *testing.T) {
 		})
 	}
 }
+
+func TestFsxErrorBlock(t *testing.T) {
+	var logBuilder strings.Builder
+	logBuilder.WriteString("Seed set to 42\n200 read\t0x0 thru 0x1000\n")
+	logBuilder.WriteString("READ BAD DATA: offset = 0x10000, size = 0x10000, fname = /data/fsx_n1_0.bin\n")
+	logBuilder.WriteString("OFFSET      GOOD    BAD     RANGE\n")
+	for index := 0; index < 16; index++ {
+		fmt.Fprintf(&logBuilder, "0x%-8x  0x1234  0x0000  0x%x\n", 0x10000+index, index)
+		logBuilder.WriteString("operation# (mod 256) for the bad data unknown, check HOLE and EXTEND ops\n")
+	}
+	logBuilder.WriteString("LOG DUMP (100 total operations):\n")
+	for op := 1; op <= 100; op++ {
+		fmt.Fprintf(&logBuilder, "%d(%3d mod 256): WRITE 0x0 thru 0x100\n", op, op%256)
+	}
+	logBuilder.WriteString("Correct content saved for comparison\n")
+	badDataLog := logBuilder.String()
+
+	block := fsxErrorBlock(badDataLog)
+	for _, want := range []string{"READ BAD DATA: offset = 0x10000", "OFFSET      GOOD    BAD     RANGE", "0x1000f     0x1234  0x0000  0xf"} {
+		if !strings.Contains(block, want) {
+			t.Fatalf("fsxErrorBlock() missing %q:\n%s", want, block)
+		}
+	}
+	if strings.Contains(block, "LOG DUMP") {
+		t.Fatalf("fsxErrorBlock() unexpectedly included LOG DUMP:\n%s", block)
+	}
+
+	instance := fsxInstance{name: "fsx_n1_0", pod: "torture-worker-node1", seed: 42, fileName: "/data/fsx_n1_0.bin"}
+	detail := formatFsxFailureDetail(instance, "110", badDataLog, "write 0x0 0x10 0x0\n")
+	for _, want := range []string{"--- error block ---", "READ BAD DATA: offset = 0x10000", "--- last log lines ---", "Correct content saved for comparison", "--- fsx_n1_0.bin.fsxops ---"} {
+		if !strings.Contains(detail, want) {
+			t.Fatalf("formatFsxFailureDetail() missing %q:\n%s", want, detail)
+		}
+	}
+
+	noDumpLog := "Seed set to 42\nfsx: domapwrite: ftruncate: Input/output error\n"
+	if got := fsxErrorBlock(noDumpLog); got != strings.TrimRight(noDumpLog, "\n") {
+		t.Fatalf("fsxErrorBlock(noDumpLog) = %q; want %q", got, strings.TrimRight(noDumpLog, "\n"))
+	}
+	if noDumpDetail := formatFsxFailureDetail(instance, "201", noDumpLog, ""); strings.Contains(noDumpDetail, "--- error block ---") {
+		t.Fatalf("formatFsxFailureDetail() duplicated error block when no LOG DUMP present:\n%s", noDumpDetail)
+	}
+
+	if got := fsxErrorBlock(""); got != "" {
+		t.Fatalf("fsxErrorBlock(\"\") = %q; want empty", got)
+	}
+}
