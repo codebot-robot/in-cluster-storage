@@ -81,7 +81,7 @@ func TestController_UnversionedUpgrade(t *testing.T) {
 }
 
 func TestVolumeMetadataPinnedTypeIDs(t *testing.T) {
-	vol := MustNewVolume(t, "test-pinned-ids", nil, NewEventBroadcaster())
+	vol := MustNewVolume(t, "test-pinned-ids", NewMemoryBackend(), NewEventBroadcaster())
 	defer func() {
 		if err := vol.Close(); err != nil {
 			t.Errorf("vol.Close failed: %v", err)
@@ -181,7 +181,7 @@ func TestVolumeMetadataImportOldToNewRegistry(t *testing.T) {
 		"objectfs.v1alpha1.Content",
 		"objectfs.v1alpha1.VolumeStats",
 	}
-	vol := MustNewVolume(t, "test-import-probe", nil, NewEventBroadcaster())
+	vol := MustNewVolume(t, "test-import-probe", NewMemoryBackend(), NewEventBroadcaster())
 	defer func() {
 		if err := vol.Close(); err != nil {
 			t.Errorf("vol.Close failed: %v", err)

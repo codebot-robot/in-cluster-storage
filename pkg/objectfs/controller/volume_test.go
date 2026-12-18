@@ -50,8 +50,9 @@ func insertLegacyVolumeInfoRow(t *testing.T, vol *Volume, volumeID string) {
 
 func TestMetadataStreamTypeResolution_ReversedTableOrder(t *testing.T) {
 	broadcaster := NewEventBroadcaster()
+	backend := NewMemoryBackend()
 	volumeID := "vol-reversed-table-test"
-	vol1 := MustNewVolume(t, volumeID, nil, broadcaster)
+	vol1 := MustNewVolume(t, volumeID, backend, broadcaster)
 
 	ctx := t.Context()
 	if _, err := vol1.CreateFile(ctx, &pb.CreateFileRequest{ParentInode: 1, Name: "test.txt", Mode: 0644, InitialContent: []byte("data")}); err != nil {
@@ -79,7 +80,7 @@ func TestMetadataStreamTypeResolution_ReversedTableOrder(t *testing.T) {
 	}
 	metadataStreamTypes = reversed
 
-	vol2 := MustNewVolume(t, volumeID, nil, broadcaster, WithStream(stream))
+	vol2 := MustNewVolume(t, volumeID, backend, broadcaster, WithStream(stream))
 	t.Cleanup(func() {
 		if closeErr := vol2.Close(); closeErr != nil {
 			t.Errorf("vol2.Close failed: %v", closeErr)
@@ -124,7 +125,7 @@ func TestMetadataStreamTypeResolution_ReversedTableOrder(t *testing.T) {
 
 func TestMetadataStreamTypeResolution_SecondWriterRegistersOnlyVolumeInfo(t *testing.T) {
 	broadcaster := NewEventBroadcaster()
-	vol := MustNewVolume(t, "vol-second-writer-test", nil, broadcaster)
+	vol := MustNewVolume(t, "vol-second-writer-test", NewMemoryBackend(), broadcaster)
 	t.Cleanup(func() {
 		if closeErr := vol.Close(); closeErr != nil {
 			t.Errorf("vol.Close failed: %v", closeErr)
@@ -181,7 +182,7 @@ func TestMetadataStreamTypeResolution_SecondWriterRegistersOnlyVolumeInfo(t *tes
 
 func TestMetadataStreamTypeResolution_NewStreamRoundTrip(t *testing.T) {
 	broadcaster := NewEventBroadcaster()
-	vol := MustNewVolume(t, "vol-new-stream-roundtrip", nil, broadcaster)
+	vol := MustNewVolume(t, "vol-new-stream-roundtrip", NewMemoryBackend(), broadcaster)
 	t.Cleanup(func() {
 		if closeErr := vol.Close(); closeErr != nil {
 			t.Errorf("vol.Close failed: %v", closeErr)
@@ -720,7 +721,7 @@ func TestVolumeSettings_ConfiguredAndEffective(t *testing.T) {
 func TestVolumeSettings_MakeWaitFn_UnspecifiedOrUnknownFails(t *testing.T) {
 	ctx := t.Context()
 	broadcaster := NewEventBroadcaster()
-	volume := MustNewVolume(t, "vol-wait-test", nil, broadcaster)
+	volume := MustNewVolume(t, "vol-wait-test", NewMemoryBackend(), broadcaster)
 	t.Cleanup(func() {
 		if err := volume.Close(); err != nil {
 			t.Errorf("volume.Close failed: %v", err)

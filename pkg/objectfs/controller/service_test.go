@@ -1044,7 +1044,7 @@ func TestConcurrentAttributeMutationAndReadRace(t *testing.T) {
 func TestOverlayEntryKeepsRowAsOfChange(t *testing.T) {
 	ctx := t.Context()
 	var faultErr atomic.Pointer[error]
-	vol := MustNewVolume(t, "test-cow-overlay-vol", nil, NewEventBroadcaster(),
+	vol := MustNewVolume(t, "test-cow-overlay-vol", NewMemoryBackend(), NewEventBroadcaster(),
 		WithVolumeMutationCheck(),
 		WithApplierBatchSize(100),
 		WithApplierFaultHook(func() error {
@@ -1141,7 +1141,7 @@ func TestOverlayEntryKeepsRowAsOfChange(t *testing.T) {
 
 func TestMutationCheckCatchesInPlaceInodeModification(t *testing.T) {
 	ctx := t.Context()
-	vol := MustNewVolume(t, "test-mutation-check-vol", nil, NewEventBroadcaster(),
+	vol := MustNewVolume(t, "test-mutation-check-vol", NewMemoryBackend(), NewEventBroadcaster(),
 		WithVolumeMutationCheck(),
 	)
 	defer vol.Close()
