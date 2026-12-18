@@ -16,9 +16,11 @@ package buffer
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -1041,18 +1043,16 @@ func TestWriterLock_RestartRemembersHolder(t *testing.T) {
 	}
 }
 
-// testHolderStore wraps writerLockStore to allow blocking or failing save and remove calls.
+// testHolderStore wraps writerLockStore to allow blocking or failing save calls.
 type testHolderStore struct {
 	writerLockStore
 	saveStarted chan struct{}
 	unblockSave chan struct{}
 	failSave    atomic.Bool
 	saves       atomic.Int32
-	failRemove  atomic.Bool
-	removes     atomic.Int32
 }
 
-func (s *testHolderStore) save(streamID uuid.UUID, clientID string) error {
+func (s *testHolderStore) save(streamID uuid.UUID, record writerLockRecord) error {
 	s.saves.Add(1)
 	if s.saveStarted != nil {
 		select {
@@ -1067,21 +1067,10 @@ func (s *testHolderStore) save(streamID uuid.UUID, clientID string) error {
 	if s.failSave.Swap(false) {
 		return errors.New("simulated save failure")
 	}
-	return s.writerLockStore.save(streamID, clientID)
+	return s.writerLockStore.save(streamID, record)
 }
 
-func (s *testHolderStore) remove(streamID uuid.UUID) error {
-	s.removes.Add(1)
-	if s.failRemove.Swap(false) {
-		return errors.New("simulated remove failure")
-	}
-	return s.writerLockStore.remove(streamID)
-}
-
-var (
-	_ = (*testHolderStore).save
-	_ = (*testHolderStore).remove
-)
+var _ = (*testHolderStore).save
 
 func TestWriterLock_BlockedSave(t *testing.T) {
 	ctx := t.Context()
@@ -1237,8 +1226,8 @@ func TestWriterLock_FailedSave(t *testing.T) {
 	}
 
 	loaded, err := server.holderStore.load(streamID)
-	if err != nil || loaded != "client-1" {
-		t.Fatalf("load on disk: got (%q, %v), want (client-1, nil)", loaded, err)
+	if err != nil || loaded.holder != "client-1" {
+		t.Fatalf("load on disk: got (%+v, %v), want ({epoch:0 holder:client-1}, nil)", loaded, err)
 	}
 
 	// Repeat grant to the same client writes nothing.
@@ -1281,7 +1270,7 @@ func TestWriterLock_FailedSave(t *testing.T) {
 	}
 }
 
-func TestWriterLock_FailedRemove(t *testing.T) {
+func TestWriterLock_FailedClear(t *testing.T) {
 	ctx := t.Context()
 	clock := newFakeClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 	server := newTestServerWithGrace(t, 15*time.Second, clock)
@@ -1298,41 +1287,41 @@ func TestWriterLock_FailedRemove(t *testing.T) {
 		t.Fatalf("attach client-1: err=%v, resumed=%v", err, resumed)
 	}
 
-	// Clean release with remove failing still frees the lock in memory.
-	failingStore.failRemove.Store(true)
+	// Clean release with clear failing still frees the lock in memory.
+	failingStore.failSave.Store(true)
 	server.detachSession(ctx, streamID, state, "client-1", true)
 
-	if failingStore.removes.Load() != 1 {
-		t.Fatalf("expected 1 remove call, got %d", failingStore.removes.Load())
+	if failingStore.saves.Load() != 2 {
+		t.Fatalf("expected 2 save calls (client-1 then failed clear), got %d", failingStore.saves.Load())
 	}
 
 	state.mu.Lock()
 	holder := state.holder
 	state.mu.Unlock()
 	if holder != "" {
-		t.Fatalf("expected lock freed in memory after failed remove, got holder %q", holder)
+		t.Fatalf("expected lock freed in memory after failed clear, got holder %q", holder)
 	}
 
 	state.holderFile.mu.Lock()
 	recordedContents := state.holderFile.contents
 	state.holderFile.mu.Unlock()
-	if recordedContents != "client-1" {
-		t.Fatalf("expected holderFile to keep last holder on failed remove, got %q", recordedContents)
+	if recordedContents.holder != "client-1" {
+		t.Fatalf("expected holderFile to keep last holder on failed clear, got %+v", recordedContents)
 	}
 
 	// Without advancing the clock, another client is granted and writes the file.
 	client2State, _, _, resumed, err := server.attachSession(ctx, streamID, 1, "client-2")
 	if err != nil || resumed {
-		t.Fatalf("attach client-2 after failed remove: err=%v, resumed=%v", err, resumed)
+		t.Fatalf("attach client-2 after failed clear: err=%v, resumed=%v", err, resumed)
 	}
 	defer server.detachSession(ctx, streamID, client2State, "client-2", false)
 
-	if failingStore.saves.Load() != 2 {
-		t.Fatalf("expected 2 save calls (client-1 then client-2), got %d", failingStore.saves.Load())
+	if failingStore.saves.Load() != 3 {
+		t.Fatalf("expected 3 save calls (client-1, failed clear, client-2), got %d", failingStore.saves.Load())
 	}
 	loaded, err := server.holderStore.load(streamID)
-	if err != nil || loaded != "client-2" {
-		t.Fatalf("load on disk after client-2 grant: got (%q, %v), want (client-2, nil)", loaded, err)
+	if err != nil || loaded.holder != "client-2" {
+		t.Fatalf("load on disk after client-2 grant: got (%+v, %v), want ({epoch:0 holder:client-2}, nil)", loaded, err)
 	}
 }
 
@@ -1342,9 +1331,9 @@ type schedHolderStore struct {
 	writerLockStore
 }
 
-func (s *schedHolderStore) save(streamID uuid.UUID, clientID string) error {
+func (s *schedHolderStore) save(streamID uuid.UUID, record writerLockRecord) error {
 	runtime.Gosched()
-	return s.writerLockStore.save(streamID, clientID)
+	return s.writerLockStore.save(streamID, record)
 }
 
 var _ = (*schedHolderStore).save
@@ -1400,11 +1389,11 @@ func TestWriterLock_ContentionWithEviction(t *testing.T) {
 					t.Errorf("client %s: activeHolders = %d, want exactly 1", clientID, current)
 				}
 				freshStore := newDiskWriterLockStore(locksDir)
-				holder, err := freshStore.load(streamID)
+				record, err := freshStore.load(streamID)
 				if err != nil {
 					t.Errorf("client %s: freshStore.load failed: %v", clientID, err)
-				} else if holder != clientID {
-					t.Errorf("client %s: holder file on disk names %q, want %q", clientID, holder, clientID)
+				} else if record.holder != clientID {
+					t.Errorf("client %s: holder file on disk names %q, want %q", clientID, record.holder, clientID)
 				}
 				activeHolders.Add(-1)
 				server.detachSession(ctx, streamID, state, clientID, false)
@@ -1612,11 +1601,22 @@ func TestWriterLock_ExpiredHolderEviction(t *testing.T) {
 	}
 	assertHolderKept := func(t *testing.T, server *Server, streamID uuid.UUID) {
 		t.Helper()
-		if _, err := os.Stat(holderPath(server, streamID)); err != nil {
-			t.Fatalf("expected holder file retained, stat err=%v", err)
+		record, err := server.holderStore.load(streamID)
+		if err != nil || record.holder != "client-1" {
+			t.Fatalf("expected holder client-1 retained on disk, got (%+v, %v)", record, err)
 		}
 		if _, _, _, _, err := server.attachSession(ctx, streamID, 1, "client-2"); status.Code(err) != codes.Unavailable {
 			t.Fatalf("expected codes.Unavailable for client-2, got %v", err)
+		}
+	}
+	assertHolderClearedOnDisk := func(t *testing.T, server *Server, streamID uuid.UUID) {
+		t.Helper()
+		if _, err := os.Stat(holderPath(server, streamID)); err != nil {
+			t.Fatalf("expected writer-lock file retained on disk, stat err=%v", err)
+		}
+		record, err := server.holderStore.load(streamID)
+		if err != nil || record.holder != "" {
+			t.Fatalf("expected empty holder on disk, got (%+v, %v)", record, err)
 		}
 	}
 
@@ -1628,9 +1628,7 @@ func TestWriterLock_ExpiredHolderEviction(t *testing.T) {
 		if count := server.StreamCount(); count != 0 {
 			t.Fatalf("expected stream evicted after grace period, got count %d", count)
 		}
-		if _, err := os.Stat(holderPath(server, streamID)); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("expected holder file removed after idle eviction, stat err=%v", err)
-		}
+		assertHolderClearedOnDisk(t, server, streamID)
 
 		client2State, _, _, resumed, err := server.attachSession(ctx, streamID, 1, "client-2")
 		if err != nil || resumed {
@@ -1677,10 +1675,11 @@ func TestWriterLock_ExpiredHolderEviction(t *testing.T) {
 		clock.Advance(15*time.Second - time.Nanosecond)
 		server.evictIdleStreams(ctx)
 
-		if _, err := os.Stat(holderPath(server, streamID)); err != nil {
-			t.Fatalf("expected holder file retained 1ns before grace expiry, stat err=%v", err)
+		record, err := server.holderStore.load(streamID)
+		if err != nil || record.holder != "client-1" {
+			t.Fatalf("expected holder client-1 retained 1ns before grace expiry, got (%+v, %v)", record, err)
 		}
-		_, _, _, _, err := server.attachSession(ctx, streamID, 1, "client-2")
+		_, _, _, _, err = server.attachSession(ctx, streamID, 1, "client-2")
 		if status.Code(err) != codes.Unavailable {
 			t.Fatalf("expected codes.Unavailable 1ns before grace expiry, got %v", err)
 		}
@@ -1690,40 +1689,37 @@ func TestWriterLock_ExpiredHolderEviction(t *testing.T) {
 
 		clock.Advance(time.Nanosecond)
 		server.evictIdleStreams(ctx)
-		if _, err := os.Stat(holderPath(server, streamID)); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("expected holder file removed at grace expiry, stat err=%v", err)
-		}
+		assertHolderClearedOnDisk(t, server, streamID)
 	})
 
-	t.Run("failed remove retried", func(t *testing.T) {
+	t.Run("failed clear retried", func(t *testing.T) {
 		server, clock, state, streamID := setupGraceTest(t)
 		failingStore := &testHolderStore{writerLockStore: server.holderStore}
 		server.holderStore = failingStore
 
 		clock.Advance(20 * time.Second)
-		failingStore.failRemove.Store(true)
+		failingStore.failSave.Store(true)
 		server.evictIdleStreams(ctx)
 
 		if count := server.StreamCount(); count != 1 {
-			t.Fatalf("expected stream retained after failed remove, got count %d", count)
+			t.Fatalf("expected stream retained after failed clear, got count %d", count)
 		}
-		if _, err := os.Stat(holderPath(server, streamID)); err != nil {
-			t.Fatalf("expected holder file retained after failed remove, stat err=%v", err)
+		record, err := server.holderStore.load(streamID)
+		if err != nil || record.holder != "client-1" {
+			t.Fatalf("expected holder client-1 retained on disk after failed clear, got (%+v, %v)", record, err)
 		}
 		state.mu.Lock()
 		holder, lastSessionEnd := state.holder, state.lastSessionEnd
 		state.mu.Unlock()
 		if holder != "client-1" || lastSessionEnd.IsZero() {
-			t.Fatalf("expected holder state unchanged after failed remove, got holder=%q lastSessionEnd=%v", holder, lastSessionEnd)
+			t.Fatalf("expected holder state unchanged after failed clear, got holder=%q lastSessionEnd=%v", holder, lastSessionEnd)
 		}
 
 		server.evictIdleStreams(ctx)
 		if count := server.StreamCount(); count != 0 {
 			t.Fatalf("expected stream evicted after retry, got count %d", count)
 		}
-		if _, err := os.Stat(holderPath(server, streamID)); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("expected holder file removed after retry, stat err=%v", err)
-		}
+		assertHolderClearedOnDisk(t, server, streamID)
 		client2State, _, _, resumed, err := server.attachSession(ctx, streamID, 1, "client-2")
 		if err != nil || resumed {
 			t.Fatalf("attach client-2 after retried eviction: err=%v, resumed=%v", err, resumed)
@@ -1739,7 +1735,7 @@ func TestWriterLock_RestartGraceFromServerStart(t *testing.T) {
 	beforeExpiryStream := uuid.New()
 	afterExpiryStream := uuid.New()
 	for _, streamID := range []uuid.UUID{beforeExpiryStream, afterExpiryStream} {
-		if err := store.save(streamID, "client-1"); err != nil {
+		if err := store.save(streamID, writerLockRecord{holder: "client-1"}); err != nil {
 			t.Fatalf("save holder file: %v", err)
 		}
 	}
@@ -1769,4 +1765,173 @@ func TestWriterLock_RestartGraceFromServerStart(t *testing.T) {
 		t.Fatalf("attach client-2 after server grace period: err=%v, resumed=%v", err, resumed)
 	}
 	server.detachSession(ctx, afterExpiryStream, state, "client-2", false)
+}
+
+func TestDiskWriterLockStore(t *testing.T) {
+	directory := filepath.Join(t.TempDir(), "writer-locks")
+	store := newDiskWriterLockStore(directory)
+
+	t.Run("missing file returns zero record", func(t *testing.T) {
+		record, err := store.load(uuid.New())
+		if err != nil {
+			t.Fatalf("load missing file: %v", err)
+		}
+		if record != (writerLockRecord{}) {
+			t.Fatalf("load missing file = %+v, want zero record", record)
+		}
+	})
+
+	for _, testCase := range []struct {
+		name   string
+		record writerLockRecord
+	}{
+		{"holder with epoch zero", writerLockRecord{epoch: 0, holder: "client-1"}},
+		{"holder with non-zero epoch", writerLockRecord{epoch: 42, holder: "client-1"}},
+		{"holder with max epoch and binary bytes", writerLockRecord{epoch: math.MaxUint64, holder: "a b\nc\x00\xff"}},
+		{"empty holder with non-zero epoch", writerLockRecord{epoch: 7, holder: ""}},
+		{"empty holder with epoch zero", writerLockRecord{epoch: 0, holder: ""}},
+	} {
+		t.Run("round trip "+testCase.name, func(t *testing.T) {
+			streamID := uuid.New()
+			if err := store.save(streamID, testCase.record); err != nil {
+				t.Fatalf("save(%+v): %v", testCase.record, err)
+			}
+			got, err := store.load(streamID)
+			if err != nil {
+				t.Fatalf("load: %v", err)
+			}
+			if got != testCase.record {
+				t.Fatalf("load = %+v, want %+v", got, testCase.record)
+			}
+		})
+	}
+
+	t.Run("legacy holder-only file decodes with epoch zero", func(t *testing.T) {
+		streamID := uuid.New()
+		legacyContent := hex.EncodeToString([]byte("legacy-client")) + "\n"
+		if err := os.WriteFile(filepath.Join(directory, streamID.String()), []byte(legacyContent), 0644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		got, err := store.load(streamID)
+		if err != nil {
+			t.Fatalf("load legacy file: %v", err)
+		}
+		want := writerLockRecord{epoch: 0, holder: "legacy-client"}
+		if got != want {
+			t.Fatalf("load legacy file = %+v, want %+v", got, want)
+		}
+	})
+
+	for _, testCase := range []struct {
+		name    string
+		content string
+	}{
+		{"empty", ""},
+		{"blank line", "\n"},
+		{"legacy missing newline", "636c69656e74"},
+		{"legacy invalid hex", "not-valid-hex\n"},
+		{"missing newline", "5 636c69656e74"},
+		{"truncated after space", "5 "},
+		{"empty epoch", " 636c\n"},
+		{"negative epoch", "-1 636c\n"},
+		{"non-numeric epoch", "abc 636c\n"},
+		{"overflow epoch", "18446744073709551616 \n"},
+		{"invalid holder hex", "5 not-hex\n"},
+		{"odd holder hex", "5 636\n"},
+		{"extra field", "5 636c extra\n"},
+		{"extra line", "5 636c\n6 636c\n"},
+	} {
+		t.Run("corrupt "+testCase.name, func(t *testing.T) {
+			streamID := uuid.New()
+			if err := os.WriteFile(filepath.Join(directory, streamID.String()), []byte(testCase.content), 0644); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+			if _, err := store.load(streamID); err == nil {
+				t.Fatalf("load(%q) succeeded, want error", testCase.content)
+			}
+		})
+	}
+}
+
+func TestWriterLock_EpochSurvivesReleaseExpiryEvictionAndRestart(t *testing.T) {
+	ctx := t.Context()
+	dataDirectory := t.TempDir()
+	locksDirectory := filepath.Join(dataDirectory, "writer-locks")
+	store := newDiskWriterLockStore(locksDirectory)
+	streamID := uuid.New()
+
+	if err := store.save(streamID, writerLockRecord{epoch: 7, holder: ""}); err != nil {
+		t.Fatalf("seed writer-lock file: %v", err)
+	}
+
+	clock := newFakeClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	backend := inmemorystorage.New()
+	server1, stopServer1 := startServer(t, ctx, ServerConfig{
+		Backend:         backend,
+		DataDir:         dataDirectory,
+		FlushInterval:   10 * time.Second,
+		BatchMaxDelay:   time.Millisecond,
+		WriterLockGrace: 15 * time.Second,
+		Clock:           clock,
+	})
+
+	// Attach preserves the recorded epoch on disk.
+	state, _, _, resumed, err := server1.attachSession(ctx, streamID, 1, "client-1")
+	if err != nil || resumed {
+		t.Fatalf("attach client-1: err=%v, resumed=%v", err, resumed)
+	}
+	got, err := store.load(streamID)
+	if err != nil || got != (writerLockRecord{epoch: 7, holder: "client-1"}) {
+		t.Fatalf("after attach: got (%+v, %v), want ({epoch:7 holder:client-1}, nil)", got, err)
+	}
+
+	// Clean release + idle eviction clears holder while keeping epoch on disk.
+	server1.detachSession(ctx, streamID, state, "client-1", true)
+	server1.evictIdleStreams(ctx)
+	if count := server1.StreamCount(); count != 0 {
+		t.Fatalf("expected stream evicted after clean release, got count %d", count)
+	}
+	got, err = store.load(streamID)
+	if err != nil || got != (writerLockRecord{epoch: 7, holder: ""}) {
+		t.Fatalf("after clean release and eviction: got (%+v, %v), want ({epoch:7 holder:}, nil)", got, err)
+	}
+
+	// Another client attaches, disconnects uncleanly, and expires on idle eviction: epoch stays intact.
+	state, _, _, resumed, err = server1.attachSession(ctx, streamID, 1, "client-2")
+	if err != nil || resumed {
+		t.Fatalf("attach client-2: err=%v, resumed=%v", err, resumed)
+	}
+	server1.detachSession(ctx, streamID, state, "client-2", false)
+	clock.Advance(20 * time.Second)
+	server1.evictIdleStreams(ctx)
+	if count := server1.StreamCount(); count != 0 {
+		t.Fatalf("expected stream evicted after grace expiry, got count %d", count)
+	}
+	got, err = store.load(streamID)
+	if err != nil || got != (writerLockRecord{epoch: 7, holder: ""}) {
+		t.Fatalf("after grace expiry and eviction: got (%+v, %v), want ({epoch:7 holder:}, nil)", got, err)
+	}
+
+	if err := stopServer1(); err != nil {
+		t.Fatalf("stopServer1: %v", err)
+	}
+
+	// Restart server on the same DataDir: epoch survives restart and empty holder does not block claim.
+	server2 := runServer(t, ctx, ServerConfig{
+		Backend:         backend,
+		DataDir:         dataDirectory,
+		FlushInterval:   10 * time.Second,
+		BatchMaxDelay:   time.Millisecond,
+		WriterLockGrace: 15 * time.Second,
+		Clock:           clock,
+	})
+	state, _, _, resumed, err = server2.attachSession(ctx, streamID, 1, "client-1")
+	if err != nil || resumed {
+		t.Fatalf("attach client-1 after restart: err=%v, resumed=%v", err, resumed)
+	}
+	server2.detachSession(ctx, streamID, state, "client-1", false)
+	got, err = store.load(streamID)
+	if err != nil || got != (writerLockRecord{epoch: 7, holder: "client-1"}) {
+		t.Fatalf("after restart attach: got (%+v, %v), want ({epoch:7 holder:client-1}, nil)", got, err)
+	}
 }

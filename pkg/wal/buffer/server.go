@@ -862,10 +862,10 @@ func (s *Server) evictIdleStreams(ctx context.Context) {
 // evictOrExpireStream forgets an expired writer-lock holder and evicts stream state if idle.
 // It acquires state.holderFile.mu with TryLock (returning immediately if holder file I/O is
 // already in progress so eviction never blocks attach or Server.Close), preserving the lock
-// order holderFile.mu -> Server.mu -> streamState.mu. When the holder has expired, it removes
-// the holder file from disk before clearing state.holder and state.lastSessionEnd in memory.
-// If removal fails, the error is logged, memory is left unchanged, and the stream state stays
-// in s.streams so a later pass retries removal.
+// order holderFile.mu -> Server.mu -> streamState.mu. When the holder has expired, it clears
+// the holder in the writer-lock file on disk (keeping its recorded epoch intact) before clearing
+// state.holder and state.lastSessionEnd in memory. If clearing fails, the error is logged,
+// memory is left unchanged, and the stream state stays in s.streams so a later pass retries.
 func (s *Server) evictOrExpireStream(ctx context.Context, streamIDString string, state *streamState) {
 	if !state.holderFile.mu.TryLock() {
 		return
@@ -895,7 +895,7 @@ func (s *Server) evictOrExpireStream(ctx context.Context, streamIDString string,
 		s.mu.Unlock()
 
 		if err := state.holderFile.clearLocked(s.holderStore, streamID); err != nil {
-			scoped.Log(ctx).Error(err, "failed to remove expired stream writer lock holder", "stream", streamID)
+			scoped.Log(ctx).Error(err, "failed to clear expired stream writer lock holder", "stream", streamID)
 			return
 		}
 
@@ -908,7 +908,7 @@ func (s *Server) evictOrExpireStream(ctx context.Context, streamIDString string,
 
 	// The state must not be evicted if the holder file's last save failed or still names a
 	// holder: that knowledge lives only in memory, so the state must outlive it.
-	active := state.attachments > 0 || state.waiters > 0 || state.inFlight > 0 || inGrace || state.holderFile.saveFailed || state.holderFile.contents != ""
+	active := state.attachments > 0 || state.waiters > 0 || state.inFlight > 0 || inGrace || state.holderFile.saveFailed || state.holderFile.contents.holder != ""
 	witnessSeq := state.witnessSeq
 	s3Seq := state.s3Seq
 	state.mu.Unlock()
@@ -1022,12 +1022,12 @@ func (s *Server) attachSession(ctx context.Context, streamID uuid.UUID, sessionE
 	defer state.holderFile.mu.Unlock()
 
 	var (
-		holder    string
+		recorded  writerLockRecord
 		firstLoad bool
 	)
 	if clientID != "" {
 		var err error
-		holder, firstLoad, err = state.holderFile.loadLocked(s.holderStore, streamID)
+		recorded, firstLoad, err = state.holderFile.loadLocked(s.holderStore, streamID)
 		if err != nil {
 			scoped.Log(ctx).Error(err, "failed to load stream writer lock holder", "stream", streamID)
 			return nil, 0, 0, false, status.Errorf(codes.Internal, "failed to load stream writer lock holder")
@@ -1037,8 +1037,8 @@ func (s *Server) attachSession(ctx context.Context, streamID uuid.UUID, sessionE
 	s.mu.Lock()
 	state.mu.Lock()
 
-	if firstLoad && holder != "" {
-		state.holder = holder
+	if firstLoad && recorded.holder != "" {
+		state.holder = recorded.holder
 		state.holderSessions = 0
 		state.lastSessionEnd = s.startedAt
 	}
@@ -1084,20 +1084,26 @@ func (s *Server) attachSession(ctx context.Context, streamID uuid.UUID, sessionE
 		return nil, 0, 0, false, fencedStatus(streamID, sessionEpoch, acceptedEpoch)
 	}
 
-	if clientID != "" && state.holderFile.needsSaveLocked(clientID) {
-		// Unlock Server.mu and streamState.mu to perform file I/O.
-		// No re-checks are needed after the save: every attaching session of
-		// this stream is waiting on holderFile.mu, so no session attaches and the epoch cannot rise.
-		state.mu.Unlock()
-		s.mu.Unlock()
-
-		if err := state.holderFile.saveLocked(s.holderStore, streamID, clientID); err != nil {
-			scoped.Log(ctx).Error(err, "failed to save stream writer lock holder", "stream", streamID)
-			return nil, 0, 0, false, status.Errorf(codes.Unavailable, "failed to save stream writer lock holder")
+	if clientID != "" {
+		record := writerLockRecord{
+			epoch:  state.holderFile.contents.epoch,
+			holder: clientID,
 		}
+		if state.holderFile.needsSaveLocked(record) {
+			// Unlock Server.mu and streamState.mu to perform file I/O.
+			// No re-checks are needed after the save: every attaching session of
+			// this stream is waiting on holderFile.mu, so no session attaches and the epoch cannot rise.
+			state.mu.Unlock()
+			s.mu.Unlock()
 
-		s.mu.Lock()
-		state.mu.Lock()
+			if err := state.holderFile.saveLocked(s.holderStore, streamID, record); err != nil {
+				scoped.Log(ctx).Error(err, "failed to save stream writer lock holder", "stream", streamID)
+				return nil, 0, 0, false, status.Errorf(codes.Unavailable, "failed to save stream writer lock holder")
+			}
+
+			s.mu.Lock()
+			state.mu.Lock()
+		}
 	}
 
 	if sessionEpoch > state.epoch {
@@ -1120,11 +1126,11 @@ func (s *Server) attachSession(ctx context.Context, streamID uuid.UUID, sessionE
 // released reports whether the session ended cleanly (the client half-closed the
 // stream, all in-flight records were committed, and Append returned nil). Only a
 // clean end-of-stream path sets released to true to release the writer lock
-// immediately, clearing the holder in memory and removing its holder file so the
-// release survives idle eviction and server restarts. Any other termination
-// (context cancellation, severed connection, server shutdown, or commit errors)
-// leaves released false so the lock remains reserved for the previous holder for
-// the grace period.
+// immediately, clearing the holder in memory and in the writer-lock file on disk
+// (while preserving its recorded epoch) so the release survives idle eviction and
+// server restarts. Any other termination (context cancellation, severed connection,
+// server shutdown, or commit errors) leaves released false so the lock remains
+// reserved for the previous holder for the grace period.
 //
 // Lock order: holderFile.mu, then Server.mu, then streamState.mu.
 // Taking holderFile.mu here cannot deadlock against an attach in progress:
@@ -1155,7 +1161,7 @@ func (s *Server) detachSession(ctx context.Context, streamID uuid.UUID, state *s
 
 	if clearHolder {
 		if err := state.holderFile.clearLocked(s.holderStore, streamID); err != nil {
-			scoped.Log(ctx).Error(err, "failed to remove stream writer lock holder", "stream", streamID)
+			scoped.Log(ctx).Error(err, "failed to clear stream writer lock holder", "stream", streamID)
 		}
 	}
 }
