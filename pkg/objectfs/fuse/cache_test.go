@@ -68,9 +68,9 @@ func TestNodeCacheWriteAndDirtyTracking(t *testing.T) {
 	cache := NewNodeCache(1024)
 
 	// Write locally at offset 0
-	cache.WriteAt(100, 0, []byte("hello "), 0, time.Now())
+	cache.WriteAt(100, 0, []byte("hello "), 0, ChunkBase{}, time.Now())
 	// Write locally at offset 6
-	cache.WriteAt(100, 6, []byte("world!"), 6, time.Now())
+	cache.WriteAt(100, 6, []byte("world!"), 6, ChunkBase{}, time.Now())
 
 	entry, ok := cache.Get(100)
 	if !ok {
@@ -158,7 +158,7 @@ func TestNodeCacheSparseGetRangeAndWriteAt(t *testing.T) {
 	cache := NewNodeCache(1024 * 1024)
 
 	// Write at offset 10 with length 5 on an empty file -> creates hole of 10 zeroes
-	cache.WriteAt(300, 10, []byte("world"), 0, time.Now())
+	cache.WriteAt(300, 10, []byte("world"), 0, ChunkBase{}, time.Now())
 	data, ok := cache.GetRange(300, 0, 15)
 	if !ok {
 		t.Fatalf("GetRange failed on sparse write")
@@ -181,14 +181,14 @@ func TestNodeCacheFlushRaceWriteGeneration(t *testing.T) {
 	ino := uint64(10)
 	now := time.Now()
 
-	c.WriteAt(ino, 0, []byte("version-1"), 0, now)
+	c.WriteAt(ino, 0, []byte("version-1"), 0, ChunkBase{}, now)
 	dirty, gens, _, _, ok := c.GetDirtyChunks(ino)
 	if !ok || len(dirty) != 1 {
 		t.Fatalf("Expected 1 dirty chunk for version-1")
 	}
 
 	// Concurrent write arrives while flusher is uploading version-1
-	c.WriteAt(ino, 0, []byte("version-2"), 9, now)
+	c.WriteAt(ino, 0, []byte("version-2"), 9, ChunkBase{}, now)
 
 	// Flusher finishes uploading version-1 and calls MarkChunkClean with version-1 generation
 	for idx := range dirty {
@@ -231,7 +231,16 @@ func TestNodeCacheStaleReadSizeAfterTruncate(t *testing.T) {
 	c.PutChunk(ino, 0x81, DefaultChunkSize, 0x8110df, make([]byte, 0x10df), now, readGen)
 
 	// Op 114: in-place write well inside file
-	c.WriteAt(ino, 0x1e7c27, make([]byte, 0xcdf4), 0x71046a, now)
+	base := ChunkBase{
+		Chunks: map[int][]byte{
+			0x1e: make([]byte, cs),
+			0x1f: make([]byte, cs),
+		},
+		Generation: c.GetGeneration(ino),
+	}
+	if _, ok := c.WriteAt(ino, 0x1e7c27, make([]byte, 0xcdf4), 0x71046a, base, now); !ok {
+		t.Fatalf("Expected WriteAt to succeed with supplied base chunks")
+	}
 
 	entry, ok := c.GetDirty(ino)
 	if !ok {
@@ -264,7 +273,7 @@ func TestNodeCacheReadRacingTruncateRPC(t *testing.T) {
 	c.MarkSizeClean(ino, truncGen)
 
 	// Subsequent in-place write
-	c.WriteAt(ino, 0, []byte("x"), cs/2, now)
+	c.WriteAt(ino, 0, []byte("x"), cs/2, ChunkBase{}, now)
 
 	entry, ok := c.GetDirty(ino)
 	if !ok {
@@ -285,7 +294,7 @@ func TestNodeCacheGenerationsSurviveEviction(t *testing.T) {
 	cs := int64(DefaultChunkSize)
 
 	// Writes advance generation
-	c.WriteAt(ino, 0, []byte("initial-data"), 0, now)
+	c.WriteAt(ino, 0, []byte("initial-data"), 0, ChunkBase{}, now)
 	readGen := c.GetGeneration(ino)
 
 	// Truncate and mark size clean
@@ -304,7 +313,7 @@ func TestNodeCacheGenerationsSurviveEviction(t *testing.T) {
 	}
 
 	// Inode is recreated by a new write (advancing cache-wide generation)
-	c.WriteAt(ino, 0, []byte("new"), 3, now)
+	c.WriteAt(ino, 0, []byte("new"), 3, ChunkBase{Generation: c.GetGeneration(ino)}, now)
 
 	// Stale PutChunk from before eviction arrives carrying readGen
 	c.PutChunk(ino, 1, DefaultChunkSize, 2*cs, make([]byte, cs), now, readGen)
@@ -348,7 +357,7 @@ func TestNodeCachePutChunkStalenessPerInode(t *testing.T) {
 
 	// Read of inode B overlaps a write to inode B: chunk must be dropped.
 	staleReadGeneration := cache.GetGeneration(inodeB)
-	cache.WriteAt(inodeB, 0, []byte("updated"), totalSize, now)
+	cache.WriteAt(inodeB, 0, []byte("updated"), totalSize, ChunkBase{}, now)
 	cache.PutChunk(inodeB, 1, chunkSize, totalSize, chunkData, now, staleReadGeneration)
 
 	if _, ok := cache.GetChunk(inodeB, 1); ok {
@@ -368,5 +377,48 @@ func TestNodeCachePutChunkStalenessPerInode(t *testing.T) {
 
 	if _, ok := cache.GetChunk(inodeB, 0); ok {
 		t.Fatalf("expected stale chunk 0 of inode %d to be dropped after truncate and eviction", inodeB)
+	}
+}
+
+func TestNodeCacheWriteAtRequiresBase(t *testing.T) {
+	cache := NewNodeCache(1 << 20)
+	now := time.Now()
+	const inode uint64 = 60
+	const chunkSize = int64(DefaultChunkSize)
+	const fileSize = 2 * chunkSize
+
+	// Missing base for a partly written chunk inside an existing file must fail without mutating cache.
+	if _, ok := cache.WriteAt(inode, 100, []byte("patch"), fileSize, ChunkBase{}, now); ok {
+		t.Fatalf("expected WriteAt without base to report refetch needed")
+	}
+	if cache.IsInodeDirty(inode) {
+		t.Fatalf("expected cache to remain unmodified when WriteAt refuses missing base")
+	}
+
+	// Stale base after InvalidateIfNotDirty must also be rejected.
+	staleGeneration := cache.GetGeneration(inode)
+	cache.InvalidateIfNotDirty(inode)
+	chunkBase := make([]byte, chunkSize)
+	for i := range chunkBase {
+		chunkBase[i] = 0x33
+	}
+	if _, ok := cache.WriteAt(inode, 100, []byte("patch"), fileSize, ChunkBase{
+		Chunks:     map[int][]byte{0: chunkBase},
+		Generation: staleGeneration,
+	}, now); ok {
+		t.Fatalf("expected WriteAt with stale base generation to report refetch needed")
+	}
+
+	// Matching base generation applies the write on top of the supplied base without zero-filling.
+	size, ok := cache.WriteAt(inode, 100, []byte("patch"), fileSize, ChunkBase{
+		Chunks:     map[int][]byte{0: chunkBase},
+		Generation: cache.GetGeneration(inode),
+	}, now)
+	if !ok || size != fileSize {
+		t.Fatalf("expected WriteAt with fresh base to succeed with size %d, got (%d, %v)", fileSize, size, ok)
+	}
+	stored, ok := cache.GetChunk(inode, 0)
+	if !ok || stored[0] != 0x33 || string(stored[100:105]) != "patch" || stored[105] != 0x33 {
+		t.Fatalf("unexpected chunk 0 bytes after WriteAt with supplied base")
 	}
 }

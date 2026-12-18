@@ -531,17 +531,81 @@ func (c *NodeCache) GetSize(inode uint64) (int64, bool) {
 	return entry.Size, true
 }
 
+// ChunkBase holds existing chunk contents fetched for a write together with
+// the inode generation observed before fetching them.
+type ChunkBase struct {
+	Chunks     map[int][]byte
+	Generation Generation
+}
+
+// chunkNeedsBase reports whether writing [offset, offset+dataLength) touches part of
+// an existing chunk without overwriting all existing bytes in that chunk.
+func chunkNeedsBase(chunkStart, chunkSize, existingSize, offset, dataLength int64) (existingChunkLength int64, needsBase bool) {
+	if chunkStart >= existingSize {
+		return 0, false
+	}
+	existingChunkLength = min(chunkSize, existingSize-chunkStart)
+	writeStart := max(offset-chunkStart, 0)
+	writeEnd := min(offset+dataLength-chunkStart, chunkSize)
+	return existingChunkLength, writeStart > 0 || writeEnd < existingChunkLength
+}
+
 // WriteAt writes data at offset into the cached entry for inode and marks touched chunks dirty.
 // If no cache entry exists yet, knownSize seeds its initial size so writes inside an uncached
 // file cannot shrink the cached size below the file's actual size.
-func (c *NodeCache) WriteAt(inode uint64, offset int64, data []byte, knownSize int64, modTime time.Time) int64 {
+// For any partly overwritten chunk inside the existing file that is not currently cached,
+// WriteAt uses base.Chunks[chunkIndex] when base.Generation still matches the inode's current
+// generation; otherwise it leaves the cache unchanged and returns (0, false) so the caller can
+// fetch fresh bases and retry.
+func (c *NodeCache) WriteAt(inode uint64, offset int64, data []byte, knownSize int64, base ChunkBase, modTime time.Time) (int64, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	gen := c.nextGenerationLocked(inode)
+	entry, hasEntry := c.entries[inode]
+	existingSize := knownSize
+	chunkSize := int64(DefaultChunkSize)
+	if hasEntry {
+		existingSize = entry.Size
+		if entry.ChunkSize != 0 {
+			chunkSize = int64(entry.ChunkSize)
+		}
+	}
 
-	entry, ok := c.entries[inode]
-	if !ok {
+	dataLength := int64(len(data))
+	if dataLength == 0 {
+		return existingSize, true
+	}
+
+	currentGeneration := c.generations[inode]
+	if !hasEntry && base.Generation != currentGeneration {
+		return 0, false
+	}
+
+	newSize := max(offset+dataLength, existingSize)
+	startChunk := int(offset / chunkSize)
+	endChunk := int((offset + dataLength - 1) / chunkSize)
+
+	for i := startChunk; i <= endChunk; i++ {
+		_, needsBase := chunkNeedsBase(int64(i)*chunkSize, chunkSize, existingSize, offset, dataLength)
+		if !needsBase {
+			continue
+		}
+		if hasEntry && entry.Chunks != nil {
+			if _, cached := entry.Chunks[i]; cached {
+				continue
+			}
+		}
+		if base.Generation != currentGeneration {
+			return 0, false
+		}
+		if _, ok := base.Chunks[i]; !ok {
+			return 0, false
+		}
+	}
+
+	generation := c.nextGenerationLocked(inode)
+
+	if !hasEntry {
 		entry = &CachedEntry{
 			Inode:       inode,
 			Size:        knownSize,
@@ -563,59 +627,45 @@ func (c *NodeCache) WriteAt(inode uint64, offset int64, data []byte, knownSize i
 		entry.ChunkSize = DefaultChunkSize
 	}
 
-	cs := int64(entry.ChunkSize)
-	newSize := offset + int64(len(data))
-	if newSize < entry.Size {
-		newSize = entry.Size
-	}
-
-	startChunk := int(offset / cs)
-	endChunk := int((offset + int64(len(data)) - 1) / cs)
-
 	for i := startChunk; i <= endChunk; i++ {
-		chunkStart := int64(i) * cs
-		chunkEnd := chunkStart + cs
-		wStart := offset - chunkStart
-		if wStart < 0 {
-			wStart = 0
-		}
-		wEnd := offset + int64(len(data)) - chunkStart
-		if wEnd > cs {
-			wEnd = cs
-		}
-		dataStart := chunkStart - offset
-		if dataStart < 0 {
-			dataStart = 0
-		}
-		dataEnd := chunkEnd - offset
-		if dataEnd > int64(len(data)) {
-			dataEnd = int64(len(data))
+		chunkStart := int64(i) * chunkSize
+		chunkEnd := chunkStart + chunkSize
+		writeStart := max(offset-chunkStart, 0)
+		writeEnd := min(offset+dataLength-chunkStart, chunkSize)
+		dataStart := max(chunkStart-offset, 0)
+		dataEnd := min(chunkEnd-offset, dataLength)
+		expectedChunkLength := min(chunkSize, newSize-chunkStart)
+
+		chunkBuffer, cached := entry.Chunks[i]
+		var oldChunkLength, oldDirtyLength int64
+		if cached {
+			oldChunkLength = int64(len(chunkBuffer))
+			if _, wasDirty := entry.DirtyChunks[i]; wasDirty {
+				oldDirtyLength = oldChunkLength
+			}
 		}
 
-		expectedChunkLen := cs
-		if int64(i+1)*cs > newSize {
-			expectedChunkLen = newSize - int64(i)*cs
+		if !cached {
+			chunkBuffer = make([]byte, expectedChunkLength)
+			if existingChunkLength, needsBase := chunkNeedsBase(chunkStart, chunkSize, existingSize, offset, dataLength); needsBase {
+				baseChunk := base.Chunks[i]
+				if int64(len(baseChunk)) > existingChunkLength {
+					baseChunk = baseChunk[:existingChunkLength]
+				}
+				copy(chunkBuffer, baseChunk)
+			}
+			c.curBytes += expectedChunkLength
+		} else if int64(len(chunkBuffer)) < expectedChunkLength {
+			grownBuffer := make([]byte, expectedChunkLength)
+			copy(grownBuffer, chunkBuffer)
+			chunkBuffer = grownBuffer
+			c.curBytes += expectedChunkLength - oldChunkLength
 		}
 
-		chunkBuf := entry.Chunks[i]
-		oldChunkLen := int64(len(chunkBuf))
-		var oldDirtyLen int64
-		if _, wasDirty := entry.DirtyChunks[i]; wasDirty {
-			oldDirtyLen = oldChunkLen
-		}
-
-		if int64(len(chunkBuf)) < expectedChunkLen {
-			newBuf := make([]byte, expectedChunkLen)
-			copy(newBuf, chunkBuf)
-			chunkBuf = newBuf
-			c.curBytes += (expectedChunkLen - oldChunkLen)
-		}
-
-		copy(chunkBuf[wStart:wEnd], data[dataStart:dataEnd])
-		entry.Chunks[i] = chunkBuf
-		entry.DirtyChunks[i] = gen
-		newChunkLen := int64(len(chunkBuf))
-		c.dirtyBytes += (newChunkLen - oldDirtyLen)
+		copy(chunkBuffer[writeStart:writeEnd], data[dataStart:dataEnd])
+		entry.Chunks[i] = chunkBuffer
+		entry.DirtyChunks[i] = generation
+		c.dirtyBytes += int64(len(chunkBuffer)) - oldDirtyLength
 	}
 
 	entry.Size = newSize
@@ -624,7 +674,7 @@ func (c *NodeCache) WriteAt(inode uint64, offset int64, data []byte, knownSize i
 	entry.Data = nil
 
 	c.evictIfNeededLocked(0)
-	return entry.Size
+	return entry.Size, true
 }
 
 func (c *NodeCache) Truncate(inode uint64, size int64, modTime time.Time) Generation {
@@ -824,19 +874,25 @@ func (c *NodeCache) Invalidate(inode uint64) {
 		}
 		delete(c.entries, inode)
 	}
+	c.nextGenerationLocked(inode)
 }
 
 // InvalidateIfNotDirty evicts inode from cache if it has no uncommitted local mutations.
 // Watch events from the controller do not carry client generations; we drop clean cached
-// state so subsequent reads will refetch authoritative state from the controller.
+// state and advance the inode generation so in-flight reads and write base fetches cannot
+// install or apply pre-invalidation bytes.
 func (c *NodeCache) InvalidateIfNotDirty(inode uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if old, ok := c.entries[inode]; ok && !old.Dirty() {
+	if old, ok := c.entries[inode]; ok {
+		if old.Dirty() {
+			return
+		}
 		c.curBytes -= entryBytes(old)
 		delete(c.entries, inode)
 	}
+	c.nextGenerationLocked(inode)
 }
 
 func (c *NodeCache) InvalidateAllClean() {
