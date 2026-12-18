@@ -81,6 +81,37 @@ var ErrRecordDiscarded = errors.New("WAL record discarded due to history diverge
 // ErrClosed is returned when an operation is attempted on a closed stream or when the stream is closed while waiting.
 var ErrClosed = errors.New("stream closed")
 
+// ErrFenced is matched via errors.Is when a stream handle is fenced because its
+// writer epoch no longer matches the WAL buffer's current epoch.
+var ErrFenced = errors.New("WAL stream writer fenced")
+
+// FencedError describes a terminal fencing refusal from the WAL buffer.
+// It matches ErrFenced via errors.Is and wraps the underlying gRPC status error.
+type FencedError struct {
+	StreamID      uuid.UUID
+	WriterEpoch   uint64
+	AcceptedEpoch uint64
+	Cause         error
+}
+
+func (e *FencedError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return fmt.Sprintf("WAL stream %s fenced (writer epoch %d, accepted epoch %d)", e.StreamID, e.WriterEpoch, e.AcceptedEpoch)
+}
+
+func (e *FencedError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
+}
+
+func (e *FencedError) Is(target error) bool {
+	return target == ErrFenced
+}
+
 // processClientID is generated once per process and sent in Hello.client_id
 // so the WAL buffer can enforce per-process stream writer lock ownership.
 var processClientID = uuid.New().String()
@@ -265,9 +296,11 @@ type stateVerifying struct{}
 func (stateVerifying) UnusableError() error          { return nil }
 func (stateVerifying) DegradedError() *DegradedError { return nil }
 
-// stateReady means the local records agree with the buffer. It persists across
-// reconnects.
-type stateReady struct{}
+// stateReady means the local records agree with the buffer and the server has
+// granted this handle writer epoch. It persists across reconnects.
+type stateReady struct {
+	epoch uint64
+}
 
 func (stateReady) UnusableError() error          { return nil }
 func (stateReady) DegradedError() *DegradedError { return nil }
@@ -838,10 +871,61 @@ func (s *streamImpl) unusableErrorLocked() error {
 	return s.state.UnusableError()
 }
 
-// isTerminalRefusal reports whether an Append session error is a server refusal
-// that re-sending with this handle cannot recover from.
-func isTerminalRefusal(err error) bool {
-	return status.Code(err) == codes.InvalidArgument
+// terminalSessionError marks a protocol or invariant violation detected by the
+// client that reconnecting with the same handle cannot recover from.
+type terminalSessionError struct {
+	err error
+}
+
+func (e *terminalSessionError) Error() string { return e.err.Error() }
+func (e *terminalSessionError) Unwrap() error { return e.err }
+
+// fencedErrorFromStatus extracts a typed FencedError when err carries a gRPC
+// FailedPrecondition status with a pb.Fenced detail.
+func fencedErrorFromStatus(err error) (*FencedError, bool) {
+	if err == nil {
+		return nil, false
+	}
+	statusObject, ok := status.FromError(err)
+	if !ok || statusObject == nil || statusObject.Code() != codes.FailedPrecondition {
+		return nil, false
+	}
+	for _, detail := range statusObject.Details() {
+		fenced, ok := detail.(*pb.Fenced)
+		if !ok {
+			continue
+		}
+		var streamID uuid.UUID
+		if len(fenced.GetStreamId()) == len(streamID) {
+			copy(streamID[:], fenced.GetStreamId())
+		}
+		return &FencedError{
+			StreamID:      streamID,
+			WriterEpoch:   fenced.GetWriterEpoch(),
+			AcceptedEpoch: fenced.GetAcceptedEpoch(),
+			Cause:         err,
+		}, true
+	}
+	return nil, false
+}
+
+// terminalRefusalError classifies an Append session error as terminal for this
+// handle and returns the underlying refusal error to wrap in stateRefused.
+func terminalRefusalError(err error) (error, bool) {
+	if err == nil {
+		return nil, false
+	}
+	if fencedErr, ok := fencedErrorFromStatus(err); ok {
+		return fencedErr, true
+	}
+	var terminalErr *terminalSessionError
+	if errors.As(err, &terminalErr) {
+		return terminalErr.err, true
+	}
+	if status.Code(err) == codes.InvalidArgument {
+		return err, true
+	}
+	return nil, false
 }
 
 func (s *streamImpl) failRefused(cause error) {
@@ -861,6 +945,17 @@ func (s *streamImpl) failRefused(cause error) {
 	}
 	s.waiters = nil
 	s.mu.Unlock()
+
+	// Unblock Open immediately on pre-ready terminal refusals (such as a zero-epoch
+	// HelloAck from an incompatible server) instead of waiting for helloTimeout.
+	if s.initialHelloAckDone != nil {
+		s.initialHelloAckOnce.Do(func() {
+			s.mu.Lock()
+			s.initialHelloAckErr = refusalError
+			s.mu.Unlock()
+			close(s.initialHelloAckDone)
+		})
+	}
 
 	scoped.Log(s.cancelCtx).Error(refusalError, "WAL client stream refused; stopping replication")
 }
@@ -1037,8 +1132,8 @@ func (s *streamImpl) backgroundReplicationLoop() {
 			}
 		}
 		if _, isClosed := state.(stateClosed); err != nil && !isClosed {
-			if isTerminalRefusal(err) {
-				s.failRefused(err)
+			if terminalErr, terminal := terminalRefusalError(err); terminal {
+				s.failRefused(terminalErr)
 				return
 			}
 			if _, isDegraded := state.(stateDegraded); isDegraded {
@@ -1104,7 +1199,9 @@ func (s *streamImpl) runStreamSession() error {
 
 	if err := s.handleHelloAck(ctx, helloAck); err != nil {
 		s.initialHelloAckOnce.Do(func() {
+			s.mu.Lock()
 			s.initialHelloAckErr = err
+			s.mu.Unlock()
 			close(s.initialHelloAckDone)
 		})
 		return fmt.Errorf("handleHelloAck failed: %w", err)
@@ -1267,6 +1364,16 @@ func (s *streamImpl) connectAndHello(ctx context.Context, client pb.WalBufferCli
 		span.End()
 	}()
 
+	// Request epoch 0 (fresh claim) only before the handle has finished initial
+	// reconciliation and entered stateReady. Every reconnect after stateReady
+	// confirms the issued epoch so a superseded handle is fenced rather than re-claiming.
+	s.mu.RLock()
+	var requestedEpoch uint64
+	if ready, ok := s.state.(stateReady); ok {
+		requestedEpoch = ready.epoch
+	}
+	s.mu.RUnlock()
+
 	stream, err = client.Append(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to call WalBuffer.Append: %w", err)
@@ -1277,11 +1384,19 @@ func (s *streamImpl) connectAndHello(ctx context.Context, client pb.WalBufferCli
 		Msg: &pb.AppendRequest_Hello{
 			Hello: &pb.Hello{
 				StreamId: s.streamID[:],
+				Epoch:    requestedEpoch,
 				ClientId: []byte(s.clientID),
 			},
 		},
 	})
 	if err != nil {
+		// gRPC returns io.EOF from Send when the server has already terminated the
+		// stream with a status error; call Recv to recover the actual status (e.g. Fenced).
+		if errors.Is(err, io.EOF) {
+			if _, receiveErr := stream.Recv(); receiveErr != nil {
+				return nil, nil, fmt.Errorf("failed to receive HelloAck: %w", receiveErr)
+			}
+		}
 		return nil, nil, fmt.Errorf("failed to send Hello: %w", err)
 	}
 
@@ -1294,6 +1409,17 @@ func (s *streamImpl) connectAndHello(ctx context.Context, client pb.WalBufferCli
 	if helloAck == nil {
 		return nil, nil, fmt.Errorf("expected HelloAck as first response, got: %+v", resp)
 	}
+	issuedEpoch := helloAck.GetEpoch()
+	if issuedEpoch == 0 {
+		return nil, nil, &terminalSessionError{
+			err: errors.New("incompatible WAL buffer server: HelloAck returned zero writer epoch (server does not support server-issued writer epochs)"),
+		}
+	}
+	if requestedEpoch != 0 && issuedEpoch != requestedEpoch {
+		return nil, nil, &terminalSessionError{
+			err: fmt.Errorf("WAL buffer invariant violation: HelloAck returned epoch %d for confirmed epoch %d", issuedEpoch, requestedEpoch),
+		}
+	}
 	return stream, helloAck, nil
 }
 
@@ -1301,15 +1427,41 @@ func (s *streamImpl) handleHelloAck(ctx context.Context, helloAck *pb.HelloAck) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	issuedEpoch := helloAck.GetEpoch()
+	if issuedEpoch == 0 {
+		return &terminalSessionError{
+			err: errors.New("incompatible WAL buffer server: HelloAck returned zero writer epoch (server does not support server-issued writer epochs)"),
+		}
+	}
+
 	witnessHead := helloAck.WitnessAckedStreamSeq
+	ready, isReady := s.state.(stateReady)
 	scoped.Log(ctx).Info("WAL client stream HelloAck received",
-		"witnessWatermark", witnessHead, "s3Watermark", helloAck.S3AckedStreamSeq, "localHead", s.localSeq)
-	if witnessHead > s.localSeq {
+		"witnessWatermark", witnessHead, "s3Watermark", helloAck.S3AckedStreamSeq,
+		"localHead", s.localSeq, "epoch", issuedEpoch)
+
+	if isReady {
+		// Once an epoch is granted, no other writer can advance this stream under the
+		// same epoch. Skip Tail reconciliation and treat a mismatched epoch or a server
+		// head ahead of localSeq as a terminal invariant violation instead of adopting
+		// or discarding history; initial-connect reconciliation stays restricted to !isReady.
+		if issuedEpoch != ready.epoch {
+			return &terminalSessionError{
+				err: fmt.Errorf("WAL buffer invariant violation: HelloAck returned epoch %d for confirmed epoch %d", issuedEpoch, ready.epoch),
+			}
+		}
+		if witnessHead > s.localSeq {
+			return &terminalSessionError{
+				err: fmt.Errorf("WAL buffer invariant violation on confirmed epoch %d: witness watermark %d exceeds local head %d",
+					ready.epoch, witnessHead, s.localSeq),
+			}
+		}
+	} else if witnessHead > s.localSeq {
 		scoped.Log(ctx).Info("buffer witness watermark is ahead of local stream head; continuing sequence numbering from buffer head",
 			"witnessWatermark", witnessHead, "localHead", s.localSeq)
 		s.localSeq = witnessHead
 	} else if witnessHead > 0 && s.localSeq > witnessHead {
-		// Local history has records above the buffer's witness watermark.
+		// Initial connect with recovered local segments above the buffer's witness watermark.
 		// Check if local record at witnessHead matches the authoritative buffer record.
 		s.retainedMu.RLock()
 		var localRecAtHead *wal.ClientRecord
@@ -1406,7 +1558,7 @@ func (s *streamImpl) handleHelloAck(ctx context.Context, helloAck *pb.HelloAck) 
 	}
 
 	s.notifyWaitersLocked()
-	s.setStateLocked(stateReady{})
+	s.setStateLocked(stateReady{epoch: issuedEpoch})
 	s.triggerFlushLocked()
 	s.initialHelloAckOnce.Do(func() {
 		close(s.initialHelloAckDone)
