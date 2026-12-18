@@ -622,9 +622,9 @@ func WithServerTempWALDir(dir string) ServerOption {
 
 // NewServer creates a new Server. Callers must call Server.Start(ctx) to start background
 // loops (including the staging drain loop).
-func NewServer(backend ObjectStorageBackend, opts ...ServerOption) *Server {
+func NewServer(backend ObjectStorageBackend, opts ...ServerOption) (*Server, error) {
 	if backend == nil {
-		backend = NewMemoryBackend()
+		return nil, errors.New("server requires an object storage backend")
 	}
 	s := &Server{
 		shuttingDown:      make(chan struct{}),
@@ -686,7 +686,7 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) *Server {
 	if s.wal.dir == "" && s.wal.streamFactory == nil && s.wal.testCleanup == nil {
 		s.wal.dirErr = errors.New("wal directory is required: no --wal-dir configured")
 	}
-	return s
+	return s, nil
 }
 
 func (s *Server) openStreamForVolume(ctx context.Context, volumeID string, dir string) (stream walclient.Stream, err error) {
