@@ -54,6 +54,7 @@ func openPipelinedStream(t *testing.T, address string) pb.WalBuffer_AppendClient
 		Msg: &pb.AppendRequest_Hello{
 			Hello: &pb.Hello{
 				StreamId: streamID[:],
+				ClientId: []byte("test-client"),
 			},
 		},
 	}); err != nil {
@@ -143,7 +144,7 @@ func TestAppend_LocalBatchWriteRetry(t *testing.T) {
 	backend, dataDir, streamID := inmemorystorage.New(), t.TempDir(), uuid.New()
 	handle := startTestServerHandle(t, backend, dataDir)
 
-	session, _ := openClientSession(ctx, t, handle.addr, streamID, "")
+	session, _ := openClientSession(ctx, t, handle.addr, streamID, "test-client")
 	for sequence := uint64(1); sequence <= 2; sequence++ {
 		ack, err := session.appendRecord(sequence, []byte(fmt.Sprintf("record-%d", sequence)))
 		if err != nil || ack.GetWitnessAckedStreamSeq() != sequence {

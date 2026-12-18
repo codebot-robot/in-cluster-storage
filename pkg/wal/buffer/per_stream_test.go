@@ -227,7 +227,7 @@ func TestTailHistoryAcrossTiersAndLocalEviction(t *testing.T) {
 		t.Fatalf("append failed: %v", err)
 	}
 
-	_ = appendStream.Send(&pb.AppendRequest{Msg: &pb.AppendRequest_Hello{Hello: &pb.Hello{StreamId: streamID[:]}}})
+	_ = appendStream.Send(&pb.AppendRequest{Msg: &pb.AppendRequest_Hello{Hello: &pb.Hello{StreamId: streamID[:], ClientId: []byte("test-client")}}})
 	_, _ = appendStream.Recv()
 
 	// 1. Tier 1: records 1..10, seal, and evict locally
@@ -832,7 +832,7 @@ func TestTailOnEmptyStreamReceivesSubsequentAppends(t *testing.T) {
 	}
 	if err := appendStream.Send(&pb.AppendRequest{
 		Msg: &pb.AppendRequest_Hello{
-			Hello: &pb.Hello{StreamId: streamID[:]},
+			Hello: &pb.Hello{StreamId: streamID[:], ClientId: []byte("test-client")},
 		},
 	}); err != nil {
 		t.Fatalf("Hello send failed: %v", err)
@@ -1816,7 +1816,7 @@ func TestServerStreams_ConnectedAppendSurvivesIdlePasses(t *testing.T) {
 	}
 
 	if err := appendStream.Send(&pb.AppendRequest{
-		Msg: &pb.AppendRequest_Hello{Hello: &pb.Hello{StreamId: streamID[:]}},
+		Msg: &pb.AppendRequest_Hello{Hello: &pb.Hello{StreamId: streamID[:], ClientId: []byte("test-client")}},
 	}); err != nil {
 		t.Fatalf("send Hello failed: %v", err)
 	}
@@ -2002,7 +2002,7 @@ func TestServerStreams_AttachSessionDuringEvictionAttachedToMapState(t *testing.
 	streamID := uuid.New()
 	_ = mustGetOrCreateStream(t, ctx, server, streamID)
 
-	state, _, _, _, err := server.attachSession(ctx, streamID, 1, "")
+	state, _, _, epoch, err := server.attachSession(ctx, streamID, 0, "client-1")
 	if err != nil {
 		t.Fatalf("attachSession failed: %v", err)
 	}
@@ -2020,7 +2020,7 @@ func TestServerStreams_AttachSessionDuringEvictionAttachedToMapState(t *testing.
 		t.Fatalf("expected attached streamState %p to be in map, got %p", state, mapState)
 	}
 
-	server.detachSession(ctx, streamID, state, "", false)
+	server.detachSession(ctx, streamID, state, epoch, "client-1", false)
 
 	server.evictIdleStreams(ctx)
 
@@ -2041,15 +2041,16 @@ func TestServerStreams_AttachSessionDuringEvictionAttachedToMapState(t *testing.
 		_ = mustGetOrCreateStream(t, ctx, server, concurrentStreamID)
 
 		var (
-			attached  *streamState
-			attachErr error
-			wg        sync.WaitGroup
+			attached      *streamState
+			attachedEpoch uint64
+			attachErr     error
+			wg            sync.WaitGroup
 		)
 
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			attached, _, _, _, attachErr = server.attachSession(ctx, concurrentStreamID, 1, "")
+			attached, _, _, attachedEpoch, attachErr = server.attachSession(ctx, concurrentStreamID, 0, "client-1")
 		}()
 		go func() {
 			defer wg.Done()
@@ -2073,7 +2074,7 @@ func TestServerStreams_AttachSessionDuringEvictionAttachedToMapState(t *testing.
 				i, attached, inMap, inMap == nil)
 		}
 
-		secondAttached, _, _, _, err := server.attachSession(ctx, concurrentStreamID, 1, "")
+		secondAttached, _, _, secondEpoch, err := server.attachSession(ctx, concurrentStreamID, attachedEpoch, "client-1")
 		if err != nil {
 			t.Fatalf("iteration %d: second attachSession failed: %v", i, err)
 		}
@@ -2082,8 +2083,8 @@ func TestServerStreams_AttachSessionDuringEvictionAttachedToMapState(t *testing.
 				i, attached, secondAttached)
 		}
 
-		server.detachSession(ctx, concurrentStreamID, attached, "", false)
-		server.detachSession(ctx, concurrentStreamID, secondAttached, "", false)
+		server.detachSession(ctx, concurrentStreamID, attached, attachedEpoch, "client-1", false)
+		server.detachSession(ctx, concurrentStreamID, secondAttached, secondEpoch, "client-1", false)
 		server.evictIdleStreams(ctx)
 	}
 }
@@ -2107,11 +2108,11 @@ func TestServerStreams_InFlightRecordPinsStateAgainstEviction(t *testing.T) {
 	streamID := uuid.New()
 	_ = mustGetOrCreateStream(t, ctx, server, streamID)
 
-	state, _, _, _, err := server.attachSession(ctx, streamID, 1, "")
+	state, _, _, epoch, err := server.attachSession(ctx, streamID, 0, "client-1")
 	if err != nil {
 		t.Fatalf("attachSession failed: %v", err)
 	}
-	server.detachSession(ctx, streamID, state, "", false)
+	server.detachSession(ctx, streamID, state, epoch, "client-1", false)
 
 	state.mu.Lock()
 	state.inFlight = 1
@@ -2137,7 +2138,7 @@ func TestServerStreams_InFlightRecordPinsStateAgainstEviction(t *testing.T) {
 		{
 			streamID:  streamID,
 			streamSeq: 0,
-			epoch:     1,
+			epoch:     epoch,
 			payload:   []byte("queued-record"),
 		},
 	})

@@ -90,78 +90,77 @@ func TestDecideGrant(t *testing.T) {
 		requester    string
 		now          time.Time
 		wantDecision grantDecision
-		wantResume   bool
 		wantNextWake time.Time
 	}{
-		{"empty requester", grantDecisionInputs{holder: "client-1", attachedSessions: 1, lastSessionEnd: t0}, "", t0, grantDecisionLockGranted, false, time.Time{}},
-		{"empty holder", grantDecisionInputs{holder: "", lastSessionEnd: t0}, "client-1", t0, grantDecisionLockGranted, false, time.Time{}},
-		{"same client reacquires with session", grantDecisionInputs{holder: "client-1", attachedSessions: 1, lastSessionEnd: t0}, "client-1", t0, grantDecisionLockGranted, true, time.Time{}},
-		{"same client reacquires after detach", grantDecisionInputs{holder: "client-1", inFlight: 1, lastSessionEnd: t0}, "client-1", t0, grantDecisionLockGranted, true, time.Time{}},
-		{"another client refused while attached", grantDecisionInputs{holder: "client-1", attachedSessions: 1, lastSessionEnd: t0}, "client-2", t0, grantDecisionRefusedLockAlreadyHeld, false, time.Time{}},
-		{"another client refused on in flight", grantDecisionInputs{holder: "client-1", inFlight: 1, lastSessionEnd: t0}, "client-2", t0, grantDecisionRefusedRecordsInFlight, false, time.Time{}},
-		{"another client granted when free", grantDecisionInputs{holder: "client-1", lastSessionEnd: t0}, "client-2", t0, grantDecisionLockGranted, false, time.Time{}},
-		{"another client refused inside grace period", grantDecisionInputs{holder: "client-1", lastSessionEnd: t0, gracePeriod: grace}, "client-2", t0.Add(5 * time.Second), grantDecisionRefusedGracePeriod, false, t0.Add(grace)},
-		{"another client granted at grace expiry", grantDecisionInputs{holder: "client-1", lastSessionEnd: t0, gracePeriod: grace}, "client-2", t0.Add(grace), grantDecisionLockGranted, false, time.Time{}},
-		{"another client granted after grace period", grantDecisionInputs{holder: "client-1", lastSessionEnd: t0, gracePeriod: grace}, "client-2", t0.Add(20 * time.Second), grantDecisionLockGranted, false, time.Time{}},
-		{"same client granted inside grace period", grantDecisionInputs{holder: "client-1", lastSessionEnd: t0, gracePeriod: grace}, "client-1", t0.Add(5 * time.Second), grantDecisionLockGranted, true, time.Time{}},
-		{"same client granted after grace period", grantDecisionInputs{holder: "client-1", lastSessionEnd: t0, gracePeriod: grace}, "client-1", t0.Add(20 * time.Second), grantDecisionLockGranted, true, time.Time{}},
-		{"another client refused on in flight after grace period", grantDecisionInputs{holder: "client-1", inFlight: 1, lastSessionEnd: t0, gracePeriod: grace}, "client-2", t0.Add(20 * time.Second), grantDecisionRefusedRecordsInFlight, false, time.Time{}},
-		{"another client refused on in flight inside grace period", grantDecisionInputs{holder: "client-1", inFlight: 1, lastSessionEnd: t0, gracePeriod: grace}, "client-2", t0.Add(5 * time.Second), grantDecisionRefusedRecordsInFlight, false, time.Time{}},
-		{"zero lastSessionEnd with grace period is granted", grantDecisionInputs{holder: "client-1", gracePeriod: grace}, "client-2", t0, grantDecisionLockGranted, false, time.Time{}},
+		{"empty holder", grantDecisionInputs{holder: "", lastSessionEnd: t0}, "client-1", t0, grantDecisionLockGranted, time.Time{}},
+		{"same client reacquires with session", grantDecisionInputs{holder: "client-1", attachedSessions: 1, lastSessionEnd: t0}, "client-1", t0, grantDecisionLockGranted, time.Time{}},
+		{"same client reacquires after detach", grantDecisionInputs{holder: "client-1", inFlight: 1, lastSessionEnd: t0}, "client-1", t0, grantDecisionLockGranted, time.Time{}},
+		{"another client refused while attached", grantDecisionInputs{holder: "client-1", attachedSessions: 1, lastSessionEnd: t0}, "client-2", t0, grantDecisionRefusedLockAlreadyHeld, time.Time{}},
+		{"another client refused on in flight", grantDecisionInputs{holder: "client-1", inFlight: 1, lastSessionEnd: t0}, "client-2", t0, grantDecisionRefusedRecordsInFlight, time.Time{}},
+		{"another client granted when free", grantDecisionInputs{holder: "client-1", lastSessionEnd: t0}, "client-2", t0, grantDecisionLockGranted, time.Time{}},
+		{"another client refused inside grace period", grantDecisionInputs{holder: "client-1", lastSessionEnd: t0, gracePeriod: grace}, "client-2", t0.Add(5 * time.Second), grantDecisionRefusedGracePeriod, t0.Add(grace)},
+		{"another client granted at grace expiry", grantDecisionInputs{holder: "client-1", lastSessionEnd: t0, gracePeriod: grace}, "client-2", t0.Add(grace), grantDecisionLockGranted, time.Time{}},
+		{"another client granted after grace period", grantDecisionInputs{holder: "client-1", lastSessionEnd: t0, gracePeriod: grace}, "client-2", t0.Add(20 * time.Second), grantDecisionLockGranted, time.Time{}},
+		{"same client granted inside grace period", grantDecisionInputs{holder: "client-1", lastSessionEnd: t0, gracePeriod: grace}, "client-1", t0.Add(5 * time.Second), grantDecisionLockGranted, time.Time{}},
+		{"same client granted after grace period", grantDecisionInputs{holder: "client-1", lastSessionEnd: t0, gracePeriod: grace}, "client-1", t0.Add(20 * time.Second), grantDecisionLockGranted, time.Time{}},
+		{"another client refused on in flight after grace period", grantDecisionInputs{holder: "client-1", inFlight: 1, lastSessionEnd: t0, gracePeriod: grace}, "client-2", t0.Add(20 * time.Second), grantDecisionRefusedRecordsInFlight, time.Time{}},
+		{"another client refused on in flight inside grace period", grantDecisionInputs{holder: "client-1", inFlight: 1, lastSessionEnd: t0, gracePeriod: grace}, "client-2", t0.Add(5 * time.Second), grantDecisionRefusedRecordsInFlight, time.Time{}},
+		{"zero lastSessionEnd with grace period is granted", grantDecisionInputs{holder: "client-1", gracePeriod: grace}, "client-2", t0, grantDecisionLockGranted, time.Time{}},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
-			gotDecision, gotResume, gotNextWake := decideGrant(testCase.inputs, testCase.requester, testCase.now)
-			if gotDecision != testCase.wantDecision || gotResume != testCase.wantResume || !gotNextWake.Equal(testCase.wantNextWake) {
-				t.Fatalf("decideGrant(%+v, %q, %v) = (%v, %v, %v), want (%v, %v, %v)",
+			gotDecision, gotNextWake := decideGrant(testCase.inputs, testCase.requester, testCase.now)
+			if gotDecision != testCase.wantDecision || !gotNextWake.Equal(testCase.wantNextWake) {
+				t.Fatalf("decideGrant(%+v, %q, %v) = (%v, %v), want (%v, %v)",
 					testCase.inputs, testCase.requester, testCase.now,
-					gotDecision, gotResume, gotNextWake,
-					testCase.wantDecision, testCase.wantResume, testCase.wantNextWake)
+					gotDecision, gotNextWake,
+					testCase.wantDecision, testCase.wantNextWake)
 			}
 		})
 	}
 }
 
-func TestWriterLock_GrantAndResume(t *testing.T) {
+func TestWriterLock_GrantAndConfirm(t *testing.T) {
 	server := newTestServer(t)
 	ctx := t.Context()
 	streamID := uuid.New()
 
-	state, _, _, resumed, err := server.attachSession(ctx, streamID, 1, "client-1")
-	if err != nil || resumed {
-		t.Fatalf("attach client-1: err=%v, resumed=%v", err, resumed)
+	state, _, _, epoch1, err := server.attachSession(ctx, streamID, 0, "client-1")
+	if err != nil || epoch1 == 0 {
+		t.Fatalf("claim client-1: err=%v, epoch=%d", err, epoch1)
 	}
-	if _, _, _, resumed, err = server.attachSession(ctx, streamID, 1, "client-1"); err != nil || !resumed {
-		t.Fatalf("second attach client-1: err=%v, resumed=%v", err, resumed)
+	if _, _, _, confirmedEpoch, err := server.attachSession(ctx, streamID, epoch1, "client-1"); err != nil || confirmedEpoch != epoch1 {
+		t.Fatalf("confirm client-1: err=%v, epoch=%d (want %d)", err, confirmedEpoch, epoch1)
 	}
 
-	// Another client while client-1 is attached is refused with Unavailable.
-	if _, _, _, _, err = server.attachSession(ctx, streamID, 1, "client-2"); status.Code(err) != codes.Unavailable {
+	// Another client claiming while client-1 is attached is refused with Unavailable.
+	if _, _, _, _, err = server.attachSession(ctx, streamID, 0, "client-2"); status.Code(err) != codes.Unavailable {
 		t.Fatalf("expected Unavailable while attached, got %v", err)
 	}
 
-	server.detachSession(ctx, streamID, state, "client-1", false)
+	server.detachSession(ctx, streamID, state, epoch1, "client-1", false)
 
 	// Another client while client-1 still has one attached session is refused with Unavailable.
-	if _, _, _, _, err = server.attachSession(ctx, streamID, 1, "client-2"); status.Code(err) != codes.Unavailable {
+	if _, _, _, _, err = server.attachSession(ctx, streamID, 0, "client-2"); status.Code(err) != codes.Unavailable {
 		t.Fatalf("expected Unavailable while first session attached, got %v", err)
 	}
 
-	server.detachSession(ctx, streamID, state, "client-1", false)
+	server.detachSession(ctx, streamID, state, epoch1, "client-1", false)
 
-	// Both sessions of client-1 detached: client-2 is granted.
-	client2State, _, _, resumed, err := server.attachSession(ctx, streamID, 1, "client-2")
-	if err != nil || resumed {
-		t.Fatalf("attach client-2: err=%v, resumed=%v", err, resumed)
+	// Both sessions of client-1 detached: client-2 claim is granted with epoch1+1.
+	client2State, _, _, epoch2, err := server.attachSession(ctx, streamID, 0, "client-2")
+	if err != nil || epoch2 != epoch1+1 {
+		t.Fatalf("claim client-2: err=%v, epoch=%d (want %d)", err, epoch2, epoch1+1)
 	}
-	server.detachSession(ctx, streamID, client2State, "client-2", false)
-	if _, _, _, resumed, err = server.attachSession(ctx, streamID, 1, "client-2"); err != nil || !resumed {
-		t.Fatalf("reacquire client-2: err=%v, resumed=%v", err, resumed)
+	server.detachSession(ctx, streamID, client2State, epoch2, "client-2", false)
+	if _, _, _, confirmedEpoch, err := server.attachSession(ctx, streamID, epoch2, "client-2"); err != nil || confirmedEpoch != epoch2 {
+		t.Fatalf("confirm client-2: err=%v, epoch=%d (want %d)", err, confirmedEpoch, epoch2)
 	}
-	server.detachSession(ctx, streamID, client2State, "client-2", false)
-	if _, _, _, resumed, err = server.attachSession(ctx, streamID, 1, "client-1"); err != nil || resumed {
-		t.Fatalf("acquire client-1: err=%v, resumed=%v", err, resumed)
+	server.detachSession(ctx, streamID, client2State, epoch2, "client-2", false)
+	state3, _, _, epoch3, err := server.attachSession(ctx, streamID, 0, "client-1")
+	if err != nil || epoch3 != epoch2+1 {
+		t.Fatalf("claim client-1: err=%v, epoch=%d (want %d)", err, epoch3, epoch2+1)
 	}
-	server.detachSession(ctx, streamID, state, "client-1", false)
+	server.detachSession(ctx, streamID, state3, epoch3, "client-1", false)
 }
 
 func TestWriterLock_RefusedWhileHolderAttached(t *testing.T) {
@@ -169,13 +168,13 @@ func TestWriterLock_RefusedWhileHolderAttached(t *testing.T) {
 	ctx := t.Context()
 	streamID := uuid.New()
 
-	state, _, _, _, err := server.attachSession(ctx, streamID, 1, "client-1")
+	state, _, _, epoch1, err := server.attachSession(ctx, streamID, 0, "client-1")
 	if err != nil {
 		t.Fatalf("attach client-1: %v", err)
 	}
-	defer server.detachSession(ctx, streamID, state, "client-1", false)
+	defer server.detachSession(ctx, streamID, state, epoch1, "client-1", false)
 
-	_, _, _, _, err = server.attachSession(ctx, streamID, 1, "client-2")
+	_, _, _, _, err = server.attachSession(ctx, streamID, 0, "client-2")
 	if status.Code(err) != codes.Unavailable {
 		t.Fatalf("expected codes.Unavailable, got %v", err)
 	}
@@ -195,17 +194,17 @@ func TestWriterLock_InFlightRefusedUntilCommitted(t *testing.T) {
 	ctx := t.Context()
 	streamID := uuid.New()
 
-	state, _, _, _, err := server.attachSession(ctx, streamID, 1, "client-1")
+	state, _, _, epoch1, err := server.attachSession(ctx, streamID, 0, "client-1")
 	if err != nil {
 		t.Fatalf("attach client-1: %v", err)
 	}
 	state.mu.Lock()
 	state.inFlight = 1
 	state.mu.Unlock()
-	server.detachSession(ctx, streamID, state, "client-1", false)
+	server.detachSession(ctx, streamID, state, epoch1, "client-1", false)
 
 	// Another client while records are still in flight is refused with Unavailable.
-	_, _, _, _, err = server.attachSession(ctx, streamID, 1, "client-2")
+	_, _, _, _, err = server.attachSession(ctx, streamID, 0, "client-2")
 	if status.Code(err) != codes.Unavailable {
 		t.Fatalf("expected codes.Unavailable, got %v", err)
 	}
@@ -220,39 +219,36 @@ func TestWriterLock_InFlightRefusedUntilCommitted(t *testing.T) {
 	}
 
 	// Commit the in-flight item.
-	server.commitItems(ctx, []incomingItem{{streamID: streamID, streamSeq: 1, epoch: 1, payload: []byte("rec")}})
+	server.commitItems(ctx, []incomingItem{{streamID: streamID, streamSeq: 1, epoch: epoch1, payload: []byte("rec")}})
 
-	// Client-2 connects again: granted, and watermark equals stream's watermark (1).
-	client2State, witnessSeq, _, resumed, err := server.attachSession(ctx, streamID, 1, "client-2")
-	if err != nil || resumed {
-		t.Fatalf("attach client-2 after commit: err=%v, resumed=%v", err, resumed)
+	// Client-2 claims again: granted with epoch1+1, and watermark equals stream's watermark (1).
+	client2State, witnessSeq, _, epoch2, err := server.attachSession(ctx, streamID, 0, "client-2")
+	if err != nil || epoch2 != epoch1+1 {
+		t.Fatalf("attach client-2 after commit: err=%v, epoch=%d (want %d)", err, epoch2, epoch1+1)
 	}
 	if witnessSeq != 1 {
 		t.Fatalf("expected witness watermark 1, got %d", witnessSeq)
 	}
-	server.detachSession(ctx, streamID, client2State, "client-2", false)
+	server.detachSession(ctx, streamID, client2State, epoch2, "client-2", false)
 }
 
-func TestWriterLock_EmptyClientID(t *testing.T) {
-	server := newTestServer(t)
+func TestWriterLock_EmptyClientIDRejected(t *testing.T) {
+	server, address, cleanup := startTestServer(t, inmemorystorage.New(), t.TempDir())
+	t.Cleanup(cleanup)
+
 	ctx := t.Context()
 	streamID := uuid.New()
 
-	state1, _, _, resumed1, err := server.attachSession(ctx, streamID, 1, "")
-	if err != nil || resumed1 {
-		t.Fatalf("attach 1: err=%v, resumed=%v", err, resumed1)
+	if _, _, _, _, err := server.attachSession(ctx, streamID, 0, ""); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("attachSession with empty client_id = %v, want InvalidArgument", err)
 	}
-	defer server.detachSession(ctx, streamID, state1, "", false)
-	state2, _, _, resumed2, err := server.attachSession(ctx, streamID, 1, "")
-	if err != nil || resumed2 {
-		t.Fatalf("attach 2: err=%v, resumed=%v", err, resumed2)
+
+	session, _, err := openClientEpochSession(ctx, t, address, streamID, 0, "")
+	if session != nil {
+		session.close(t)
 	}
-	defer server.detachSession(ctx, streamID, state2, "", false)
-	state1.mu.Lock()
-	defer state1.mu.Unlock()
-	if state1.holder != "" || state1.holderSessions != 0 || state1.attachments != 2 {
-		t.Fatalf("expected empty holder and attachments=2, got holder=%q, sessions=%d, attachments=%d",
-			state1.holder, state1.holderSessions, state1.attachments)
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("Append Hello with empty client_id = %v, want InvalidArgument", err)
 	}
 }
 
@@ -261,18 +257,19 @@ func TestWriterLock_FencedLeavesNoHolderOrSessionCount(t *testing.T) {
 	ctx := t.Context()
 	streamID := uuid.New()
 
-	state, _, _, _, err := server.attachSession(ctx, streamID, 5, "client-1")
+	state, _, _, epoch1, err := server.attachSession(ctx, streamID, 0, "client-1")
 	if err != nil {
 		t.Fatalf("initial attach: %v", err)
 	}
-	server.detachSession(ctx, streamID, state, "client-1", false)
+	server.detachSession(ctx, streamID, state, epoch1, "client-1", false)
 
-	// Attempt attach with a lower epoch. The lock is evaluated and granted first,
-	// but the epoch check fails and returns fencedStatus.
-	_, _, _, _, err = server.attachSession(ctx, streamID, 2, "client-fenced")
-	if err == nil {
-		t.Fatal("expected fenced error, got nil")
+	// Attempt confirmation with a stale epoch: refused with Fenced without altering state.
+	staleEpoch := epoch1 - 1
+	if staleEpoch == 0 {
+		staleEpoch = epoch1 + 1
 	}
+	_, _, _, _, err = server.attachSession(ctx, streamID, staleEpoch, "client-fenced")
+	assertFencedError(t, err, streamID, staleEpoch, epoch1)
 	if delay, resend := grpcutil.ResendDelay(err); resend {
 		t.Fatalf("expected fenced status not to satisfy ResendDelay, got delay %v", delay)
 	}
@@ -281,6 +278,9 @@ func TestWriterLock_FencedLeavesNoHolderOrSessionCount(t *testing.T) {
 	defer state.mu.Unlock()
 	if state.holder != "client-1" {
 		t.Fatalf("expected holder to remain client-1, got %q", state.holder)
+	}
+	if state.epoch != epoch1 {
+		t.Fatalf("expected epoch to remain %d, got %d", epoch1, state.epoch)
 	}
 	if state.holderSessions != 0 {
 		t.Fatalf("expected holderSessions 0, got %d", state.holderSessions)
@@ -304,7 +304,7 @@ func TestAppend_WriterLockOverWire(t *testing.T) {
 	clientID1 := []byte("client-wire-1")
 	clientID2 := []byte("client-wire-2")
 
-	openAppend := func(sessionCtx context.Context, clientID []byte) (*grpc.ClientConn, *pb.HelloAck) {
+	openAppend := func(sessionCtx context.Context, epoch uint64, clientID []byte) (*grpc.ClientConn, *pb.HelloAck) {
 		connection, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
 		if err != nil {
 			t.Fatalf("grpc.NewClient: %v", err)
@@ -318,7 +318,7 @@ func TestAppend_WriterLockOverWire(t *testing.T) {
 			Msg: &pb.AppendRequest_Hello{
 				Hello: &pb.Hello{
 					StreamId: streamID[:],
-					Epoch:    1,
+					Epoch:    epoch,
 					ClientId: clientID,
 				},
 			},
@@ -339,28 +339,29 @@ func TestAppend_WriterLockOverWire(t *testing.T) {
 		return connection, helloAck
 	}
 
-	// 1. Client 1 attaches: HelloAck has resumed=false.
+	// 1. Client 1 claims: HelloAck returns a non-zero server-issued epoch.
 	session1Ctx, cancel1 := context.WithCancel(ctx)
-	connection1, helloAck1 := openAppend(session1Ctx, clientID1)
+	connection1, helloAck1 := openAppend(session1Ctx, 0, clientID1)
 	defer func() {
 		if err := connection1.Close(); err != nil {
 			t.Errorf("connection1.Close failed: %v", err)
 		}
 	}()
-	if helloAck1.GetResumed() {
-		t.Fatalf("expected resumed=false on first attach, got true")
+	epoch1 := helloAck1.GetEpoch()
+	if epoch1 == 0 {
+		t.Fatalf("expected non-zero epoch on first claim, got 0")
 	}
 
-	// 2. Client 1 attaches second session with same client ID: HelloAck has resumed=true.
+	// 2. Client 1 confirms its issued epoch on a second session: same epoch returned.
 	session2Ctx, cancel2 := context.WithCancel(ctx)
-	connection2, helloAck2 := openAppend(session2Ctx, clientID1)
+	connection2, helloAck2 := openAppend(session2Ctx, epoch1, clientID1)
 	defer func() {
 		if err := connection2.Close(); err != nil {
 			t.Errorf("connection2.Close failed: %v", err)
 		}
 	}()
-	if !helloAck2.GetResumed() {
-		t.Fatalf("expected resumed=true on second attach with same client ID, got false")
+	if helloAck2.GetEpoch() != epoch1 {
+		t.Fatalf("expected confirmation epoch %d, got %d", epoch1, helloAck2.GetEpoch())
 	}
 
 	// 3. Client 1 leaves (cancel both sessions).
@@ -386,42 +387,42 @@ func TestAppend_WriterLockOverWire(t *testing.T) {
 		t.Fatalf("timed out waiting for client 1 sessions to detach")
 	}
 
-	// 4. Different client attaches after client 1 leaves: HelloAck has resumed=false.
+	// 4. Different client claims after client 1 leaves: epoch advances by 1.
 	session3Ctx, cancel3 := context.WithCancel(ctx)
 	defer cancel3()
-	connection3, helloAck3 := openAppend(session3Ctx, clientID2)
+	connection3, helloAck3 := openAppend(session3Ctx, 0, clientID2)
 	defer func() {
 		if err := connection3.Close(); err != nil {
 			t.Errorf("connection3.Close failed: %v", err)
 		}
 	}()
-	if helloAck3.GetResumed() {
-		t.Fatalf("expected resumed=false for different client, got true")
+	if helloAck3.GetEpoch() != epoch1+1 {
+		t.Fatalf("expected epoch %d for different client claim, got %d", epoch1+1, helloAck3.GetEpoch())
 	}
 }
 
-func setupGraceTest(t *testing.T) (*Server, *fakeClock, *streamState, uuid.UUID) {
+func setupGraceTest(t *testing.T) (*Server, *fakeClock, *streamState, uuid.UUID, uint64) {
 	t.Helper()
 	clock := newFakeClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 	server := newTestServerWithGrace(t, 15*time.Second, clock)
 	streamID := uuid.New()
-	state, _, _, _, err := server.attachSession(t.Context(), streamID, 1, "client-1")
+	state, _, _, epoch1, err := server.attachSession(t.Context(), streamID, 0, "client-1")
 	if err != nil {
 		t.Fatalf("attach client-1: %v", err)
 	}
-	server.detachSession(t.Context(), streamID, state, "client-1", false)
-	return server, clock, state, streamID
+	server.detachSession(t.Context(), streamID, state, epoch1, "client-1", false)
+	return server, clock, state, streamID, epoch1
 }
 
 func TestWriterLock_GracePeriodRefusesOtherClient(t *testing.T) {
-	server, clock, state, streamID := setupGraceTest(t)
+	server, clock, state, streamID, epoch1 := setupGraceTest(t)
 	ctx := t.Context()
 
 	// Advance clock within grace period.
 	clock.Advance(5 * time.Second)
 
-	// Another client inside the grace period is refused with Unavailable and leaves waiters at zero.
-	_, _, _, _, err := server.attachSession(ctx, streamID, 1, "client-2")
+	// Another client claiming inside the grace period is refused with Unavailable and leaves waiters at zero.
+	_, _, _, _, err := server.attachSession(ctx, streamID, 0, "client-2")
 	if status.Code(err) != codes.Unavailable {
 		t.Fatalf("expected codes.Unavailable, got %v", err)
 	}
@@ -441,36 +442,36 @@ func TestWriterLock_GracePeriodRefusesOtherClient(t *testing.T) {
 		t.Fatalf("expected waiters=0, got %d", waiters)
 	}
 
-	// The holder itself is still granted at once with resumed true.
-	holderState, _, _, resumed, err := server.attachSession(ctx, streamID, 1, "client-1")
-	if err != nil || !resumed {
-		t.Fatalf("attach client-1 within grace: err=%v, resumed=%v", err, resumed)
+	// The holder itself confirming its epoch is granted at once without advancing the epoch.
+	holderState, _, _, confirmedEpoch, err := server.attachSession(ctx, streamID, epoch1, "client-1")
+	if err != nil || confirmedEpoch != epoch1 {
+		t.Fatalf("confirm client-1 within grace: err=%v, epoch=%d (want %d)", err, confirmedEpoch, epoch1)
 	}
-	server.detachSession(ctx, streamID, holderState, "client-1", false)
+	server.detachSession(ctx, streamID, holderState, confirmedEpoch, "client-1", false)
 
 	// Advance clock past the grace period.
 	clock.Advance(20 * time.Second)
 
-	// After the clock passes the grace period the other client is granted with resumed false.
-	client2State, _, _, resumed, err := server.attachSession(ctx, streamID, 1, "client-2")
-	if err != nil || resumed {
-		t.Fatalf("attach client-2 after grace period: err=%v, resumed=%v", err, resumed)
+	// After the clock passes the grace period the other client's claim is granted with epoch1+1.
+	client2State, _, _, epoch2, err := server.attachSession(ctx, streamID, 0, "client-2")
+	if err != nil || epoch2 != epoch1+1 {
+		t.Fatalf("claim client-2 after grace period: err=%v, epoch=%d (want %d)", err, epoch2, epoch1+1)
 	}
-	server.detachSession(ctx, streamID, client2State, "client-2", false)
+	server.detachSession(ctx, streamID, client2State, epoch2, "client-2", false)
 }
 
 func TestWriterLock_SameClientGrantedInsideGracePeriod(t *testing.T) {
-	server, clock, state, streamID := setupGraceTest(t)
+	server, clock, state, streamID, epoch1 := setupGraceTest(t)
 
 	// Advance clock within grace period.
 	clock.Advance(5 * time.Second)
 
-	// Same client reconnects: granted at once with resumed=true.
-	_, _, _, resumed, err := server.attachSession(t.Context(), streamID, 1, "client-1")
-	if err != nil || !resumed {
-		t.Fatalf("attach client-1 within grace: err=%v, resumed=%v", err, resumed)
+	// Same client reconnects confirming its epoch: granted at once.
+	_, _, _, confirmedEpoch, err := server.attachSession(t.Context(), streamID, epoch1, "client-1")
+	if err != nil || confirmedEpoch != epoch1 {
+		t.Fatalf("confirm client-1 within grace: err=%v, epoch=%d (want %d)", err, confirmedEpoch, epoch1)
 	}
-	server.detachSession(t.Context(), streamID, state, "client-1", false)
+	server.detachSession(t.Context(), streamID, state, confirmedEpoch, "client-1", false)
 }
 
 func TestAppend_RefusedHelloOverWire(t *testing.T) {
@@ -484,7 +485,7 @@ func TestAppend_RefusedHelloOverWire(t *testing.T) {
 	clientID1 := []byte("client-wire-1")
 	clientID2 := []byte("client-wire-2")
 
-	// Client 1 connects and attaches.
+	// Client 1 connects and claims.
 	session1Ctx, cancel1 := context.WithCancel(ctx)
 	defer cancel1()
 
@@ -506,7 +507,6 @@ func TestAppend_RefusedHelloOverWire(t *testing.T) {
 		Msg: &pb.AppendRequest_Hello{
 			Hello: &pb.Hello{
 				StreamId: streamID[:],
-				Epoch:    1,
 				ClientId: clientID1,
 			},
 		},
@@ -521,7 +521,7 @@ func TestAppend_RefusedHelloOverWire(t *testing.T) {
 		t.Fatalf("expected HelloAck, got %v", response1)
 	}
 
-	// Client 2 connects to the same stream: Hello is refused and ends RPC with Unavailable.
+	// Client 2 claims the same stream: Hello is refused and ends RPC with Unavailable.
 	connection2, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		t.Fatalf("grpc.NewClient: %v", err)
@@ -540,7 +540,6 @@ func TestAppend_RefusedHelloOverWire(t *testing.T) {
 		Msg: &pb.AppendRequest_Hello{
 			Hello: &pb.Hello{
 				StreamId: streamID[:],
-				Epoch:    1,
 				ClientId: clientID2,
 			},
 		},
@@ -591,7 +590,6 @@ func TestAppend_CleanlyEndedSessionExitsForwarder(t *testing.T) {
 		Msg: &pb.AppendRequest_Hello{
 			Hello: &pb.Hello{
 				StreamId: streamID[:],
-				Epoch:    1,
 				ClientId: clientID,
 			},
 		},
@@ -670,12 +668,12 @@ func TestAppend_CleanEndReleasesWriterLock(t *testing.T) {
 		return conn, stream
 	}
 
-	sendHello := func(stream pb.WalBuffer_AppendClient, streamID uuid.UUID, clientID []byte) error {
+	sendHello := func(stream pb.WalBuffer_AppendClient, streamID uuid.UUID, epoch uint64, clientID []byte) error {
 		return stream.Send(&pb.AppendRequest{
 			Msg: &pb.AppendRequest_Hello{
 				Hello: &pb.Hello{
 					StreamId: streamID[:],
-					Epoch:    1,
+					Epoch:    epoch,
 					ClientId: clientID,
 				},
 			},
@@ -709,7 +707,7 @@ func TestAppend_CleanEndReleasesWriterLock(t *testing.T) {
 		}
 	}
 
-	// 1. Client 1 says Hello, half-closes, the handler returns; client 2's Hello is granted, not resumed.
+	// 1. Client 1 claims, half-closes, the handler returns; client 2's claim is granted with epoch+1.
 	t.Run("clean end releases lock", func(t *testing.T) {
 		streamID := uuid.New()
 		clientID1 := []byte("client-1")
@@ -720,15 +718,15 @@ func TestAppend_CleanEndReleasesWriterLock(t *testing.T) {
 			_ = conn1.Close()
 		}()
 
-		if err := sendHello(stream1, streamID, clientID1); err != nil {
+		if err := sendHello(stream1, streamID, 0, clientID1); err != nil {
 			t.Fatalf("sendHello client-1: %v", err)
 		}
 		ack1, err := recvHelloAck(stream1)
 		if err != nil {
 			t.Fatalf("recvHelloAck client-1: %v", err)
 		}
-		if ack1.GetResumed() {
-			t.Fatalf("expected resumed=false for first client-1 attach, got true")
+		if ack1.GetEpoch() == 0 {
+			t.Fatalf("expected non-zero epoch for client-1 claim, got 0")
 		}
 
 		closeSendAndDrainEOF(stream1)
@@ -738,20 +736,20 @@ func TestAppend_CleanEndReleasesWriterLock(t *testing.T) {
 			_ = conn2.Close()
 		}()
 
-		if err := sendHello(stream2, streamID, clientID2); err != nil {
+		if err := sendHello(stream2, streamID, 0, clientID2); err != nil {
 			t.Fatalf("sendHello client-2: %v", err)
 		}
 		ack2, err := recvHelloAck(stream2)
 		if err != nil {
 			t.Fatalf("expected client-2 Hello to be granted, got: %v", err)
 		}
-		if ack2.GetResumed() {
-			t.Fatalf("expected client-2 Hello granted with resumed=false, got resumed=true")
+		if ack2.GetEpoch() != ack1.GetEpoch()+1 {
+			t.Fatalf("expected client-2 epoch %d, got %d", ack1.GetEpoch()+1, ack2.GetEpoch())
 		}
 		closeSendAndDrainEOF(stream2)
 	})
 
-	// 2. Client 1 says Hello and its session is cancelled instead; client 2's Hello is refused with the grace-period reason.
+	// 2. Client 1 claims and its session is cancelled instead; client 2's claim is refused with the grace-period reason.
 	t.Run("cancelled session retains lock for grace period", func(t *testing.T) {
 		streamID := uuid.New()
 		clientID1 := []byte("client-1")
@@ -763,15 +761,15 @@ func TestAppend_CleanEndReleasesWriterLock(t *testing.T) {
 			_ = conn1.Close()
 		}()
 
-		if err := sendHello(stream1, streamID, clientID1); err != nil {
+		if err := sendHello(stream1, streamID, 0, clientID1); err != nil {
 			t.Fatalf("sendHello client-1: %v", err)
 		}
 		ack1, err := recvHelloAck(stream1)
 		if err != nil {
 			t.Fatalf("recvHelloAck client-1: %v", err)
 		}
-		if ack1.GetResumed() {
-			t.Fatalf("expected resumed=false for first client-1 attach, got true")
+		if ack1.GetEpoch() == 0 {
+			t.Fatalf("expected non-zero epoch for client-1 claim, got 0")
 		}
 
 		cancel1()
@@ -803,7 +801,7 @@ func TestAppend_CleanEndReleasesWriterLock(t *testing.T) {
 			_ = conn2.Close()
 		}()
 
-		if err := sendHello(stream2, streamID, clientID2); err != nil {
+		if err := sendHello(stream2, streamID, 0, clientID2); err != nil {
 			t.Fatalf("sendHello client-2: %v", err)
 		}
 		_, err = recvHelloAck(stream2)
@@ -815,7 +813,7 @@ func TestAppend_CleanEndReleasesWriterLock(t *testing.T) {
 		}
 	})
 
-	// 3. Client 1 has two sessions and half-closes one; client 2 is refused as held by another client.
+	// 3. Client 1 has two confirmed sessions of the same epoch and half-closes one; client 2 is refused as held by another client.
 	t.Run("two sessions and half-close one keeps lock held", func(t *testing.T) {
 		streamID := uuid.New()
 		clientID1 := []byte("client-1")
@@ -828,15 +826,16 @@ func TestAppend_CleanEndReleasesWriterLock(t *testing.T) {
 			_ = conn1.Close()
 		}()
 
-		if err := sendHello(stream1, streamID, clientID1); err != nil {
+		if err := sendHello(stream1, streamID, 0, clientID1); err != nil {
 			t.Fatalf("sendHello client-1 session 1: %v", err)
 		}
 		ack1, err := recvHelloAck(stream1)
 		if err != nil {
 			t.Fatalf("recvHelloAck client-1 session 1: %v", err)
 		}
-		if ack1.GetResumed() {
-			t.Fatalf("expected resumed=false for first session, got true")
+		epoch1 := ack1.GetEpoch()
+		if epoch1 == 0 {
+			t.Fatalf("expected non-zero epoch for first session, got 0")
 		}
 
 		session2Ctx, cancel2 := context.WithCancel(ctx)
@@ -846,15 +845,15 @@ func TestAppend_CleanEndReleasesWriterLock(t *testing.T) {
 			_ = conn2.Close()
 		}()
 
-		if err := sendHello(stream2, streamID, clientID1); err != nil {
+		if err := sendHello(stream2, streamID, epoch1, clientID1); err != nil {
 			t.Fatalf("sendHello client-1 session 2: %v", err)
 		}
 		ack2, err := recvHelloAck(stream2)
 		if err != nil {
 			t.Fatalf("recvHelloAck client-1 session 2: %v", err)
 		}
-		if !ack2.GetResumed() {
-			t.Fatalf("expected resumed=true for second session with same client ID, got false")
+		if ack2.GetEpoch() != epoch1 {
+			t.Fatalf("expected confirmation epoch %d for second session, got %d", epoch1, ack2.GetEpoch())
 		}
 
 		closeSendAndDrainEOF(stream1)
@@ -864,7 +863,7 @@ func TestAppend_CleanEndReleasesWriterLock(t *testing.T) {
 			_ = conn3.Close()
 		}()
 
-		if err := sendHello(stream3, streamID, clientID2); err != nil {
+		if err := sendHello(stream3, streamID, 0, clientID2); err != nil {
 			t.Fatalf("sendHello client-2: %v", err)
 		}
 		_, err = recvHelloAck(stream3)
@@ -878,7 +877,7 @@ func TestAppend_CleanEndReleasesWriterLock(t *testing.T) {
 }
 
 func TestWriterLock_IdleEvictionKeepsStreamInsideGracePeriod(t *testing.T) {
-	server, clock, _, _ := setupGraceTest(t)
+	server, clock, _, _, _ := setupGraceTest(t)
 
 	// Advance within grace period: eviction must keep the stream.
 	clock.Advance(5 * time.Second)
@@ -940,7 +939,7 @@ func TestWriterLock_RestartRemembersHolder(t *testing.T) {
 	clientID1 := []byte("client-wire-1")
 	clientID2 := []byte("client-wire-2")
 
-	openAppend := func(address string, sessionCtx context.Context, clientID []byte) (*grpc.ClientConn, *pb.HelloAck, error) {
+	openAppend := func(address string, sessionCtx context.Context, epoch uint64, clientID []byte) (*grpc.ClientConn, *pb.HelloAck, error) {
 		connection, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
 		if err != nil {
 			return nil, nil, err
@@ -954,7 +953,7 @@ func TestWriterLock_RestartRemembersHolder(t *testing.T) {
 			Msg: &pb.AppendRequest_Hello{
 				Hello: &pb.Hello{
 					StreamId: streamID[:],
-					Epoch:    1,
+					Epoch:    epoch,
 					ClientId: clientID,
 				},
 			},
@@ -982,14 +981,15 @@ func TestWriterLock_RestartRemembersHolder(t *testing.T) {
 		WriterLockGrace: 15 * time.Second,
 	})
 
-	// Client 1 connects: first attach has resumed=false.
+	// Client 1 claims: server issues a non-zero epoch.
 	session1Ctx, cancel1 := context.WithCancel(ctx)
-	connection1, helloAck1, err := openAppend(address1, session1Ctx, clientID1)
+	connection1, helloAck1, err := openAppend(address1, session1Ctx, 0, clientID1)
 	if err != nil {
 		t.Fatalf("openAppend client 1 on server 1: %v", err)
 	}
-	if helloAck1.GetResumed() {
-		t.Fatalf("expected resumed=false on first attach, got true")
+	epoch1 := helloAck1.GetEpoch()
+	if epoch1 == 0 {
+		t.Fatalf("expected non-zero epoch on first claim, got 0")
 	}
 
 	// Client 1 closes session and server 1 shuts down.
@@ -1007,11 +1007,11 @@ func TestWriterLock_RestartRemembersHolder(t *testing.T) {
 	})
 	defer cleanup2()
 
-	// Client 2 connects: server 2 lazily loads holder file, sees client 1 was holder,
+	// Client 2 claims: server 2 lazily loads holder file, sees client 1 was holder,
 	// and refuses client 2 during the grace period.
 	session2Ctx, cancel2 := context.WithCancel(ctx)
 	defer cancel2()
-	connection2, _, err := openAppend(address2, session2Ctx, clientID2)
+	connection2, _, err := openAppend(address2, session2Ctx, 0, clientID2)
 	if connection2 != nil {
 		t.Cleanup(func() {
 			if err := connection2.Close(); err != nil {
@@ -1026,10 +1026,10 @@ func TestWriterLock_RestartRemembersHolder(t *testing.T) {
 		t.Fatalf("expected reservation message, got %v", err)
 	}
 
-	// Client 1 connects: recognized as holder and resumes at once.
+	// Client 1 confirms its persisted epoch: recognized at once without advancing epoch.
 	session3Ctx, cancel3 := context.WithCancel(ctx)
 	defer cancel3()
-	connection3, helloAck3, err := openAppend(address2, session3Ctx, clientID1)
+	connection3, helloAck3, err := openAppend(address2, session3Ctx, epoch1, clientID1)
 	if err != nil {
 		t.Fatalf("openAppend client 1 on server 2: %v", err)
 	}
@@ -1038,8 +1038,8 @@ func TestWriterLock_RestartRemembersHolder(t *testing.T) {
 			t.Errorf("connection3.Close: %v", err)
 		}
 	})
-	if !helloAck3.GetResumed() {
-		t.Fatalf("expected resumed=true for same client on server 2, got false")
+	if helloAck3.GetEpoch() != epoch1 {
+		t.Fatalf("expected confirmed epoch %d on server 2, got %d", epoch1, helloAck3.GetEpoch())
 	}
 }
 
@@ -1087,7 +1087,7 @@ func TestWriterLock_BlockedSave(t *testing.T) {
 
 	client1Err := make(chan error, 1)
 	go func() {
-		_, _, _, _, err := server.attachSession(ctx, streamID, 1, "client-1")
+		_, _, _, _, err := server.attachSession(ctx, streamID, 0, "client-1")
 		client1Err <- err
 	}()
 
@@ -1100,7 +1100,7 @@ func TestWriterLock_BlockedSave(t *testing.T) {
 	// A second claimant's Hello does not return while the save is blocked.
 	client2Err := make(chan error, 1)
 	go func() {
-		_, _, _, _, err := server.attachSession(ctx, streamID, 1, "client-2")
+		_, _, _, _, err := server.attachSession(ctx, streamID, 0, "client-2")
 		client2Err <- err
 	}()
 
@@ -1127,7 +1127,7 @@ func TestWriterLock_BlockedSave(t *testing.T) {
 	closeAttachDone := make(chan struct{})
 	go func() {
 		defer close(closeAttachDone)
-		_, _, _, _, _ = closeServer.attachSession(ctx, uuid.New(), 1, "client-close")
+		_, _, _, _, _ = closeServer.attachSession(ctx, uuid.New(), 0, "client-close")
 	}()
 	select {
 	case <-closeBlocker.saveStarted:
@@ -1178,8 +1178,8 @@ func TestWriterLock_FailedSave(t *testing.T) {
 
 	streamID := uuid.New()
 
-	// 1. Initial attach fails during save: no grant, holder in memory unchanged.
-	_, _, _, _, err := server.attachSession(ctx, streamID, 1, "client-1")
+	// 1. Initial claim fails during save: no grant, holder and epoch in memory unchanged.
+	_, _, _, _, err := server.attachSession(ctx, streamID, 0, "client-1")
 	if status.Code(err) != codes.Unavailable {
 		t.Fatalf("expected Unavailable on failed save, got %v", err)
 	}
@@ -1194,9 +1194,10 @@ func TestWriterLock_FailedSave(t *testing.T) {
 	state.mu.Lock()
 	holder := state.holder
 	sessions := state.holderSessions
+	epoch := state.epoch
 	state.mu.Unlock()
-	if holder != "" || sessions != 0 {
-		t.Fatalf("expected empty holder and 0 sessions after failed save, got holder=%q, sessions=%d", holder, sessions)
+	if holder != "" || sessions != 0 || epoch != 0 {
+		t.Fatalf("expected empty holder, 0 sessions, epoch 0 after failed save, got holder=%q, sessions=%d, epoch=%d", holder, sessions, epoch)
 	}
 
 	// 2. Run the eviction pass: the state must survive it because saveFailed is in memory.
@@ -1205,13 +1206,10 @@ func TestWriterLock_FailedSave(t *testing.T) {
 		t.Fatalf("expected stream state to survive eviction after failed save, got count %d", count)
 	}
 
-	// 3. The same client's next Hello writes the file again and is granted.
-	state, _, _, resumed, err := server.attachSession(ctx, streamID, 1, "client-1")
-	if err != nil {
-		t.Fatalf("attach client-1 retry: %v", err)
-	}
-	if resumed {
-		t.Fatal("expected resumed=false on first successful grant, got true")
+	// 3. The same client's next claim writes the file again and is granted.
+	state, _, _, epoch1, err := server.attachSession(ctx, streamID, 0, "client-1")
+	if err != nil || epoch1 == 0 {
+		t.Fatalf("claim client-1 retry: err=%v, epoch=%d", err, epoch1)
 	}
 
 	if failingStore.saves.Load() != 2 {
@@ -1226,30 +1224,30 @@ func TestWriterLock_FailedSave(t *testing.T) {
 	}
 
 	loaded, err := server.holderStore.load(streamID)
-	if err != nil || loaded.holder != "client-1" {
-		t.Fatalf("load on disk: got (%+v, %v), want ({epoch:0 holder:client-1}, nil)", loaded, err)
+	if err != nil || loaded != (writerLockRecord{epoch: epoch1, holder: "client-1"}) {
+		t.Fatalf("load on disk: got (%+v, %v), want ({epoch:%d holder:client-1}, nil)", loaded, err, epoch1)
 	}
 
-	// Repeat grant to the same client writes nothing.
-	state2, _, _, resumed, err := server.attachSession(ctx, streamID, 1, "client-1")
-	if err != nil || !resumed {
-		t.Fatalf("repeat attach client-1: err=%v, resumed=%v", err, resumed)
+	// Confirmation with matching epoch and holder writes nothing.
+	state2, _, _, confirmedEpoch, err := server.attachSession(ctx, streamID, epoch1, "client-1")
+	if err != nil || confirmedEpoch != epoch1 {
+		t.Fatalf("confirm client-1: err=%v, epoch=%d (want %d)", err, confirmedEpoch, epoch1)
 	}
 
 	if failingStore.saves.Load() != 2 {
-		t.Fatalf("repeat grant must not save, got %d saves", failingStore.saves.Load())
+		t.Fatalf("repeat confirmation must not save, got %d saves", failingStore.saves.Load())
 	}
 
 	// Detach both sessions of client A so holderSessions is 0.
-	server.detachSession(ctx, streamID, state, "client-1", false)
-	server.detachSession(ctx, streamID, state2, "client-1", false)
+	server.detachSession(ctx, streamID, state, epoch1, "client-1", false)
+	server.detachSession(ctx, streamID, state2, epoch1, "client-1", false)
 
-	// 4. Client A has detached. After the grace period, client B's save fails
+	// 4. Client A has detached. After the grace period, client B's claim save fails
 	// (the wrapper fails it after writing nothing).
 	clock.Advance(20 * time.Second)
 	failingStore.failSave.Store(true)
 
-	_, _, _, _, err = server.attachSession(ctx, streamID, 1, "client-2")
+	_, _, _, _, err = server.attachSession(ctx, streamID, 0, "client-2")
 	if status.Code(err) != codes.Unavailable {
 		t.Fatalf("expected Unavailable on client-2 failed save, got %v", err)
 	}
@@ -1257,13 +1255,13 @@ func TestWriterLock_FailedSave(t *testing.T) {
 		t.Fatalf("expected 3 save calls after client-2 failed save, got %d", failingStore.saves.Load())
 	}
 
-	// Client A says Hello again: granted, and save must have been called for A,
-	// even though the file was last known to name A.
-	state3, _, _, _, err := server.attachSession(ctx, streamID, 1, "client-1")
-	if err != nil {
-		t.Fatalf("attach client-1 after client-2 failed save: %v", err)
+	// Client A confirms its epoch: granted, and save must have been called for A
+	// because saveFailed is set, even though the file was last known to name A.
+	state3, _, _, confirmedEpoch, err := server.attachSession(ctx, streamID, epoch1, "client-1")
+	if err != nil || confirmedEpoch != epoch1 {
+		t.Fatalf("confirm client-1 after client-2 failed save: err=%v, epoch=%d (want %d)", err, confirmedEpoch, epoch1)
 	}
-	defer server.detachSession(ctx, streamID, state3, "client-1", false)
+	defer server.detachSession(ctx, streamID, state3, confirmedEpoch, "client-1", false)
 
 	if failingStore.saves.Load() != 4 {
 		t.Fatalf("expected 4 save calls (save must be called for client-1 after failed save), got %d", failingStore.saves.Load())
@@ -1282,14 +1280,14 @@ func TestWriterLock_FailedClear(t *testing.T) {
 
 	streamID := uuid.New()
 
-	state, _, _, resumed, err := server.attachSession(ctx, streamID, 1, "client-1")
-	if err != nil || resumed {
-		t.Fatalf("attach client-1: err=%v, resumed=%v", err, resumed)
+	state, _, _, epoch1, err := server.attachSession(ctx, streamID, 0, "client-1")
+	if err != nil || epoch1 == 0 {
+		t.Fatalf("claim client-1: err=%v, epoch=%d", err, epoch1)
 	}
 
 	// Clean release with clear failing still frees the lock in memory.
 	failingStore.failSave.Store(true)
-	server.detachSession(ctx, streamID, state, "client-1", true)
+	server.detachSession(ctx, streamID, state, epoch1, "client-1", true)
 
 	if failingStore.saves.Load() != 2 {
 		t.Fatalf("expected 2 save calls (client-1 then failed clear), got %d", failingStore.saves.Load())
@@ -1305,23 +1303,23 @@ func TestWriterLock_FailedClear(t *testing.T) {
 	state.holderFile.mu.Lock()
 	recordedContents := state.holderFile.contents
 	state.holderFile.mu.Unlock()
-	if recordedContents.holder != "client-1" {
-		t.Fatalf("expected holderFile to keep last holder on failed clear, got %+v", recordedContents)
+	if recordedContents != (writerLockRecord{epoch: epoch1, holder: "client-1"}) {
+		t.Fatalf("expected holderFile to keep last record on failed clear, got %+v", recordedContents)
 	}
 
-	// Without advancing the clock, another client is granted and writes the file.
-	client2State, _, _, resumed, err := server.attachSession(ctx, streamID, 1, "client-2")
-	if err != nil || resumed {
-		t.Fatalf("attach client-2 after failed clear: err=%v, resumed=%v", err, resumed)
+	// Without advancing the clock, another client's claim is granted and writes the file.
+	client2State, _, _, epoch2, err := server.attachSession(ctx, streamID, 0, "client-2")
+	if err != nil || epoch2 != epoch1+1 {
+		t.Fatalf("claim client-2 after failed clear: err=%v, epoch=%d (want %d)", err, epoch2, epoch1+1)
 	}
-	defer server.detachSession(ctx, streamID, client2State, "client-2", false)
+	defer server.detachSession(ctx, streamID, client2State, epoch2, "client-2", false)
 
 	if failingStore.saves.Load() != 3 {
 		t.Fatalf("expected 3 save calls (client-1, failed clear, client-2), got %d", failingStore.saves.Load())
 	}
 	loaded, err := server.holderStore.load(streamID)
-	if err != nil || loaded.holder != "client-2" {
-		t.Fatalf("load on disk after client-2 grant: got (%+v, %v), want ({epoch:0 holder:client-2}, nil)", loaded, err)
+	if err != nil || loaded != (writerLockRecord{epoch: epoch2, holder: "client-2"}) {
+		t.Fatalf("load on disk after client-2 grant: got (%+v, %v), want ({epoch:%d holder:client-2}, nil)", loaded, err, epoch2)
 	}
 }
 
@@ -1378,7 +1376,7 @@ func TestWriterLock_ContentionWithEviction(t *testing.T) {
 			defer attachWg.Done()
 			grants := 0
 			for grants < targetGrants {
-				state, _, _, _, err := server.attachSession(ctx, streamID, 1, clientID)
+				state, _, _, epoch, err := server.attachSession(ctx, streamID, 0, clientID)
 				if err != nil {
 					runtime.Gosched()
 					continue
@@ -1392,11 +1390,11 @@ func TestWriterLock_ContentionWithEviction(t *testing.T) {
 				record, err := freshStore.load(streamID)
 				if err != nil {
 					t.Errorf("client %s: freshStore.load failed: %v", clientID, err)
-				} else if record.holder != clientID {
-					t.Errorf("client %s: holder file on disk names %q, want %q", clientID, record.holder, clientID)
+				} else if record != (writerLockRecord{epoch: epoch, holder: clientID}) {
+					t.Errorf("client %s: holder file on disk = %+v, want {epoch:%d holder:%q}", clientID, record, epoch, clientID)
 				}
 				activeHolders.Add(-1)
-				server.detachSession(ctx, streamID, state, clientID, false)
+				server.detachSession(ctx, streamID, state, epoch, clientID, false)
 				runtime.Gosched()
 			}
 		}(clientID)
@@ -1427,7 +1425,7 @@ func TestWriterLock_CorruptAndUnreadableFile(t *testing.T) {
 		t.Fatalf("WriteFile: %v", err)
 	}
 
-	_, _, _, _, err := server.attachSession(ctx, corruptID, 1, "client-1")
+	_, _, _, _, err := server.attachSession(ctx, corruptID, 0, "client-1")
 	if status.Code(err) != codes.Internal {
 		t.Fatalf("expected codes.Internal for corrupt file, got %v", err)
 	}
@@ -1441,7 +1439,7 @@ func TestWriterLock_CorruptAndUnreadableFile(t *testing.T) {
 	if err := os.WriteFile(noNewlinePath, []byte("636c69656e74"), 0644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
-	_, _, _, _, err = server.attachSession(ctx, noNewlineID, 1, "client-1")
+	_, _, _, _, err = server.attachSession(ctx, noNewlineID, 0, "client-1")
 	if status.Code(err) != codes.Internal {
 		t.Fatalf("expected codes.Internal for file without newline, got %v", err)
 	}
@@ -1455,7 +1453,7 @@ func TestWriterLock_CorruptAndUnreadableFile(t *testing.T) {
 	if err := os.MkdirAll(unreadablePath, 0755); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
 	}
-	_, _, _, _, err = server.attachSession(ctx, unreadableID, 1, "client-1")
+	_, _, _, _, err = server.attachSession(ctx, unreadableID, 0, "client-1")
 	if status.Code(err) != codes.Internal {
 		t.Fatalf("expected codes.Internal for unreadable file, got %v", err)
 	}
@@ -1485,7 +1483,6 @@ func TestAppend_CleanEndSurvivesEvictionAndRestart(t *testing.T) {
 			Msg: &pb.AppendRequest_Hello{
 				Hello: &pb.Hello{
 					StreamId: streamID[:],
-					Epoch:    1,
 					ClientId: clientID,
 				},
 			},
@@ -1527,8 +1524,8 @@ func TestAppend_CleanEndSurvivesEvictionAndRestart(t *testing.T) {
 
 		streamID := uuid.New()
 		helloAckA := sayHelloAndClose(t, address, streamID, []byte("client-A"))
-		if helloAckA.GetResumed() {
-			t.Fatalf("expected resumed=false for client-A, got true")
+		if helloAckA.GetEpoch() == 0 {
+			t.Fatalf("expected non-zero epoch for client-A, got 0")
 		}
 
 		// Wait for the forwarder goroutine to exit before running the eviction pass.
@@ -1556,8 +1553,8 @@ func TestAppend_CleanEndSurvivesEvictionAndRestart(t *testing.T) {
 		}
 
 		helloAckB := sayHelloAndClose(t, address, streamID, []byte("client-B"))
-		if helloAckB.GetResumed() {
-			t.Fatalf("expected resumed=false for client-B after eviction, got true")
+		if helloAckB.GetEpoch() != helloAckA.GetEpoch()+1 {
+			t.Fatalf("expected epoch %d for client-B after eviction, got %d", helloAckA.GetEpoch()+1, helloAckB.GetEpoch())
 		}
 	})
 
@@ -1574,8 +1571,8 @@ func TestAppend_CleanEndSurvivesEvictionAndRestart(t *testing.T) {
 			Clock:           clock,
 		})
 		helloAckA := sayHelloAndClose(t, address1, streamID, []byte("client-A"))
-		if helloAckA.GetResumed() {
-			t.Fatalf("expected resumed=false for client-A, got true")
+		if helloAckA.GetEpoch() == 0 {
+			t.Fatalf("expected non-zero epoch for client-A, got 0")
 		}
 		cleanup1()
 
@@ -1588,8 +1585,8 @@ func TestAppend_CleanEndSurvivesEvictionAndRestart(t *testing.T) {
 		t.Cleanup(cleanup2)
 
 		helloAckB := sayHelloAndClose(t, address2, streamID, []byte("client-B"))
-		if helloAckB.GetResumed() {
-			t.Fatalf("expected resumed=false for client-B after restart, got true")
+		if helloAckB.GetEpoch() != helloAckA.GetEpoch()+1 {
+			t.Fatalf("expected epoch %d for client-B after restart, got %d", helloAckA.GetEpoch()+1, helloAckB.GetEpoch())
 		}
 	})
 }
@@ -1605,7 +1602,7 @@ func TestWriterLock_ExpiredHolderEviction(t *testing.T) {
 		if err != nil || record.holder != "client-1" {
 			t.Fatalf("expected holder client-1 retained on disk, got (%+v, %v)", record, err)
 		}
-		if _, _, _, _, err := server.attachSession(ctx, streamID, 1, "client-2"); status.Code(err) != codes.Unavailable {
+		if _, _, _, _, err := server.attachSession(ctx, streamID, 0, "client-2"); status.Code(err) != codes.Unavailable {
 			t.Fatalf("expected codes.Unavailable for client-2, got %v", err)
 		}
 	}
@@ -1621,7 +1618,7 @@ func TestWriterLock_ExpiredHolderEviction(t *testing.T) {
 	}
 
 	t.Run("expired holder forgotten", func(t *testing.T) {
-		server, clock, _, streamID := setupGraceTest(t)
+		server, clock, _, streamID, epoch1 := setupGraceTest(t)
 
 		clock.Advance(20 * time.Second)
 		server.evictIdleStreams(ctx)
@@ -1630,11 +1627,11 @@ func TestWriterLock_ExpiredHolderEviction(t *testing.T) {
 		}
 		assertHolderClearedOnDisk(t, server, streamID)
 
-		client2State, _, _, resumed, err := server.attachSession(ctx, streamID, 1, "client-2")
-		if err != nil || resumed {
-			t.Fatalf("attach client-2 after idle eviction past grace: err=%v, resumed=%v", err, resumed)
+		client2State, _, _, epoch2, err := server.attachSession(ctx, streamID, 0, "client-2")
+		if err != nil || epoch2 != epoch1+1 {
+			t.Fatalf("claim client-2 after idle eviction past grace: err=%v, epoch=%d (want %d)", err, epoch2, epoch1+1)
 		}
-		server.detachSession(ctx, streamID, client2State, "client-2", false)
+		server.detachSession(ctx, streamID, client2State, epoch2, "client-2", false)
 	})
 
 	t.Run("attached holder kept", func(t *testing.T) {
@@ -1642,11 +1639,11 @@ func TestWriterLock_ExpiredHolderEviction(t *testing.T) {
 		server := newTestServerWithGrace(t, 15*time.Second, clock)
 		streamID := uuid.New()
 
-		state, _, _, _, err := server.attachSession(ctx, streamID, 1, "client-1")
+		state, _, _, epoch1, err := server.attachSession(ctx, streamID, 0, "client-1")
 		if err != nil {
 			t.Fatalf("attach client-1: %v", err)
 		}
-		defer server.detachSession(ctx, streamID, state, "client-1", false)
+		defer server.detachSession(ctx, streamID, state, epoch1, "client-1", false)
 
 		clock.Advance(60 * time.Second)
 		server.evictIdleStreams(ctx)
@@ -1654,7 +1651,7 @@ func TestWriterLock_ExpiredHolderEviction(t *testing.T) {
 	})
 
 	t.Run("in-flight appends kept", func(t *testing.T) {
-		server, clock, state, streamID := setupGraceTest(t)
+		server, clock, state, streamID, _ := setupGraceTest(t)
 		state.mu.Lock()
 		state.inFlight = 1
 		state.mu.Unlock()
@@ -1670,7 +1667,7 @@ func TestWriterLock_ExpiredHolderEviction(t *testing.T) {
 	})
 
 	t.Run("inside grace period kept", func(t *testing.T) {
-		server, clock, _, streamID := setupGraceTest(t)
+		server, clock, _, streamID, _ := setupGraceTest(t)
 
 		clock.Advance(15*time.Second - time.Nanosecond)
 		server.evictIdleStreams(ctx)
@@ -1679,7 +1676,7 @@ func TestWriterLock_ExpiredHolderEviction(t *testing.T) {
 		if err != nil || record.holder != "client-1" {
 			t.Fatalf("expected holder client-1 retained 1ns before grace expiry, got (%+v, %v)", record, err)
 		}
-		_, _, _, _, err = server.attachSession(ctx, streamID, 1, "client-2")
+		_, _, _, _, err = server.attachSession(ctx, streamID, 0, "client-2")
 		if status.Code(err) != codes.Unavailable {
 			t.Fatalf("expected codes.Unavailable 1ns before grace expiry, got %v", err)
 		}
@@ -1693,7 +1690,7 @@ func TestWriterLock_ExpiredHolderEviction(t *testing.T) {
 	})
 
 	t.Run("failed clear retried", func(t *testing.T) {
-		server, clock, state, streamID := setupGraceTest(t)
+		server, clock, state, streamID, epoch1 := setupGraceTest(t)
 		failingStore := &testHolderStore{writerLockStore: server.holderStore}
 		server.holderStore = failingStore
 
@@ -1720,11 +1717,11 @@ func TestWriterLock_ExpiredHolderEviction(t *testing.T) {
 			t.Fatalf("expected stream evicted after retry, got count %d", count)
 		}
 		assertHolderClearedOnDisk(t, server, streamID)
-		client2State, _, _, resumed, err := server.attachSession(ctx, streamID, 1, "client-2")
-		if err != nil || resumed {
-			t.Fatalf("attach client-2 after retried eviction: err=%v, resumed=%v", err, resumed)
+		client2State, _, _, epoch2, err := server.attachSession(ctx, streamID, 0, "client-2")
+		if err != nil || epoch2 != epoch1+1 {
+			t.Fatalf("claim client-2 after retried eviction: err=%v, epoch=%d (want %d)", err, epoch2, epoch1+1)
 		}
-		server.detachSession(ctx, streamID, client2State, "client-2", false)
+		server.detachSession(ctx, streamID, client2State, epoch2, "client-2", false)
 	})
 }
 
@@ -1735,7 +1732,7 @@ func TestWriterLock_RestartGraceFromServerStart(t *testing.T) {
 	beforeExpiryStream := uuid.New()
 	afterExpiryStream := uuid.New()
 	for _, streamID := range []uuid.UUID{beforeExpiryStream, afterExpiryStream} {
-		if err := store.save(streamID, writerLockRecord{holder: "client-1"}); err != nil {
+		if err := store.save(streamID, writerLockRecord{epoch: 10, holder: "client-1"}); err != nil {
 			t.Fatalf("save holder file: %v", err)
 		}
 	}
@@ -1751,7 +1748,7 @@ func TestWriterLock_RestartGraceFromServerStart(t *testing.T) {
 	})
 
 	clock.Advance(5 * time.Second)
-	_, _, _, _, err := server.attachSession(ctx, beforeExpiryStream, 1, "client-2")
+	_, _, _, _, err := server.attachSession(ctx, beforeExpiryStream, 0, "client-2")
 	if status.Code(err) != codes.Unavailable {
 		t.Fatalf("expected codes.Unavailable before grace expiry, got %v", err)
 	}
@@ -1760,11 +1757,11 @@ func TestWriterLock_RestartGraceFromServerStart(t *testing.T) {
 	}
 
 	clock.Advance(15 * time.Second)
-	state, _, _, resumed, err := server.attachSession(ctx, afterExpiryStream, 1, "client-2")
-	if err != nil || resumed {
-		t.Fatalf("attach client-2 after server grace period: err=%v, resumed=%v", err, resumed)
+	state, _, _, epoch, err := server.attachSession(ctx, afterExpiryStream, 0, "client-2")
+	if err != nil || epoch != 11 {
+		t.Fatalf("claim client-2 after server grace period: err=%v, epoch=%d (want 11)", err, epoch)
 	}
-	server.detachSession(ctx, afterExpiryStream, state, "client-2", false)
+	server.detachSession(ctx, afterExpiryStream, state, epoch, "client-2", false)
 }
 
 func TestDiskWriterLockStore(t *testing.T) {
@@ -1875,48 +1872,49 @@ func TestWriterLock_EpochSurvivesReleaseExpiryEvictionAndRestart(t *testing.T) {
 		Clock:           clock,
 	})
 
-	// Attach preserves the recorded epoch on disk.
-	state, _, _, resumed, err := server1.attachSession(ctx, streamID, 1, "client-1")
-	if err != nil || resumed {
-		t.Fatalf("attach client-1: err=%v, resumed=%v", err, resumed)
+	// Claim advances the recorded epoch from 7 to 8 and persists it on disk.
+	state, _, _, epoch8, err := server1.attachSession(ctx, streamID, 0, "client-1")
+	if err != nil || epoch8 != 8 {
+		t.Fatalf("claim client-1: err=%v, epoch=%d (want 8)", err, epoch8)
 	}
 	got, err := store.load(streamID)
-	if err != nil || got != (writerLockRecord{epoch: 7, holder: "client-1"}) {
-		t.Fatalf("after attach: got (%+v, %v), want ({epoch:7 holder:client-1}, nil)", got, err)
+	if err != nil || got != (writerLockRecord{epoch: 8, holder: "client-1"}) {
+		t.Fatalf("after claim: got (%+v, %v), want ({epoch:8 holder:client-1}, nil)", got, err)
 	}
 
-	// Clean release + idle eviction clears holder while keeping epoch on disk.
-	server1.detachSession(ctx, streamID, state, "client-1", true)
+	// Clean release + idle eviction clears holder while keeping epoch 8 on disk.
+	server1.detachSession(ctx, streamID, state, epoch8, "client-1", true)
 	server1.evictIdleStreams(ctx)
 	if count := server1.StreamCount(); count != 0 {
 		t.Fatalf("expected stream evicted after clean release, got count %d", count)
 	}
 	got, err = store.load(streamID)
-	if err != nil || got != (writerLockRecord{epoch: 7, holder: ""}) {
-		t.Fatalf("after clean release and eviction: got (%+v, %v), want ({epoch:7 holder:}, nil)", got, err)
+	if err != nil || got != (writerLockRecord{epoch: 8, holder: ""}) {
+		t.Fatalf("after clean release and eviction: got (%+v, %v), want ({epoch:8 holder:}, nil)", got, err)
 	}
 
-	// Another client attaches, disconnects uncleanly, and expires on idle eviction: epoch stays intact.
-	state, _, _, resumed, err = server1.attachSession(ctx, streamID, 1, "client-2")
-	if err != nil || resumed {
-		t.Fatalf("attach client-2: err=%v, resumed=%v", err, resumed)
+	// Another client claims (advancing epoch to 9), disconnects uncleanly, and expires on idle eviction.
+	state, _, _, epoch9, err := server1.attachSession(ctx, streamID, 0, "client-2")
+	if err != nil || epoch9 != 9 {
+		t.Fatalf("claim client-2: err=%v, epoch=%d (want 9)", err, epoch9)
 	}
-	server1.detachSession(ctx, streamID, state, "client-2", false)
+	server1.detachSession(ctx, streamID, state, epoch9, "client-2", false)
 	clock.Advance(20 * time.Second)
 	server1.evictIdleStreams(ctx)
 	if count := server1.StreamCount(); count != 0 {
 		t.Fatalf("expected stream evicted after grace expiry, got count %d", count)
 	}
 	got, err = store.load(streamID)
-	if err != nil || got != (writerLockRecord{epoch: 7, holder: ""}) {
-		t.Fatalf("after grace expiry and eviction: got (%+v, %v), want ({epoch:7 holder:}, nil)", got, err)
+	if err != nil || got != (writerLockRecord{epoch: 9, holder: ""}) {
+		t.Fatalf("after grace expiry and eviction: got (%+v, %v), want ({epoch:9 holder:}, nil)", got, err)
 	}
 
 	if err := stopServer1(); err != nil {
 		t.Fatalf("stopServer1: %v", err)
 	}
 
-	// Restart server on the same DataDir: epoch survives restart and empty holder does not block claim.
+	// Restart server on the same DataDir: epoch 9 survives restart, stale epoch 8 is fenced,
+	// confirmation with epoch 9 succeeds without advancing, and a fresh claim advances to 10.
 	server2 := runServer(t, ctx, ServerConfig{
 		Backend:         backend,
 		DataDir:         dataDirectory,
@@ -1925,13 +1923,22 @@ func TestWriterLock_EpochSurvivesReleaseExpiryEvictionAndRestart(t *testing.T) {
 		WriterLockGrace: 15 * time.Second,
 		Clock:           clock,
 	})
-	state, _, _, resumed, err = server2.attachSession(ctx, streamID, 1, "client-1")
-	if err != nil || resumed {
-		t.Fatalf("attach client-1 after restart: err=%v, resumed=%v", err, resumed)
+	_, _, _, _, staleErr := server2.attachSession(ctx, streamID, 8, "client-1")
+	assertFencedError(t, staleErr, streamID, 8, 9)
+
+	state, _, _, confirmed9, err := server2.attachSession(ctx, streamID, 9, "client-2")
+	if err != nil || confirmed9 != 9 {
+		t.Fatalf("confirm epoch 9 after restart: err=%v, epoch=%d (want 9)", err, confirmed9)
 	}
-	server2.detachSession(ctx, streamID, state, "client-1", false)
+	server2.detachSession(ctx, streamID, state, confirmed9, "client-2", true)
+
+	state, _, _, epoch10, err := server2.attachSession(ctx, streamID, 0, "client-1")
+	if err != nil || epoch10 != 10 {
+		t.Fatalf("claim client-1 after restart: err=%v, epoch=%d (want 10)", err, epoch10)
+	}
+	server2.detachSession(ctx, streamID, state, epoch10, "client-1", false)
 	got, err = store.load(streamID)
-	if err != nil || got != (writerLockRecord{epoch: 7, holder: "client-1"}) {
-		t.Fatalf("after restart attach: got (%+v, %v), want ({epoch:7 holder:client-1}, nil)", got, err)
+	if err != nil || got != (writerLockRecord{epoch: 10, holder: "client-1"}) {
+		t.Fatalf("after restart claim: got (%+v, %v), want ({epoch:10 holder:client-1}, nil)", got, err)
 	}
 }
