@@ -246,9 +246,8 @@ func TestWriterLock_CutConnectionIsNotRelease(t *testing.T) {
 
 func TestWriterLock_DefaultClientIDSharedInProcess(t *testing.T) {
 	recorder := startRecordingBuffer(t)
-	streamID := uuid.New()
-	openTestStream(t, streamID, recorder.dialOptions)
-	openTestStream(t, streamID, recorder.dialOptions)
+	openTestStream(t, uuid.New(), recorder.dialOptions)
+	openTestStream(t, uuid.New(), recorder.dialOptions)
 
 	recorded := recorder.allIDs()
 	if len(recorded) != 2 || recorded[0] == "" || recorded[0] != recorded[1] {

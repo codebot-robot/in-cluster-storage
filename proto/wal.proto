@@ -51,18 +51,19 @@ message AppendRequest {
 
 message Hello {
   bytes stream_id = 1;
-  // Epoch is the writer epoch. The WAL buffer tracks the highest epoch
-  // accepted for each stream and fences any writer presenting a lower epoch.
-  // Defaults to 0.
+  // Epoch is the writer epoch. Zero requests a fresh writer claim, for which
+  // the WAL buffer advances the stream's durable epoch and returns it in
+  // HelloAck. A non-zero epoch confirms an existing writer's epoch and is
+  // refused with Fenced if it does not match the stream's current epoch.
   uint64 epoch = 2;
   // Client ID of the stream client instance (UUID made once per process).
-  // An empty client ID preserves legacy multi-session behavior.
+  // Must be non-empty.
   bytes client_id = 3;
 }
 
 // Fenced is carried as a gRPC status detail when a stream writer is refused
-// or a live session is superseded because its epoch is lower than the highest
-// epoch accepted by the WAL buffer for the stream.
+// or a live session is superseded because its epoch does not match the
+// stream's current epoch on the WAL buffer.
 message Fenced {
   bytes stream_id = 1;
   uint64 writer_epoch = 2;
@@ -77,10 +78,13 @@ message AppendResponse {
 }
 
 message HelloAck {
+  reserved 3;
+  reserved "resumed";
+
   uint64 witness_acked_stream_seq = 1;  // what the service has on local disk
   uint64 s3_acked_stream_seq = 2;       // permanent object storage watermark
-  // Resumed is true when the writer lock is granted to the client that already held it.
-  bool resumed = 3;
+  // Epoch is the writer epoch issued by the WAL buffer for this session.
+  uint64 epoch = 4;
 }
 
 message AppendRecord {

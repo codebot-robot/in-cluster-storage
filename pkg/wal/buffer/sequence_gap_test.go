@@ -147,7 +147,7 @@ func TestAppend_SequenceGapRefused(t *testing.T) {
 	defer cleanup()
 
 	streamID := uuid.New()
-	firstSession, helloAck := openClientSession(ctx, t, address, streamID, "")
+	firstSession, helloAck := openClientSession(ctx, t, address, streamID, "test-client")
 	defer firstSession.close(t)
 	if helloAck.WitnessAckedStreamSeq != 0 {
 		t.Fatalf("expected initial witness watermark 0, got %d", helloAck.WitnessAckedStreamSeq)
@@ -184,7 +184,7 @@ func TestAppend_SequenceGapRefused(t *testing.T) {
 	}
 
 	// Reconnect: replay 1 and 2 as duplicates, then accept next sequence 3.
-	secondSession, reconnectAck := openClientSession(ctx, t, address, streamID, "")
+	secondSession, reconnectAck := openClientSession(ctx, t, address, streamID, "test-client")
 	defer secondSession.close(t)
 	if reconnectAck.WitnessAckedStreamSeq != 2 {
 		t.Fatalf("expected reconnect witness watermark 2, got %d", reconnectAck.WitnessAckedStreamSeq)
@@ -219,13 +219,13 @@ func TestAppend_FirstRecordMustBeOne(t *testing.T) {
 	streamID := uuid.New()
 
 	for _, badFirst := range []uint64{0, 2} {
-		attempt, _ := openClientSession(ctx, t, address, streamID, "")
+		attempt, _ := openClientSession(ctx, t, address, streamID, "test-client")
 		_, err := attempt.appendRecord(badFirst, []byte("bad"))
 		attempt.close(t)
 		assertInvalidArgumentNoResend(t, err)
 	}
 
-	validSession, helloAck := openClientSession(ctx, t, address, streamID, "")
+	validSession, helloAck := openClientSession(ctx, t, address, streamID, "test-client")
 	defer validSession.close(t)
 	if helloAck.WitnessAckedStreamSeq != 0 {
 		t.Fatalf("expected witness watermark 0 after rejected first records, got %d", helloAck.WitnessAckedStreamSeq)
@@ -245,7 +245,7 @@ func TestAppend_BatchWithValidPrefixAndGapAcceptedUpToGap(t *testing.T) {
 	defer cleanup()
 
 	streamID := uuid.New()
-	firstSession, _ := openClientSession(ctx, t, address, streamID, "")
+	firstSession, _ := openClientSession(ctx, t, address, streamID, "test-client")
 	defer firstSession.close(t)
 
 	// Pipeline valid prefix (1, 2), a gap (5), and a trailing record (3) in one batch.
@@ -270,7 +270,7 @@ func TestAppend_BatchWithValidPrefixAndGapAcceptedUpToGap(t *testing.T) {
 	assertInvalidArgumentNoResend(t, streamErr)
 
 	// Records 1 and 2 were accepted up to the gap; neither 5 nor trailing 3 was accepted.
-	secondSession, reconnectAck := openClientSession(ctx, t, address, streamID, "")
+	secondSession, reconnectAck := openClientSession(ctx, t, address, streamID, "test-client")
 	defer secondSession.close(t)
 	if reconnectAck.WitnessAckedStreamSeq != 2 {
 		t.Fatalf("expected witness watermark 2 after partial batch acceptance, got %d", reconnectAck.WitnessAckedStreamSeq)
@@ -291,7 +291,7 @@ func TestAppend_NewWriterContinuesFromHeadAfterLockLoss(t *testing.T) {
 
 	streamID := uuid.New()
 
-	writerOne, _ := openClientSession(ctx, t, address, streamID, "writer-1")
+	writerOne, writerOneAck := openClientSession(ctx, t, address, streamID, "writer-1")
 	for _, sequence := range []uint64{1, 2} {
 		ack, err := writerOne.appendRecord(sequence, []byte(fmt.Sprintf("record-%d", sequence)))
 		if err != nil || ack == nil || ack.WitnessAckedStreamSeq != sequence {
@@ -308,8 +308,8 @@ func TestAppend_NewWriterContinuesFromHeadAfterLockLoss(t *testing.T) {
 
 	// New writer takes the lock after writer-1 releases it and must continue from head (2).
 	writerTwo, helloAck := openClientSession(ctx, t, address, streamID, "writer-2")
-	if helloAck.WitnessAckedStreamSeq != 2 || helloAck.Resumed {
-		t.Fatalf("expected head=2, resumed=false, got %+v", helloAck)
+	if helloAck.WitnessAckedStreamSeq != 2 || helloAck.GetEpoch() != writerOneAck.GetEpoch()+1 {
+		t.Fatalf("expected head=2, epoch=%d, got %+v", writerOneAck.GetEpoch()+1, helloAck)
 	}
 	_, err := writerTwo.appendRecord(4, []byte("gap"))
 	writerTwo.close(t)
@@ -387,11 +387,11 @@ func TestAppend_HalfCloseAfterRefusedRecordDoesNotReleaseLock(t *testing.T) {
 		t.Fatalf("expected resendable writer lock refusal, got %v", writerTwoErr)
 	}
 
-	// writer-1 itself can still resume and append sequence 2.
+	// writer-1 itself can still reclaim and append sequence 2.
 	writerOneResume, resumeAck := openClientSession(ctx, t, address, streamID, "writer-1")
 	defer writerOneResume.close(t)
-	if !resumeAck.Resumed || resumeAck.WitnessAckedStreamSeq != 1 {
-		t.Fatalf("expected writer-1 resume at head 1, got %+v", resumeAck)
+	if resumeAck.GetEpoch() == 0 || resumeAck.WitnessAckedStreamSeq != 1 {
+		t.Fatalf("expected writer-1 reclaim at head 1 with non-zero epoch, got %+v", resumeAck)
 	}
 	ack, err = writerOneResume.appendRecord(2, []byte("record-2"))
 	if err != nil || ack == nil || ack.WitnessAckedStreamSeq != 2 {
@@ -447,7 +447,7 @@ func TestAppend_RefusedSessionItemsInLaterBatchNotAccepted(t *testing.T) {
 	}
 
 	// A new session sees head 1 and can append sequence 2 cleanly.
-	freshSession, helloAck := openClientSession(ctx, t, address, streamID, "")
+	freshSession, helloAck := openClientSession(ctx, t, address, streamID, "test-client")
 	defer freshSession.close(t)
 	if helloAck.WitnessAckedStreamSeq != 1 {
 		t.Fatalf("expected witness watermark 1 on fresh session, got %d", helloAck.WitnessAckedStreamSeq)
@@ -501,7 +501,7 @@ func TestAppend_PartlyDuplicateBurst(t *testing.T) {
 		defer cleanup()
 
 		streamID := uuid.New()
-		firstSession, _ := openClientSession(ctx, t, address, streamID, "")
+		firstSession, _ := openClientSession(ctx, t, address, streamID, "test-client")
 		for sequence := uint64(1); sequence <= 5; sequence++ {
 			ack, err := firstSession.appendRecord(sequence, fmt.Appendf(nil, "record-%d", sequence))
 			if err != nil || ack == nil || ack.WitnessAckedStreamSeq != sequence {
@@ -510,7 +510,7 @@ func TestAppend_PartlyDuplicateBurst(t *testing.T) {
 		}
 		firstSession.close(t)
 
-		burstSession, helloAck := openClientSession(ctx, t, address, streamID, "")
+		burstSession, helloAck := openClientSession(ctx, t, address, streamID, "test-client")
 		defer burstSession.close(t)
 		if helloAck.WitnessAckedStreamSeq != 5 {
 			t.Fatalf("expected head 5, got %d", helloAck.WitnessAckedStreamSeq)
@@ -592,7 +592,7 @@ func TestAppend_FailedWriteLeavesHeadUnchangedAndRefusesNext(t *testing.T) {
 	streamID := uuid.New()
 
 	handleOne := startTestServerHandle(t, backend, dataDir)
-	firstSession, _ := openClientSession(ctx, t, handleOne.addr, streamID, "")
+	firstSession, _ := openClientSession(ctx, t, handleOne.addr, streamID, "test-client")
 	ack, err := firstSession.appendRecord(1, []byte("record-1"))
 	if err != nil || ack == nil || ack.WitnessAckedStreamSeq != 1 {
 		t.Fatalf("append 1 failed: ack=%v, err=%v", ack, err)
@@ -643,7 +643,7 @@ func TestAppend_FailedWriteLeavesHeadUnchangedAndRefusesNext(t *testing.T) {
 	_, addressTwo, cleanupTwo := startTestServer(t, backend, dataDir)
 	defer cleanupTwo()
 
-	recoveredSession, helloAck := openClientSession(ctx, t, addressTwo, streamID, "")
+	recoveredSession, helloAck := openClientSession(ctx, t, addressTwo, streamID, "test-client")
 	if helloAck.WitnessAckedStreamSeq != 1 {
 		recoveredSession.close(t)
 		t.Fatalf("expected recovered head 1, got %d", helloAck.WitnessAckedStreamSeq)
@@ -652,7 +652,7 @@ func TestAppend_FailedWriteLeavesHeadUnchangedAndRefusesNext(t *testing.T) {
 	recoveredSession.close(t)
 	assertInvalidArgumentNoResend(t, gapErr)
 
-	resumeSession, _ := openClientSession(ctx, t, addressTwo, streamID, "")
+	resumeSession, _ := openClientSession(ctx, t, addressTwo, streamID, "test-client")
 	defer resumeSession.close(t)
 	for _, sequence := range []uint64{2, 3} {
 		nextAck, err := resumeSession.appendRecord(sequence, fmt.Appendf(nil, "record-%d", sequence))

@@ -185,7 +185,7 @@ func TestArchivingToFilesystemStorage(t *testing.T) {
 	}
 
 	streamID := uuid.New()
-	_ = appendStream.Send(&pb.AppendRequest{Msg: &pb.AppendRequest_Hello{Hello: &pb.Hello{StreamId: streamID[:]}}})
+	_ = appendStream.Send(&pb.AppendRequest{Msg: &pb.AppendRequest_Hello{Hello: &pb.Hello{StreamId: streamID[:], ClientId: []byte("test-client")}}})
 	_, _ = appendStream.Recv()
 
 	for i := uint64(1); i <= 5; i++ {

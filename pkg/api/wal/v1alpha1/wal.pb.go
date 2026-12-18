@@ -172,12 +172,13 @@ func (*AppendRequest_Record) isAppendRequest_Msg() {}
 type Hello struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	StreamId []byte                 `protobuf:"bytes,1,opt,name=stream_id,json=streamId,proto3" json:"stream_id,omitempty"`
-	// Epoch is the writer epoch. The WAL buffer tracks the highest epoch
-	// accepted for each stream and fences any writer presenting a lower epoch.
-	// Defaults to 0.
+	// Epoch is the writer epoch. Zero requests a fresh writer claim, for which
+	// the WAL buffer advances the stream's durable epoch and returns it in
+	// HelloAck. A non-zero epoch confirms an existing writer's epoch and is
+	// refused with Fenced if it does not match the stream's current epoch.
 	Epoch uint64 `protobuf:"varint,2,opt,name=epoch,proto3" json:"epoch,omitempty"`
 	// Client ID of the stream client instance (UUID made once per process).
-	// An empty client ID preserves legacy multi-session behavior.
+	// Must be non-empty.
 	ClientId      []byte `protobuf:"bytes,3,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -235,8 +236,8 @@ func (x *Hello) GetClientId() []byte {
 }
 
 // Fenced is carried as a gRPC status detail when a stream writer is refused
-// or a live session is superseded because its epoch is lower than the highest
-// epoch accepted by the WAL buffer for the stream.
+// or a live session is superseded because its epoch does not match the
+// stream's current epoch on the WAL buffer.
 type Fenced struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	StreamId      []byte                 `protobuf:"bytes,1,opt,name=stream_id,json=streamId,proto3" json:"stream_id,omitempty"`
@@ -383,8 +384,8 @@ type HelloAck struct {
 	state                 protoimpl.MessageState `protogen:"open.v1"`
 	WitnessAckedStreamSeq uint64                 `protobuf:"varint,1,opt,name=witness_acked_stream_seq,json=witnessAckedStreamSeq,proto3" json:"witness_acked_stream_seq,omitempty"` // what the service has on local disk
 	S3AckedStreamSeq      uint64                 `protobuf:"varint,2,opt,name=s3_acked_stream_seq,json=s3AckedStreamSeq,proto3" json:"s3_acked_stream_seq,omitempty"`                // permanent object storage watermark
-	// Resumed is true when the writer lock is granted to the client that already held it.
-	Resumed       bool `protobuf:"varint,3,opt,name=resumed,proto3" json:"resumed,omitempty"`
+	// Epoch is the writer epoch issued by the WAL buffer for this session.
+	Epoch         uint64 `protobuf:"varint,4,opt,name=epoch,proto3" json:"epoch,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -433,11 +434,11 @@ func (x *HelloAck) GetS3AckedStreamSeq() uint64 {
 	return 0
 }
 
-func (x *HelloAck) GetResumed() bool {
+func (x *HelloAck) GetEpoch() uint64 {
 	if x != nil {
-		return x.Resumed
+		return x.Epoch
 	}
-	return false
+	return 0
 }
 
 type AppendRecord struct {
@@ -840,11 +841,11 @@ const file_proto_wal_proto_rawDesc = "" +
 	"\x0eAppendResponse\x125\n" +
 	"\thello_ack\x18\x01 \x01(\v2\x16.wal.v1alpha1.HelloAckH\x00R\bhelloAck\x12%\n" +
 	"\x03ack\x18\x02 \x01(\v2\x11.wal.v1alpha1.AckH\x00R\x03ackB\x05\n" +
-	"\x03msg\"\x8c\x01\n" +
+	"\x03msg\"\x97\x01\n" +
 	"\bHelloAck\x127\n" +
 	"\x18witness_acked_stream_seq\x18\x01 \x01(\x04R\x15witnessAckedStreamSeq\x12-\n" +
-	"\x13s3_acked_stream_seq\x18\x02 \x01(\x04R\x10s3AckedStreamSeq\x12\x18\n" +
-	"\aresumed\x18\x03 \x01(\bR\aresumed\"_\n" +
+	"\x13s3_acked_stream_seq\x18\x02 \x01(\x04R\x10s3AckedStreamSeq\x12\x14\n" +
+	"\x05epoch\x18\x04 \x01(\x04R\x05epochJ\x04\b\x03\x10\x04R\aresumed\"_\n" +
 	"\fAppendRecord\x12\x1d\n" +
 	"\n" +
 	"stream_seq\x18\x01 \x01(\x04R\tstreamSeq\x12\x18\n" +

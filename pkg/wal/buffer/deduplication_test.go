@@ -30,7 +30,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-func openStreamForID(t *testing.T, address string, streamID uuid.UUID) pb.WalBuffer_AppendClient {
+func openStreamForID(t *testing.T, address string, streamID uuid.UUID, epoch uint64) (pb.WalBuffer_AppendClient, uint64) {
 	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		t.Fatalf("dial failed: %v", err)
@@ -46,7 +46,11 @@ func openStreamForID(t *testing.T, address string, streamID uuid.UUID) pb.WalBuf
 		t.Fatalf("failed to start stream: %v", err)
 	}
 	if err := stream.Send(&pb.AppendRequest{
-		Msg: &pb.AppendRequest_Hello{Hello: &pb.Hello{StreamId: streamID[:]}},
+		Msg: &pb.AppendRequest_Hello{Hello: &pb.Hello{
+			StreamId: streamID[:],
+			Epoch:    epoch,
+			ClientId: []byte("test-client"),
+		}},
 	}); err != nil {
 		t.Fatalf("failed to send hello: %v", err)
 	}
@@ -54,7 +58,7 @@ func openStreamForID(t *testing.T, address string, streamID uuid.UUID) pb.WalBuf
 	if err != nil || response.GetHelloAck() == nil {
 		t.Fatalf("expected HelloAck, got %v (err: %v)", response, err)
 	}
-	return stream
+	return stream, response.GetHelloAck().GetEpoch()
 }
 
 func assertStoredRecord(t *testing.T, server *Server, expectedSequence uint64) {
@@ -76,8 +80,8 @@ func TestAppend_DuplicateWithinSameBatch(t *testing.T) {
 	defer cleanup()
 
 	streamID := uuid.New()
-	stream1 := openStreamForID(t, address, streamID)
-	stream2 := openStreamForID(t, address, streamID)
+	stream1, issuedEpoch := openStreamForID(t, address, streamID, 0)
+	stream2, _ := openStreamForID(t, address, streamID, issuedEpoch)
 
 	sendRecord := func(stream pb.WalBuffer_AppendClient) {
 		if err := stream.Send(&pb.AppendRequest{
@@ -149,7 +153,7 @@ func TestAppend_EpochDiscardPrecedesDeduplication(t *testing.T) {
 
 	streamID := uuid.New()
 
-	session, helloAck, err := openSession(ctx, t, address, streamID, 2)
+	session, helloAck, err := openSession(ctx, t, address, streamID, 0)
 	if err != nil {
 		t.Fatalf("open session failed: %v", err)
 	}
@@ -158,6 +162,7 @@ func TestAppend_EpochDiscardPrecedesDeduplication(t *testing.T) {
 	if helloAck.WitnessAckedStreamSeq != 0 {
 		t.Fatalf("expected HelloAck witness sequence 0, got %d", helloAck.WitnessAckedStreamSeq)
 	}
+	acceptedEpoch := helloAck.GetEpoch()
 
 	server.mu.RLock()
 	stream := server.streams[streamID.String()]
@@ -176,13 +181,13 @@ func TestAppend_EpochDiscardPrecedesDeduplication(t *testing.T) {
 			streamID:  streamID,
 			streamSeq: 1,
 			payload:   []byte("old"),
-			epoch:     1,
+			epoch:     acceptedEpoch - 1,
 		},
 		{
 			streamID:  streamID,
 			streamSeq: 1,
 			payload:   []byte("new"),
-			epoch:     2,
+			epoch:     acceptedEpoch,
 		},
 	})
 

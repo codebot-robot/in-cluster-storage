@@ -1010,6 +1010,9 @@ func TestNewNodeStreamContinuesFromBufferHeadWithoutSleep(t *testing.T) {
 			t.Fatalf("wait %d failed: %v", i, err)
 		}
 	}
+	if err := stream1.Close(); err != nil {
+		t.Fatalf("stream1.Close failed: %v", err)
+	}
 
 	// 2. Second client starts with an empty directory (simulating controller moving to a new node)
 	clientDir2 := t.TempDir()

@@ -141,6 +141,7 @@ func (m *mockAppendServer) Recv() (*pb.AppendRequest, error) {
 			Msg: &pb.AppendRequest_Hello{
 				Hello: &pb.Hello{
 					StreamId: m.streamID[:],
+					ClientId: []byte("test-client"),
 				},
 			},
 		}, nil

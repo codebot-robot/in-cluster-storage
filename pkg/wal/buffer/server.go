@@ -209,29 +209,40 @@ const (
 	grantDecisionRefusedGracePeriod
 )
 
-// decideGrant determines whether the writer lock can be granted to requester, and if so,
-// whether it is a resumed grant. When refused, it returns the refusal decision and when
-// the grant decision can next change by time alone.
-func decideGrant(inputs grantDecisionInputs, requester string, now time.Time) (decision grantDecision, resumed bool, nextWake time.Time) {
-	if requester == "" {
-		return grantDecisionLockGranted, false, time.Time{}
-	}
+// decideGrant determines whether a fresh writer claim can be granted to
+// requester. When refused, it returns the refusal decision and when the grant
+// decision can next change by time alone.
+func decideGrant(inputs grantDecisionInputs, requester string, now time.Time) (decision grantDecision, nextWake time.Time) {
 	if inputs.holder == "" {
-		return grantDecisionLockGranted, false, time.Time{}
+		return grantDecisionLockGranted, time.Time{}
 	}
 	if inputs.holder == requester {
-		return grantDecisionLockGranted, true, time.Time{}
+		return grantDecisionLockGranted, time.Time{}
 	}
 	if inputs.attachedSessions != 0 {
-		return grantDecisionRefusedLockAlreadyHeld, false, time.Time{}
+		return grantDecisionRefusedLockAlreadyHeld, time.Time{}
 	}
 	if inputs.inFlight != 0 {
-		return grantDecisionRefusedRecordsInFlight, false, time.Time{}
+		return grantDecisionRefusedRecordsInFlight, time.Time{}
 	}
 	if inputs.gracePeriod > 0 && !inputs.lastSessionEnd.IsZero() && now.Before(inputs.lastSessionEnd.Add(inputs.gracePeriod)) {
-		return grantDecisionRefusedGracePeriod, false, inputs.lastSessionEnd.Add(inputs.gracePeriod)
+		return grantDecisionRefusedGracePeriod, inputs.lastSessionEnd.Add(inputs.gracePeriod)
 	}
-	return grantDecisionLockGranted, false, time.Time{}
+	return grantDecisionLockGranted, time.Time{}
+}
+
+// nextWriterEpoch returns the next durable writer epoch for a fresh claim.
+// When an epoch was previously persisted it increments monotonically; otherwise
+// it seeds from now.UnixNano() so a wiped data directory cannot collide with
+// epochs issued before the wipe.
+func nextWriterEpoch(current uint64, now time.Time) uint64 {
+	if current != 0 {
+		return current + 1
+	}
+	if nanos := now.UnixNano(); nanos > 0 {
+		return uint64(nanos)
+	}
+	return 1
 }
 
 // writerLockResendDelay is the retry delay advertised when a writer lock
@@ -281,7 +292,7 @@ func (st *streamState) raiseWatermarksLocked(uploadedTo uint64) {
 // fencedStatus creates a gRPC status error with code FailedPrecondition carrying pb.Fenced details.
 // Attaching the details must not fail silently.
 func fencedStatus(streamID uuid.UUID, writerEpoch, acceptedEpoch uint64) error {
-	statusObject := status.New(codes.FailedPrecondition, fmt.Sprintf("stream %s writer epoch %d is lower than accepted epoch %d", streamID, writerEpoch, acceptedEpoch))
+	statusObject := status.New(codes.FailedPrecondition, fmt.Sprintf("stream %s writer epoch %d does not match accepted epoch %d", streamID, writerEpoch, acceptedEpoch))
 	statusWithDetails, err := statusObject.WithDetails(&pb.Fenced{
 		StreamId:      streamID[:],
 		WriterEpoch:   writerEpoch,
@@ -971,28 +982,36 @@ func (s *Server) getOrCreateStream(ctx context.Context, streamID uuid.UUID) (*st
 	return state, nil
 }
 
-// attachSession attaches an Append session to its stream state after acquiring
-// the writer lock if a client ID is provided.
+// attachSession attaches an Append session to its stream state after enforcing
+// the stream's writer-lock and server-issued epoch protocol.
 //
 // Remote discovery (EnsureDiscovered) performs backend I/O and must happen before
 // acquiring s.mu.
 //
-// When the writer lock cannot be granted immediately (another client is attached,
-// records of the previous holder are still being committed, or the lock is reserved
-// for its previous holder during the grace period), the session returns at once with
-// codes.Unavailable naming the reason so the client retries with back-off.
+// When requestedEpoch is 0 (a fresh writer claim), the lock/grace rules
+// (decideGrant) govern admission; on grant, the stream's durable epoch advances
+// (incrementing the persisted epoch or seeding from the clock when none was
+// persisted), {epoch, holder} is persisted before acknowledging, and any older
+// attached sessions are superseded via streamState.cond.Broadcast.
 //
-// The stream's writer lock holder file (<dataDir>/writer-locks/<streamID>) is loaded
-// once after the stream state is created and written only when the holder changes.
+// When requestedEpoch is non-zero (confirmation of an existing handle's epoch),
+// the presented epoch is checked against the stream's persisted epoch before
+// decideGrant so a replaced writer is immediately refused with Fenced even while
+// the new writer is attached. Matching confirmations do not advance the epoch or
+// wait on grace checks.
 //
 // Lock order: holderFile.mu, then Server.mu, then streamState.mu.
-func (s *Server) attachSession(ctx context.Context, streamID uuid.UUID, sessionEpoch uint64, clientID string) (retState *streamState, retWitnessSeq uint64, retS3Seq uint64, retResumed bool, retErr error) {
+func (s *Server) attachSession(ctx context.Context, streamID uuid.UUID, requestedEpoch uint64, clientID string) (retState *streamState, retWitnessSeq uint64, retS3Seq uint64, retEpoch uint64, retErr error) {
+	if clientID == "" {
+		return nil, 0, 0, 0, status.Errorf(codes.InvalidArgument, "client_id must be non-empty")
+	}
+
 	var uploadedTo uint64
 	if s.streamStore != nil {
 		var err error
 		uploadedTo, err = s.streamStore.EnsureDiscovered(ctx, streamID)
 		if err != nil {
-			return nil, 0, 0, false, streamListingStatus(ctx, streamID, err)
+			return nil, 0, 0, 0, streamListingStatus(ctx, streamID, err)
 		}
 	}
 
@@ -1021,104 +1040,111 @@ func (s *Server) attachSession(ctx context.Context, streamID uuid.UUID, sessionE
 	state.holderFile.mu.Lock()
 	defer state.holderFile.mu.Unlock()
 
-	var (
-		recorded  writerLockRecord
-		firstLoad bool
-	)
-	if clientID != "" {
-		var err error
-		recorded, firstLoad, err = state.holderFile.loadLocked(s.holderStore, streamID)
-		if err != nil {
-			scoped.Log(ctx).Error(err, "failed to load stream writer lock holder", "stream", streamID)
-			return nil, 0, 0, false, status.Errorf(codes.Internal, "failed to load stream writer lock holder")
-		}
+	recorded, firstLoad, err := state.holderFile.loadLocked(s.holderStore, streamID)
+	if err != nil {
+		scoped.Log(ctx).Error(err, "failed to load stream writer lock holder", "stream", streamID)
+		return nil, 0, 0, 0, status.Errorf(codes.Internal, "failed to load stream writer lock holder")
 	}
 
 	s.mu.Lock()
 	state.mu.Lock()
 
-	if firstLoad && recorded.holder != "" {
-		state.holder = recorded.holder
-		state.holderSessions = 0
-		state.lastSessionEnd = s.startedAt
+	if firstLoad {
+		state.epoch = recorded.epoch
+		if recorded.holder != "" {
+			state.holder = recorded.holder
+			state.holderSessions = 0
+			state.lastSessionEnd = s.startedAt
+		}
 	}
 
 	select {
 	case <-ctx.Done():
 		state.mu.Unlock()
 		s.mu.Unlock()
-		return nil, 0, 0, false, ctx.Err()
+		return nil, 0, 0, 0, ctx.Err()
 	case <-s.stopCtx.Done():
 		state.mu.Unlock()
 		s.mu.Unlock()
-		return nil, 0, 0, false, status.Errorf(codes.Unavailable, "server shutting down")
+		return nil, 0, 0, 0, status.Errorf(codes.Unavailable, "server shutting down")
 	default:
 	}
 
-	inputs := grantDecisionInputs{
-		holder:           state.holder,
-		attachedSessions: state.holderSessions,
-		inFlight:         state.inFlight,
-		lastSessionEnd:   state.lastSessionEnd,
-		gracePeriod:      s.writerLockGrace,
-	}
-	now := s.clock.Now()
-	decision, resumed, nextWake := decideGrant(inputs, clientID, now)
-	if decision != grantDecisionLockGranted {
-		state.mu.Unlock()
-		s.mu.Unlock()
-		var remaining time.Duration
-		if !nextWake.IsZero() {
-			remaining = nextWake.Sub(now)
-			if remaining < 0 {
-				remaining = 0
-			}
+	var issuedEpoch uint64
+	isClaim := requestedEpoch == 0
+	if isClaim {
+		inputs := grantDecisionInputs{
+			holder:           state.holder,
+			attachedSessions: state.holderSessions,
+			inFlight:         state.inFlight,
+			lastSessionEnd:   state.lastSessionEnd,
+			gracePeriod:      s.writerLockGrace,
 		}
-		return nil, 0, 0, false, grantDecisionStatus(decision, remaining)
-	}
-
-	if sessionEpoch < state.epoch {
-		acceptedEpoch := state.epoch
-		state.mu.Unlock()
-		s.mu.Unlock()
-		return nil, 0, 0, false, fencedStatus(streamID, sessionEpoch, acceptedEpoch)
-	}
-
-	if clientID != "" {
-		record := writerLockRecord{
-			epoch:  state.holderFile.contents.epoch,
-			holder: clientID,
-		}
-		if state.holderFile.needsSaveLocked(record) {
-			// Unlock Server.mu and streamState.mu to perform file I/O.
-			// No re-checks are needed after the save: every attaching session of
-			// this stream is waiting on holderFile.mu, so no session attaches and the epoch cannot rise.
+		now := s.clock.Now()
+		decision, nextWake := decideGrant(inputs, clientID, now)
+		if decision != grantDecisionLockGranted {
 			state.mu.Unlock()
 			s.mu.Unlock()
-
-			if err := state.holderFile.saveLocked(s.holderStore, streamID, record); err != nil {
-				scoped.Log(ctx).Error(err, "failed to save stream writer lock holder", "stream", streamID)
-				return nil, 0, 0, false, status.Errorf(codes.Unavailable, "failed to save stream writer lock holder")
+			var remaining time.Duration
+			if !nextWake.IsZero() {
+				remaining = nextWake.Sub(now)
+				if remaining < 0 {
+					remaining = 0
+				}
 			}
-
-			s.mu.Lock()
-			state.mu.Lock()
+			return nil, 0, 0, 0, grantDecisionStatus(decision, remaining)
 		}
+		issuedEpoch = nextWriterEpoch(state.epoch, now)
+	} else {
+		if requestedEpoch != state.epoch {
+			acceptedEpoch := state.epoch
+			state.mu.Unlock()
+			s.mu.Unlock()
+			return nil, 0, 0, 0, fencedStatus(streamID, requestedEpoch, acceptedEpoch)
+		}
+		issuedEpoch = state.epoch
 	}
 
-	if sessionEpoch > state.epoch {
-		state.epoch = sessionEpoch
-		state.cond.Broadcast()
+	record := writerLockRecord{
+		epoch:  issuedEpoch,
+		holder: clientID,
 	}
-	if clientID != "" {
+	if state.holderFile.needsSaveLocked(record) {
+		// Unlock Server.mu and streamState.mu to perform file I/O.
+		// No re-checks are needed after the save: every attaching session of
+		// this stream is waiting on holderFile.mu, so no session attaches and
+		// the epoch cannot change.
+		state.mu.Unlock()
+		s.mu.Unlock()
+
+		if err := state.holderFile.saveLocked(s.holderStore, streamID, record); err != nil {
+			scoped.Log(ctx).Error(err, "failed to save stream writer lock holder", "stream", streamID)
+			return nil, 0, 0, 0, status.Errorf(codes.Unavailable, "failed to save stream writer lock holder")
+		}
+
+		s.mu.Lock()
+		state.mu.Lock()
+	}
+
+	if isClaim {
+		state.epoch = issuedEpoch
 		state.holder = clientID
-		state.holderSessions++
+		state.holderSessions = 1
+		state.lastSessionEnd = time.Time{}
+		state.cond.Broadcast()
+	} else {
+		if state.holder == clientID {
+			state.holderSessions++
+		} else {
+			state.holder = clientID
+			state.holderSessions = 1
+		}
 		state.lastSessionEnd = time.Time{}
 	}
 	witnessSeq, s3Seq := state.witnessSeq, state.s3Seq
 	state.mu.Unlock()
 	s.mu.Unlock()
-	return state, witnessSeq, s3Seq, resumed, nil
+	return state, witnessSeq, s3Seq, issuedEpoch, nil
 }
 
 // detachSession detaches an Append session from its stream state.
@@ -1129,15 +1155,16 @@ func (s *Server) attachSession(ctx context.Context, streamID uuid.UUID, sessionE
 // immediately, clearing the holder in memory and in the writer-lock file on disk
 // (while preserving its recorded epoch) so the release survives idle eviction and
 // server restarts. Any other termination (context cancellation, severed connection,
-// server shutdown, or commit errors) leaves released false so the lock remains
-// reserved for the previous holder for the grace period.
+// server shutdown, fencing, or commit errors) leaves released false so the lock
+// remains reserved for the previous holder for the grace period. Only sessions
+// belonging to the stream's current epoch update holder state.
 //
 // Lock order: holderFile.mu, then Server.mu, then streamState.mu.
 // Taking holderFile.mu here cannot deadlock against an attach in progress:
 // attachSession takes the same locks in the same order and never waits for a
 // session to end.
-func (s *Server) detachSession(ctx context.Context, streamID uuid.UUID, state *streamState, clientID string, released bool) {
-	if released && clientID != "" {
+func (s *Server) detachSession(ctx context.Context, streamID uuid.UUID, state *streamState, sessionEpoch uint64, clientID string, released bool) {
+	if released {
 		state.holderFile.mu.Lock()
 		defer state.holderFile.mu.Unlock()
 	}
@@ -1145,7 +1172,7 @@ func (s *Server) detachSession(ctx context.Context, streamID uuid.UUID, state *s
 	var clearHolder bool
 	state.mu.Lock()
 	state.attachments--
-	if clientID != "" && state.holder == clientID && state.holderSessions > 0 {
+	if state.epoch == sessionEpoch && state.holder == clientID && state.holderSessions > 0 {
 		state.holderSessions--
 		if state.holderSessions == 0 {
 			if released {
@@ -1193,26 +1220,32 @@ func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
 	if len(hello.StreamId) != 16 {
 		return status.Errorf(codes.InvalidArgument, "stream_id must be exactly 16 bytes")
 	}
+	if len(hello.GetClientId()) == 0 {
+		return status.Errorf(codes.InvalidArgument, "client_id must be non-empty")
+	}
 	var streamID uuid.UUID
 	copy(streamID[:], hello.StreamId)
-	sessionEpoch := hello.GetEpoch()
+	requestedEpoch := hello.GetEpoch()
 	clientID := string(hello.GetClientId())
 
-	logger := scoped.Log(ctx).WithValues("stream", streamID.String(), "epoch", sessionEpoch)
+	logger := scoped.Log(ctx).WithValues("stream", streamID.String())
+	ctx = scoped.WithLog(ctx, logger)
+
+	st, witnessSeq, s3Seq, sessionEpoch, err := s.attachSession(ctx, streamID, requestedEpoch, clientID)
+	if err != nil {
+		return err
+	}
+
+	logger = logger.WithValues("epoch", sessionEpoch)
 	ctx = scoped.WithLog(ctx, logger)
 	stream = &appendServerWithContext{
 		WalBuffer_AppendServer: stream,
 		ctx:                    ctx,
 	}
 
-	st, witnessSeq, s3Seq, resumed, err := s.attachSession(ctx, streamID, sessionEpoch, clientID)
-	if err != nil {
-		return err
-	}
-
 	var released bool
 	defer func() {
-		s.detachSession(ctx, streamID, st, clientID, released)
+		s.detachSession(ctx, streamID, st, sessionEpoch, clientID, released)
 	}()
 
 	scoped.Log(ctx).Info("WAL buffer: Hello received", "witnessWatermark", witnessSeq, "s3Watermark", s3Seq)
@@ -1250,7 +1283,7 @@ func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
 			HelloAck: &pb.HelloAck{
 				WitnessAckedStreamSeq: witnessSeq,
 				S3AckedStreamSeq:      s3Seq,
-				Resumed:               resumed,
+				Epoch:                 sessionEpoch,
 			},
 		},
 	}:
@@ -1390,7 +1423,7 @@ func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
 		if result.err != nil {
 			if errors.Is(result.err, io.EOF) {
 				st.mu.Lock()
-				for st.inFlight > 0 && sessionError.Load() == nil {
+				for st.inFlight > 0 && sessionEpoch >= st.epoch && sessionError.Load() == nil {
 					select {
 					case <-ctx.Done():
 						st.mu.Unlock()
@@ -1404,6 +1437,11 @@ func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
 					default:
 					}
 					st.cond.Wait()
+				}
+				if sessionEpoch < st.epoch {
+					acceptedEpoch := st.epoch
+					st.mu.Unlock()
+					return fencedStatus(streamID, sessionEpoch, acceptedEpoch)
 				}
 				if rejectedError := sessionError.Load(); rejectedError != nil {
 					st.mu.Unlock()
@@ -1425,6 +1463,12 @@ func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
 		}
 
 		st.mu.Lock()
+
+		if sessionEpoch < st.epoch {
+			acceptedEpoch := st.epoch
+			st.mu.Unlock()
+			return fencedStatus(streamID, sessionEpoch, acceptedEpoch)
+		}
 
 		// Idempotency: duplicate records at or below witness watermark trigger an Ack from the forwarder
 		if pbRec.StreamSeq <= st.witnessSeq {

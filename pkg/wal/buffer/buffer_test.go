@@ -274,7 +274,7 @@ func TestServerStartupReadOnlyUntilFlush(t *testing.T) {
 	}
 
 	streamID := uuid.New()
-	_ = stream.Send(&pb.AppendRequest{Msg: &pb.AppendRequest_Hello{Hello: &pb.Hello{StreamId: streamID[:]}}})
+	_ = stream.Send(&pb.AppendRequest{Msg: &pb.AppendRequest_Hello{Hello: &pb.Hello{StreamId: streamID[:], ClientId: []byte("test-client")}}})
 	_, _ = stream.Recv()
 
 	_ = stream.Send(&pb.AppendRequest{Msg: &pb.AppendRequest_Record{Record: &pb.AppendRecord{StreamSeq: 1, Payload: []byte("test")}}})
@@ -322,7 +322,7 @@ func TestTailClampingAndResumedFrom(t *testing.T) {
 	}
 
 	streamID := uuid.New()
-	_ = stream.Send(&pb.AppendRequest{Msg: &pb.AppendRequest_Hello{Hello: &pb.Hello{StreamId: streamID[:]}}})
+	_ = stream.Send(&pb.AppendRequest{Msg: &pb.AppendRequest_Hello{Hello: &pb.Hello{StreamId: streamID[:], ClientId: []byte("test-client")}}})
 	_, _ = stream.Recv()
 
 	// Append 5 records and flush (positions 1..5, last_flushed_position = 5)
@@ -423,6 +423,7 @@ func TestAppendGroupCommitAndFlush(t *testing.T) {
 		Msg: &pb.AppendRequest_Hello{
 			Hello: &pb.Hello{
 				StreamId: streamID[:],
+				ClientId: []byte("test-client"),
 			},
 		},
 	}); err != nil {
@@ -506,7 +507,7 @@ func TestTailFlushedAndUnflushedMidStreamFlush(t *testing.T) {
 	}
 
 	streamID := uuid.New()
-	_ = appendStream.Send(&pb.AppendRequest{Msg: &pb.AppendRequest_Hello{Hello: &pb.Hello{StreamId: streamID[:]}}})
+	_ = appendStream.Send(&pb.AppendRequest{Msg: &pb.AppendRequest_Hello{Hello: &pb.Hello{StreamId: streamID[:], ClientId: []byte("test-client")}}})
 	_, _ = appendStream.Recv()
 
 	// 1. Append records 1..10
@@ -771,7 +772,7 @@ func TestRestartOnPersistentDataDir(t *testing.T) {
 		t.Fatalf("append failed: %v", err)
 	}
 
-	_ = appendStream.Send(&pb.AppendRequest{Msg: &pb.AppendRequest_Hello{Hello: &pb.Hello{StreamId: streamID[:]}}})
+	_ = appendStream.Send(&pb.AppendRequest{Msg: &pb.AppendRequest_Hello{Hello: &pb.Hello{StreamId: streamID[:], ClientId: []byte("test-client")}}})
 	_, _ = appendStream.Recv()
 
 	for i := uint64(11); i <= 15; i++ {
@@ -858,7 +859,7 @@ func TestRestartWithoutFlush_WitnessWatermarkNoRegression(t *testing.T) {
 
 	if err := appendStream1.Send(&pb.AppendRequest{
 		Msg: &pb.AppendRequest_Hello{
-			Hello: &pb.Hello{StreamId: streamID[:]},
+			Hello: &pb.Hello{StreamId: streamID[:], ClientId: []byte("test-client")},
 		},
 	}); err != nil {
 		t.Fatalf("send hello failed: %v", err)
@@ -923,7 +924,7 @@ func TestRestartWithoutFlush_WitnessWatermarkNoRegression(t *testing.T) {
 
 	if err := appendStream2.Send(&pb.AppendRequest{
 		Msg: &pb.AppendRequest_Hello{
-			Hello: &pb.Hello{StreamId: streamID[:]},
+			Hello: &pb.Hello{StreamId: streamID[:], ClientId: []byte("test-client")},
 		},
 	}); err != nil {
 		t.Fatalf("send hello 2 failed: %v", err)
@@ -1005,6 +1006,7 @@ func TestFlushIsolationAcrossServers(t *testing.T) {
 		Msg: &pb.AppendRequest_Hello{
 			Hello: &pb.Hello{
 				StreamId: streamIDA[:],
+				ClientId: []byte("test-client"),
 			},
 		},
 	}); err != nil {
@@ -1018,6 +1020,7 @@ func TestFlushIsolationAcrossServers(t *testing.T) {
 		Msg: &pb.AppendRequest_Hello{
 			Hello: &pb.Hello{
 				StreamId: streamIDB[:],
+				ClientId: []byte("test-client"),
 			},
 		},
 	}); err != nil {
@@ -1109,7 +1112,7 @@ func TestFlushIsolationAcrossStreams(t *testing.T) {
 
 	// 1. Handshake both streams
 	if err := stream1.Send(&pb.AppendRequest{
-		Msg: &pb.AppendRequest_Hello{Hello: &pb.Hello{StreamId: streamID1[:]}},
+		Msg: &pb.AppendRequest_Hello{Hello: &pb.Hello{StreamId: streamID1[:], ClientId: []byte("test-client")}},
 	}); err != nil {
 		t.Fatalf("failed to send hello 1: %v", err)
 	}
@@ -1118,7 +1121,7 @@ func TestFlushIsolationAcrossStreams(t *testing.T) {
 	}
 
 	if err := stream2.Send(&pb.AppendRequest{
-		Msg: &pb.AppendRequest_Hello{Hello: &pb.Hello{StreamId: streamID2[:]}},
+		Msg: &pb.AppendRequest_Hello{Hello: &pb.Hello{StreamId: streamID2[:], ClientId: []byte("test-client")}},
 	}); err != nil {
 		t.Fatalf("failed to send hello 2: %v", err)
 	}
@@ -1214,11 +1217,11 @@ func TestPerStreamTailFiltering(t *testing.T) {
 	streamIDB := uuid.New()
 	streamIDC := uuid.New()
 
-	_ = streamA.Send(&pb.AppendRequest{Msg: &pb.AppendRequest_Hello{Hello: &pb.Hello{StreamId: streamIDA[:]}}})
+	_ = streamA.Send(&pb.AppendRequest{Msg: &pb.AppendRequest_Hello{Hello: &pb.Hello{StreamId: streamIDA[:], ClientId: []byte("test-client")}}})
 	_, _ = streamA.Recv()
-	_ = streamB.Send(&pb.AppendRequest{Msg: &pb.AppendRequest_Hello{Hello: &pb.Hello{StreamId: streamIDB[:]}}})
+	_ = streamB.Send(&pb.AppendRequest{Msg: &pb.AppendRequest_Hello{Hello: &pb.Hello{StreamId: streamIDB[:], ClientId: []byte("test-client")}}})
 	_, _ = streamB.Recv()
-	_ = streamC.Send(&pb.AppendRequest{Msg: &pb.AppendRequest_Hello{Hello: &pb.Hello{StreamId: streamIDC[:]}}})
+	_ = streamC.Send(&pb.AppendRequest{Msg: &pb.AppendRequest_Hello{Hello: &pb.Hello{StreamId: streamIDC[:], ClientId: []byte("test-client")}}})
 	_, _ = streamC.Recv()
 
 	// 1. Interleave appends: stream A 1..5, stream B 1..5, stream C 1..5

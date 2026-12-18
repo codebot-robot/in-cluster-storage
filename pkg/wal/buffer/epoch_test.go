@@ -69,8 +69,9 @@ func (s *session) appendRecord(sequence uint64, payload []byte) (*pb.Ack, error)
 	return response.GetAck(), nil
 }
 
-// openSession dials address and performs the Hello handshake presenting streamID and epoch.
-func openSession(ctx context.Context, t *testing.T, address string, streamID uuid.UUID, epoch uint64) (*session, *pb.HelloAck, error) {
+// openClientEpochSession dials address and performs the Hello handshake presenting
+// streamID, epoch, and clientID.
+func openClientEpochSession(ctx context.Context, t *testing.T, address string, streamID uuid.UUID, epoch uint64, clientID string) (*session, *pb.HelloAck, error) {
 	t.Helper()
 	connection, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
@@ -88,6 +89,7 @@ func openSession(ctx context.Context, t *testing.T, address string, streamID uui
 	helloMessage := &pb.Hello{
 		StreamId: streamID[:],
 		Epoch:    epoch,
+		ClientId: []byte(clientID),
 	}
 	if err := stream.Send(&pb.AppendRequest{
 		Msg: &pb.AppendRequest_Hello{Hello: helloMessage},
@@ -108,6 +110,12 @@ func openSession(ctx context.Context, t *testing.T, address string, streamID uui
 		t.Fatalf("expected HelloAck response, got %v", response)
 	}
 	return &session{stream: stream, connection: connection}, helloAck, nil
+}
+
+// openSession dials address and performs the Hello handshake using a default client ID.
+func openSession(ctx context.Context, t *testing.T, address string, streamID uuid.UUID, epoch uint64) (*session, *pb.HelloAck, error) {
+	t.Helper()
+	return openClientEpochSession(ctx, t, address, streamID, epoch, "test-client")
 }
 
 // assertFencedError verifies that err is a gRPC status error with codes.FailedPrecondition
@@ -136,39 +144,64 @@ func assertFencedError(t *testing.T, err error, streamID uuid.UUID, expectedWrit
 	t.Fatalf("expected pb.Fenced detail in gRPC status details: %v", statusObject.Details())
 }
 
-// TestAppend_LowerEpochRefused verifies that a session presenting an epoch lower than the highest
-// accepted epoch on the stream is refused during the Hello handshake with the fenced status.
-func TestAppend_LowerEpochRefused(t *testing.T) {
+// TestAppend_ClaimIssuesMonotonicEpoch verifies that a fresh claim (Hello.epoch == 0)
+// seeds the stream's epoch from the clock when none was persisted and increments
+// monotonically on each subsequent claim.
+func TestAppend_ClaimIssuesMonotonicEpoch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	backend := inmemorystorage.New()
-	_, address, cleanup := startTestServer(t, backend, t.TempDir())
+	startTime := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	clock := newFakeClock(startTime)
+	_, address, cleanup := startTestServerWithConfig(t, ServerConfig{
+		Backend:         inmemorystorage.New(),
+		DataDir:         t.TempDir(),
+		FlushInterval:   10 * time.Second,
+		BatchMaxDelay:   2 * time.Millisecond,
+		WriterLockGrace: 10 * time.Second,
+		Clock:           clock,
+	})
 	defer cleanup()
 
 	streamID := uuid.New()
 
-	firstSession, _, err := openSession(ctx, t, address, streamID, 5)
+	firstSession, firstAck, err := openClientEpochSession(ctx, t, address, streamID, 0, "client-1")
 	if err != nil {
-		t.Fatalf("first session with epoch 5 failed: %v", err)
+		t.Fatalf("first claim failed: %v", err)
 	}
-	defer firstSession.close(t)
+	wantSeed := uint64(startTime.UnixNano())
+	if firstAck.GetEpoch() != wantSeed {
+		firstSession.close(t)
+		t.Fatalf("first claim epoch = %d, want %d", firstAck.GetEpoch(), wantSeed)
+	}
+	closeSessionCleanly(t, firstSession)
+	firstSession.close(t)
 
-	ack, err := firstSession.appendRecord(1, []byte("record-1"))
-	if err != nil || ack == nil || ack.WitnessAckedStreamSeq < 1 {
-		t.Fatalf("first session append failed: ack=%v, err=%v", ack, err)
+	secondSession, secondAck, err := openClientEpochSession(ctx, t, address, streamID, 0, "client-2")
+	if err != nil {
+		t.Fatalf("second claim failed: %v", err)
 	}
+	if secondAck.GetEpoch() != wantSeed+1 {
+		secondSession.close(t)
+		t.Fatalf("second claim epoch = %d, want %d", secondAck.GetEpoch(), wantSeed+1)
+	}
+	closeSessionCleanly(t, secondSession)
+	secondSession.close(t)
 
-	secondSession, _, err := openSession(ctx, t, address, streamID, 2)
-	if secondSession != nil {
-		defer secondSession.close(t)
+	thirdSession, thirdAck, err := openClientEpochSession(ctx, t, address, streamID, 0, "client-1")
+	if err != nil {
+		t.Fatalf("third claim failed: %v", err)
 	}
-	assertFencedError(t, err, streamID, 2, 5)
+	defer thirdSession.close(t)
+	if thirdAck.GetEpoch() != wantSeed+2 {
+		t.Fatalf("third claim epoch = %d, want %d", thirdAck.GetEpoch(), wantSeed+2)
+	}
 }
 
-// TestAppend_EqualEpochAccepted verifies that an owner reconnecting with an epoch equal to the
-// highest accepted epoch is accepted and can continue appending.
-func TestAppend_EqualEpochAccepted(t *testing.T) {
+// TestAppend_MismatchedEpochRefusedBeforeLockCheck verifies that a confirmation
+// presenting a stale lower epoch or an unrecognized higher epoch is refused
+// immediately with Fenced even while the current writer is attached.
+func TestAppend_MismatchedEpochRefusedBeforeLockCheck(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
@@ -178,22 +211,84 @@ func TestAppend_EqualEpochAccepted(t *testing.T) {
 
 	streamID := uuid.New()
 
-	firstSession, _, err := openSession(ctx, t, address, streamID, 5)
+	firstSession, firstAck, err := openClientEpochSession(ctx, t, address, streamID, 0, "client-1")
 	if err != nil {
-		t.Fatalf("first connection with epoch 5 failed: %v", err)
+		t.Fatalf("client-1 claim failed: %v", err)
+	}
+	epoch1 := firstAck.GetEpoch()
+	if epoch1 == 0 {
+		firstSession.close(t)
+		t.Fatal("expected non-zero issued epoch on first claim")
 	}
 	ack, err := firstSession.appendRecord(1, []byte("record-1"))
 	if err != nil || ack == nil || ack.WitnessAckedStreamSeq < 1 {
+		firstSession.close(t)
+		t.Fatalf("first session append failed: ack=%v, err=%v", ack, err)
+	}
+	closeSessionCleanly(t, firstSession)
+	firstSession.close(t)
+
+	secondSession, secondAck, err := openClientEpochSession(ctx, t, address, streamID, 0, "client-2")
+	if err != nil {
+		t.Fatalf("client-2 claim failed: %v", err)
+	}
+	defer secondSession.close(t)
+	epoch2 := secondAck.GetEpoch()
+	if epoch2 != epoch1+1 {
+		t.Fatalf("client-2 epoch = %d, want %d", epoch2, epoch1+1)
+	}
+
+	// While client-2 is still attached, client-1 confirming its stale epoch1 must
+	// be told Fenced immediately rather than Unavailable.
+	staleSession, _, err := openClientEpochSession(ctx, t, address, streamID, epoch1, "client-1")
+	if staleSession != nil {
+		staleSession.close(t)
+	}
+	assertFencedError(t, err, streamID, epoch1, epoch2)
+
+	// Unilateral client-asserted higher epochs must also be refused with Fenced.
+	higherEpoch := epoch2 + 100
+	higherSession, _, err := openClientEpochSession(ctx, t, address, streamID, higherEpoch, "client-1")
+	if higherSession != nil {
+		higherSession.close(t)
+	}
+	assertFencedError(t, err, streamID, higherEpoch, epoch2)
+}
+
+// TestAppend_EqualEpochConfirmationAccepted verifies that a writer reconnecting
+// with its server-issued epoch is confirmed without advancing the epoch and can
+// continue appending.
+func TestAppend_EqualEpochConfirmationAccepted(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	backend := inmemorystorage.New()
+	_, address, cleanup := startTestServer(t, backend, t.TempDir())
+	defer cleanup()
+
+	streamID := uuid.New()
+
+	firstSession, firstAck, err := openClientEpochSession(ctx, t, address, streamID, 0, "client-1")
+	if err != nil {
+		t.Fatalf("first claim failed: %v", err)
+	}
+	issuedEpoch := firstAck.GetEpoch()
+	ack, err := firstSession.appendRecord(1, []byte("record-1"))
+	if err != nil || ack == nil || ack.WitnessAckedStreamSeq < 1 {
+		firstSession.close(t)
 		t.Fatalf("record 1 append failed: ack=%v, err=%v", ack, err)
 	}
 	firstSession.close(t)
 
-	secondSession, helloAck, err := openSession(ctx, t, address, streamID, 5)
+	secondSession, helloAck, err := openClientEpochSession(ctx, t, address, streamID, issuedEpoch, "client-1")
 	if err != nil {
-		t.Fatalf("reconnection with equal epoch 5 failed: %v", err)
+		t.Fatalf("confirmation with issued epoch %d failed: %v", issuedEpoch, err)
 	}
 	defer secondSession.close(t)
 
+	if helloAck.GetEpoch() != issuedEpoch {
+		t.Fatalf("confirmation HelloAck epoch = %d, want %d", helloAck.GetEpoch(), issuedEpoch)
+	}
 	if helloAck.WitnessAckedStreamSeq < 1 {
 		t.Fatalf("expected HelloAck witness watermark >= 1, got %d", helloAck.WitnessAckedStreamSeq)
 	}
@@ -204,10 +299,74 @@ func TestAppend_EqualEpochAccepted(t *testing.T) {
 	}
 }
 
-// TestAppend_IdleSupersededSessionClosed verifies that an idle superseded session is closed
-// promptly with the fenced status when a higher epoch is accepted, without waiting for the superseded
-// session to send another message.
-func TestAppend_IdleSupersededSessionClosed(t *testing.T) {
+// TestAppend_WipedDataDirFencesOldEpochAndSeedsFreshEpoch verifies that wiping
+// the server's data directory does not allow an old handle's epoch to collide
+// with a new claim or bypass fencing.
+func TestAppend_WipedDataDirFencesOldEpochAndSeedsFreshEpoch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	streamID := uuid.New()
+	t1 := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	_, address1, cleanup1 := startTestServerWithConfig(t, ServerConfig{
+		Backend:         inmemorystorage.New(),
+		DataDir:         t.TempDir(),
+		FlushInterval:   10 * time.Second,
+		BatchMaxDelay:   2 * time.Millisecond,
+		WriterLockGrace: 10 * time.Second,
+		Clock:           newFakeClock(t1),
+	})
+
+	oldSession, oldAck, err := openClientEpochSession(ctx, t, address1, streamID, 0, "client-1")
+	if err != nil {
+		cleanup1()
+		t.Fatalf("initial claim failed: %v", err)
+	}
+	oldEpoch := oldAck.GetEpoch()
+	oldSession.close(t)
+	cleanup1()
+
+	// Fresh server with a wiped data directory at a later timestamp.
+	t2 := t1.Add(time.Second)
+	_, address2, cleanup2 := startTestServerWithConfig(t, ServerConfig{
+		Backend:         inmemorystorage.New(),
+		DataDir:         t.TempDir(),
+		FlushInterval:   10 * time.Second,
+		BatchMaxDelay:   2 * time.Millisecond,
+		WriterLockGrace: 10 * time.Second,
+		Clock:           newFakeClock(t2),
+	})
+	defer cleanup2()
+
+	// Before any new claim, presenting the old epoch against persisted epoch 0 is fenced.
+	staleBeforeClaim, _, err := openClientEpochSession(ctx, t, address2, streamID, oldEpoch, "client-1")
+	if staleBeforeClaim != nil {
+		staleBeforeClaim.close(t)
+	}
+	assertFencedError(t, err, streamID, oldEpoch, 0)
+
+	// A new claim seeds from t2 and cannot collide with oldEpoch.
+	newSession, newAck, err := openClientEpochSession(ctx, t, address2, streamID, 0, "client-2")
+	if err != nil {
+		t.Fatalf("new claim after wipe failed: %v", err)
+	}
+	defer newSession.close(t)
+	newEpoch := newAck.GetEpoch()
+	if newEpoch == 0 || newEpoch == oldEpoch {
+		t.Fatalf("new epoch after wipe = %d, must be non-zero and differ from oldEpoch %d", newEpoch, oldEpoch)
+	}
+
+	staleAfterClaim, _, err := openClientEpochSession(ctx, t, address2, streamID, oldEpoch, "client-1")
+	if staleAfterClaim != nil {
+		staleAfterClaim.close(t)
+	}
+	assertFencedError(t, err, streamID, oldEpoch, newEpoch)
+}
+
+// TestAppend_SameProcessSecondClaimFencesLiveSession verifies that a fresh claim
+// (Hello.epoch == 0) from the same client ID advances the epoch and promptly
+// closes an idle earlier session with Fenced without waiting for it to send a record.
+func TestAppend_SameProcessSecondClaimFencesLiveSession(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
@@ -217,20 +376,80 @@ func TestAppend_IdleSupersededSessionClosed(t *testing.T) {
 
 	streamID := uuid.New()
 
-	firstSession, _, err := openSession(ctx, t, address, streamID, 1)
+	firstSession, firstAck, err := openClientEpochSession(ctx, t, address, streamID, 0, "same-client")
 	if err != nil {
-		t.Fatalf("first session failed: %v", err)
+		t.Fatalf("first claim failed: %v", err)
 	}
 	defer firstSession.close(t)
+	epoch1 := firstAck.GetEpoch()
 
-	secondSession, _, err := openSession(ctx, t, address, streamID, 2)
+	secondSession, secondAck, err := openClientEpochSession(ctx, t, address, streamID, 0, "same-client")
 	if err != nil {
-		t.Fatalf("second session failed: %v", err)
+		t.Fatalf("second claim failed: %v", err)
 	}
 	defer secondSession.close(t)
+	epoch2 := secondAck.GetEpoch()
+	if epoch2 != epoch1+1 {
+		t.Fatalf("second claim epoch = %d, want %d", epoch2, epoch1+1)
+	}
 
 	_, receiveError := firstSession.stream.Recv()
-	assertFencedError(t, receiveError, streamID, 1, 2)
+	assertFencedError(t, receiveError, streamID, epoch1, epoch2)
+
+	// The new session retains the writer lock and can append.
+	ack, err := secondSession.appendRecord(1, []byte("record-1"))
+	if err != nil || ack == nil || ack.WitnessAckedStreamSeq != 1 {
+		t.Fatalf("second session append failed: ack=%v, err=%v", ack, err)
+	}
+	otherSession, _, otherErr := openClientEpochSession(ctx, t, address, streamID, 0, "other-client")
+	if otherSession != nil {
+		otherSession.close(t)
+	}
+	if status.Code(otherErr) != codes.Unavailable {
+		t.Fatalf("expected Unavailable for other-client while second session is active, got %v", otherErr)
+	}
+}
+
+// TestAppend_SupersededSessionHalfCloseReturnsFenced verifies that a superseded
+// session half-closing its stream receives Fenced rather than releasing the new
+// writer's lock.
+func TestAppend_SupersededSessionHalfCloseReturnsFenced(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	backend := inmemorystorage.New()
+	_, address, cleanup := startTestServer(t, backend, t.TempDir())
+	defer cleanup()
+
+	streamID := uuid.New()
+
+	firstSession, firstAck, err := openClientEpochSession(ctx, t, address, streamID, 0, "same-client")
+	if err != nil {
+		t.Fatalf("first claim failed: %v", err)
+	}
+	defer firstSession.close(t)
+	epoch1 := firstAck.GetEpoch()
+
+	secondSession, secondAck, err := openClientEpochSession(ctx, t, address, streamID, 0, "same-client")
+	if err != nil {
+		t.Fatalf("second claim failed: %v", err)
+	}
+	defer secondSession.close(t)
+	epoch2 := secondAck.GetEpoch()
+
+	if err := firstSession.stream.CloseSend(); err != nil {
+		t.Logf("firstSession.stream.CloseSend returned: %v", err)
+	}
+	_, receiveError := firstSession.stream.Recv()
+	assertFencedError(t, receiveError, streamID, epoch1, epoch2)
+
+	otherSession, _, otherErr := openClientEpochSession(ctx, t, address, streamID, 0, "other-client")
+	if otherSession != nil {
+		otherSession.close(t)
+	}
+	if status.Code(otherErr) != codes.Unavailable {
+		t.Fatalf("expected second session's lock to remain held after first session half-closed, got %v", otherErr)
+	}
 }
 
 // TestAppend_InFlightRecordFromSupersededSessionDiscarded verifies that commitItems discards
@@ -246,14 +465,18 @@ func TestAppend_InFlightRecordFromSupersededSessionDiscarded(t *testing.T) {
 
 	streamID := uuid.New()
 
-	session, helloAck, err := openSession(ctx, t, address, streamID, 2)
+	activeSession, helloAck, err := openClientEpochSession(ctx, t, address, streamID, 0, "client-1")
 	if err != nil {
 		t.Fatalf("open session failed: %v", err)
 	}
-	defer session.close(t)
+	defer activeSession.close(t)
 
 	if helloAck.WitnessAckedStreamSeq != 0 {
 		t.Fatalf("expected HelloAck witness sequence 0, got %d", helloAck.WitnessAckedStreamSeq)
+	}
+	acceptedEpoch := helloAck.GetEpoch()
+	if acceptedEpoch == 0 {
+		t.Fatal("expected non-zero issued epoch")
 	}
 
 	server.mu.RLock()
@@ -273,7 +496,7 @@ func TestAppend_InFlightRecordFromSupersededSessionDiscarded(t *testing.T) {
 			streamID:  streamID,
 			streamSeq: 1,
 			payload:   []byte("superseded-payload"),
-			epoch:     1,
+			epoch:     acceptedEpoch - 1,
 		},
 	})
 
