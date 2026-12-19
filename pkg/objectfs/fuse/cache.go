@@ -746,6 +746,53 @@ func (c *NodeCache) Truncate(inode uint64, size int64, modTime time.Time) Genera
 	return gen
 }
 
+// SyncSize updates the cached file size from an authoritative controller response
+// without marking the entry dirty. When a clean entry's cached size differs from
+// size, its cached chunks are dropped so subsequent reads fetch authoritative
+// bytes from the controller rather than serving stale or zero-padded bytes. If
+// the entry has concurrent uncommitted local mutations, its size is only raised
+// and dirty chunks are preserved. If no entry is cached, it only advances the
+// inode generation so disk-cache eviction stays bounded and racing reads cannot
+// install pre-resize bytes.
+func (c *NodeCache) SyncSize(inode uint64, size int64, modifiedTime time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	entry, ok := c.entries[inode]
+	if !ok {
+		c.nextGenerationLocked(inode)
+		return
+	}
+
+	if entry.Dirty() {
+		if size > entry.Size {
+			c.nextGenerationLocked(inode)
+			oldBytes := entryBytes(entry)
+			for index := range entry.Chunks {
+				if _, isDirty := entry.DirtyChunks[index]; !isDirty {
+					delete(entry.Chunks, index)
+				}
+			}
+			entry.Data = nil
+			c.curBytes += entryBytes(entry) - oldBytes
+			entry.Size = size
+			entry.ModTime = modifiedTime
+			entry.LastRead = time.Now()
+		}
+		return
+	}
+
+	if entry.Size != size {
+		c.nextGenerationLocked(inode)
+		c.curBytes -= entryBytes(entry)
+		entry.Chunks = make(map[int][]byte)
+		entry.Data = nil
+		entry.Size = size
+		entry.ModTime = modifiedTime
+		entry.LastRead = time.Now()
+	}
+}
+
 func (c *NodeCache) PunchHole(inode uint64, offset, length int64, keepSize bool, modTime time.Time) Generation {
 	c.mu.Lock()
 	defer c.mu.Unlock()

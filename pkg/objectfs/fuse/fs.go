@@ -1104,58 +1104,50 @@ func (fs *ObjectFS) Fallocate(cancel <-chan struct{}, input *fuse.FallocateIn) f
 			unlock := fs.lockInodeSync(input.NodeId)
 			defer unlock()
 
-			syncCtx, syncCancel := fs.makeSyncContext(cancel)
-			if err := fs.syncAndFsyncLocked(syncCtx, input.NodeId, true, pb.FsyncRequest_SYNC_TRIGGER_BEFORE_OPERATION); err != nil {
+			if fs.cache == nil || fs.cache.IsInodeDirty(input.NodeId) {
+				syncCtx, syncCancel := fs.makeSyncContext(cancel)
+				if err := fs.syncAndFsyncLocked(syncCtx, input.NodeId, true, pb.FsyncRequest_SYNC_TRIGGER_BEFORE_OPERATION); err != nil {
+					syncCancel()
+					return fs.grpcErrorToStatus(syncCtx, "Fallocate:Sync", err)
+				}
 				syncCancel()
-				return fs.grpcErrorToStatus(syncCtx, "Fallocate:Sync", err)
 			}
-			syncCancel()
 
 			ctx, cancelFunc := fs.makeContext(cancel)
 			defer cancelFunc()
 
-			var curSize int64
-			if clientSize, hasSize := fs.cache.GetSize(input.NodeId); hasSize {
-				curSize = clientSize
-			} else {
-				attrRequest := &pb.GetAttrRequest{
-					VolumeId: fs.volumeID,
-					Inode:    input.NodeId,
-				}
-				attrResp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.GetAttrResponse, error) {
-					return fs.client.GetAttr(ctx, attrRequest)
-				})
-				if err != nil {
-					return fs.grpcErrorToStatus(ctx, "Fallocate:GetAttr", err)
-				}
-				if attrResp.GetError() != 0 {
-					return fuse.Status(attrResp.GetError())
-				}
-				curSize = attrResp.GetAttr().GetInode().GetSize()
+			truncateRequest := &pb.TruncateFileRequest{
+				VolumeId: fs.volumeID,
+				Inode:    input.NodeId,
+				Size:     offset + length,
+				GrowOnly: true,
 			}
-
-			targetSize := offset + length
-			if targetSize > curSize {
-				truncGen := fs.cache.Truncate(input.NodeId, targetSize, time.Now())
-				truncateRequest := &pb.TruncateFileRequest{
-					VolumeId: fs.volumeID,
-					Inode:    input.NodeId,
-					Size:     targetSize,
+			response, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.TruncateFileResponse, error) {
+				return fs.client.TruncateFile(ctx, truncateRequest)
+			})
+			if err != nil {
+				return fs.grpcErrorToStatus(ctx, "Fallocate:TruncateFile", err)
+			}
+			if response.GetError() != 0 {
+				return fuse.Status(response.GetError())
+			}
+			// Invalidate the cached manifest before updating NodeCache so a
+			// concurrent Read that misses NodeCache after SyncSize drops clean
+			// chunks cannot load a stale pre-grow manifest.
+			fs.invalidateManifest(input.NodeId)
+			if fs.cache != nil {
+				if response.GetStreamPosition() > 0 {
+					fs.cache.RecordPosition(input.NodeId, response.GetStreamPosition())
 				}
-				resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.TruncateFileResponse, error) {
-					return fs.client.TruncateFile(ctx, truncateRequest)
-				})
-				if err != nil {
-					return fs.grpcErrorToStatus(ctx, "Fallocate:TruncateFile", err)
+				if inode := response.GetAttr().GetInode(); inode != nil {
+					modifiedTime := time.Now()
+					if inode.GetMtime() != nil {
+						modifiedTime = inode.GetMtime().AsTime()
+					}
+					fs.cache.SyncSize(input.NodeId, inode.GetSize(), modifiedTime)
+				} else {
+					fs.cache.InvalidateIfNotDirty(input.NodeId)
 				}
-				if resp.GetError() != 0 {
-					return fuse.Status(resp.GetError())
-				}
-				if fs.cache != nil && resp.GetStreamPosition() > 0 {
-					fs.cache.RecordPosition(input.NodeId, resp.GetStreamPosition())
-				}
-				fs.cache.MarkSizeClean(input.NodeId, truncGen)
-				fs.invalidateManifest(input.NodeId)
 			}
 			return fuse.OK
 		}()
@@ -2364,7 +2356,7 @@ func (fs *ObjectFS) pushDirtyChunksToStaging(ctx context.Context, inode uint64) 
 // clean RAM entry so memory is reclaimed without disturbing other inodes.
 func (fs *ObjectFS) completeSync(inode uint64, position uint64, runs [][]int, generations map[int]Generation) {
 	if fs.cache != nil {
-		if position > 0 {
+		if position > 0 && len(runs) > 0 {
 			fs.cache.RecordPosition(inode, position)
 		}
 		for _, run := range runs {

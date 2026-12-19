@@ -4933,6 +4933,171 @@ func TestFUSEFallocateAllocate(t *testing.T) {
 	}
 }
 
+func TestFUSEFallocateStaleCacheAndConcurrentGrow(t *testing.T) {
+	client, cleanup := createTestClient(t)
+	defer cleanup()
+
+	volumeID := "vol-falloc-stale-cache"
+	cache1 := NewNodeCache(4 * 1024 * 1024)
+	fs1 := NewObjectFS(client, volumeID, pb.WriteMode_FSYNC, cache1)
+	fs2 := NewObjectFS(client, volumeID, pb.WriteMode_FSYNC, NewNodeCache(4*1024*1024))
+
+	var createOut fuse.CreateOut
+	if status := fs1.Create(nil, &fuse.CreateIn{
+		InHeader: fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID},
+		Mode:     0644,
+	}, "concurrent.bin", &createOut); status != fuse.OK {
+		t.Fatalf("Create failed: %v", status)
+	}
+	fileID := createOut.EntryOut.NodeId
+
+	readAll := func(filesystem *ObjectFS, length int) []byte {
+		t.Helper()
+		buffer := make([]byte, length)
+		result, status := filesystem.Read(nil, &fuse.ReadIn{
+			InHeader: fuse.InHeader{NodeId: fileID},
+			Offset:   0,
+			Size:     uint32(length),
+		}, buffer)
+		if status != fuse.OK {
+			t.Fatalf("Read(%d) failed: %v", length, status)
+		}
+		data, status := result.Bytes(buffer)
+		if status != fuse.OK {
+			t.Fatalf("ReadResult.Bytes failed: %v", status)
+		}
+		return append([]byte(nil), data...)
+	}
+
+	controllerSize := func() int64 {
+		t.Helper()
+		response, err := client.GetAttr(t.Context(), &pb.GetAttrRequest{
+			VolumeId: volumeID,
+			Inode:    fileID,
+		})
+		if err != nil || response.GetError() != 0 {
+			t.Fatalf("controller GetAttr failed: err=%v errno=%d", err, response.GetError())
+		}
+		return response.GetAttr().GetInode().GetSize()
+	}
+
+	// 1. Client 1 writes 100 bytes and syncs so cache1 caches size 100.
+	dataA := bytes.Repeat([]byte("A"), 100)
+	if _, status := fs1.Write(nil, &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: fileID}, Offset: 0}, dataA); status != fuse.OK {
+		t.Fatalf("fs1 Write failed: %v", status)
+	}
+	if status := fs1.Fsync(nil, &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: fileID}}); status != fuse.OK {
+		t.Fatalf("fs1 Fsync failed: %v", status)
+	}
+	positionAfterFS1Sync := cache1.KnownPosition(fileID)
+
+	// 2. Client 2 grows the file to 500 bytes while cache1 retains stale size 100.
+	dataB := bytes.Repeat([]byte("B"), 400)
+	if _, status := fs2.Write(nil, &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: fileID}, Offset: 100}, dataB); status != fuse.OK {
+		t.Fatalf("fs2 Write failed: %v", status)
+	}
+	if status := fs2.Fsync(nil, &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: fileID}}); status != fuse.OK {
+		t.Fatalf("fs2 Fsync failed: %v", status)
+	}
+
+	// Client 1 fallocates to 200 (> stale 100, < controller 500): must not shrink or lose data.
+	if status := fs1.Fallocate(nil, &fuse.FallocateIn{
+		InHeader: fuse.InHeader{NodeId: fileID},
+		Offset:   0,
+		Length:   200,
+		Mode:     fallocAllocRange,
+	}); status != fuse.OK {
+		t.Fatalf("fs1 Fallocate(0, 200) failed: %v", status)
+	}
+	if got := controllerSize(); got != 500 {
+		t.Fatalf("controller size after fallocate under stale-low cache: got %d, want 500", got)
+	}
+	if gotPosition := cache1.KnownPosition(fileID); gotPosition != positionAfterFS1Sync {
+		t.Fatalf("no-op fallocate advanced KnownPosition: got %d, want %d", gotPosition, positionAfterFS1Sync)
+	}
+	if cachedSize, ok := cache1.GetSize(fileID); !ok || cachedSize != 500 {
+		t.Fatalf("cache1 size after fallocate: got (%d, %v), want (500, true)", cachedSize, ok)
+	}
+	if cache1.IsInodeDirty(fileID) {
+		t.Fatalf("cache1 should be clean after fallocate")
+	}
+	expected500 := append(append([]byte(nil), dataA...), dataB...)
+	if got := readAll(fs1, 500); !bytes.Equal(got, expected500) {
+		t.Fatalf("data mismatch after fallocate under stale-low cache: got len %d", len(got))
+	}
+
+	// 3. Another client stages an unsynced write growing the file to 700 bytes on the controller.
+	dataC := bytes.Repeat([]byte("C"), 200)
+	writeResponse, err := client.WriteFile(t.Context(), &pb.WriteFileRequest{
+		VolumeId:  volumeID,
+		Inode:     fileID,
+		Offset:    500,
+		Data:      dataC,
+		WriteMode: pb.WriteMode_FSYNC,
+	})
+	if err != nil || writeResponse.GetError() != 0 {
+		t.Fatalf("staged WriteFile failed: err=%v errno=%d", err, writeResponse.GetError())
+	}
+
+	// Client 1 fallocates to 600 (> cached 500, < staged 700): controller must drain and keep 700.
+	if status := fs1.Fallocate(nil, &fuse.FallocateIn{
+		InHeader: fuse.InHeader{NodeId: fileID},
+		Offset:   0,
+		Length:   600,
+		Mode:     fallocAllocRange,
+	}); status != fuse.OK {
+		t.Fatalf("fs1 Fallocate(0, 600) failed: %v", status)
+	}
+	if got := controllerSize(); got != 700 {
+		t.Fatalf("controller size after fallocate with staged write: got %d, want 700", got)
+	}
+	if gotPosition := cache1.KnownPosition(fileID); gotPosition != positionAfterFS1Sync {
+		t.Fatalf("no-op fallocate after staged write advanced KnownPosition: got %d, want %d", gotPosition, positionAfterFS1Sync)
+	}
+	expected700 := append(append([]byte(nil), expected500...), dataC...)
+	if got := readAll(fs1, 700); !bytes.Equal(got, expected700) {
+		t.Fatalf("data mismatch after fallocate with staged write: got len %d", len(got))
+	}
+
+	// 4. Client 2 shrinks the file to 50 bytes while cache1 retains stale-high size 700.
+	var setAttrOut fuse.AttrOut
+	if status := fs2.SetAttr(nil, &fuse.SetAttrIn{
+		SetAttrInCommon: fuse.SetAttrInCommon{
+			InHeader: fuse.InHeader{NodeId: fileID},
+			Valid:    fuse.FATTR_SIZE,
+			Size:     50,
+		},
+	}, &setAttrOut); status != fuse.OK {
+		t.Fatalf("fs2 SetAttr truncate to 50 failed: %v", status)
+	}
+
+	// Client 1 fallocates to 200 (< stale-high 700, > controller 50): must extend to 200 with zeros.
+	if status := fs1.Fallocate(nil, &fuse.FallocateIn{
+		InHeader: fuse.InHeader{NodeId: fileID},
+		Offset:   0,
+		Length:   200,
+		Mode:     fallocAllocRange,
+	}); status != fuse.OK {
+		t.Fatalf("fs1 Fallocate(0, 200) under stale-high cache failed: %v", status)
+	}
+	if got := controllerSize(); got != 200 {
+		t.Fatalf("controller size after fallocate under stale-high cache: got %d, want 200", got)
+	}
+	if gotPosition := cache1.KnownPosition(fileID); gotPosition <= positionAfterFS1Sync {
+		t.Fatalf("extending fallocate did not advance KnownPosition: got %d, want > %d", gotPosition, positionAfterFS1Sync)
+	}
+	if cachedSize, ok := cache1.GetSize(fileID); !ok || cachedSize != 200 {
+		t.Fatalf("cache1 size after stale-high fallocate: got (%d, %v), want (200, true)", cachedSize, ok)
+	}
+	if cache1.IsInodeDirty(fileID) {
+		t.Fatalf("cache1 should be clean after stale-high fallocate")
+	}
+	expected200 := append(bytes.Repeat([]byte("A"), 50), make([]byte, 150)...)
+	if got := readAll(fs1, 200); !bytes.Equal(got, expected200) {
+		t.Fatalf("data mismatch after fallocate under stale-high cache: got %q, want %q", got[:60], expected200[:60])
+	}
+}
+
 func TestFUSEFallocateKeepSize(t *testing.T) {
 	client, cleanup := createTestClient(t)
 	defer cleanup()

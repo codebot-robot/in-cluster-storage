@@ -6287,6 +6287,14 @@ func (v *Volume) writeFileAttempt(ctx context.Context, inodeID uint64, offset in
 }
 
 func (v *Volume) TruncateFile(ctx context.Context, inodeID uint64, size int64) (*pb.EntryAttr, error) {
+	return v.truncateFile(ctx, inodeID, size, false)
+}
+
+func (v *Volume) GrowFile(ctx context.Context, inodeID uint64, size int64) (*pb.EntryAttr, error) {
+	return v.truncateFile(ctx, inodeID, size, true)
+}
+
+func (v *Volume) truncateFile(ctx context.Context, inodeID uint64, size int64, growOnly bool) (*pb.EntryAttr, error) {
 	v.mu.RLock()
 	inodeID = v.normalizeInodeID(inodeID)
 	v.mu.RUnlock()
@@ -6300,7 +6308,7 @@ func (v *Volume) TruncateFile(ctx context.Context, inodeID uint64, size int64) (
 		err = v.retryWithChunkBlobs(ctx, func(prefetchedBlobs map[string][]byte) ([]chunkBlobRequest, error) {
 			var missing []chunkBlobRequest
 			var attemptError error
-			attr, missing, attemptError = v.truncateFileAttempt(ctx, inodeID, size, prefetchedBlobs)
+			attr, missing, attemptError = v.truncateFileAttempt(ctx, inodeID, size, growOnly, prefetchedBlobs)
 			return missing, attemptError
 		})
 		if operation != nil {
@@ -6341,7 +6349,7 @@ func (v *Volume) checkPendingClearForTruncate(inodeID uint64) error {
 // truncateFileAttempt performs one lock-protected attempt of TruncateFile using
 // prefetchedBlobs, mutating nothing and returning missing boundary blob requests
 // if a required chunk digest is not yet prefetched.
-func (v *Volume) truncateFileAttempt(ctx context.Context, inodeID uint64, size int64, prefetchedBlobs map[string][]byte) (*pb.EntryAttr, []chunkBlobRequest, error) {
+func (v *Volume) truncateFileAttempt(ctx context.Context, inodeID uint64, size int64, growOnly bool, prefetchedBlobs map[string][]byte) (*pb.EntryAttr, []chunkBlobRequest, error) {
 	var missing []chunkBlobRequest
 	attr, waitFn, err := func() (*pb.EntryAttr, func(context.Context) error, error) {
 		v.mu.Lock()
@@ -6366,6 +6374,24 @@ func (v *Volume) truncateFileAttempt(ctx context.Context, inodeID uint64, size i
 
 		if size < 0 {
 			return nil, nil, fmt.Errorf("invalid size %d: %w", size, syscall.EINVAL)
+		}
+
+		if growOnly {
+			// Ensure staged writes are drained before checking the size so
+			// GrowFile observes concurrent writes and respects shutdown.
+			if err := v.checkPendingClearForTruncate(inodeID); err != nil {
+				return nil, nil, err
+			}
+			if size <= node.Row.GetSize() {
+				// No transaction committed and no EVENT_MODIFIED was broadcast,
+				// so leave StreamPosition zeroed rather than stamping an
+				// unrelated commit sequence that could suppress remote watch
+				// invalidations. Still wait on lastCommitSeq so a retried
+				// GrowFile in PER_OPERATION mode preserves WAL durability.
+				attr := v.toEntryAttr(node.Row, "", node.RedirectURL)
+				attr.StreamPosition = 0
+				return attr, v.makeMetadataWaitFn(v.lastCommitSeq.Load()), nil
+			}
 		}
 
 		now := time.Now()
