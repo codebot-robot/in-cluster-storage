@@ -281,6 +281,10 @@ const (
 	// DefaultLocalPackCacheTargetBytes sets the default controller-wide target byte size for uploaded pack bytes kept in the local cache across all volumes (1 GiB).
 	DefaultLocalPackCacheTargetBytes int64 = 1024 * 1024 * 1024
 
+	// DefaultCompactDeleteGracePeriod is the default minimum age of a covering
+	// pack before compaction deletes covered input packs from the backend.
+	DefaultCompactDeleteGracePeriod = 15 * time.Minute
+
 	// stagingHighWaterPercent is the percentage of maxStagingBytes at which background draining begins (75%).
 	stagingHighWaterPercent = 75
 
@@ -321,6 +325,8 @@ type Server struct {
 	syncTimeout time.Duration
 	// openBarrierTimeout sets the timeout duration for the open-side barrier on close-to-open volumes.
 	openBarrierTimeout time.Duration
+	// compactDeleteGracePeriod sets the minimum age of a covering pack before compaction deletes covered input packs (0 deletes immediately).
+	compactDeleteGracePeriod time.Duration
 	// acceptUnversioned configures whether unversioned segments, streams, and snapshots are accepted.
 	acceptUnversioned bool
 
@@ -584,6 +590,14 @@ func WithServerOpenBarrierTimeout(d time.Duration) ServerOption {
 	}
 }
 
+// WithServerCompactDeleteGracePeriod configures the minimum age of a covering
+// pack before compaction deletes covered input packs (0 deletes immediately).
+func WithServerCompactDeleteGracePeriod(duration time.Duration) ServerOption {
+	return func(s *Server) {
+		s.compactDeleteGracePeriod = duration
+	}
+}
+
 // WithServerAcceptUnversioned configures whether unversioned segments, streams, and snapshots are accepted.
 func WithServerAcceptUnversioned(accept bool) ServerOption {
 	return func(s *Server) {
@@ -628,15 +642,16 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) *Server {
 		backend = NewMemoryBackend()
 	}
 	s := &Server{
-		shuttingDown:      make(chan struct{}),
-		volumes:           make(map[string]*Volume),
-		backend:           backend,
-		blobStore:         blob.NewStore(backend, 0),
-		broadcaster:       NewEventBroadcaster(),
-		checkpointWaiters: make(map[string]checkpointWaiter),
-		exclusiveHolds:    make(map[string]*ExclusiveHold),
-		exclusiveLeaseTTL: 30 * time.Second,
-		syncTimeout:       10 * time.Minute,
+		shuttingDown:             make(chan struct{}),
+		volumes:                  make(map[string]*Volume),
+		backend:                  backend,
+		blobStore:                blob.NewStore(backend, 0),
+		broadcaster:              NewEventBroadcaster(),
+		checkpointWaiters:        make(map[string]checkpointWaiter),
+		exclusiveHolds:           make(map[string]*ExclusiveHold),
+		exclusiveLeaseTTL:        30 * time.Second,
+		syncTimeout:              10 * time.Minute,
+		compactDeleteGracePeriod: DefaultCompactDeleteGracePeriod,
 		wal: serverWAL{
 			defaultDurability: walclient.Local,
 		},
@@ -1670,8 +1685,8 @@ func (s *Server) ListBlobs(ctx context.Context, req *pb.ListBlobsRequest) (*pb.L
 }
 
 // CompactPacks merges a contiguous run of neighbouring small version-2 packs
-// for one volume served by this controller under packs/<volume>/ and deletes
-// the inputs once the output is verified.
+// for one volume served by this controller under packs/<volume>/ and defers
+// deletion of covered input packs according to the controller's grace period.
 func (s *Server) CompactPacks(ctx context.Context, request *pb.CompactPacksRequest) (*pb.CompactPacksResponse, error) {
 	if s.blobStore == nil {
 		return nil, status.Error(codes.FailedPrecondition, "blob store is not configured")
@@ -1692,6 +1707,7 @@ func (s *Server) CompactPacks(ctx context.Context, request *pb.CompactPacksReque
 		VolumeID:          volumeID,
 		MaxInputPackBytes: request.GetMaxInputPackBytes(),
 		TargetPackBytes:   request.GetTargetPackBytes(),
+		DeleteGracePeriod: s.compactDeleteGracePeriod,
 	})
 	if err != nil {
 		if errors.Is(err, blob.ErrInvalidCompactOptions) {

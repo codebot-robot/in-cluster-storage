@@ -230,6 +230,22 @@ func TestShutdownTimeoutFlag(t *testing.T) {
 	}
 }
 
+func TestCompactDeleteGracePeriodFlag(t *testing.T) {
+	options := NewOptions()
+	flagSet := flag.NewFlagSet("test", flag.ContinueOnError)
+	options.AddFlags(flagSet)
+	graceFlag := flagSet.Lookup("compact-delete-grace-period")
+	if graceFlag == nil {
+		t.Fatal("flag --compact-delete-grace-period not registered")
+	}
+	if graceFlag.DefValue != "15m0s" {
+		t.Errorf("default value = %q, want 15m0s", graceFlag.DefValue)
+	}
+	if options.CompactDeleteGracePeriod != 15*time.Minute {
+		t.Errorf("options.CompactDeleteGracePeriod = %v, want 15m", options.CompactDeleteGracePeriod)
+	}
+}
+
 func TestOptionsParseAndValidate(t *testing.T) {
 	options := NewOptions()
 	flagSet := flag.NewFlagSet("test", flag.ContinueOnError)
@@ -272,6 +288,7 @@ func TestOptionsParseAndValidate(t *testing.T) {
 		{"invalid metadata index", func(o *Options) { o.MetadataIndex = "memory" }, "accepted values"},
 		{"invalid csi endpoint", func(o *Options) { o.CSIEndpoint = "http://invalid" }, "invalid endpoint"},
 		{"non-positive shutdown timeout", func(o *Options) { o.ShutdownTimeout = 0 }, "--shutdown-timeout"},
+		{"negative compact delete grace period", func(o *Options) { o.CompactDeleteGracePeriod = -time.Second }, "--compact-delete-grace-period"},
 	}
 
 	for _, testCase := range tests {

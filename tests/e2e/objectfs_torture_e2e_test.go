@@ -778,8 +778,9 @@ spec:
 	objectfsManifest = strings.ReplaceAll(objectfsManifest, "namespace: kube-objectfs-system", "namespace: default")
 	objectfsManifest = strings.ReplaceAll(objectfsManifest, `backend: ""`, fmt.Sprintf("backend: %q", s3BackendURL))
 
-	// Enable --debug-mutation-check on controller
-	objectfsManifest = strings.ReplaceAll(objectfsManifest, `"--wal-durability=witness"`, `"--wal-durability=witness"`+"\n            - \"--debug-mutation-check\"")
+	// Enable --debug-mutation-check and a short compaction delete grace period on controller
+	// (shorter than packCompactionInterval so later passes delete covered inputs during the run).
+	objectfsManifest = strings.ReplaceAll(objectfsManifest, `"--wal-durability=witness"`, `"--wal-durability=witness"`+"\n            - \"--debug-mutation-check\""+"\n            - \"--compact-delete-grace-period=60s\"")
 
 	// Enable --debug on node daemon (mounts --debug)
 	objectfsManifest = strings.ReplaceAll(objectfsManifest, `"--cache-dir=/var/cache/objectfs"`, `"--cache-dir=/var/cache/objectfs"`+"\n            - \"--debug\"")
@@ -894,9 +895,9 @@ spec:
 	return h, node1, node2
 }
 
-func countVolumePacks(ctx context.Context, h *Harness, podName, volumeID string) (int, error) {
+func listVolumePacks(ctx context.Context, h *Harness, podName, volumeID string) (map[string]struct{}, error) {
 	prefix := "packs/" + volumeID + "/"
-	var count int
+	packs := make(map[string]struct{})
 	var continuationToken string
 	for {
 		listURL := "http://fakes3.default.svc:9000/objectfs-bucket?list-type=2&prefix=" + url.QueryEscape(prefix)
@@ -905,7 +906,7 @@ func countVolumePacks(ctx context.Context, h *Harness, podName, volumeID string)
 		}
 		out, err := runInPodWithDeadline(ctx, h, podName, "list_volume_packs", 30*time.Second, nil, "wget", "-q", "-O", "-", listURL)
 		if err != nil {
-			return 0, fmt.Errorf("list %s: %w", prefix, err)
+			return nil, fmt.Errorf("list %s: %w", prefix, err)
 		}
 		var page struct {
 			IsTruncated           bool   `xml:"IsTruncated"`
@@ -915,50 +916,69 @@ func countVolumePacks(ctx context.Context, h *Harness, podName, volumeID string)
 			} `xml:"Contents"`
 		}
 		if err := xml.Unmarshal([]byte(out), &page); err != nil {
-			return 0, fmt.Errorf("parse list response for %s: %w", prefix, err)
+			return nil, fmt.Errorf("parse list response for %s: %w", prefix, err)
 		}
 		for _, item := range page.Contents {
 			if strings.HasSuffix(item.Key, ".pack") {
-				count++
+				packs[item.Key] = struct{}{}
 			}
 		}
 		if !page.IsTruncated {
-			return count, nil
+			return packs, nil
 		}
 		continuationToken = page.NextContinuationToken
 	}
 }
 
-func summarizeCompactPacksOutput(output string) (string, string) {
+type compactPassRecord struct {
+	outputPack  string
+	inputPacks  []string
+	completedAt time.Time
+}
+
+func parseCompactPacksOutput(output string) (summary, outputPack string, inputPacks []string) {
 	trimmed := strings.TrimSpace(output)
 	if strings.HasPrefix(trimmed, "No packs compacted") {
 		if line, _, ok := strings.Cut(trimmed, "\n"); ok {
-			return strings.TrimSpace(line), ""
+			return strings.TrimSpace(line), "", nil
 		}
-		return trimmed, ""
+		return trimmed, "", nil
 	}
 
-	var outputPack, blobsCopied, bytesRead, bytesWritten, inputPacks string
+	var blobsCopied, bytesRead, bytesWritten, inputCount string
+	inInputPacks := false
 	for _, line := range strings.Split(trimmed, "\n") {
-		line = strings.TrimSpace(line)
+		trimmedLine := strings.TrimSpace(line)
+		if trimmedLine == "" {
+			continue
+		}
 		switch {
-		case strings.HasPrefix(line, "Output pack:"):
-			outputPack = strings.TrimSpace(strings.TrimPrefix(line, "Output pack:"))
-		case strings.HasPrefix(line, "Blobs copied:"):
-			blobsCopied = strings.TrimSpace(strings.TrimPrefix(line, "Blobs copied:"))
-		case strings.HasPrefix(line, "Bytes read:"):
-			bytesRead = strings.TrimSpace(strings.TrimPrefix(line, "Bytes read:"))
-		case strings.HasPrefix(line, "Bytes written:"):
-			bytesWritten = strings.TrimSpace(strings.TrimPrefix(line, "Bytes written:"))
-		case strings.HasPrefix(line, "Input packs (") && strings.HasSuffix(line, "):"):
-			inputPacks = strings.TrimSuffix(strings.TrimPrefix(line, "Input packs ("), "):")
+		case strings.HasPrefix(trimmedLine, "Output pack:"):
+			inInputPacks = false
+			outputPack = strings.TrimSpace(strings.TrimPrefix(trimmedLine, "Output pack:"))
+		case strings.HasPrefix(trimmedLine, "Blobs copied:"):
+			inInputPacks = false
+			blobsCopied = strings.TrimSpace(strings.TrimPrefix(trimmedLine, "Blobs copied:"))
+		case strings.HasPrefix(trimmedLine, "Bytes read:"):
+			inInputPacks = false
+			bytesRead = strings.TrimSpace(strings.TrimPrefix(trimmedLine, "Bytes read:"))
+		case strings.HasPrefix(trimmedLine, "Bytes written:"):
+			inInputPacks = false
+			bytesWritten = strings.TrimSpace(strings.TrimPrefix(trimmedLine, "Bytes written:"))
+		case strings.HasPrefix(trimmedLine, "Input packs (") && strings.HasSuffix(trimmedLine, "):"):
+			inputCount = strings.TrimSuffix(strings.TrimPrefix(trimmedLine, "Input packs ("), "):")
+			inInputPacks = true
+		case inInputPacks && strings.HasPrefix(line, "  ") && strings.HasSuffix(trimmedLine, ".pack"):
+			inputPacks = append(inputPacks, trimmedLine)
+		default:
+			inInputPacks = false
 		}
 	}
 	if outputPack != "" {
 		return fmt.Sprintf("output_pack=%s input_packs=%s blobs=%s bytes_read=%s bytes_written=%s",
-			outputPack, inputPacks, blobsCopied, bytesRead, bytesWritten), outputPack
+			outputPack, inputCount, blobsCopied, bytesRead, bytesWritten), outputPack, inputPacks
 	}
-	return strings.Join(strings.Fields(trimmed), " "), ""
+	return strings.Join(strings.Fields(trimmed), " "), "", nil
 }
 
 func TestObjectFSTortureE2E(t *testing.T) {
@@ -1559,10 +1579,11 @@ echo "$h1 $h2"
 		// 10s scaled to 0 plus controller pod startup (~5-10s) stays below
 		// DefaultRPCTimeout (30s) so fsx survives the outage as a pause
 		// (outages exceeding 30s are covered by TestObjectFSControllerOutageE2E).
-		controllerOutageDuration    = 10 * time.Second
-		packCompactionMaxInputBytes = 1 << 20
-		packCompactionTargetBytes   = 64 << 20
-		packCompactionInterval      = 180 * time.Second
+		controllerOutageDuration        = 10 * time.Second
+		packCompactionMaxInputBytes     = 1 << 20
+		packCompactionTargetBytes       = 64 << 20
+		packCompactionInterval          = 180 * time.Second
+		packCompactionDeleteGracePeriod = 60 * time.Second
 	)
 
 	nextWalBufferKill := runStart.Add(45 * time.Second) // offset from controller kills
@@ -1582,12 +1603,7 @@ echo "$h1 $h2"
 	outageDone := false
 	snapshotDone := false
 	compactionsRun := 0
-	compactionsMerged := 0
-	uploadedSyncPacks := 0
-	uploadLogMarker := "ObjectFS volume " + volumeID + " uploaded sealed pack "
-	countUploadedSyncPacks := func(logs string) {
-		uploadedSyncPacks += strings.Count(logs, uploadLogMarker)
-	}
+	var mergedPasses []compactPassRecord
 
 	disruptionTicker := time.NewTicker(1 * time.Second)
 	defer disruptionTicker.Stop()
@@ -1615,7 +1631,7 @@ disruptionLoop:
 			}
 
 			// Disruption 6: Pack compaction (merges neighbouring small packs
-			// and deletes inputs once the output is verified).
+			// and deletes covered inputs on a later pass after the grace period).
 			if now.After(nextPackCompaction) {
 				compactStart := time.Now()
 				compactOutput, compactErr := h.RunInPod(
@@ -1630,7 +1646,7 @@ disruptionLoop:
 					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
 					t.Fatalf("Failed to compact packs: %v (out: %s)", compactErr, strings.TrimSpace(compactOutput))
 				}
-				compactSummary, outputPack := summarizeCompactPacksOutput(compactOutput)
+				compactSummary, outputPack, inputPacks := parseCompactPacksOutput(compactOutput)
 				compactionsRun++
 				if outputPack != "" {
 					wantPrefix := "packs/" + volumeID + "/"
@@ -1638,7 +1654,15 @@ disruptionLoop:
 						dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
 						t.Fatalf("Compacted output pack %q does not have expected prefix %q", outputPack, wantPrefix)
 					}
-					compactionsMerged++
+					if len(inputPacks) == 0 {
+						dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
+						t.Fatalf("Compacted output pack %q reported no input pack keys (out: %s)", outputPack, strings.TrimSpace(compactOutput))
+					}
+					mergedPasses = append(mergedPasses, compactPassRecord{
+						outputPack:  outputPack,
+						inputPacks:  inputPacks,
+						completedAt: time.Now(),
+					})
 				}
 				t.Logf("[%s] DISRUPTION: Pack compaction completed in %v: %s",
 					time.Now().Format("15:04:05"),
@@ -1694,7 +1718,6 @@ disruptionLoop:
 			// Checked before controller/wal-buffer kills so they cannot starve it.
 			if !outageDone && now.After(outageTriggerTime) {
 				outageDone = true
-				countUploadedSyncPacks(h.GetPodLogsByName("objectfs-controller-0", "default"))
 				saveController("before-scale-to-zero")
 				oldUID := getPodUID("objectfs-controller-0", "default")
 				t.Logf("[%s] DISRUPTION: Scaling objectfs-controller to 0 for %v (starting outage window)", time.Now().Format("15:04:05"), controllerOutageDuration)
@@ -1736,7 +1759,6 @@ disruptionLoop:
 
 			// Disruption 1: Force-kill objectfs-controller-0 (~90s)
 			if now.After(nextControllerKill) {
-				countUploadedSyncPacks(h.GetPodLogsByName("objectfs-controller-0", "default"))
 				saveController("before-kill")
 				t.Logf("[%s] DISRUPTION: Force-killing objectfs-controller-0", time.Now().Format("15:04:05"))
 				oldUID := getPodUID("objectfs-controller-0", "default")
@@ -1823,7 +1845,7 @@ disruptionLoop:
 	if fatalErr != nil {
 		t.Fatalf("%v", fatalErr)
 	}
-	if compactionsRun > 0 && compactionsMerged == 0 {
+	if compactionsRun > 0 && len(mergedPasses) == 0 {
 		dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
 		t.Fatalf("Expected pack compaction to merge packs for volume %s across %d pass(es), but 0 packs were merged", volumeID, compactionsRun)
 	}
@@ -2004,20 +2026,71 @@ spec:
 	}
 	t.Logf("Invariant 5: PASS (no unexpected container restarts and tree hashes are byte-identical across all nodes and fresh mount verifier; snapshot restore path pending #320)")
 
-	countUploadedSyncPacks(h.GetPodLogsByName("objectfs-controller-0", "default"))
-	if compactionsMerged > 0 {
-		remainingPacks, err := countVolumePacks(testCtx, h, pod1Name, volumeID)
+	// Verify deferred compaction cleanup directly against fakes3 once the oldest
+	// merged pass has matured past the delete grace period (+2s margin for
+	// second-precision LastModified timestamps). Run one final compaction pass
+	// after controller kills have stopped so cleanup is never left incomplete
+	// by a late controller restart.
+	const graceMargin = packCompactionDeleteGracePeriod + 2*time.Second
+	if len(mergedPasses) > 0 && time.Since(mergedPasses[0].completedAt) >= graceMargin {
+		finalCompactStart := time.Now()
+		finalOutput, finalErr := h.RunInPod(
+			"objectfs-admin-pod", "default",
+			"objectfsctl", "--server", "objectfs-controller:50051",
+			"blobs", "compact",
+			"--volume", volumeID,
+			"--max-input-pack-bytes", strconv.Itoa(packCompactionMaxInputBytes),
+			"--target-pack-bytes", strconv.Itoa(packCompactionTargetBytes),
+		)
+		if finalErr != nil {
+			dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
+			t.Fatalf("Final pack compaction failed: %v (out: %s)", finalErr, strings.TrimSpace(finalOutput))
+		}
+		finalSummary, finalOutputPack, finalInputPacks := parseCompactPacksOutput(finalOutput)
+		t.Logf("Final pack compaction completed in %v: %s", time.Since(finalCompactStart).Round(time.Millisecond), finalSummary)
+		if finalOutputPack != "" {
+			mergedPasses = append(mergedPasses, compactPassRecord{
+				outputPack:  finalOutputPack,
+				inputPacks:  finalInputPacks,
+				completedAt: time.Now(),
+			})
+		}
+
+		packsInStore, err := listVolumePacks(testCtx, h, pod1Name, volumeID)
 		if err != nil {
 			dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-			t.Fatalf("Failed to count packs under packs/%s/: %v", volumeID, err)
+			t.Fatalf("Failed to list packs under packs/%s/: %v", volumeID, err)
 		}
-		t.Logf("Pack compaction: %d packs remaining under packs/%s/ after %d sync pack uploads (%d/%d passes merged)",
-			remainingPacks, volumeID, uploadedSyncPacks, compactionsMerged, compactionsRun)
-		if remainingPacks >= uploadedSyncPacks {
-			dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-			t.Fatalf("Expected fewer packs under packs/%s/ (%d) than sync pack uploads (%d) after %d compaction pass(es)",
-				volumeID, remainingPacks, uploadedSyncPacks, compactionsMerged)
+
+		maturedInputs := make(map[string]struct{})
+		allInputs := make(map[string]struct{})
+		for _, pass := range mergedPasses {
+			for _, inputKey := range pass.inputPacks {
+				allInputs[inputKey] = struct{}{}
+			}
+			if finalCompactStart.Sub(pass.completedAt) >= graceMargin {
+				for _, inputKey := range pass.inputPacks {
+					maturedInputs[inputKey] = struct{}{}
+				}
+			}
 		}
+		for inputKey := range maturedInputs {
+			if _, stillPresent := packsInStore[inputKey]; stillPresent {
+				dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
+				t.Fatalf("Expected matured compacted input pack %s to be deleted from fakes3, but it is still present (%d packs remaining)", inputKey, len(packsInStore))
+			}
+		}
+		for _, pass := range mergedPasses {
+			if _, superseded := allInputs[pass.outputPack]; superseded {
+				continue
+			}
+			if _, present := packsInStore[pass.outputPack]; !present {
+				dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
+				t.Fatalf("Expected compacted output pack %s to be present in fakes3, but it is missing (%d packs remaining)", pass.outputPack, len(packsInStore))
+			}
+		}
+		t.Logf("Pack compaction verified against fakes3: %d matured input packs deleted, %d merged pass(es) checked, %d packs remaining under packs/%s/",
+			len(maturedInputs), len(mergedPasses), len(packsInStore), volumeID)
 	}
 
 	t.Logf("================================================================================")
