@@ -2032,6 +2032,12 @@ func (v *Volume) appendSyncRecordsLocked(
 		if mtime.IsZero() {
 			mtime = time.Now()
 		}
+		// Never move ctime backwards if metadata was already updated more recently
+		// than the staged write's timestamp.
+		ctime := mtime
+		if existingCtime := node.Row.GetCtime(); existingCtime != nil && existingCtime.AsTime().After(ctime) {
+			ctime = existingCtime.AsTime()
+		}
 
 		if newSize <= v.maxInlineLen && len(file.chunks) <= 1 {
 			var inlineData []byte
@@ -2056,7 +2062,7 @@ func (v *Volume) appendSyncRecordsLocked(
 			node.mutate(func(row *pb.Inode) {
 				row.ChunkSize = uint32(cs)
 				row.Mtime = timestamppb.New(mtime)
-				row.Ctime = timestamppb.New(mtime)
+				row.Ctime = timestamppb.New(ctime)
 				row.Size = newSize
 				row.ContentSha256 = fmt.Sprintf("%x", sha256.Sum256(inlineData))
 				row.Sha256 = ""
@@ -2105,7 +2111,7 @@ func (v *Volume) appendSyncRecordsLocked(
 			node.mutate(func(row *pb.Inode) {
 				row.ChunkSize = uint32(cs)
 				row.Mtime = timestamppb.New(mtime)
-				row.Ctime = timestamppb.New(mtime)
+				row.Ctime = timestamppb.New(ctime)
 				row.Size = newSize
 				row.ContentSha256 = ""
 				row.Sha256 = ""
@@ -3740,96 +3746,125 @@ func (v *Volume) GetAttr(ctx context.Context, inodeID uint64) (*pb.EntryAttr, er
 }
 
 func (v *Volume) SetAttr(ctx context.Context, inodeID uint64, mode *uint32, uid *uint32, gid *uint32, atime *time.Time, atimeNow bool, mtime *time.Time, mtimeNow bool, ctime *time.Time, ctimeNow bool) (*pb.EntryAttr, error) {
-	attr, waitFn, err := func() (*pb.EntryAttr, func(context.Context) error, error) {
-		if err := v.rejectMutation(); err != nil {
-			return nil, nil, err
+	v.mu.RLock()
+	inodeID = v.normalizeInodeID(inodeID)
+	v.mu.RUnlock()
+
+	modified := (mode != nil) || (uid != nil) || (gid != nil) || atimeNow || (atime != nil) || mtimeNow || (mtime != nil) || ctimeNow || (ctime != nil)
+
+	for {
+		var operation *pendingOperation
+		if modified {
+			var err error
+			// Drain staged or in-flight writes for this inode before committing
+			// attribute updates so a later sync cannot overwrite mtime or regress ctime.
+			operation, err = v.beginPendingInodeOperation(ctx, inodeID)
+			if err != nil {
+				return nil, err
+			}
 		}
-		v.mu.Lock()
-		defer v.mu.Unlock()
 
-		tx := v.beginTxLocked("SetAttr")
-
-		if err := v.checkBackpressureLocked(ctx); err != nil {
-			return nil, nil, err
+		attr, waitFn, err := v.setAttrAttempt(ctx, inodeID, mode, uid, gid, atime, atimeNow, mtime, mtimeNow, ctime, ctimeNow, modified)
+		if operation != nil {
+			v.stagingMu.Lock()
+			v.pending.completeLocked(operation)
+			v.stagingMu.Unlock()
 		}
-
-		inodeID = v.normalizeInodeID(inodeID)
-
-		node, err := v.getOrLoadInodeLocked(ctx, tx, inodeID)
+		if errors.Is(err, errPendingInodeData) {
+			continue
+		}
 		if err != nil {
-			return nil, nil, err
-		}
-
-		now := time.Now()
-		modified := (mode != nil) || (uid != nil) || (gid != nil) || atimeNow || (atime != nil) || mtimeNow || (mtime != nil) || ctimeNow || (ctime != nil)
-
-		if !modified {
-			attr, err := v.toEntryAttrLocked(ctx, tx, inodeID, "")
-			return attr, nil, err
-		}
-
-		node.mutate(func(row *pb.Inode) {
-			if mode != nil {
-				// keep setuid, setgid and sticky (07777), and the file-type bits untouched by chmod
-				row.Mode = (row.GetMode() & ^uint32(07777)) | (*mode & 07777)
-			}
-			if uid != nil {
-				row.Uid = *uid
-			}
-			if gid != nil {
-				row.Gid = *gid
-			}
-			if atimeNow {
-				row.Atime = timestamppb.New(now)
-			} else if atime != nil {
-				row.Atime = timestamppb.New(*atime)
-			}
-			if mtimeNow {
-				row.Mtime = timestamppb.New(now)
-			} else if mtime != nil {
-				row.Mtime = timestamppb.New(*mtime)
-			}
-
-			if ctimeNow {
-				row.Ctime = timestamppb.New(now)
-			} else if ctime != nil {
-				row.Ctime = timestamppb.New(*ctime)
-			} else {
-				row.Ctime = timestamppb.New(now)
-			}
-		})
-
-		if _, err := tx.Update(ctx, node.Row); err != nil {
-			return nil, nil, fmt.Errorf("failed to log inode update: %w", err)
-		}
-
-		commitSeq, err := v.commitTxLocked(ctx, tx)
-		if err != nil {
-			return nil, nil, fmt.Errorf("failed to commit setattr transaction: %w", err)
-		}
-
-		waitFn := v.makeMetadataWaitFn(commitSeq)
-
-		attr := v.toEntryAttr(node.Row, "", node.RedirectURL)
-		return attr, waitFn, nil
-	}()
-	if err != nil {
-		return nil, err
-	}
-	if waitFn != nil {
-		if err := waitFn(ctx); err != nil {
 			return nil, err
 		}
+		if waitFn != nil {
+			if err := waitFn(ctx); err != nil {
+				return nil, err
+			}
+		}
+		if v.broadcaster != nil {
+			v.broadcaster.Broadcast(v.volumeID, &pb.WatchVolumeResponse{
+				EventType:      pb.WatchEventType_EVENT_MODIFIED,
+				Attr:           attr,
+				Inode:          attr.GetInode().GetIno(),
+				StreamPosition: attr.GetStreamPosition(),
+			})
+		}
+		return attr, nil
 	}
-	if v.broadcaster != nil {
-		v.broadcaster.Broadcast(v.volumeID, &pb.WatchVolumeResponse{
-			EventType:      pb.WatchEventType_EVENT_MODIFIED,
-			Attr:           attr,
-			Inode:          attr.GetInode().GetIno(),
-			StreamPosition: attr.GetStreamPosition(),
-		})
+}
+
+func (v *Volume) setAttrAttempt(ctx context.Context, inodeID uint64, mode *uint32, uid *uint32, gid *uint32, atime *time.Time, atimeNow bool, mtime *time.Time, mtimeNow bool, ctime *time.Time, ctimeNow bool, modified bool) (*pb.EntryAttr, func(context.Context) error, error) {
+	if err := v.rejectMutation(); err != nil {
+		return nil, nil, err
 	}
-	return attr, nil
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	tx := v.beginTxLocked("SetAttr")
+
+	if err := v.checkBackpressureLocked(ctx); err != nil {
+		return nil, nil, err
+	}
+
+	node, err := v.getOrLoadInodeLocked(ctx, tx, inodeID)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if !modified {
+		attr, err := v.toEntryAttrLocked(ctx, tx, inodeID, "")
+		return attr, nil, err
+	}
+
+	if err := v.checkPendingClear(inodeID); err != nil {
+		return nil, nil, err
+	}
+
+	now := time.Now()
+	node.mutate(func(row *pb.Inode) {
+		if mode != nil {
+			// keep setuid, setgid and sticky (07777), and the file-type bits untouched by chmod
+			row.Mode = (row.GetMode() & ^uint32(07777)) | (*mode & 07777)
+		}
+		if uid != nil {
+			row.Uid = *uid
+		}
+		if gid != nil {
+			row.Gid = *gid
+		}
+		if atimeNow {
+			row.Atime = timestamppb.New(now)
+		} else if atime != nil {
+			row.Atime = timestamppb.New(*atime)
+		}
+		if mtimeNow {
+			row.Mtime = timestamppb.New(now)
+		} else if mtime != nil {
+			row.Mtime = timestamppb.New(*mtime)
+		}
+
+		if ctimeNow {
+			row.Ctime = timestamppb.New(now)
+		} else if ctime != nil {
+			row.Ctime = timestamppb.New(*ctime)
+		} else {
+			row.Ctime = timestamppb.New(now)
+		}
+	})
+
+	if _, err := tx.Update(ctx, node.Row); err != nil {
+		return nil, nil, fmt.Errorf("failed to log inode update: %w", err)
+	}
+
+	commitSeq, err := v.commitTxLocked(ctx, tx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to commit setattr transaction: %w", err)
+	}
+
+	waitFn := v.makeMetadataWaitFn(commitSeq)
+
+	attr := v.toEntryAttr(node.Row, "", node.RedirectURL)
+	return attr, waitFn, nil
 }
 
 // GetXAttr reads the value of the named extended attribute on inodeID.
@@ -6334,7 +6369,7 @@ func (v *Volume) effectiveChunkSizeLocked(row *pb.Inode) int64 {
 
 var errPendingInodeData = errors.New("inode has pending data")
 
-func (v *Volume) checkPendingClearForTruncate(inodeID uint64) error {
+func (v *Volume) checkPendingClear(inodeID uint64) error {
 	v.stagingMu.Lock()
 	defer v.stagingMu.Unlock()
 	if err := v.rejectMutationLocked(); err != nil {
@@ -6402,7 +6437,7 @@ func (v *Volume) truncateFileAttempt(ctx context.Context, inodeID uint64, size i
 		chunkSize := v.effectiveChunkSizeLocked(node.Row)
 
 		if size == 0 {
-			if err := v.checkPendingClearForTruncate(inodeID); err != nil {
+			if err := v.checkPendingClear(inodeID); err != nil {
 				return nil, nil, err
 			}
 			node.IsDirty = true
@@ -6441,7 +6476,7 @@ func (v *Volume) truncateFileAttempt(ctx context.Context, inodeID uint64, size i
 				missing = []chunkBlobRequest{request}
 				return nil, nil, nil
 			}
-			if err := v.checkPendingClearForTruncate(inodeID); err != nil {
+			if err := v.checkPendingClear(inodeID); err != nil {
 				return nil, nil, err
 			}
 			node.IsDirty = true
@@ -6491,7 +6526,7 @@ func (v *Volume) truncateFileAttempt(ctx context.Context, inodeID uint64, size i
 					hasLastChunkData = true
 				}
 			}
-			if err := v.checkPendingClearForTruncate(inodeID); err != nil {
+			if err := v.checkPendingClear(inodeID); err != nil {
 				return nil, nil, err
 			}
 			if node.Chunks == nil {
