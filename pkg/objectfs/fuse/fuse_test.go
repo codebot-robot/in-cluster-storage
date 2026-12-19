@@ -8128,3 +8128,105 @@ func TestSyncWithDiskCacheEvictsOnlySyncedInode(t *testing.T) {
 		t.Fatalf("expected unrelated clean fileB to remain cached after syncVolumeBlocking")
 	}
 }
+
+func TestFUSESetAttrPreservesUtimesAfterDirtyWrite(t *testing.T) {
+	client, cleanup := createTestClient(t)
+	defer cleanup()
+
+	volumeID := "vol-setattr-utimes-after-write"
+	writerFS := NewObjectFS(client, volumeID, pb.WriteMode_FSYNC, NewNodeCache(4*1024*1024))
+	cleanClientFS := NewObjectFS(client, volumeID, pb.WriteMode_FSYNC, NewNodeCache(4*1024*1024))
+	targetMtime := time.Date(2020, 1, 2, 3, 4, 5, 123456000, time.UTC)
+	payload := []byte("payload-written-before-utimes")
+
+	for _, testCase := range []struct {
+		name      string
+		flush     bool
+		setAttrFS *ObjectFS
+	}{
+		{name: "WriteThenSetAttrThenFsync", flush: false, setAttrFS: writerFS},
+		{name: "WriteFlushThenSetAttrThenFsync", flush: true, setAttrFS: writerFS},
+		{name: "StagedOnControllerThenCleanClientSetAttr", flush: true, setAttrFS: cleanClientFS},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			var createOut fuse.CreateOut
+			if status := writerFS.Create(nil, &fuse.CreateIn{
+				InHeader: fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID},
+				Mode:     0644,
+			}, testCase.name+".txt", &createOut); status != fuse.OK {
+				t.Fatalf("Create failed: %v", status)
+			}
+			fileID := createOut.EntryOut.NodeId
+			createCtime := time.Unix(int64(createOut.Attr.Ctime), int64(createOut.Attr.Ctimensec))
+
+			if written, status := writerFS.Write(nil, &fuse.WriteIn{
+				InHeader: fuse.InHeader{NodeId: fileID},
+				Offset:   0,
+			}, payload); status != fuse.OK || int(written) != len(payload) {
+				t.Fatalf("Write failed: written=%d status=%v", written, status)
+			}
+			if testCase.flush {
+				if status := writerFS.Flush(nil, &fuse.FlushIn{
+					InHeader: fuse.InHeader{NodeId: fileID},
+				}); status != fuse.OK {
+					t.Fatalf("Flush failed: %v", status)
+				}
+			}
+
+			var setAttrOut fuse.AttrOut
+			if status := testCase.setAttrFS.SetAttr(nil, &fuse.SetAttrIn{
+				SetAttrInCommon: fuse.SetAttrInCommon{
+					InHeader:  fuse.InHeader{NodeId: fileID},
+					Valid:     fuse.FATTR_MTIME,
+					Mtime:     uint64(targetMtime.Unix()),
+					Mtimensec: uint32(targetMtime.Nanosecond()),
+				},
+			}, &setAttrOut); status != fuse.OK {
+				t.Fatalf("SetAttr failed: %v", status)
+			}
+
+			gotSetMtime := time.Unix(int64(setAttrOut.Attr.Mtime), int64(setAttrOut.Attr.Mtimensec)).UTC()
+			if !gotSetMtime.Equal(targetMtime) {
+				t.Fatalf("SetAttr returned mtime=%v, want %v", gotSetMtime, targetMtime)
+			}
+			setAttrCtime := time.Unix(int64(setAttrOut.Attr.Ctime), int64(setAttrOut.Attr.Ctimensec))
+			if setAttrCtime.Before(createCtime) {
+				t.Fatalf("SetAttr ctime=%v regressed before create ctime=%v", setAttrCtime, createCtime)
+			}
+
+			if status := testCase.setAttrFS.Fsync(nil, &fuse.FsyncIn{
+				InHeader: fuse.InHeader{NodeId: fileID},
+			}); status != fuse.OK {
+				t.Fatalf("Fsync failed: %v", status)
+			}
+
+			var attrOut fuse.AttrOut
+			if status := testCase.setAttrFS.GetAttr(nil, &fuse.GetAttrIn{
+				InHeader: fuse.InHeader{NodeId: fileID},
+			}, &attrOut); status != fuse.OK {
+				t.Fatalf("GetAttr failed: %v", status)
+			}
+			gotMtime := time.Unix(int64(attrOut.Attr.Mtime), int64(attrOut.Attr.Mtimensec)).UTC()
+			if !gotMtime.Equal(targetMtime) {
+				t.Fatalf("GetAttr after Fsync mtime=%v, want %v", gotMtime, targetMtime)
+			}
+			gotCtime := time.Unix(int64(attrOut.Attr.Ctime), int64(attrOut.Attr.Ctimensec))
+			if gotCtime.Before(setAttrCtime) {
+				t.Fatalf("GetAttr after Fsync ctime=%v regressed before SetAttr ctime=%v", gotCtime, setAttrCtime)
+			}
+
+			readBuffer := make([]byte, len(payload))
+			readResult, status := testCase.setAttrFS.Read(nil, &fuse.ReadIn{
+				InHeader: fuse.InHeader{NodeId: fileID},
+				Size:     uint32(len(payload)),
+			}, readBuffer)
+			if status != fuse.OK {
+				t.Fatalf("Read failed: %v", status)
+			}
+			readBytes, status := readResult.Bytes(readBuffer)
+			if status != fuse.OK || !bytes.Equal(readBytes, payload) {
+				t.Fatalf("Read content=%q status=%v, want %q", readBytes, status, payload)
+			}
+		})
+	}
+}

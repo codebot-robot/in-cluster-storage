@@ -942,6 +942,29 @@ func (fs *ObjectFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *
 	hasOtherAttrs := input.Valid&(fuse.FATTR_MODE|fuse.FATTR_UID|fuse.FATTR_GID|fuse.FATTR_ATIME|fuse.FATTR_ATIME_NOW|fuse.FATTR_MTIME|fuse.FATTR_MTIME_NOW|fuse.FATTR_CTIME) != 0
 
 	if hasOtherAttrs {
+		// Flush and sync any locally dirty data for this inode before updating
+		// attributes so a later sync cannot overwrite the requested mtime (or
+		// move ctime backwards) and fillAttrOut reflects the updated attributes.
+		if fs.cache != nil && fs.cache.IsInodeDirty(input.NodeId) {
+			status := func() fuse.Status {
+				unlock := fs.lockInodeSync(input.NodeId)
+				defer unlock()
+
+				if !fs.cache.IsInodeDirty(input.NodeId) {
+					return fuse.OK
+				}
+				syncCtx, syncCancel := fs.makeSyncContext(cancel)
+				defer syncCancel()
+				if err := fs.syncAndFsyncLocked(syncCtx, input.NodeId, true, pb.FsyncRequest_SYNC_TRIGGER_BEFORE_OPERATION); err != nil {
+					return fs.grpcErrorToStatus(syncCtx, "SetAttr:Sync", err)
+				}
+				return fuse.OK
+			}()
+			if status != fuse.OK {
+				return status
+			}
+		}
+
 		request := &pb.SetAttrRequest{
 			VolumeId: fs.volumeID,
 			Inode:    input.NodeId,

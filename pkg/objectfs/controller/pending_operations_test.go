@@ -108,3 +108,107 @@ func TestTruncateDuringInFlightSync(t *testing.T) {
 		})
 	}
 }
+
+func TestSetAttrDuringInFlightSyncAndMonotonicCtime(t *testing.T) {
+	ctx := t.Context()
+	backend := newRecordingBackend(NewMemoryBackend())
+	gateEntered, gateRelease := make(chan struct{}, 1), make(chan struct{})
+	backend.setGate(gateEntered, gateRelease)
+	release := sync.OnceFunc(func() { close(gateRelease) })
+	defer release()
+
+	server := NewTestServer(t, backend)
+	volume, err := server.getOrCreateVolume(ctx, "setattr-inflight")
+	if err != nil {
+		t.Fatalf("getOrCreateVolume failed: %v", err)
+	}
+
+	targetFile, err := volume.CreateFile(ctx, &pb.CreateFileRequest{ParentInode: 1, Name: "target.bin", Mode: 0644})
+	if err != nil {
+		t.Fatalf("CreateFile target failed: %v", err)
+	}
+	targetInode := targetFile.GetInode().GetIno()
+
+	unrelatedFile, err := volume.CreateFile(ctx, &pb.CreateFileRequest{ParentInode: 1, Name: "unrelated.bin", Mode: 0644})
+	if err != nil {
+		t.Fatalf("CreateFile unrelated failed: %v", err)
+	}
+	unrelatedInode := unrelatedFile.GetInode().GetIno()
+
+	if _, _, _, err := volume.WriteFile(ctx, targetInode, 0, bytes.Repeat([]byte("X"), 200_000), pb.WriteMode_LAZY); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+
+	fsyncDone := make(chan error, 1)
+	go func() { fsyncDone <- volume.Fsync(ctx, targetInode) }()
+	select {
+	case <-gateEntered:
+	case err := <-fsyncDone:
+		t.Fatalf("Fsync returned before upload blocked: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for upload gate")
+	}
+
+	// SetAttr on an unrelated clean inode must not block on targetInode's in-flight sync.
+	unrelatedMode := uint32(0600)
+	if _, err := volume.SetAttr(ctx, unrelatedInode, &unrelatedMode, nil, nil, nil, false, nil, false, nil, false); err != nil {
+		t.Fatalf("SetAttr on unrelated clean inode failed: %v", err)
+	}
+
+	// SetAttr on targetInode must wait for the in-flight sync so explicit mtime is preserved.
+	explicitMtime := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	type setAttrResult struct {
+		attr *pb.EntryAttr
+		err  error
+	}
+	setAttrDone := make(chan setAttrResult, 1)
+	go func() {
+		attr, err := volume.SetAttr(ctx, targetInode, nil, nil, nil, nil, false, &explicitMtime, false, nil, false)
+		setAttrDone <- setAttrResult{attr: attr, err: err}
+	}()
+	select {
+	case result := <-setAttrDone:
+		t.Fatalf("SetAttr returned while targetInode sync was in flight: err=%v", result.err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	release()
+	if err := <-fsyncDone; err != nil {
+		t.Fatalf("Fsync failed: %v", err)
+	}
+	result := <-setAttrDone
+	if result.err != nil {
+		t.Fatalf("SetAttr failed: %v", result.err)
+	}
+	setAttrCtime := result.attr.GetInode().GetCtime().AsTime()
+
+	attr, err := volume.GetAttr(ctx, targetInode)
+	if err != nil {
+		t.Fatalf("GetAttr failed: %v", err)
+	}
+	if got := attr.GetInode().GetMtime().AsTime().UTC(); !got.Equal(explicitMtime) {
+		t.Fatalf("GetAttr mtime=%v, want %v", got, explicitMtime)
+	}
+	if got := attr.GetInode().GetCtime().AsTime(); got.Before(setAttrCtime) {
+		t.Fatalf("GetAttr ctime=%v regressed before SetAttr ctime=%v", got, setAttrCtime)
+	}
+
+	// Syncing a staged write whose timestamp is older than Inode.Ctime must not move ctime backwards.
+	futureCtime := time.Now().Add(1 * time.Hour).UTC().Truncate(time.Nanosecond)
+	if _, err := volume.SetAttr(ctx, unrelatedInode, nil, nil, nil, nil, false, nil, false, &futureCtime, false); err != nil {
+		t.Fatalf("SetAttr future ctime failed: %v", err)
+	}
+	if _, _, _, err := volume.WriteFile(ctx, unrelatedInode, 0, []byte("small-write"), pb.WriteMode_LAZY); err != nil {
+		t.Fatalf("WriteFile unrelated failed: %v", err)
+	}
+	if err := volume.Fsync(ctx, unrelatedInode); err != nil {
+		t.Fatalf("Fsync unrelated failed: %v", err)
+	}
+	afterSync, err := volume.GetAttr(ctx, unrelatedInode)
+	if err != nil {
+		t.Fatalf("GetAttr unrelated failed: %v", err)
+	}
+	if got := afterSync.GetInode().GetCtime().AsTime(); got.Before(futureCtime) {
+		t.Fatalf("sync regressed ctime: got %v, want >= %v", got, futureCtime)
+	}
+}
