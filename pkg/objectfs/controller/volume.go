@@ -177,6 +177,9 @@ const (
 	packUploading
 	packUploaded
 	packFailed
+	// packLocalOnly marks a sealed pack registered locally on a BLOB_DURABILITY_NONE
+	// volume; it is never uploaded to object storage or evicted by the pack cache evictor.
+	packLocalOnly
 )
 
 type packInfo struct {
@@ -306,6 +309,9 @@ type volumeSettings struct {
 
 	// walDurability controls the sync durability level for volume WAL streams.
 	walDurability pb.WalDurability
+
+	// blobDurability controls where blobs must be stored before metadata rows reference them.
+	blobDurability pb.BlobDurability
 }
 
 // volumeLimits groups construction-time timeouts and byte bounds.
@@ -335,6 +341,9 @@ func resolveEffectiveSettings(configured, defaults volumeSettings) volumeSetting
 	}
 	if effective.walDurability == pb.WalDurability_WAL_DURABILITY_UNSPECIFIED {
 		effective.walDurability = defaults.walDurability
+	}
+	if effective.blobDurability == pb.BlobDurability_BLOB_DURABILITY_UNSPECIFIED {
+		effective.blobDurability = defaults.blobDurability
 	}
 	return effective
 }
@@ -574,12 +583,22 @@ func WithWalDurability(durability pb.WalDurability) VolumeOption {
 	}
 }
 
+// WithBlobDurability sets the default blob durability level for the volume.
+func WithBlobDurability(durability pb.BlobDurability) VolumeOption {
+	return func(v *Volume) {
+		if durability != pb.BlobDurability_BLOB_DURABILITY_UNSPECIFIED {
+			v.defaults.blobDurability = durability
+		}
+	}
+}
+
 func withConfiguredVolumeInfo(info *pb.VolumeInfo) VolumeOption {
 	return func(v *Volume) {
 		v.configured = volumeSettings{
 			consistencyMode:    info.GetConsistencyMode(),
 			metadataDurability: info.GetMetadataDurability(),
 			walDurability:      info.GetWalDurability(),
+			blobDurability:     info.GetBlobDurability(),
 		}
 	}
 }
@@ -787,6 +806,7 @@ func NewVolume(volumeID string, backend ObjectStorageBackend, broadcaster *Event
 			consistencyMode:    pb.ConsistencyMode_STANDARD,
 			metadataDurability: pb.MetadataDurability_OPERATION,
 			walDurability:      pb.WalDurability_LOCAL,
+			blobDurability:     pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE,
 		},
 		limits: volumeLimits{
 			syncTimeout:        10 * time.Minute,
@@ -823,6 +843,9 @@ func NewVolume(volumeID string, backend ObjectStorageBackend, broadcaster *Event
 		opt(v)
 	}
 	v.recomputeEffectiveLocked()
+	if err := validateBlobDurability(v.effective.blobDurability); err != nil {
+		return nil, err
+	}
 
 	if v.localStorageDir == "" {
 		return nil, errors.New("volume requires local storage directory for metadata and write staging (use WithLocalStorageDir)")
@@ -1322,17 +1345,139 @@ func (v *Volume) now() time.Time {
 	return time.Now()
 }
 
-// putBlobs uploads blobs with a single pack seal time and returns that time in
+// putBlobs stores blobs with a single pack seal time and returns that time in
 // Unix nanoseconds (or 0 when no blob store is configured or blobs is empty).
+// On BLOB_DURABILITY_NONE volumes, blobs are written to a local sealed pack
+// and registered without uploading to object storage.
+// Requires v.mu held.
 func (v *Volume) putBlobs(ctx context.Context, blobs map[string]blob.ByteStream) (int64, error) {
 	if v.blobStore == nil || len(blobs) == 0 {
 		return 0, nil
 	}
 	packTime := v.now()
+	if v.effective.blobDurability == pb.BlobDurability_BLOB_DURABILITY_NONE {
+		if err := v.putBlobsLocalOnlyLocked(ctx, packTime, blobs); err != nil {
+			return 0, err
+		}
+		return packTime.UnixNano(), nil
+	}
 	if err := v.blobStore.PutBlobs(ctx, v.volumeID, packTime, blobs); err != nil {
 		return 0, err
 	}
 	return packTime.UnixNano(), nil
+}
+
+func (v *Volume) putBlobsLocalOnlyLocked(ctx context.Context, packTime time.Time, blobs map[string]blob.ByteStream) error {
+	if packTime.UnixNano() < 0 {
+		return fmt.Errorf("pack time %v must not precede the Unix epoch", packTime)
+	}
+	v.stagingMu.Lock()
+	if err := v.rejectMutationLocked(); err != nil {
+		v.stagingMu.Unlock()
+		return err
+	}
+	v.nextPackID++
+	packID := v.nextPackID
+	v.stagingMu.Unlock()
+
+	packPath := v.scratchPackPath(packID)
+	pack, err := blob.NewIncrementalPack(ctx, packPath, uint32(len(blobs)))
+	if err != nil {
+		return fmt.Errorf("failed creating local pack %s: %w", packPath, err)
+	}
+	cleanup := func() {
+		errutil.CloseAndLog(pack, "aborted local pack")
+		if removeErr := os.Remove(packPath); removeErr != nil && !os.IsNotExist(removeErr) {
+			scoped.Log(ctx).Error(removeErr, "failed removing aborted local pack", "path", packPath)
+		}
+	}
+	for _, stream := range blobs {
+		if err := stream.Rewind(); err != nil {
+			cleanup()
+			return fmt.Errorf("failed rewinding blob stream: %w", err)
+		}
+		data, err := io.ReadAll(stream)
+		if err != nil {
+			cleanup()
+			return fmt.Errorf("failed reading blob stream: %w", err)
+		}
+		if _, err := pack.Append(ctx, data); err != nil {
+			cleanup()
+			return fmt.Errorf("failed appending blob to local pack: %w", err)
+		}
+	}
+	if err := pack.Seal(ctx); err != nil {
+		cleanup()
+		return fmt.Errorf("failed sealing local pack: %w", err)
+	}
+	packHash, err := hashPackFile(packPath)
+	if err != nil {
+		cleanup()
+		return err
+	}
+	packKey := blob.PackKey(v.volumeID, packTime, packTime, packHash)
+
+	v.stagingMu.Lock()
+	if v.stagingClosed {
+		v.stagingMu.Unlock()
+		cleanup()
+		return ErrVolumeStopping
+	}
+	v.packs[packID] = &packInfo{
+		pack:     pack,
+		state:    packLocalOnly,
+		key:      packKey,
+		sealedAt: packTime,
+	}
+	v.stagingMu.Unlock()
+
+	v.blobStore.RegisterLocalPack(packKey, pack.Entries(), pack)
+	return nil
+}
+
+func hashPackFile(packPath string) (string, error) {
+	file, err := os.Open(packPath)
+	if err != nil {
+		return "", fmt.Errorf("failed to open sealed pack %s: %w", packPath, err)
+	}
+	defer errutil.CloseAndLog(file, "pack file")
+	hasher := sha256.New()
+	if _, err := io.Copy(hasher, file); err != nil {
+		return "", fmt.Errorf("failed hashing sealed pack %s: %w", packPath, err)
+	}
+	return hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
+func (v *Volume) registerLocalPackFile(ctx context.Context, packID uint64) (string, error) {
+	v.stagingMu.Lock()
+	info, ok := v.packs[packID]
+	var pack *blob.IncrementalPack
+	var sealedAt time.Time
+	if ok {
+		pack = info.pack
+		sealedAt = info.sealedAt
+	}
+	v.stagingMu.Unlock()
+	if !ok || pack == nil {
+		return "", fmt.Errorf("pack %d not found", packID)
+	}
+	if v.blobStore == nil {
+		return "", nil
+	}
+	if sealedAt.IsZero() {
+		return "", fmt.Errorf("pack %d has unset seal time", packID)
+	}
+	if sealedAt.UnixNano() < 0 {
+		return "", fmt.Errorf("pack %d seal time %v must not precede the Unix epoch", packID, sealedAt)
+	}
+	packHash, err := hashPackFile(v.scratchPackPath(packID))
+	if err != nil {
+		return "", err
+	}
+	packKey := blob.PackKey(v.volumeID, sealedAt, sealedAt, packHash)
+	v.blobStore.RegisterLocalPack(packKey, pack.Entries(), pack)
+	scoped.Log(ctx).Info("registered local pack", "volume", v.volumeID, "pack", packKey, "bytes", pack.ByteSize(), "entries", pack.Count())
+	return packKey, nil
 }
 
 func (v *Volume) sealActivePackLocked(ctx context.Context) error {
@@ -1351,7 +1496,7 @@ func (v *Volume) sealActivePackLocked(ctx context.Context) error {
 	return nil
 }
 
-func (v *Volume) uploadPacks(ctx context.Context, packIDsToUpload []uint64) (int64, int64, error) {
+func (v *Volume) uploadPacks(ctx context.Context, packIDsToUpload []uint64, blobDurability pb.BlobDurability) (int64, int64, error) {
 	uploadCtx, span := scoped.StartSpan(ctx, spanVolumeSyncUpload)
 	defer span.End()
 
@@ -1395,43 +1540,62 @@ func (v *Volume) uploadPacks(ctx context.Context, packIDsToUpload []uint64) (int
 				continue
 			}
 
-			if info.state != packUploaded {
-				packKey, err := v.uploadPackFile(uploadCtx, packID)
-				if err != nil {
+			if info.state != packUploaded && info.state != packLocalOnly {
+				if blobDurability == pb.BlobDurability_BLOB_DURABILITY_NONE {
+					packKey, err := v.registerLocalPackFile(uploadCtx, packID)
+					if err != nil {
+						return 0, 0, fmt.Errorf("failed to register local pack %d: %w", packID, err)
+					}
 					v.stagingMu.Lock()
 					if info, ok := v.packs[packID]; ok {
-						info.state = packFailed
-						if info.uploadError == nil {
-							info.uploadError = err
+						info.state = packLocalOnly
+						info.key = packKey
+						info.uploadError = nil
+					}
+					v.syncCond.Broadcast()
+					v.stagingMu.Unlock()
+				} else {
+					packKey, err := v.uploadPackFile(uploadCtx, packID)
+					if err != nil {
+						v.stagingMu.Lock()
+						if info, ok := v.packs[packID]; ok {
+							info.state = packFailed
+							if info.uploadError == nil {
+								info.uploadError = err
+							}
+						}
+						v.syncCond.Broadcast()
+						v.stagingMu.Unlock()
+						klog.Warningf("ObjectFS volume %s: sync upload failed for pack %s (id %d): %v", v.volumeID, packKey, packID, err)
+						return 0, 0, fmt.Errorf("failed to upload sealed pack %s: %w", packKey, err)
+					}
+
+					v.stagingMu.Lock()
+					if info, ok := v.packs[packID]; ok {
+						info.state = packUploaded
+						info.key = packKey
+						info.uploadError = nil
+						if v.server != nil && info.pack != nil {
+							v.server.addLocalPackCacheBytes(info.pack.ByteSize())
 						}
 					}
 					v.syncCond.Broadcast()
 					v.stagingMu.Unlock()
-					klog.Warningf("ObjectFS volume %s: sync upload failed for pack %s (id %d): %v", v.volumeID, packKey, packID, err)
-					return 0, 0, fmt.Errorf("failed to upload sealed pack %s: %w", packKey, err)
 				}
-
-				v.stagingMu.Lock()
-				if info, ok := v.packs[packID]; ok {
-					info.state = packUploaded
-					info.key = packKey
-					info.uploadError = nil
-					if v.server != nil && info.pack != nil {
-						v.server.addLocalPackCacheBytes(info.pack.ByteSize())
-					}
-				}
-				v.syncCond.Broadcast()
-				v.stagingMu.Unlock()
 			}
 
 			syncBytes += info.pack.ByteSize()
 			syncPacks++
 		}
 	} else {
+		doneState := packUploaded
+		if blobDurability == pb.BlobDurability_BLOB_DURABILITY_NONE {
+			doneState = packLocalOnly
+		}
 		v.stagingMu.Lock()
 		for _, packID := range packIDsToUpload {
 			if info, ok := v.packs[packID]; ok {
-				info.state = packUploaded
+				info.state = doneState
 				if info.pack != nil {
 					syncBytes += info.pack.ByteSize()
 					syncPacks++
@@ -1440,7 +1604,6 @@ func (v *Volume) uploadPacks(ctx context.Context, packIDsToUpload []uint64) (int
 		}
 		v.stagingMu.Unlock()
 	}
-
 	return syncBytes, syncPacks, nil
 }
 
@@ -1781,7 +1944,7 @@ func (v *Volume) executeSyncLocked(ctx context.Context, trigger pb.FsyncRequest_
 	var packIDsToUpload []uint64
 	packTimes := make(map[uint64]int64, len(v.packs))
 	for packID, info := range v.packs {
-		if info.state != packUploaded {
+		if info.state != packUploaded && info.state != packLocalOnly {
 			packIDsToUpload = append(packIDsToUpload, packID)
 		}
 		if v.blobStore != nil && !info.sealedAt.IsZero() {
@@ -1793,7 +1956,7 @@ func (v *Volume) executeSyncLocked(ctx context.Context, trigger pb.FsyncRequest_
 	})
 	v.stagingMu.Unlock()
 
-	syncBytes, syncPacks, err := v.uploadPacks(syncCtx, packIDsToUpload)
+	syncBytes, syncPacks, err := v.uploadPacks(syncCtx, packIDsToUpload, v.BlobDurability())
 	if err != nil {
 		return 0, v.finishRealSync(operation, snapshotSeq, err, snapshotFiles, 0, inodeFilter)
 	}
@@ -2282,6 +2445,35 @@ func (v *Volume) PersistWalDurability(ctx context.Context, durability pb.WalDura
 		info.WalDurability = durability
 		return changed
 	}, func() { v.configured.walDurability = durability })
+}
+
+// BlobDurability returns the effective blob durability level for this volume.
+// Reads effective.blobDurability; takes v.mu for reading.
+func (v *Volume) BlobDurability() pb.BlobDurability {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return v.effective.blobDurability
+}
+
+// StoredBlobDurability returns the blob durability level stored in the volume's info row,
+// or BLOB_DURABILITY_UNSPECIFIED if no level has been stored.
+// Reads configured.blobDurability; takes v.mu for reading.
+func (v *Volume) StoredBlobDurability() pb.BlobDurability {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return v.configured.blobDurability
+}
+
+// PersistBlobDurability validates and updates the volume's blob durability level in volumeinfo.json and in memory.
+func (v *Volume) PersistBlobDurability(ctx context.Context, durability pb.BlobDurability) error {
+	if err := validateBlobDurability(durability); err != nil {
+		return err
+	}
+	return v.updateVolumeInfoSetting(ctx, func(info *pb.VolumeInfo) bool {
+		changed := info.BlobDurability != durability
+		info.BlobDurability = durability
+		return changed
+	}, func() { v.configured.blobDurability = durability })
 }
 
 func (v *Volume) commitTxLocked(ctx context.Context, tx *sds.Tx) (uint64, error) {
@@ -4911,7 +5103,7 @@ func (v *Volume) startPackUploadLocked(packID uint64) {
 		info.state = packUploaded
 		return
 	}
-	if info.state == packUploading || info.state == packUploaded {
+	if info.state == packUploading || info.state == packUploaded || info.state == packLocalOnly {
 		return
 	}
 	info.state = packUploading
@@ -5009,7 +5201,9 @@ func (v *Volume) appendChunkLocked(ctx context.Context, data []byte) (stagedChun
 		v.slotSeals++
 		v.activePack = nil
 		klog.Infof("ObjectFS volume %s: sealed pack %d (%d entries) on slot cap", v.volumeID, sealedPackID, entryCount)
-		v.startPackUploadLocked(sealedPackID)
+		if v.effective.blobDurability != pb.BlobDurability_BLOB_DURABILITY_NONE {
+			v.startPackUploadLocked(sealedPackID)
+		}
 	}
 
 	return ref, nil

@@ -21,6 +21,7 @@ import (
 	"sort"
 	"time"
 
+	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"go.opentelemetry.io/otel/attribute"
 )
@@ -89,6 +90,10 @@ func (s *Server) collectEvictablePackCandidates(ctx context.Context) []evictable
 		if ctx.Err() != nil {
 			return nil
 		}
+		// BLOB_DURABILITY_NONE packs have no object-store backing copy to fall back to.
+		if volume.BlobDurability() == pb.BlobDurability_BLOB_DURABILITY_NONE {
+			continue
+		}
 		volume.stagingMu.Lock()
 		for packID, packInfo := range volume.packs {
 			if packInfo.state == packUploaded && packInfo.liveReferences <= 0 {
@@ -128,6 +133,9 @@ func (s *Server) collectEvictablePackCandidates(ctx context.Context) []evictable
 // Returns whether the pack was evicted, the evicted byte count, and whether the target is reached (signaling the pass can stop).
 // Requires no locks held upon entry.
 func (s *Server) evictCandidatePack(ctx context.Context, candidate evictablePackCandidate) (evicted bool, evictedBytes int64, targetReached bool) {
+	if candidate.volume.BlobDurability() == pb.BlobDurability_BLOB_DURABILITY_NONE {
+		return false, 0, false
+	}
 	candidate.volume.stagingMu.Lock()
 	defer candidate.volume.stagingMu.Unlock()
 
