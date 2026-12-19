@@ -1394,7 +1394,15 @@ func (s *Server) WriteFile(ctx context.Context, req *pb.WriteFileRequest) (*pb.W
 func (s *Server) TruncateFile(ctx context.Context, req *pb.TruncateFileRequest) (*pb.TruncateFileResponse, error) {
 	return withVolume(ctx, s, req.GetVolumeId(),
 		func(volume *Volume) (*pb.TruncateFileResponse, error) {
-			attr, err := volume.TruncateFile(ctx, req.GetInode(), req.GetSize())
+			var (
+				attr *pb.EntryAttr
+				err  error
+			)
+			if req.GetGrowOnly() {
+				attr, err = volume.GrowFile(ctx, req.GetInode(), req.GetSize())
+			} else {
+				attr, err = volume.TruncateFile(ctx, req.GetInode(), req.GetSize())
+			}
 			if err != nil {
 				if rpcErr := checkRPCErr(err); rpcErr != nil {
 					return nil, rpcErr

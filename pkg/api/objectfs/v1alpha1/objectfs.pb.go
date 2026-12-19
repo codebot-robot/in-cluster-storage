@@ -1811,10 +1811,14 @@ func (x *WriteFileResponse) GetStreamPosition() uint64 {
 }
 
 type TruncateFileRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	VolumeId      string                 `protobuf:"bytes,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
-	Inode         uint64                 `protobuf:"varint,2,opt,name=inode,proto3" json:"inode,omitempty"`
-	Size          int64                  `protobuf:"varint,3,opt,name=size,proto3" json:"size,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	VolumeId string                 `protobuf:"bytes,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
+	Inode    uint64                 `protobuf:"varint,2,opt,name=inode,proto3" json:"inode,omitempty"`
+	Size     int64                  `protobuf:"varint,3,opt,name=size,proto3" json:"size,omitempty"`
+	// When true, only extend the file if its current size is smaller than size;
+	// if the file is already at least size bytes, leave it untouched and return
+	// its current attributes.
+	GrowOnly      bool `protobuf:"varint,4,opt,name=grow_only,json=growOnly,proto3" json:"grow_only,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1868,6 +1872,13 @@ func (x *TruncateFileRequest) GetSize() int64 {
 		return x.Size
 	}
 	return 0
+}
+
+func (x *TruncateFileRequest) GetGrowOnly() bool {
+	if x != nil {
+		return x.GrowOnly
+	}
+	return false
 }
 
 type TruncateFileResponse struct {
@@ -6833,11 +6844,12 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\bmod_time\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\amodTime\x12\x14\n" +
 	"\x05error\x18\x04 \x01(\x05R\x05error\x12#\n" +
 	"\rstaging_epoch\x18\x05 \x01(\x03R\fstagingEpoch\x12'\n" +
-	"\x0fstream_position\x18\x06 \x01(\x04R\x0estreamPosition\"\\\n" +
+	"\x0fstream_position\x18\x06 \x01(\x04R\x0estreamPosition\"y\n" +
 	"\x13TruncateFileRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x14\n" +
 	"\x05inode\x18\x02 \x01(\x04R\x05inode\x12\x12\n" +
-	"\x04size\x18\x03 \x01(\x03R\x04size\"\x87\x01\n" +
+	"\x04size\x18\x03 \x01(\x03R\x04size\x12\x1b\n" +
+	"\tgrow_only\x18\x04 \x01(\bR\bgrowOnly\"\x87\x01\n" +
 	"\x14TruncateFileResponse\x120\n" +
 	"\x04attr\x18\x01 \x01(\v2\x1c.objectfs.v1alpha1.EntryAttrR\x04attr\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\x05R\x05error\x12'\n" +
