@@ -2179,10 +2179,10 @@ func (s *Server) pruneCatalogCache(listed map[string]string) {
 
 func validateBlobDurability(durability pb.BlobDurability) error {
 	switch durability {
-	case pb.BlobDurability_BLOB_DURABILITY_NONE, pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE:
+	case pb.BlobDurability_BLOB_DURABILITY_NONE,
+		pb.BlobDurability_BLOB_DURABILITY_LOCAL,
+		pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE:
 		return nil
-	case pb.BlobDurability_BLOB_DURABILITY_LOCAL:
-		return errors.New("blob durability local is not yet implemented")
 	default:
 		return fmt.Errorf("unsupported blob durability %v", durability)
 	}

@@ -109,9 +109,6 @@ func (c *CSIController) CreateVolume(ctx context.Context, req *csi.CreateVolumeR
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	if blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL {
-		return nil, status.Error(codes.Unimplemented, `blob-durability "local" is not yet implemented`)
-	}
 
 	// Initialize the volume in the server
 	volume, err := c.server.getOrCreateVolume(ctx, volumeID)
