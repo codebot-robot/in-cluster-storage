@@ -900,3 +900,33 @@ func TestEpoch_DroppedHelloAckBehavesCleanly(t *testing.T) {
 		}
 	})
 }
+
+func TestStreamEpoch(t *testing.T) {
+	ctx := t.Context()
+
+	connectingStream := &streamImpl{state: stateConnecting{}}
+	if got := connectingStream.Epoch(); got != 0 {
+		t.Fatalf("connecting stream Epoch() = %d, want 0", got)
+	}
+
+	harness := startRealBufferHarness(t, ctx)
+	streamID := uuid.New()
+
+	streamA := openTestStream(t, streamID, harness.dialOptions, WithClientID("client-A"))
+	epochA := streamA.Epoch()
+	if epochA == 0 {
+		t.Fatal("expected non-zero Epoch() on remote stream A")
+	}
+	if err := streamA.Close(); err != nil {
+		t.Fatalf("streamA.Close() failed: %v", err)
+	}
+	if got := streamA.Epoch(); got != 0 {
+		t.Fatalf("closed streamA Epoch() = %d, want 0", got)
+	}
+
+	streamB := openTestStream(t, streamID, harness.dialOptions, WithClientID("client-B"))
+	epochB := streamB.Epoch()
+	if epochB != epochA+1 {
+		t.Fatalf("streamB.Epoch() = %d, want %d (epochA+1)", epochB, epochA+1)
+	}
+}

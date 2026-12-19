@@ -163,6 +163,9 @@ type Stream interface {
 	Tail(ctx context.Context, fromSeq uint64) (iter.Seq2[uint64, []byte], error)
 	// Degraded returns any fatal, unrecoverable stream error encountered by the stream.
 	Degraded() *DegradedError
+	// Epoch returns the server-issued writer epoch from stateReady, or 0 for
+	// local-only streams or handles that have not reached stateReady.
+	Epoch() uint64
 	Close() error
 }
 
@@ -842,6 +845,17 @@ func (s *streamImpl) Degraded() *DegradedError {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.state.DegradedError()
+}
+
+// Epoch returns the server-issued writer epoch from stateReady, or 0 for
+// local-only streams or handles that have not reached stateReady.
+func (s *streamImpl) Epoch() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if ready, ok := s.state.(stateReady); ok {
+		return ready.epoch
+	}
+	return 0
 }
 
 // setStateLocked moves the stream to next, wakes Append callers blocked on the
