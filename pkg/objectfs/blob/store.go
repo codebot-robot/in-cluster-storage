@@ -225,6 +225,21 @@ func PackKey(volumeID string, first, last time.Time, hash string) string {
 	return path.Join("packs", volumeID, fmt.Sprintf("%019d-%019d-%s.pack", first.UnixNano(), last.UnixNano(), hash))
 }
 
+// RegisterLocalPack indexes a sealed local packfile and retains localPack for
+// immediate local reads without uploading it to object storage.
+// If localPack is non-nil, its last-read timestamp is initialized and it is
+// retained in localPacks until UnregisterLocalPack is called.
+func (s *Store) RegisterLocalPack(packKey string, entries []BlobEntry, localPack *IncrementalPack) {
+	s.mu.Lock()
+	s.indexPackLocked(packKey, VersionV2, entries)
+	s.recordPackRangeLocked(packKey)
+	if localPack != nil {
+		localPack.RecordRead(s.now())
+		s.localPacks[packKey] = localPack
+	}
+	s.mu.Unlock()
+}
+
 // UnregisterLocalPack removes local pack retention for the given key.
 func (s *Store) UnregisterLocalPack(key string) {
 	s.mu.Lock()
@@ -232,28 +247,29 @@ func (s *Store) UnregisterLocalPack(key string) {
 	s.mu.Unlock()
 }
 
-// PutPackFile uploads an already-constructed packfile stream to object storage at packKey and indexes its entries.
-// If localPack is non-nil, it is retained for local reads to avoid round-tripping through object storage.
-func (s *Store) PutPackFile(ctx context.Context, packKey string, stream ByteStream, entries []BlobEntry, localPack *IncrementalPack) error {
+// UploadPackFile uploads an already-constructed packfile stream to object storage at packKey
+// without modifying in-memory pack indexes or local pack retention.
+// If packKey is already retained in localPacks, its last-read timestamp is updated to the upload time.
+func (s *Store) UploadPackFile(ctx context.Context, packKey string, stream ByteStream) error {
 	if _, err := s.backend.PutObject(ctx, "", packKey, stream); err != nil {
 		return fmt.Errorf("failed to write packfile %s to backend: %w", packKey, err)
 	}
-	s.mu.Lock()
-	s.packIndexes[packKey] = entries
-	s.recordPackRangeLocked(packKey)
+	s.mu.RLock()
+	localPack := s.localPacks[packKey]
+	s.mu.RUnlock()
 	if localPack != nil {
 		localPack.RecordRead(s.now())
-		s.localPacks[packKey] = localPack
 	}
-	for _, entry := range entries {
-		s.shaToLocation[entry.SHA256Hex()] = BlobLocation{
-			IsStandalone: false,
-			PackKey:      packKey,
-			PackVersion:  VersionV2,
-			Entry:        entry,
-		}
+	return nil
+}
+
+// PutPackFile uploads an already-constructed packfile stream to object storage at packKey and indexes its entries.
+// If localPack is non-nil, it is retained for local reads to avoid round-tripping through object storage.
+func (s *Store) PutPackFile(ctx context.Context, packKey string, stream ByteStream, entries []BlobEntry, localPack *IncrementalPack) error {
+	if err := s.UploadPackFile(ctx, packKey, stream); err != nil {
+		return err
 	}
-	s.mu.Unlock()
+	s.RegisterLocalPack(packKey, entries, localPack)
 	return nil
 }
 
@@ -776,6 +792,11 @@ func (s *Store) listVolumePacks(ctx context.Context, volumeID string) error {
 		delete(s.volumePacks, volumeID)
 	} else {
 		s.volumePacks[volumeID] = ranges
+	}
+	for packKey := range s.localPacks {
+		if parsedVolume, _, ok := parsePackKey(packKey); ok && parsedVolume == volumeID {
+			s.recordPackRangeLocked(packKey)
+		}
 	}
 	s.mu.Unlock()
 	return nil

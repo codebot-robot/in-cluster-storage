@@ -1994,3 +1994,137 @@ func TestStore_ZeroLengthBlobInMiddleOfPack(t *testing.T) {
 		}
 	}
 }
+
+type packCallCountingBackend struct {
+	ObjectStorageBackend
+	putCalls atomic.Int64
+	getCalls atomic.Int64
+	putErr   error
+}
+
+func (b *packCallCountingBackend) PutObject(ctx context.Context, volumeID, key string, stream ByteStream) (ObjectVersion, error) {
+	b.putCalls.Add(1)
+	if b.putErr != nil {
+		return ObjectVersion{}, b.putErr
+	}
+	return b.ObjectStorageBackend.PutObject(ctx, volumeID, key, stream)
+}
+
+func (b *packCallCountingBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) (ObjectVersion, error) {
+	b.getCalls.Add(1)
+	return b.ObjectStorageBackend.GetObject(ctx, volumeID, key, offset, length, writer)
+}
+
+type testClockFunc func() time.Time
+
+func (f testClockFunc) Now() time.Time { return f() }
+
+func TestStore_RegisterLocalPackAndUploadPackFile(t *testing.T) {
+	ctx := t.Context()
+	const volumeID = "vol-local-pack"
+	packTime := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	uploadTime := packTime.Add(5 * time.Second)
+
+	packPath := filepath.Join(t.TempDir(), "sealed.pack")
+	pack, err := NewIncrementalPack(ctx, packPath, 4)
+	if err != nil {
+		t.Fatalf("NewIncrementalPack: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := pack.Close(); closeErr != nil {
+			t.Errorf("pack.Close: %v", closeErr)
+		}
+	})
+
+	payloads := [][]byte{[]byte("local-pack-blob-1"), []byte("local-pack-blob-2")}
+	entries := make([]BlobEntry, len(payloads))
+	for i, payload := range payloads {
+		if entries[i], err = pack.Append(ctx, payload); err != nil {
+			t.Fatalf("pack.Append(%d): %v", i, err)
+		}
+	}
+	if err := pack.Seal(ctx); err != nil {
+		t.Fatalf("pack.Seal: %v", err)
+	}
+	packBytes, err := os.ReadFile(packPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", packPath, err)
+	}
+	packKey := PackKey(volumeID, packTime, packTime, fmt.Sprintf("%x", sha256.Sum256(packBytes)))
+
+	currentTime := packTime
+	backend := &packCallCountingBackend{ObjectStorageBackend: newTestMemoryBackend()}
+	store := NewStore(backend, DefaultLargeBlobThreshold)
+	store.SetClock(testClockFunc(func() time.Time { return currentTime }))
+
+	assertRead := func(stream ByteStream, readErr error, want []byte) {
+		t.Helper()
+		if readErr != nil {
+			t.Fatalf("read blob failed: %v", readErr)
+		}
+		got, err := io.ReadAll(stream)
+		if closeErr := stream.Close(); err != nil || closeErr != nil || !bytes.Equal(got, want) {
+			t.Fatalf("read=%v close=%v got=%q want=%q", err, closeErr, got, want)
+		}
+	}
+
+	store.RegisterLocalPack(packKey, pack.Entries(), pack)
+	if !pack.LastRead().Equal(packTime) {
+		t.Fatalf("LastRead = %v, want %v", pack.LastRead(), packTime)
+	}
+	for i, payload := range payloads {
+		shaHex := entries[i].SHA256Hex()
+		stream, err := store.GetBlob(ctx, shaHex)
+		assertRead(stream, err, payload)
+		stream, err = store.GetBlobByPackTime(ctx, volumeID, shaHex, packTime.UnixNano())
+		assertRead(stream, err, payload)
+	}
+	if backend.putCalls.Load() != 0 || backend.getCalls.Load() != 0 {
+		t.Fatalf("backend calls during local reads: put=%d get=%d, want 0/0", backend.putCalls.Load(), backend.getCalls.Load())
+	}
+
+	// A miss triggers listVolumePacks; local pack ranges must remain available for local reads.
+	missingSHA := fmt.Sprintf("%x", sha256.Sum256([]byte("missing-blob")))
+	if _, err := store.GetBlobByPackTime(ctx, volumeID, missingSHA, packTime.UnixNano()); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetBlobByPackTime(missing) err = %v, want ErrNotFound", err)
+	}
+	getsBeforeRecheck := backend.getCalls.Load()
+	stream, err := store.GetBlobByPackTime(ctx, volumeID, entries[0].SHA256Hex(), packTime.UnixNano())
+	assertRead(stream, err, payloads[0])
+	if got := backend.getCalls.Load() - getsBeforeRecheck; got != 0 {
+		t.Fatalf("GetObject calls after relist = %d, want 0", got)
+	}
+
+	// Deferred upload persists the pack to object storage and updates LastRead.
+	currentTime = uploadTime
+	if err := store.UploadPackFile(ctx, packKey, NewByteStreamFromBytes(packBytes)); err != nil {
+		t.Fatalf("UploadPackFile: %v", err)
+	}
+	if backend.putCalls.Load() != 1 || !pack.LastRead().Equal(uploadTime) {
+		t.Fatalf("after UploadPackFile: putCalls=%d lastRead=%v", backend.putCalls.Load(), pack.LastRead())
+	}
+
+	// After unregistering and closing the local pack, reads fall back to object storage.
+	store.UnregisterLocalPack(packKey)
+	if err := pack.Close(); err != nil {
+		t.Fatalf("pack.Close: %v", err)
+	}
+	getsBeforeFallback := backend.getCalls.Load()
+	stream, err = store.GetBlobByPackTime(ctx, volumeID, entries[1].SHA256Hex(), packTime.UnixNano())
+	assertRead(stream, err, payloads[1])
+	if backend.getCalls.Load() <= getsBeforeFallback {
+		t.Fatalf("expected backend GetObject after UnregisterLocalPack")
+	}
+
+	// PutPackFile still registers nothing when upload fails.
+	failingStore := NewStore(&packCallCountingBackend{
+		ObjectStorageBackend: newTestMemoryBackend(),
+		putErr:               errors.New("injected upload failure"),
+	}, DefaultLargeBlobThreshold)
+	if err := failingStore.PutPackFile(ctx, packKey, NewByteStreamFromBytes(packBytes), pack.Entries(), nil); err == nil {
+		t.Fatal("PutPackFile succeeded despite upload error")
+	}
+	if _, err := failingStore.GetBlob(ctx, entries[0].SHA256Hex()); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetBlob after failed PutPackFile err = %v, want ErrNotFound", err)
+	}
+}
