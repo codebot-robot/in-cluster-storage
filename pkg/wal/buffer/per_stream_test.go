@@ -961,8 +961,8 @@ func TestBufferRestart_ReadsOnlyUncoveredSegments(t *testing.T) {
 	if srv2.lastFlushedPosition != 120 {
 		t.Errorf("expected lastFlushedPosition 120, got %d", srv2.lastFlushedPosition)
 	}
-	if stA := mustGetOrCreateStream(t, ctx, srv2, streamIDA); stA.witnessSeq != 100 {
-		t.Errorf("expected stream A witnessSeq 100, got %d", stA.witnessSeq)
+	if witnessSeqA, _ := streamWatermarks(t, ctx, srv2, streamIDA); witnessSeqA != 100 {
+		t.Errorf("expected stream A witnessSeq 100, got %d", witnessSeqA)
 	}
 	if srv2.streams[streamIDB.String()].witnessSeq != 20 {
 		t.Errorf("expected stream B witnessSeq 20, got %d", srv2.streams[streamIDB.String()].witnessSeq)
@@ -1340,9 +1340,8 @@ func TestCoverage_IndependentOfStreamCount(t *testing.T) {
 	// On restart on dataDir2:
 	// Verify that contacting an idle stream discovers its sealed state
 	idleID := streamIDs[1]
-	st := mustGetOrCreateStream(t, ctx, srvFresh, idleID)
-	if st.witnessSeq != 1 {
-		t.Errorf("expected idle stream witnessSeq 1 after discovery, got %d", st.witnessSeq)
+	if witnessSeq, _ := streamWatermarks(t, ctx, srvFresh, idleID); witnessSeq != 1 {
+		t.Errorf("expected idle stream witnessSeq 1 after discovery, got %d", witnessSeq)
 	}
 }
 
@@ -1691,22 +1690,28 @@ func TestServerStreams_BlockedWaiterPinsEntry(t *testing.T) {
 		t.Fatalf("seal failed: %v", err)
 	}
 
-	st := mustGetOrCreateStream(t, ctx, srv, streamID)
+	const clientID = "test-client"
+	state, _, _, sessionEpoch, err := srv.attachSession(ctx, streamID, 0, clientID)
+	if err != nil {
+		t.Fatalf("attachSession(%s) failed: %v", streamID, err)
+	}
 
-	// Block a goroutine in st.cond.Wait() with st.waiters incremented
+	// Block a goroutine in state.cond.Wait() with state.waiters incremented while
+	// the session still pins state, then detach so only state.waiters > 0 pins it.
 	ready := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		st.mu.Lock()
-		st.waiters++
+		state.mu.Lock()
+		state.waiters++
 		close(ready)
-		st.cond.Wait()
-		st.waiters--
-		st.mu.Unlock()
+		state.cond.Wait()
+		state.waiters--
+		state.mu.Unlock()
 	}()
 
 	<-ready
+	srv.detachSession(ctx, streamID, state, sessionEpoch, clientID, true)
 
 	// Run idle passes: stream has no pending records and is uploaded, but is pinned by the waiter
 	srv.streamStore.checkSealsAndGC(ctx)
@@ -1717,9 +1722,9 @@ func TestServerStreams_BlockedWaiterPinsEntry(t *testing.T) {
 	}
 
 	// Wake the waiter and wait for goroutine to exit
-	st.mu.Lock()
-	st.cond.Broadcast()
-	st.mu.Unlock()
+	state.mu.Lock()
+	state.cond.Broadcast()
+	state.mu.Unlock()
 	<-done
 
 	// Now that waiter has exited (waiters == 0), the next idle pass must evict it
@@ -1754,13 +1759,16 @@ func TestServerStreams_AttachedHandlerPinsEntry(t *testing.T) {
 		t.Fatalf("seal failed: %v", err)
 	}
 
-	st := mustGetOrCreateStream(t, ctx, srv, streamID)
-
 	// Attach handler without any goroutine in Wait (waiters == 0)
-	st.mu.Lock()
-	st.attachments++
-	waiters := st.waiters
-	st.mu.Unlock()
+	const clientID = "test-client"
+	state, _, _, sessionEpoch, err := srv.attachSession(ctx, streamID, 0, clientID)
+	if err != nil {
+		t.Fatalf("attachSession(%s) failed: %v", streamID, err)
+	}
+
+	state.mu.Lock()
+	waiters := state.waiters
+	state.mu.Unlock()
 
 	if waiters != 0 {
 		t.Fatalf("expected waiters == 0, got %d", waiters)
@@ -1775,10 +1783,8 @@ func TestServerStreams_AttachedHandlerPinsEntry(t *testing.T) {
 		t.Fatalf("expected stream to remain pinned while handler is attached, got stream count %d", count)
 	}
 
-	// Detach handler
-	st.mu.Lock()
-	st.attachments--
-	st.mu.Unlock()
+	// Detach handler cleanly so no holder/grace period keeps the stream pinned
+	srv.detachSession(ctx, streamID, state, sessionEpoch, clientID, true)
 
 	// After detaching (attachments == 0, waiters == 0), the next idle pass must evict it
 	srv.streamStore.checkSealsAndGC(ctx)
@@ -1947,12 +1953,7 @@ func TestServerStreams_ReconnectAfterEvictionReportsWatermarks(t *testing.T) {
 		t.Fatalf("seal failed: %v", err)
 	}
 
-	stBefore := mustGetOrCreateStream(t, ctx, srv, streamID)
-	stBefore.mu.Lock()
-	witnessBefore := stBefore.witnessSeq
-	s3Before := stBefore.s3Seq
-	stBefore.mu.Unlock()
-
+	witnessBefore, s3Before := streamWatermarks(t, ctx, srv, streamID)
 	if witnessBefore != 5 || s3Before != 5 {
 		t.Fatalf("expected pre-eviction watermarks (5, 5), got (%d, %d)", witnessBefore, s3Before)
 	}
@@ -1965,16 +1966,16 @@ func TestServerStreams_ReconnectAfterEvictionReportsWatermarks(t *testing.T) {
 		t.Fatalf("expected stream to be evicted from server map, got count %d", count)
 	}
 
-	// Reconnect: getOrCreateStream discovers sealed state and rebuilds streamState
-	stAfter := mustGetOrCreateStream(t, ctx, srv, streamID)
+	// Reconnect: attachSession discovers sealed state and rebuilds streamState
+	const clientID = "test-client"
+	stateAfter, witnessAfter, s3After, sessionEpoch, err := srv.attachSession(ctx, streamID, 0, clientID)
+	if err != nil {
+		t.Fatalf("attachSession(%s) failed: %v", streamID, err)
+	}
+	defer srv.detachSession(ctx, streamID, stateAfter, sessionEpoch, clientID, true)
 	if count := srv.StreamCount(); count != 1 {
 		t.Fatalf("expected server streams map to hold 1 entry after reconnect, got %d", count)
 	}
-
-	stAfter.mu.Lock()
-	witnessAfter := stAfter.witnessSeq
-	s3After := stAfter.s3Seq
-	stAfter.mu.Unlock()
 
 	if witnessAfter != witnessBefore || s3After != s3Before {
 		t.Fatalf("expected reconnected watermarks (%d, %d) equal to pre-eviction (%d, %d)",
@@ -2000,7 +2001,9 @@ func TestServerStreams_AttachSessionDuringEvictionAttachedToMapState(t *testing.
 	// 1. Synchronous ordering: idle stream in map, attachSession then evictIdleStreams.
 	// The attached session must pin the streamState in Server.streams against eviction.
 	streamID := uuid.New()
-	_ = mustGetOrCreateStream(t, ctx, server, streamID)
+	if err := server.ensureStream(ctx, streamID); err != nil {
+		t.Fatalf("ensureStream(%s) failed: %v", streamID, err)
+	}
 
 	state, _, _, epoch, err := server.attachSession(ctx, streamID, 0, "client-1")
 	if err != nil {
@@ -2038,7 +2041,9 @@ func TestServerStreams_AttachSessionDuringEvictionAttachedToMapState(t *testing.
 	// and a subsequent attachSession for the same stream must return the same state.
 	for i := 0; i < 50; i++ {
 		concurrentStreamID := uuid.New()
-		_ = mustGetOrCreateStream(t, ctx, server, concurrentStreamID)
+		if err := server.ensureStream(ctx, concurrentStreamID); err != nil {
+			t.Fatalf("ensureStream(%s) failed: %v", concurrentStreamID, err)
+		}
 
 		var (
 			attached      *streamState
@@ -2106,17 +2111,15 @@ func TestServerStreams_InFlightRecordPinsStateAgainstEviction(t *testing.T) {
 	})
 
 	streamID := uuid.New()
-	_ = mustGetOrCreateStream(t, ctx, server, streamID)
-
 	state, _, _, epoch, err := server.attachSession(ctx, streamID, 0, "client-1")
 	if err != nil {
 		t.Fatalf("attachSession failed: %v", err)
 	}
-	server.detachSession(ctx, streamID, state, epoch, "client-1", false)
 
 	state.mu.Lock()
 	state.inFlight = 1
 	state.mu.Unlock()
+	server.detachSession(ctx, streamID, state, epoch, "client-1", false)
 
 	// (1) A stream state with one record accounted as in flight and no attached
 	// sessions is kept by evictIdleStreams.

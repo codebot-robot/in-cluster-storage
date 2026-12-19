@@ -958,28 +958,27 @@ func streamListingStatus(ctx context.Context, streamID uuid.UUID, err error) err
 	return status.Error(codes.Internal, "failed to load stream state")
 }
 
-// getOrCreateStream finds or creates the stream state for streamID, loading
-// the stream's sealed files first. It fails if the stream has never been
-// listed in this process and the listing fails.
-func (s *Server) getOrCreateStream(ctx context.Context, streamID uuid.UUID) (*streamState, error) {
+// ensureStream discovers the stream's sealed files and ensures its state in
+// s.streams has watermarks at least as high as the discovered remote state.
+// It fails if the stream has never been listed in this process and the listing fails.
+func (s *Server) ensureStream(ctx context.Context, streamID uuid.UUID) error {
 	var uploadedTo uint64
 	if s.streamStore != nil {
 		var err error
 		uploadedTo, err = s.streamStore.EnsureDiscovered(ctx, streamID)
 		if err != nil {
-			return nil, streamListingStatus(ctx, streamID, err)
+			return streamListingStatus(ctx, streamID, err)
 		}
 	}
 
 	s.mu.Lock()
 	state := s.getOrCreateStreamLocked(streamID, uploadedTo)
-	s.mu.Unlock()
-
 	state.mu.Lock()
 	state.raiseWatermarksLocked(uploadedTo)
 	state.mu.Unlock()
+	s.mu.Unlock()
 
-	return state, nil
+	return nil
 }
 
 // attachSession attaches an Append session to its stream state after enforcing
@@ -2193,7 +2192,7 @@ func (s *Server) SealStreams(ctx context.Context) error {
 
 // SealStream seals and uploads a specific stream with records.
 func (s *Server) SealStream(ctx context.Context, streamID uuid.UUID) error {
-	if _, err := s.getOrCreateStream(ctx, streamID); err != nil {
+	if err := s.ensureStream(ctx, streamID); err != nil {
 		return err
 	}
 	_, err := s.streamStore.SealStream(ctx, streamID)
@@ -2207,7 +2206,7 @@ func (s *Server) TrimStreamHistory(ctx context.Context, streamID uuid.UUID, trim
 }
 
 func (s *Server) tailPerStream(ctx context.Context, streamID uuid.UUID, req *pb.TailRequest, stream pb.WalBuffer_TailServer) error {
-	if _, err := s.getOrCreateStream(ctx, streamID); err != nil {
+	if err := s.ensureStream(ctx, streamID); err != nil {
 		return err
 	}
 	fromSeq := req.FromStreamSeq

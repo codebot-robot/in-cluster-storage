@@ -122,14 +122,27 @@ func startTestServerWithBatchDelay(t *testing.T, backend objectstore.Backend, da
 	return server, listener.Addr().String(), cleanup
 }
 
-// mustGetOrCreateStream gets or creates the stream state and fails the test on error.
-func mustGetOrCreateStream(t *testing.T, ctx context.Context, server *Server, streamID uuid.UUID) *streamState {
+// streamWatermarks ensures streamID is discovered and returns its current
+// witness and S3 watermarks without retaining a *streamState reference.
+func streamWatermarks(t *testing.T, ctx context.Context, server *Server, streamID uuid.UUID) (witnessSeq, s3Seq uint64) {
 	t.Helper()
-	state, err := server.getOrCreateStream(ctx, streamID)
-	if err != nil {
-		t.Fatalf("getOrCreateStream(%s) failed: %v", streamID, err)
+	var uploadedTo uint64
+	if server.streamStore != nil {
+		var err error
+		uploadedTo, err = server.streamStore.EnsureDiscovered(ctx, streamID)
+		if err != nil {
+			t.Fatalf("EnsureDiscovered(%s) failed: %v", streamID, err)
+		}
 	}
-	return state
+	server.mu.Lock()
+	state := server.getOrCreateStreamLocked(streamID, uploadedTo)
+	state.mu.Lock()
+	state.raiseWatermarksLocked(uploadedTo)
+	witnessSeq = state.witnessSeq
+	s3Seq = state.s3Seq
+	state.mu.Unlock()
+	server.mu.Unlock()
+	return witnessSeq, s3Seq
 }
 
 func appendDirectRecord(t *testing.T, server *Server, streamID uuid.UUID, streamSeq uint64, payload []byte) {
@@ -646,7 +659,6 @@ func TestTailMemoryBounded(t *testing.T) {
 	})
 
 	streamID := uuid.New()
-	st := mustGetOrCreateStream(t, ctx, srv, streamID)
 
 	const recordCount = 2000
 	errCh := make(chan error, 1)
@@ -675,10 +687,7 @@ func TestTailMemoryBounded(t *testing.T) {
 		t.Errorf("expected 0 unflushed records in memory after flush, got %d", unflushedLen)
 	}
 
-	st.mu.Lock()
-	witnessSeq := st.witnessSeq
-	st.mu.Unlock()
-
+	witnessSeq, _ := streamWatermarks(t, ctx, srv, streamID)
 	if witnessSeq != recordCount {
 		t.Errorf("expected witness watermark %d, got %d", recordCount, witnessSeq)
 	}

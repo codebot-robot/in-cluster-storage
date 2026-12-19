@@ -408,7 +408,18 @@ func TestAppend_RefusedSessionItemsInLaterBatchNotAccepted(t *testing.T) {
 	defer cleanup()
 
 	streamID := uuid.New()
-	streamState := mustGetOrCreateStream(t, ctx, server, streamID)
+	const clientID = "test-client"
+	streamState, _, _, sessionEpoch, err := server.attachSession(ctx, streamID, 0, clientID)
+	if err != nil {
+		t.Fatalf("attachSession(%s) failed: %v", streamID, err)
+	}
+	detached := false
+	defer func() {
+		if !detached {
+			server.detachSession(ctx, streamID, streamState, sessionEpoch, clientID, true)
+		}
+	}()
+
 	streamState.mu.Lock()
 	streamState.inFlight = 3
 	streamState.mu.Unlock()
@@ -416,8 +427,8 @@ func TestAppend_RefusedSessionItemsInLaterBatchNotAccepted(t *testing.T) {
 	var sessionError atomic.Pointer[error]
 	// Batch 1 accepts 1 and refuses 5, marking this session rejected.
 	server.commitItems(ctx, []incomingItem{
-		{streamID: streamID, streamSeq: 1, payload: []byte("record-1"), sessionError: &sessionError},
-		{streamID: streamID, streamSeq: 5, payload: []byte("record-5"), sessionError: &sessionError},
+		{streamID: streamID, streamSeq: 1, payload: []byte("record-1"), epoch: sessionEpoch, sessionError: &sessionError},
+		{streamID: streamID, streamSeq: 5, payload: []byte("record-5"), epoch: sessionEpoch, sessionError: &sessionError},
 	})
 	if rejectedError := sessionError.Load(); rejectedError == nil {
 		t.Fatal("expected sessionError after batch 1 gap")
@@ -427,7 +438,7 @@ func TestAppend_RefusedSessionItemsInLaterBatchNotAccepted(t *testing.T) {
 
 	// Batch 2 arrives later with head+1 (2) from the same refused session and must not be accepted.
 	server.commitItems(ctx, []incomingItem{
-		{streamID: streamID, streamSeq: 2, payload: []byte("record-2-stale"), sessionError: &sessionError},
+		{streamID: streamID, streamSeq: 2, payload: []byte("record-2-stale"), epoch: sessionEpoch, sessionError: &sessionError},
 	})
 
 	streamState.mu.Lock()
@@ -435,6 +446,9 @@ func TestAppend_RefusedSessionItemsInLaterBatchNotAccepted(t *testing.T) {
 	inFlight := streamState.inFlight
 	ackNeeded := streamState.ackNeeded
 	streamState.mu.Unlock()
+
+	server.detachSession(ctx, streamID, streamState, sessionEpoch, clientID, true)
+	detached = true
 
 	if witnessSeq != 1 {
 		t.Fatalf("expected witness watermark 1 after later batch from refused session, got %d", witnessSeq)
@@ -632,14 +646,9 @@ func TestAppend_FailedWriteLeavesHeadUnchangedAndRefusesNext(t *testing.T) {
 		_ = handleOne.listener.Close()
 	})
 
-	streamState := mustGetOrCreateStream(t, ctx, handleOne.srv, streamID)
-	streamState.mu.Lock()
-	if streamState.witnessSeq != 1 {
-		witnessSeq := streamState.witnessSeq
-		streamState.mu.Unlock()
+	if witnessSeq, _ := streamWatermarks(t, ctx, handleOne.srv, streamID); witnessSeq != 1 {
 		t.Fatalf("expected witnessSeq to remain 1 after failed write of 2, got %d", witnessSeq)
 	}
-	streamState.mu.Unlock()
 
 	if err := os.Remove(blockingPath); err != nil {
 		t.Fatalf("os.Remove(%s) failed: %v", blockingPath, err)

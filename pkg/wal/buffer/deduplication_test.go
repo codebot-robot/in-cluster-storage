@@ -19,6 +19,7 @@ package buffer
 import (
 	"bytes"
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -119,26 +120,46 @@ func TestAppend_DuplicateSplitAcrossBatches(t *testing.T) {
 	streamID := uuid.New()
 	appendDirectRecord(t, server, streamID, 1, []byte("record-1"))
 
-	streamState := mustGetOrCreateStream(t, ctx, server, streamID)
+	const clientID = "test-client"
+	streamState, _, _, sessionEpoch, err := server.attachSession(ctx, streamID, 0, clientID)
+	if err != nil {
+		t.Fatalf("attachSession(%s) failed: %v", streamID, err)
+	}
+	released := false
+	defer func() {
+		server.detachSession(ctx, streamID, streamState, sessionEpoch, clientID, released)
+	}()
+
 	streamState.mu.Lock()
 	streamState.inFlight++
 	streamState.mu.Unlock()
 
+	var sessionError atomic.Pointer[error]
 	server.incomingChan <- incomingItem{
-		streamID:  streamID,
-		streamSeq: 1,
-		payload:   []byte("record-1-duplicate"),
+		streamID:     streamID,
+		streamSeq:    1,
+		payload:      []byte("record-1-duplicate"),
+		epoch:        sessionEpoch,
+		sessionError: &sessionError,
 	}
 
 	streamState.mu.Lock()
-	for streamState.inFlight > 0 && server.stopCtx.Err() == nil {
+	for streamState.inFlight > 0 && server.stopCtx.Err() == nil && sessionError.Load() == nil {
 		streamState.cond.Wait()
 	}
+	ackNeeded := streamState.ackNeeded
 	commitError := context.Cause(server.stopCtx)
 	streamState.mu.Unlock()
 	if commitError != nil {
 		t.Fatalf("commit failed: %v", commitError)
 	}
+	if rejectedError := sessionError.Load(); rejectedError != nil {
+		t.Fatalf("duplicate append refused: %v", *rejectedError)
+	}
+	if !ackNeeded {
+		t.Fatal("expected duplicate batch to set ackNeeded rather than be discarded")
+	}
+	released = true
 
 	assertStoredRecord(t, server, 1)
 }
