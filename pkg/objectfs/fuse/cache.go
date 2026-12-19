@@ -895,6 +895,20 @@ func (c *NodeCache) InvalidateIfNotDirty(inode uint64) {
 	c.nextGenerationLocked(inode)
 }
 
+// EvictIfClean drops inode from cache if it has no uncommitted local mutations.
+// Unlike InvalidateIfNotDirty, it does not advance the inode generation because
+// it is used for RAM reclamation after a local sync rather than remote
+// invalidation.
+func (c *NodeCache) EvictIfClean(inode uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if entry, ok := c.entries[inode]; ok && !entry.Dirty() {
+		c.curBytes -= entryBytes(entry)
+		delete(c.entries, inode)
+	}
+}
+
 func (c *NodeCache) InvalidateAllClean() {
 	c.mu.Lock()
 	defer c.mu.Unlock()

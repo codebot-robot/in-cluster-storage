@@ -422,3 +422,52 @@ func TestNodeCacheWriteAtRequiresBase(t *testing.T) {
 		t.Fatalf("unexpected chunk 0 bytes after WriteAt with supplied base")
 	}
 }
+
+func TestNodeCacheEvictIfClean(t *testing.T) {
+	cache := NewNodeCache(1 << 20)
+	now := time.Now()
+	const (
+		inodeA uint64 = 70
+		inodeB uint64 = 71
+		inodeC uint64 = 72
+	)
+
+	cache.Put(inodeA, []byte("clean-a"), now, "sha-a")
+	cache.Put(inodeB, []byte("clean-b"), now, "sha-b")
+	if _, ok := cache.WriteAt(inodeC, 0, []byte("dirty-c"), 0, ChunkBase{}, now); !ok {
+		t.Fatalf("WriteAt for inodeC failed")
+	}
+
+	generationA := cache.GetGeneration(inodeA)
+	generationB := cache.GetGeneration(inodeB)
+
+	cache.EvictIfClean(inodeA)
+	cache.EvictIfClean(inodeC)
+
+	if _, ok := cache.Get(inodeA); ok {
+		t.Fatalf("expected clean inode %d to be evicted", inodeA)
+	}
+	if got := cache.GetGeneration(inodeA); got != generationA {
+		t.Fatalf("expected EvictIfClean not to advance generation for inode %d: got %d, want %d", inodeA, got, generationA)
+	}
+
+	entryB, ok := cache.Get(inodeB)
+	if !ok || string(entryB.Data) != "clean-b" {
+		t.Fatalf("expected clean inode %d to remain cached, got ok=%v data=%q", inodeB, ok, string(entryB.Data))
+	}
+	if got := cache.GetGeneration(inodeB); got != generationB {
+		t.Fatalf("expected generation for inode %d to remain %d, got %d", inodeB, generationB, got)
+	}
+
+	if _, ok := cache.GetDirty(inodeC); !ok {
+		t.Fatalf("expected dirty inode %d to remain cached and dirty", inodeC)
+	}
+
+	// Evicting clean state for RAM reclamation must not reject a write base captured at the same generation.
+	if _, ok := cache.WriteAt(inodeA, 0, []byte("X"), 7, ChunkBase{
+		Chunks:     map[int][]byte{0: []byte("clean-a")},
+		Generation: generationA,
+	}, now); !ok {
+		t.Fatalf("expected WriteAt with generation captured before EvictIfClean to succeed")
+	}
+}

@@ -2360,13 +2360,20 @@ func (fs *ObjectFS) pushDirtyChunksToStaging(ctx context.Context, inode uint64) 
 // completeSync records the stream position acknowledged by a sync RPC before
 // marking pushed chunk runs clean, preserving the invariant that an inode is
 // either dirty or has KnownPosition >= event.StreamPosition at every instant.
+// When a disk blob cache is configured, it also evicts the synced inode's
+// clean RAM entry so memory is reclaimed without disturbing other inodes.
 func (fs *ObjectFS) completeSync(inode uint64, position uint64, runs [][]int, generations map[int]Generation) {
-	if fs.cache != nil && position > 0 {
-		fs.cache.RecordPosition(inode, position)
-	}
-	for _, run := range runs {
-		for _, idx := range run {
-			fs.cache.MarkChunkClean(inode, idx, generations[idx])
+	if fs.cache != nil {
+		if position > 0 {
+			fs.cache.RecordPosition(inode, position)
+		}
+		for _, run := range runs {
+			for _, idx := range run {
+				fs.cache.MarkChunkClean(inode, idx, generations[idx])
+			}
+		}
+		if fs.diskCache != nil {
+			fs.cache.EvictIfClean(inode)
 		}
 	}
 	fs.invalidateManifest(inode)
@@ -2434,9 +2441,6 @@ func (fs *ObjectFS) syncVolumeBlocking(ctx context.Context, trigger pb.FsyncRequ
 	for _, item := range allUncleaned {
 		fs.completeSync(item.inode, resp.GetStreamPosition(), item.runs, item.gens)
 	}
-	if fs.diskCache != nil {
-		fs.cache.InvalidateAllClean()
-	}
 	return nil
 }
 
@@ -2495,9 +2499,6 @@ func (fs *ObjectFS) syncVolumeNonBlocking(ctx context.Context, trigger pb.FsyncR
 
 	for _, item := range allUncleaned {
 		fs.completeSync(item.inode, resp.GetStreamPosition(), item.runs, item.gens)
-	}
-	if fs.diskCache != nil {
-		fs.cache.InvalidateAllClean()
 	}
 	return nil
 }
@@ -2591,9 +2592,6 @@ func (fs *ObjectFS) syncClosedInodes(ctx context.Context) error {
 					return syscall.Errno(retryResp.GetError())
 				}
 				fs.completeSync(item.inode, retryResp.GetStreamPosition(), newRuns, newGens)
-				if fs.diskCache != nil {
-					fs.cache.InvalidateAllClean()
-				}
 				return nil
 			}
 			if resp.GetError() != 0 {
@@ -2601,9 +2599,6 @@ func (fs *ObjectFS) syncClosedInodes(ctx context.Context) error {
 			}
 
 			fs.completeSync(item.inode, resp.GetStreamPosition(), item.runs, item.gens)
-			if fs.diskCache != nil {
-				fs.cache.InvalidateAllClean()
-			}
 			return nil
 		})
 	}
@@ -2663,9 +2658,6 @@ func (fs *ObjectFS) syncAndFsyncLocked(ctx context.Context, inode uint64, blocki
 			return syscall.Errno(retryResp.GetError())
 		}
 		fs.completeSync(inode, retryResp.GetStreamPosition(), newRuns, newGens)
-		if fs.diskCache != nil {
-			fs.cache.InvalidateAllClean()
-		}
 		return nil
 	}
 	if resp.GetError() != 0 {
@@ -2673,9 +2665,6 @@ func (fs *ObjectFS) syncAndFsyncLocked(ctx context.Context, inode uint64, blocki
 	}
 
 	fs.completeSync(inode, resp.GetStreamPosition(), runs, chunkGens)
-	if fs.diskCache != nil {
-		fs.cache.InvalidateAllClean()
-	}
 	return nil
 }
 
