@@ -182,14 +182,27 @@ const (
 	packLocalOnly
 )
 
+const (
+	// localUploadInitialBackoff is the initial retry delay after a failed
+	// background upload of a BLOB_DURABILITY_LOCAL pack.
+	localUploadInitialBackoff = 50 * time.Millisecond
+	// localUploadMaxBackoff caps exponential retry backoff for failed
+	// background uploads of BLOB_DURABILITY_LOCAL packs.
+	localUploadMaxBackoff = 30 * time.Second
+)
+
 type packInfo struct {
-	pack            *blob.IncrementalPack
-	liveReferences  int
-	state           packState
-	key             string
-	sealedAt        time.Time
-	directorySynced bool
-	uploadError     error
+	pack                 *blob.IncrementalPack
+	liveReferences       int
+	stagedReferenceBytes int64
+	unuploadedBytes      int64
+	state                packState
+	key                  string
+	sealedAt             time.Time
+	directorySynced      bool
+	localDurable         bool
+	localPersisting      bool
+	uploadError          error
 }
 
 // syncInfo records the outcome and completion time of a sync operation.
@@ -401,13 +414,14 @@ type Volume struct {
 	cancelUpload    context.CancelFunc
 
 	// Lock order: mu must be acquired before stagingMu. Nothing may acquire mu (for reading or writing) while holding stagingMu.
-	stagingMu     sync.Mutex
-	stagingEpoch  int64
-	stagingSeq    uint64
-	stagedFiles   map[uint64]*stagedFile
-	stagedBytes   int64
-	lastSyncError map[uint64]error
-	pending       pendingOperations
+	stagingMu           sync.Mutex
+	stagingEpoch        int64
+	stagingSeq          uint64
+	stagedFiles         map[uint64]*stagedFile
+	stagedBytes         int64
+	unuploadedPackBytes int64
+	lastSyncError       map[uint64]error
+	pending             pendingOperations
 
 	coalesce    syncCoalesceState
 	closeTimer  *time.Timer
@@ -881,6 +895,10 @@ func (v *Volume) deletePackLocked(ctx context.Context, packID uint64) {
 	if !ok {
 		return
 	}
+	if info.unuploadedBytes > 0 {
+		v.subtractUnuploadedPackBytesLocked(info.unuploadedBytes)
+		info.unuploadedBytes = 0
+	}
 	if info.state == packUploaded && info.pack != nil && v.server != nil {
 		v.server.subLocalPackCacheBytes(ctx, info.pack.ByteSize())
 	}
@@ -916,9 +934,14 @@ func (v *Volume) deletePackLocked(ctx context.Context, packID uint64) {
 	delete(v.packs, packID)
 }
 
-func (v *Volume) dropPackReferenceLocked(packID uint64) {
+func (v *Volume) dropPackReferenceLocked(packID uint64, chunkLength int64) {
 	if info, ok := v.packs[packID]; ok {
 		info.liveReferences--
+		info.stagedReferenceBytes -= chunkLength
+		if info.stagedReferenceBytes < 0 {
+			info.stagedReferenceBytes = 0
+		}
+		v.reconcilePackUnuploadedBytesLocked(info)
 		if info.liveReferences <= 0 && info.state == packUploaded && v.server != nil {
 			v.server.evictor.wakeEvictor()
 		}
@@ -1370,15 +1393,18 @@ func (v *Volume) now() time.Time {
 // putBlobs stores blobs with a single pack seal time and returns that time in
 // Unix nanoseconds (or 0 when no blob store is configured or blobs is empty).
 // On BLOB_DURABILITY_NONE volumes, blobs are written to a local sealed pack
-// and registered without uploading to object storage.
+// and registered without uploading to object storage. On BLOB_DURABILITY_LOCAL
+// volumes, blobs are fsynced to a local sealed pack, registered immediately,
+// and queued for background upload to object storage.
 // Requires v.mu held.
 func (v *Volume) putBlobs(ctx context.Context, blobs map[string]blob.ByteStream) (int64, error) {
 	if v.blobStore == nil || len(blobs) == 0 {
 		return 0, nil
 	}
 	packTime := v.now()
-	if v.effective.blobDurability == pb.BlobDurability_BLOB_DURABILITY_NONE {
-		if err := v.putBlobsLocalOnlyLocked(ctx, packTime, blobs); err != nil {
+	blobDurability := v.effective.blobDurability
+	if blobDurability == pb.BlobDurability_BLOB_DURABILITY_NONE || blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL {
+		if err := v.putBlobsLocalLocked(ctx, packTime, blobs, blobDurability); err != nil {
 			return 0, err
 		}
 		return packTime.UnixNano(), nil
@@ -1389,7 +1415,24 @@ func (v *Volume) putBlobs(ctx context.Context, blobs map[string]blob.ByteStream)
 	return packTime.UnixNano(), nil
 }
 
-func (v *Volume) putBlobsLocalOnlyLocked(ctx context.Context, packTime time.Time, blobs map[string]blob.ByteStream) error {
+func openAndHashPackFile(packPath string) (*os.File, string, error) {
+	file, err := os.Open(packPath)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to open sealed pack %s: %w", packPath, err)
+	}
+	hasher := sha256.New()
+	if _, err := io.Copy(hasher, file); err != nil {
+		errutil.CloseAndLog(file, "pack file")
+		return nil, "", fmt.Errorf("failed hashing sealed pack %s: %w", packPath, err)
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		errutil.CloseAndLog(file, "pack file")
+		return nil, "", fmt.Errorf("failed seeking sealed pack %s: %w", packPath, err)
+	}
+	return file, hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
+func (v *Volume) putBlobsLocalLocked(ctx context.Context, packTime time.Time, blobs map[string]blob.ByteStream, blobDurability pb.BlobDurability) error {
 	if packTime.UnixNano() < 0 {
 		return fmt.Errorf("pack time %v must not precede the Unix epoch", packTime)
 	}
@@ -1402,64 +1445,102 @@ func (v *Volume) putBlobsLocalOnlyLocked(ctx context.Context, packTime time.Time
 	packID := v.nextPackID
 	v.stagingMu.Unlock()
 
+	isLocalDurability := blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL
+	pack, packKey, sealedPath, err := v.buildSealedLocalPackFile(ctx, packID, packTime, blobs, isLocalDurability)
+	if err != nil {
+		return err
+	}
+
+	v.stagingMu.Lock()
+	if v.stagingClosed {
+		v.stagingMu.Unlock()
+		errutil.CloseAndLog(pack, "aborted local pack")
+		if removeErr := os.Remove(sealedPath); removeErr != nil && !os.IsNotExist(removeErr) {
+			scoped.Log(ctx).Error(removeErr, "failed removing aborted local pack", "path", sealedPath)
+		}
+		return ErrVolumeStopping
+	}
+	state := packLocalOnly
+	if isLocalDurability {
+		state = packNotStarted
+	}
+	info := &packInfo{
+		pack:            pack,
+		state:           state,
+		key:             packKey,
+		sealedAt:        packTime,
+		directorySynced: isLocalDurability,
+		localDurable:    isLocalDurability,
+	}
+	v.packs[packID] = info
+	v.blobStore.RegisterLocalPack(packKey, pack.Entries(), pack)
+	if isLocalDurability {
+		v.reconcilePackUnuploadedBytesLocked(info)
+		v.startPackUploadLocked(packID, blobDurability)
+	}
+	v.stagingMu.Unlock()
+	return nil
+}
+
+func (v *Volume) buildSealedLocalPackFile(ctx context.Context, packID uint64, packTime time.Time, blobs map[string]blob.ByteStream, syncToDisk bool) (*blob.IncrementalPack, string, string, error) {
 	packPath := v.scratchPackPath(packID)
 	pack, err := blob.NewIncrementalPack(ctx, packPath, uint32(len(blobs)))
 	if err != nil {
-		return fmt.Errorf("failed creating local pack %s: %w", packPath, err)
+		return nil, "", "", fmt.Errorf("failed creating local pack %s: %w", packPath, err)
 	}
+	cleanupPath := packPath
 	cleanup := func() {
 		errutil.CloseAndLog(pack, "aborted local pack")
-		if removeErr := os.Remove(packPath); removeErr != nil && !os.IsNotExist(removeErr) {
-			scoped.Log(ctx).Error(removeErr, "failed removing aborted local pack", "path", packPath)
+		if removeErr := os.Remove(cleanupPath); removeErr != nil && !os.IsNotExist(removeErr) {
+			scoped.Log(ctx).Error(removeErr, "failed removing aborted local pack", "path", cleanupPath)
 		}
 	}
 	for _, stream := range blobs {
 		if err := stream.Rewind(); err != nil {
 			cleanup()
-			return fmt.Errorf("failed rewinding blob stream: %w", err)
+			return nil, "", "", fmt.Errorf("failed rewinding blob stream: %w", err)
 		}
 		data, err := io.ReadAll(stream)
 		if err != nil {
 			cleanup()
-			return fmt.Errorf("failed reading blob stream: %w", err)
+			return nil, "", "", fmt.Errorf("failed reading blob stream: %w", err)
 		}
 		if _, err := pack.Append(ctx, data); err != nil {
 			cleanup()
-			return fmt.Errorf("failed appending blob to local pack: %w", err)
+			return nil, "", "", fmt.Errorf("failed appending blob to local pack: %w", err)
 		}
 	}
 	if err := pack.Seal(ctx); err != nil {
 		cleanup()
-		return fmt.Errorf("failed sealing local pack: %w", err)
+		return nil, "", "", fmt.Errorf("failed sealing local pack: %w", err)
 	}
-	packHash, err := hashPackFile(packPath)
+	hashFile, packHash, err := openAndHashPackFile(packPath)
 	if err != nil {
 		cleanup()
-		return err
+		return nil, "", "", err
 	}
+	errutil.CloseAndLog(hashFile, "pack file")
+
 	packKey := blob.PackKey(v.volumeID, packTime, packTime, packHash)
 	sealedPath := v.sealedPackPath(packKey)
-
-	v.stagingMu.Lock()
-	if v.stagingClosed {
-		v.stagingMu.Unlock()
-		cleanup()
-		return ErrVolumeStopping
+	if syncToDisk {
+		if err := pack.Sync(); err != nil {
+			cleanup()
+			return nil, "", "", fmt.Errorf("failed syncing local pack %s: %w", packPath, err)
+		}
 	}
 	if err := os.Rename(packPath, sealedPath); err != nil {
-		v.stagingMu.Unlock()
 		cleanup()
-		return fmt.Errorf("failed renaming local pack %s to %s: %w", packPath, sealedPath, err)
+		return nil, "", "", fmt.Errorf("failed renaming local pack %s to %s: %w", packPath, sealedPath, err)
 	}
-	v.packs[packID] = &packInfo{
-		pack:     pack,
-		state:    packLocalOnly,
-		key:      packKey,
-		sealedAt: packTime,
+	cleanupPath = sealedPath
+	if syncToDisk {
+		if err := syncDirectory(v.stagingDir); err != nil {
+			cleanup()
+			return nil, "", "", fmt.Errorf("failed syncing staging directory %s: %w", v.stagingDir, err)
+		}
 	}
-	v.blobStore.RegisterLocalPack(packKey, pack.Entries(), pack)
-	v.stagingMu.Unlock()
-	return nil
+	return pack, packKey, sealedPath, nil
 }
 
 type preparedSealedPack struct {
@@ -1532,20 +1613,10 @@ func (v *Volume) prepareSealedPack(packID uint64, blobDurability pb.BlobDurabili
 	}
 
 	scratchPath := v.scratchPackPath(packID)
-	file, err := os.Open(scratchPath)
+	file, packHash, err := openAndHashPackFile(scratchPath)
 	if err != nil {
-		return preparedSealedPack{}, fmt.Errorf("failed to open sealed pack %s: %w", scratchPath, err)
+		return preparedSealedPack{}, err
 	}
-	hasher := sha256.New()
-	if _, err := io.Copy(hasher, file); err != nil {
-		errutil.CloseAndLog(file, "pack file")
-		return preparedSealedPack{}, fmt.Errorf("failed hashing sealed pack %s: %w", scratchPath, err)
-	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		errutil.CloseAndLog(file, "pack file")
-		return preparedSealedPack{}, fmt.Errorf("failed seeking sealed pack %s: %w", scratchPath, err)
-	}
-	packHash := hex.EncodeToString(hasher.Sum(nil))
 	packKey := blob.PackKey(v.volumeID, sealedAt, sealedAt, packHash)
 
 	if renameBeforeUpload {
@@ -1611,17 +1682,18 @@ func syncDirectory(directoryPath string) error {
 	return directoryFile.Sync()
 }
 
-func hashPackFile(packPath string) (string, error) {
-	file, err := os.Open(packPath)
-	if err != nil {
-		return "", fmt.Errorf("failed to open sealed pack %s: %w", packPath, err)
+func (v *Volume) watchSyncCancel(ctx context.Context) func() {
+	broadcast := func() {
+		v.stagingMu.Lock()
+		v.syncCond.Broadcast()
+		v.stagingMu.Unlock()
 	}
-	defer errutil.CloseAndLog(file, "pack file")
-	hasher := sha256.New()
-	if _, err := io.Copy(hasher, file); err != nil {
-		return "", fmt.Errorf("failed hashing sealed pack %s: %w", packPath, err)
+	stopContext := context.AfterFunc(ctx, broadcast)
+	stopUploadContext := context.AfterFunc(v.uploadContext, broadcast)
+	return func() {
+		stopContext()
+		stopUploadContext()
 	}
-	return hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
 func (v *Volume) registerLocalPackFile(ctx context.Context, packID uint64) error {
@@ -1654,6 +1726,87 @@ func (v *Volume) registerLocalPackFile(ctx context.Context, packID uint64) error
 
 	scoped.Log(ctx).Info("registered local pack", "volume", v.volumeID, "pack", prepared.packKey, "bytes", packBytes, "entries", packEntries)
 	return nil
+}
+
+// persistLocalPack ensures a sealed pack for a BLOB_DURABILITY_LOCAL volume is
+// fsynced, atomically renamed to its pack-key filename, its staging directory
+// fsynced, registered locally in blobStore, and accounted in unuploaded pack
+// bytes. Per-pack serialization avoids races between eager slot-cap uploads and
+// syncs without ever waiting on object storage or uploadSemaphore.
+func (v *Volume) persistLocalPack(ctx context.Context, packID uint64) error {
+	defer v.watchSyncCancel(ctx)()
+
+	if acquired, err := v.acquireLocalPersist(ctx, packID); err != nil || !acquired {
+		return err
+	}
+
+	prepared, err := v.prepareSealedPack(packID, pb.BlobDurability_BLOB_DURABILITY_LOCAL)
+	if err != nil {
+		v.stagingMu.Lock()
+		if info, ok := v.packs[packID]; ok && info != nil {
+			info.localPersisting = false
+		}
+		v.syncCond.Broadcast()
+		v.stagingMu.Unlock()
+		return err
+	}
+	errutil.CloseAndLog(prepared.file, "pack file")
+
+	v.stagingMu.Lock()
+	if v.stagingClosed {
+		if info, ok := v.packs[packID]; ok && info != nil {
+			info.localPersisting = false
+		}
+		v.syncCond.Broadcast()
+		v.stagingMu.Unlock()
+		return ErrVolumeStopping
+	}
+	info, ok := v.packs[packID]
+	if !ok || info == nil || info.pack == nil {
+		v.syncCond.Broadcast()
+		v.stagingMu.Unlock()
+		return nil
+	}
+	if v.blobStore != nil {
+		v.blobStore.RegisterLocalPack(prepared.packKey, info.pack.Entries(), info.pack)
+	}
+	info.key = prepared.packKey
+	info.directorySynced = true
+	info.localDurable = true
+	info.localPersisting = false
+	v.reconcilePackUnuploadedBytesLocked(info)
+	packBytes := info.pack.ByteSize()
+	packEntries := info.pack.Count()
+	v.syncCond.Broadcast()
+	v.stagingMu.Unlock()
+
+	scoped.Log(ctx).Info("persisted local pack", "volume", v.volumeID, "pack", prepared.packKey, "bytes", packBytes, "entries", packEntries)
+	return nil
+}
+
+func (v *Volume) acquireLocalPersist(ctx context.Context, packID uint64) (bool, error) {
+	v.stagingMu.Lock()
+	defer v.stagingMu.Unlock()
+	for {
+		if v.stagingClosed {
+			return false, ErrVolumeStopping
+		}
+		info, ok := v.packs[packID]
+		if !ok || info == nil || info.pack == nil || info.localDurable {
+			return false, nil
+		}
+		if !info.localPersisting {
+			info.localPersisting = true
+			return true, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if err := v.uploadContext.Err(); err != nil {
+			return false, err
+		}
+		v.syncCond.Wait()
+	}
 }
 
 func (v *Volume) sealActivePackLocked(ctx context.Context) error {
@@ -1732,6 +1885,7 @@ func (v *Volume) uploadPacks(ctx context.Context, packIDsToUpload []uint64, blob
 		for _, packID := range packIDsToUpload {
 			if info, ok := v.packs[packID]; ok {
 				info.state = doneState
+				v.reconcilePackUnuploadedBytesLocked(info)
 				if info.pack != nil {
 					syncBytes += info.pack.ByteSize()
 					syncPacks++
@@ -1742,18 +1896,33 @@ func (v *Volume) uploadPacks(ctx context.Context, packIDsToUpload []uint64, blob
 		return syncBytes, syncPacks, nil
 	}
 
-	stopTimer := context.AfterFunc(uploadCtx, func() {
-		v.stagingMu.Lock()
-		v.syncCond.Broadcast()
-		v.stagingMu.Unlock()
-	})
-	defer stopTimer()
-	stopUploadTimer := context.AfterFunc(v.uploadContext, func() {
-		v.stagingMu.Lock()
-		v.syncCond.Broadcast()
-		v.stagingMu.Unlock()
-	})
-	defer stopUploadTimer()
+	if blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL {
+		for _, packID := range packIDsToUpload {
+			v.stagingMu.Lock()
+			info, ok := v.packs[packID]
+			alreadyPersistedAndUploading := ok && info != nil && info.localDurable && (info.state == packUploading || info.state == packUploaded)
+			v.stagingMu.Unlock()
+			if !ok || alreadyPersistedAndUploading {
+				continue
+			}
+
+			if err := v.persistLocalPack(uploadCtx, packID); err != nil {
+				return 0, 0, fmt.Errorf("failed to persist local pack %d: %w", packID, err)
+			}
+			v.stagingMu.Lock()
+			if currentInfo, exists := v.packs[packID]; exists && currentInfo != nil && currentInfo.pack != nil {
+				syncBytes += currentInfo.pack.ByteSize()
+				syncPacks++
+				if currentInfo.state != packUploaded && currentInfo.state != packUploading && currentInfo.state != packLocalOnly {
+					v.startPackUploadLocked(packID, blobDurability)
+				}
+			}
+			v.stagingMu.Unlock()
+		}
+		return syncBytes, syncPacks, nil
+	}
+
+	defer v.watchSyncCancel(uploadCtx)()
 
 	for _, packID := range packIDsToUpload {
 		pack, state, err := v.waitForPackNotUploading(uploadCtx, packID)
@@ -2111,7 +2280,7 @@ func (v *Volume) executeSyncLocked(ctx context.Context, trigger pb.FsyncRequest_
 	var packIDsToUpload []uint64
 	packTimes := make(map[uint64]int64, len(v.packs))
 	for packID, info := range v.packs {
-		if info.state != packUploaded && info.state != packLocalOnly {
+		if info.state != packUploaded && info.state != packLocalOnly && !(info.localDurable && info.state == packUploading) {
 			packIDsToUpload = append(packIDsToUpload, packID)
 		}
 		if v.blobStore != nil && !info.sealedAt.IsZero() {
@@ -5207,6 +5376,10 @@ func (v *Volume) closeStagingPacksLocked(ctx context.Context, blobDurability pb.
 		if info == nil {
 			continue
 		}
+		if info.unuploadedBytes > 0 {
+			v.subtractUnuploadedPackBytesLocked(info.unuploadedBytes)
+			info.unuploadedBytes = 0
+		}
 		if info.state == packUploaded && info.pack != nil && v.server != nil {
 			v.server.subLocalPackCacheBytes(ctx, info.pack.ByteSize())
 		}
@@ -5234,7 +5407,9 @@ func (v *Volume) closeStagingPacksLocked(ctx context.Context, blobDurability pb.
 // recoverStagingDirLocked prepares v.stagingDir on volume open: ephemeral NONE
 // volumes start with an empty directory, while non-ephemeral volumes remove any
 // unsealed scratch/temp files and verify and register sealed "<first>-<last>-<hash>.pack"
-// files for immediate local reads. Requires v.stagingMu held.
+// files for immediate local reads. On BLOB_DURABILITY_LOCAL volumes, recovered
+// packs are also counted against unuploaded staging budgets and re-queued for
+// idempotent background upload. Requires v.stagingMu held.
 func (v *Volume) recoverStagingDirLocked(ctx context.Context) error {
 	if v.effective.blobDurability == pb.BlobDurability_BLOB_DURABILITY_NONE {
 		return v.resetStagingDirLocked(ctx)
@@ -5246,6 +5421,7 @@ func (v *Volume) recoverStagingDirLocked(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed reading staging directory %s: %w", v.stagingDir, err)
 	}
+	var recoveredLocalPackIDs []uint64
 	for _, entry := range entries {
 		name := entry.Name()
 		entryPath := filepath.Join(v.stagingDir, name)
@@ -5270,24 +5446,33 @@ func (v *Volume) recoverStagingDirLocked(ctx context.Context) error {
 		packKey := blob.PackKey(v.volumeID, time.Unix(0, first), time.Unix(0, last), expectedHash)
 		v.nextPackID++
 		packID := v.nextPackID
+		isLocalDurability := v.effective.blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL
 		state := packUploaded
-		if v.effective.blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL {
+		if isLocalDurability {
 			state = packNotStarted
 		}
-		v.packs[packID] = &packInfo{
+		info := &packInfo{
 			pack:            pack,
 			state:           state,
 			key:             packKey,
 			sealedAt:        time.Unix(0, last),
 			directorySynced: true,
+			localDurable:    isLocalDurability,
 		}
-		if state == packUploaded && v.server != nil {
-			v.server.addLocalPackCacheBytes(pack.ByteSize())
-		}
+		v.packs[packID] = info
 		if v.blobStore != nil {
 			v.blobStore.RegisterLocalPack(packKey, pack.Entries(), pack)
 		}
+		if isLocalDurability {
+			v.reconcilePackUnuploadedBytesLocked(info)
+			recoveredLocalPackIDs = append(recoveredLocalPackIDs, packID)
+		} else if v.server != nil {
+			v.server.addLocalPackCacheBytes(pack.ByteSize())
+		}
 		scoped.Log(ctx).Info("recovered sealed local pack", "volume", v.volumeID, "pack", packKey, "bytes", pack.ByteSize(), "entries", pack.Count())
+	}
+	for _, packID := range recoveredLocalPackIDs {
+		v.startPackUploadLocked(packID, pb.BlobDurability_BLOB_DURABILITY_LOCAL)
 	}
 	return nil
 }
@@ -5372,13 +5557,19 @@ func (v *Volume) uploadPackFile(ctx context.Context, packID uint64, blobDurabili
 	}
 	v.blobStore.RegisterLocalPack(prepared.packKey, pack.Entries(), pack)
 	wasUploaded := info.state == packUploaded
+	hadUnuploadedBytes := info.unuploadedBytes > 0
 	info.state = packUploaded
 	info.uploadError = nil
+	v.reconcilePackUnuploadedBytesLocked(info)
 	if !wasUploaded && v.server != nil {
 		v.server.addLocalPackCacheBytes(pack.ByteSize())
 	}
 	v.syncCond.Broadcast()
 	v.stagingMu.Unlock()
+
+	if hadUnuploadedBytes && v.server != nil {
+		v.server.onStagedBytesReleased()
+	}
 
 	scoped.Log(ctx).Info("uploaded sealed pack", "volume", v.volumeID, "pack", prepared.packKey, "bytes", pack.ByteSize(), "entries", pack.Count(), "duration", uploadDuration)
 	return prepared.packKey, nil
@@ -5391,6 +5582,7 @@ func (v *Volume) startPackUploadLocked(packID uint64, blobDurability pb.BlobDura
 	}
 	if v.blobStore == nil {
 		info.state = packUploaded
+		v.reconcilePackUnuploadedBytesLocked(info)
 		return
 	}
 	if info.state == packUploading || info.state == packUploaded || info.state == packLocalOnly {
@@ -5402,6 +5594,11 @@ func (v *Volume) startPackUploadLocked(packID uint64, blobDurability pb.BlobDura
 	v.uploadWaitGroup.Add(1)
 	go func() {
 		defer v.uploadWaitGroup.Done()
+
+		if blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL {
+			v.runLocalPackUploadLoop(uploadContext, packID)
+			return
+		}
 
 		select {
 		case v.uploadSemaphore <- struct{}{}:
@@ -5438,6 +5635,79 @@ func (v *Volume) startPackUploadLocked(packID uint64, blobDurability pb.BlobDura
 		}
 		v.syncCond.Broadcast()
 	}()
+}
+
+func (v *Volume) resetUploadingPackState(packID uint64, newState packState, uploadError error) {
+	v.stagingMu.Lock()
+	if info, ok := v.packs[packID]; ok && info != nil && info.state == packUploading {
+		info.state = newState
+		if uploadError != nil {
+			info.uploadError = uploadError
+		}
+	}
+	v.syncCond.Broadcast()
+	v.stagingMu.Unlock()
+}
+
+// runLocalPackUploadLoop ensures a BLOB_DURABILITY_LOCAL pack is locally durable
+// and then uploads it to object storage in the background, retrying failed uploads
+// with exponential backoff while keeping the pack locally registered and pinned
+// against cache eviction until upload succeeds or uploadContext is cancelled.
+func (v *Volume) runLocalPackUploadLoop(uploadContext context.Context, packID uint64) {
+	if err := v.persistLocalPack(uploadContext, packID); err != nil {
+		if uploadContext.Err() != nil || errors.Is(err, ErrVolumeStopping) {
+			v.resetUploadingPackState(packID, packNotStarted, nil)
+		} else {
+			v.resetUploadingPackState(packID, packFailed, err)
+			scoped.Log(uploadContext).Error(err, "failed persisting local pack before background upload", "volume", v.volumeID, "packID", packID)
+		}
+		return
+	}
+
+	backoff := localUploadInitialBackoff
+	for {
+		select {
+		case v.uploadSemaphore <- struct{}{}:
+		case <-uploadContext.Done():
+			v.resetUploadingPackState(packID, packNotStarted, nil)
+			return
+		}
+
+		packKey, err := v.uploadPackFile(uploadContext, packID, pb.BlobDurability_BLOB_DURABILITY_LOCAL)
+		<-v.uploadSemaphore
+		if err == nil {
+			return
+		}
+
+		v.stagingMu.Lock()
+		info, ok := v.packs[packID]
+		stopLoop := !ok || info == nil || v.stagingClosed || uploadContext.Err() != nil
+		if stopLoop {
+			if ok && info != nil && info.state == packUploading {
+				info.state = packNotStarted
+			}
+		} else {
+			info.uploadError = err
+		}
+		v.syncCond.Broadcast()
+		v.stagingMu.Unlock()
+		if stopLoop {
+			return
+		}
+
+		scoped.Log(uploadContext).Error(err, "background upload failed for local pack; retrying",
+			"volume", v.volumeID, "pack", packKey, "packID", packID, "backoff", backoff)
+
+		timer := time.NewTimer(backoff)
+		select {
+		case <-uploadContext.Done():
+			timer.Stop()
+			v.resetUploadingPackState(packID, packNotStarted, nil)
+			return
+		case <-timer.C:
+		}
+		backoff = min(backoff*2, localUploadMaxBackoff)
+	}
 }
 
 func (v *Volume) appendChunkLocked(ctx context.Context, data []byte) (stagedChunkReference, error) {
@@ -5507,6 +5777,55 @@ func (v *Volume) subtractStagedBytesLocked(delta int64) {
 	}
 }
 
+func (v *Volume) addUnuploadedPackBytesLocked(delta int64) {
+	v.unuploadedPackBytes += delta
+	if v.server != nil {
+		v.server.addStagedDiskBytes(delta)
+	}
+}
+
+func (v *Volume) subtractUnuploadedPackBytesLocked(delta int64) {
+	v.unuploadedPackBytes -= delta
+	if v.server != nil {
+		v.server.diskLimits.subtract(delta)
+	}
+}
+
+// UnuploadedPackBytes returns the bytes of locally durable sealed packs on this
+// volume still awaiting background upload to object storage.
+func (v *Volume) UnuploadedPackBytes() int64 {
+	v.stagingMu.Lock()
+	defer v.stagingMu.Unlock()
+	return v.unuploadedPackBytes
+}
+
+// reconcilePackUnuploadedBytesLocked keeps info.unuploadedBytes equal to the
+// portion of a locally durable, not-yet-uploaded pack's disk size that is not
+// already counted via live staged chunk references in v.stagedBytes.
+// Requires v.stagingMu held.
+func (v *Volume) reconcilePackUnuploadedBytesLocked(info *packInfo) {
+	if info == nil {
+		return
+	}
+	var desired int64
+	if !v.stagingClosed && info.localDurable && info.state != packUploaded && info.state != packLocalOnly && info.pack != nil {
+		desired = info.pack.ByteSize() - info.stagedReferenceBytes
+		if desired < 0 {
+			desired = 0
+		}
+	}
+	delta := desired - info.unuploadedBytes
+	if delta == 0 {
+		return
+	}
+	info.unuploadedBytes = desired
+	if delta > 0 {
+		v.addUnuploadedPackBytesLocked(delta)
+	} else {
+		v.subtractUnuploadedPackBytesLocked(-delta)
+	}
+}
+
 func (v *Volume) setStagedChunkLocked(inodeID uint64, index int, reference stagedChunkReference) {
 	file, ok := v.stagedFiles[inodeID]
 	if !ok {
@@ -5515,13 +5834,15 @@ func (v *Volume) setStagedChunkLocked(inodeID uint64, index int, reference stage
 		}
 		v.stagedFiles[inodeID] = file
 	} else if existing, ok := file.chunks[index]; ok {
+		v.dropPackReferenceLocked(existing.PackID, int64(existing.Length))
 		v.subtractStagedBytesLocked(int64(existing.Length))
-		v.dropPackReferenceLocked(existing.PackID)
 	}
 	file.chunks[index] = reference
 	v.addStagedBytesLocked(int64(reference.Length))
 	if info, ok := v.packs[reference.PackID]; ok {
 		info.liveReferences++
+		info.stagedReferenceBytes += int64(reference.Length)
+		v.reconcilePackUnuploadedBytesLocked(info)
 	}
 }
 
@@ -5531,9 +5852,9 @@ func (v *Volume) dropStagedChunkLocked(inodeID uint64, index int) {
 		return
 	}
 	if existing, ok := file.chunks[index]; ok {
-		v.subtractStagedBytesLocked(int64(existing.Length))
 		delete(file.chunks, index)
-		v.dropPackReferenceLocked(existing.PackID)
+		v.dropPackReferenceLocked(existing.PackID, int64(existing.Length))
+		v.subtractStagedBytesLocked(int64(existing.Length))
 		if len(file.chunks) == 0 {
 			delete(v.stagedFiles, inodeID)
 		}
@@ -5548,8 +5869,8 @@ func (v *Volume) dropStagedChunksLocked(inodeID uint64) {
 		return
 	}
 	for _, reference := range file.chunks {
+		v.dropPackReferenceLocked(reference.PackID, int64(reference.Length))
 		v.subtractStagedBytesLocked(int64(reference.Length))
-		v.dropPackReferenceLocked(reference.PackID)
 	}
 	delete(v.stagedFiles, inodeID)
 }
@@ -5655,7 +5976,7 @@ func (v *Volume) writeFileAttempt(ctx context.Context, inodeID uint64, offset in
 		}
 		return 0, currentSize, modifiedTime, v.stagingEpoch, nil, nil, nil
 	}
-	if v.stagedBytes+dataLength > v.limits.maxStagingBytes {
+	if v.stagedBytes+v.unuploadedPackBytes+dataLength > v.limits.maxStagingBytes {
 		return 0, 0, time.Time{}, 0, nil, nil, syscall.ENOSPC
 	}
 

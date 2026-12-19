@@ -113,9 +113,22 @@ func TestCSIBlobDurabilityParameter(t *testing.T) {
 		t.Fatalf("stored BlobDurability changed after conflict: got %v", noneVolume.StoredBlobDurability())
 	}
 
-	// "local" is rejected with Unimplemented and does not create the volume.
-	if _, err := csiController.CreateVolume(ctx, makeRequest("vol-blob-local", map[string]string{"blob-durability": "local"})); status.Code(err) != codes.Unimplemented {
-		t.Fatalf("CreateVolume local code = %v, want Unimplemented (err=%v)", status.Code(err), err)
+	// Explicit "local" is persisted, idempotent on retry, and rejects conflicting re-create.
+	if _, err := csiController.CreateVolume(ctx, makeRequest("vol-blob-local", map[string]string{"blob-durability": "local"})); err != nil {
+		t.Fatalf("CreateVolume local failed: %v", err)
+	}
+	localVolume, err := server.getOrCreateVolume(ctx, "vol-blob-local")
+	if err != nil {
+		t.Fatalf("getOrCreateVolume local failed: %v", err)
+	}
+	if localVolume.BlobDurability() != pb.BlobDurability_BLOB_DURABILITY_LOCAL || localVolume.StoredBlobDurability() != pb.BlobDurability_BLOB_DURABILITY_LOCAL {
+		t.Fatalf("local volume durability = (%v, %v), want (LOCAL, LOCAL)", localVolume.BlobDurability(), localVolume.StoredBlobDurability())
+	}
+	if _, err := csiController.CreateVolume(ctx, makeRequest("vol-blob-local", map[string]string{"blob-durability": "local"})); err != nil {
+		t.Fatalf("idempotent CreateVolume local failed: %v", err)
+	}
+	if _, err := csiController.CreateVolume(ctx, makeRequest("vol-blob-local", map[string]string{"blob-durability": "object-store"})); status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("conflicting CreateVolume local code = %v, want AlreadyExists (err=%v)", status.Code(err), err)
 	}
 
 	// Unknown value is rejected with InvalidArgument and does not create the volume.
@@ -135,8 +148,8 @@ func TestCSIBlobDurabilityParameter(t *testing.T) {
 	if gotByID["vol-blob-none"] != pb.BlobDurability_BLOB_DURABILITY_NONE {
 		t.Fatalf("ListVolumes vol-blob-none BlobDurability = %v, want NONE", gotByID["vol-blob-none"])
 	}
-	if _, exists := gotByID["vol-blob-local"]; exists {
-		t.Fatal("rejected local volume should not have been created")
+	if gotByID["vol-blob-local"] != pb.BlobDurability_BLOB_DURABILITY_LOCAL {
+		t.Fatalf("ListVolumes vol-blob-local BlobDurability = %v, want LOCAL", gotByID["vol-blob-local"])
 	}
 	if _, exists := gotByID["vol-blob-invalid"]; exists {
 		t.Fatal("rejected invalid volume should not have been created")
