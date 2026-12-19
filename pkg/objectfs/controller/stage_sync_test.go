@@ -1956,7 +1956,8 @@ func TestStageAndSync_ScratchOpenPack_PushAndReadBack(t *testing.T) {
 
 	helper.volume.stagingMu.Lock()
 	stagedChunksCount := helper.volume.stagedFiles[helper.inodeID].chunkCount()
-	scratchPackPath := helper.volume.scratchPackPath(helper.volume.activePackID)
+	firstPackID := helper.volume.activePackID
+	scratchPackPath := helper.volume.scratchPackPath(firstPackID)
 	helper.volume.stagingMu.Unlock()
 	if stagedChunksCount == 0 {
 		t.Fatalf("expected staged chunk references for inode %d, found 0", helper.inodeID)
@@ -1974,10 +1975,19 @@ func TestStageAndSync_ScratchOpenPack_PushAndReadBack(t *testing.T) {
 	if backendPackCount := helper.backend.getPackCount(); backendPackCount == 0 {
 		t.Fatalf("expected backend packs uploaded after sync, got 0")
 	}
-	// In the local pack retention design (Issue #455), the uploaded pack remains on disk
-	// for reading without round-tripping through object storage until staging cap eviction.
-	if _, err := os.Stat(scratchPackPath); err != nil {
-		t.Fatalf("expected uploaded pack %s to remain on disk for reads after sync, stat err: %v", scratchPackPath, err)
+	// Once sealed, the pack is renamed to its pack-key basename and remains on disk
+	// for local reads without round-tripping through object storage until eviction.
+	helper.volume.stagingMu.Lock()
+	sealedPackPath := helper.volume.packPathLocked(firstPackID)
+	helper.volume.stagingMu.Unlock()
+	if sealedPackPath == scratchPackPath {
+		t.Fatalf("expected sealed pack %d to be renamed from scratch path %s", firstPackID, scratchPackPath)
+	}
+	if _, err := os.Stat(scratchPackPath); !os.IsNotExist(err) {
+		t.Fatalf("expected scratch path %s to be renamed away, stat err: %v", scratchPackPath, err)
+	}
+	if _, err := os.Stat(sealedPackPath); err != nil {
+		t.Fatalf("expected uploaded sealed pack %s to remain on disk for reads after sync, stat err: %v", sealedPackPath, err)
 	}
 
 	secondPayload := []byte("second-write-payload")
@@ -2066,7 +2076,7 @@ func TestStagedPackRetainedUntilAllReferencingInodesCommit(t *testing.T) {
 		if tracked && info != nil {
 			liveReferences = info.liveReferences
 		}
-		return tracked, liveReferences, volume.scratchPackPath(packID)
+		return tracked, liveReferences, volume.packPathLocked(packID)
 	}
 
 	createResponseA, err := testCreateFile(ctx, server, volumeID, "/fileA.bin", 0644, nil, 0, 0)
@@ -2112,7 +2122,7 @@ func TestStagedPackRetainedUntilAllReferencingInodesCommit(t *testing.T) {
 
 	// The packfile has been uploaded, but because Inode B still references it,
 	// the pack MUST remain in volume.packs and on disk.
-	tracked, liveReferences, _ := inspectPack(packID)
+	tracked, liveReferences, packPath := inspectPack(packID)
 	if !tracked {
 		t.Fatalf("expected pack %d to remain in volume.packs while Inode B still references it", packID)
 	}
@@ -2746,8 +2756,12 @@ func TestVolume_Close_WithoutStopCancelsParkedSync(t *testing.T) {
 
 	volume.stagingMu.Lock()
 	defer volume.stagingMu.Unlock()
-	if volume.coalesce.timer != nil || !os.IsNotExist(retErr(os.Stat(volume.stagingDir))) {
-		t.Fatal("coalesceTimer re-armed or staging directory still exists after Close")
+	if volume.coalesce.timer != nil || volume.activePack != nil || len(volume.packs) != 0 {
+		t.Fatalf("expected Close to clear staging state (timer=%v activePack=%v packs=%d)", volume.coalesce.timer, volume.activePack, len(volume.packs))
+	}
+	unsealedMatches, err := filepath.Glob(filepath.Join(volume.stagingDir, "pack-*.pack"))
+	if err != nil || len(unsealedMatches) != 0 {
+		t.Fatalf("expected no unsealed scratch packs after Close, got %v (err=%v)", unsealedMatches, err)
 	}
 }
 
