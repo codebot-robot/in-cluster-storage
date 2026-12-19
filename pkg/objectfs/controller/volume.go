@@ -1243,7 +1243,15 @@ func (v *Volume) Fsync(ctx context.Context, inodeID uint64) error {
 }
 
 func (v *Volume) FsyncWithEpoch(ctx context.Context, inodeID uint64, blocking bool, reqEpoch int64, trigger pb.FsyncRequest_SyncTrigger, pendingMetadataEpoch, pendingMetadataPosition uint64) (int64, uint64, error) {
+	if err := v.rejectMutation(); err != nil {
+		return v.stagingEpoch, v.Position(), err
+	}
+
 	v.mu.RLock()
+	if v.closed {
+		v.mu.RUnlock()
+		return v.stagingEpoch, v.Position(), ErrVolumeStopping
+	}
 	if pendingMetadataEpoch != 0 && pendingMetadataPosition != 0 {
 		var currentEpoch uint64
 		if v.stream != nil {

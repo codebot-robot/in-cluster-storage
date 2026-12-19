@@ -2821,13 +2821,20 @@ func TestVolume_Stop_RejectsMutations(t *testing.T) {
 		"SetAttr":        func() error { return retErr(volume.SetAttr(ctx, 1, nil, nil, nil, nil, false, nil, false, nil, false)) },
 		"SetXAttr":       func() error { return retErr(volume.SetXAttr(ctx, &pb.SetXAttrRequest{Inode: 1, Name: "k"})) },
 		"RemoveXAttr":    func() error { return retErr(volume.RemoveXAttr(ctx, &pb.RemoveXAttrRequest{Inode: 1, Name: "k"})) },
-		"FsyncWithEpoch": func() error { return retErr3(volume.FsyncWithEpoch(ctx, 1, true, 0, 0, 0, 0)) },
+		"FsyncWithEpoch": func() error { return retErr3(volume.FsyncWithEpoch(ctx, 1, true, 0, 0, 1, 1)) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			if err := call(); !errors.Is(err, ErrVolumeStopping) {
 				t.Fatalf("expected ErrVolumeStopping, got: %v", err)
 			}
 		})
+	}
+
+	if err := volume.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if err := retErr3(volume.FsyncWithEpoch(ctx, 1, true, 0, 0, 1, 1)); !errors.Is(err, ErrVolumeStopping) {
+		t.Fatalf("FsyncWithEpoch on closed volume: expected ErrVolumeStopping, got: %v", err)
 	}
 }
 
