@@ -135,30 +135,42 @@ func mustGetOrCreateStream(t *testing.T, ctx context.Context, server *Server, st
 func appendDirectRecord(t *testing.T, server *Server, streamID uuid.UUID, streamSeq uint64, payload []byte) {
 	t.Helper()
 	ctx := t.Context()
-	st := mustGetOrCreateStream(t, ctx, server, streamID)
-	st.mu.Lock()
-	st.inFlight++
-	st.mu.Unlock()
+	const clientID = "test-client"
+	state, _, _, sessionEpoch, err := server.attachSession(ctx, streamID, 0, clientID)
+	if err != nil {
+		t.Fatalf("attachSession(%s) failed: %v", streamID, err)
+	}
+	released := false
+	defer func() {
+		server.detachSession(ctx, streamID, state, sessionEpoch, clientID, released)
+	}()
+
+	state.mu.Lock()
+	state.inFlight++
+	state.mu.Unlock()
 
 	var sessionError atomic.Pointer[error]
 	server.incomingChan <- incomingItem{
 		streamID:     streamID,
 		streamSeq:    streamSeq,
 		payload:      payload,
+		epoch:        sessionEpoch,
 		sessionError: &sessionError,
 	}
 
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	for st.witnessSeq < streamSeq && server.stopCtx.Err() == nil && sessionError.Load() == nil {
-		st.cond.Wait()
+	state.mu.Lock()
+	for state.witnessSeq < streamSeq && server.stopCtx.Err() == nil && sessionError.Load() == nil {
+		state.cond.Wait()
 	}
+	state.mu.Unlock()
+
 	if err := context.Cause(server.stopCtx); err != nil {
 		t.Fatalf("commit failed for stream %s at %d: %v", streamID, streamSeq, err)
 	}
 	if rejectedError := sessionError.Load(); rejectedError != nil {
 		t.Fatalf("append refused for stream %s at %d: %v", streamID, streamSeq, *rejectedError)
 	}
+	released = true
 }
 
 type testBufferHandle struct {
