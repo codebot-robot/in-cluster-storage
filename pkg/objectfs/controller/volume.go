@@ -379,15 +379,16 @@ type Volume struct {
 	// settingsMu serializes volumeinfo.json writes and their in-memory apply (lock order: settingsMu -> mu / volumeInfoMu).
 	settingsMu sync.Mutex
 	// Lock order: mu must be acquired before stagingMu. Nothing may acquire mu (for reading or writing) while holding stagingMu.
-	mu           sync.RWMutex
-	volumeID     string
-	rootInodeID  uint64
-	nextInode    uint64
-	backend      ObjectStorageBackend
-	blobStore    *blob.Store
-	broadcaster  *EventBroadcaster
-	maxInlineLen int64
-	chunkSize    uint32
+	mu            sync.RWMutex
+	volumeID      string
+	rootInodeID   uint64
+	nextInode     uint64
+	recoveredHead uint64
+	backend       ObjectStorageBackend
+	blobStore     *blob.Store
+	broadcaster   *EventBroadcaster
+	maxInlineLen  int64
+	chunkSize     uint32
 
 	stagingDir      string
 	activePack      *blob.IncrementalPack
@@ -1237,12 +1238,22 @@ func (v *Volume) triggerCloseSync() {
 }
 
 func (v *Volume) Fsync(ctx context.Context, inodeID uint64) error {
-	_, _, err := v.FsyncWithEpoch(ctx, inodeID, true, 0, pb.FsyncRequest_SYNC_TRIGGER_UNSPECIFIED)
+	_, _, err := v.FsyncWithEpoch(ctx, inodeID, true, 0, pb.FsyncRequest_SYNC_TRIGGER_UNSPECIFIED, 0, 0)
 	return err
 }
 
-func (v *Volume) FsyncWithEpoch(ctx context.Context, inodeID uint64, blocking bool, reqEpoch int64, trigger pb.FsyncRequest_SyncTrigger) (int64, uint64, error) {
+func (v *Volume) FsyncWithEpoch(ctx context.Context, inodeID uint64, blocking bool, reqEpoch int64, trigger pb.FsyncRequest_SyncTrigger, pendingMetadataEpoch, pendingMetadataPosition uint64) (int64, uint64, error) {
 	v.mu.RLock()
+	if pendingMetadataEpoch != 0 && pendingMetadataPosition != 0 {
+		var currentEpoch uint64
+		if v.stream != nil {
+			currentEpoch = v.stream.Epoch()
+		}
+		if currentEpoch != pendingMetadataEpoch && !(currentEpoch == pendingMetadataEpoch+1 && pendingMetadataPosition <= v.recoveredHead) {
+			v.mu.RUnlock()
+			return v.stagingEpoch, 0, syscall.EIO
+		}
+	}
 	if inodeID == 0 {
 		inodeID = v.rootInodeID
 	}
@@ -1289,7 +1300,8 @@ func (v *Volume) FsyncWithEpoch(ctx context.Context, inodeID uint64, blocking bo
 			snapSeq := v.stagingSeq
 			pos := v.Position()
 			v.stagingMu.Unlock()
-			if err := v.waitForSequence(ctx, pos); err != nil {
+			waitPosition := max(pos, pendingMetadataPosition)
+			if err := v.waitForSequence(ctx, waitPosition); err != nil {
 				return epoch, 0, v.finishEmptySync(snapSeq, err, 0, nil)
 			}
 			if requirePermanent {
@@ -2530,11 +2542,25 @@ func (v *Volume) Degraded() *walclient.DegradedError {
 	return stream.Degraded()
 }
 
+// WriterEpoch returns the WAL stream's server-issued writer epoch, or 0 for
+// local-only streams with no remote WAL buffer.
+func (v *Volume) WriterEpoch() uint64 {
+	v.mu.RLock()
+	stream := v.stream
+	v.mu.RUnlock()
+	if stream == nil {
+		return 0
+	}
+	return stream.Epoch()
+}
+
 // ResetStream updates the volume's underlying WAL stream after repair or reconfiguration.
 func (v *Volume) ResetStream(stream walclient.Stream) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.stream = stream
+	_, witnessHead, _ := stream.Watermarks()
+	v.recoveredHead = witnessHead
 	if err := v.initMetadataStreamLocked(); err != nil {
 		return err
 	}
@@ -3663,7 +3689,7 @@ func (v *Volume) GetXAttr(ctx context.Context, inodeID uint64, name string) ([]b
 }
 
 // SetXAttr sets the value of the named extended attribute on the target inode.
-func (v *Volume) SetXAttr(ctx context.Context, request *pb.SetXAttrRequest) error {
+func (v *Volume) SetXAttr(ctx context.Context, request *pb.SetXAttrRequest) (uint64, error) {
 	inodeID := request.GetInode()
 	name := request.GetName()
 	value := request.GetValue()
@@ -3671,38 +3697,38 @@ func (v *Volume) SetXAttr(ctx context.Context, request *pb.SetXAttrRequest) erro
 	requestID := request.GetRequestId()
 
 	if len(name) > MaxXAttrNameLength {
-		return fmt.Errorf("xattr name %q exceeds maximum length: %w", name, syscall.ENAMETOOLONG)
+		return 0, fmt.Errorf("xattr name %q exceeds maximum length: %w", name, syscall.ENAMETOOLONG)
 	}
 	if strings.HasPrefix(name, "system.") {
-		return fmt.Errorf("system xattrs not supported: %w", syscall.ENOTSUP)
+		return 0, fmt.Errorf("system xattrs not supported: %w", syscall.ENOTSUP)
 	}
 	if len(value) > MaxXAttrValueLength {
-		return fmt.Errorf("xattr value length %d exceeds maximum length %d: %w", len(value), MaxXAttrValueLength, syscall.E2BIG)
+		return 0, fmt.Errorf("xattr value length %d exceeds maximum length %d: %w", len(value), MaxXAttrValueLength, syscall.E2BIG)
 	}
 
-	waitFn, attr, err := func() (func(context.Context) error, *pb.EntryAttr, error) {
+	waitFn, commitSequence, attr, err := func() (func(context.Context) error, uint64, *pb.EntryAttr, error) {
 		if err := v.rejectMutation(); err != nil {
-			return nil, nil, err
+			return nil, 0, nil, err
 		}
 		v.mu.Lock()
 		defer v.mu.Unlock()
 
 		tx := v.beginTxLocked("SetXAttr")
 		if err := v.checkBackpressureLocked(ctx); err != nil {
-			return nil, nil, err
+			return nil, 0, nil, err
 		}
 
 		inodeID = v.normalizeInodeID(inodeID)
 		node, err := v.getOrLoadInodeLocked(ctx, tx, inodeID)
 		if err != nil {
-			return nil, nil, err
+			return nil, 0, nil, err
 		}
 
 		key := pb.XAttrKey(inodeID, name)
 
 		_, exists, err := v.getSQLiteRowLocked(ctx, tx, "objectfs.v1alpha1.XAttr", key)
 		if err != nil {
-			return nil, nil, err
+			return nil, 0, nil, err
 		}
 
 		if flags == pb.SetXAttrRequest_FLAGS_CREATE && exists {
@@ -3715,12 +3741,13 @@ func (v *Volume) SetXAttr(ctx context.Context, request *pb.SetXAttrRequest) erro
 				// wait for durability of the prior commit.
 				scoped.Log(ctx).V(2).Info("returning success for repeat create-only SetXAttr",
 					"volume", v.volumeID, "inode", inodeID, "name", name)
-				return v.makeMetadataWaitFn(v.lastCommitSeq.Load()), nil, nil
+				commitSequence := v.lastCommitSeq.Load()
+				return v.makeMetadataWaitFn(commitSequence), commitSequence, nil, nil
 			}
-			return nil, nil, fmt.Errorf("xattr %q already exists: %w", name, syscall.EEXIST)
+			return nil, 0, nil, fmt.Errorf("xattr %q already exists: %w", name, syscall.EEXIST)
 		}
 		if flags == pb.SetXAttrRequest_FLAGS_REPLACE && !exists {
-			return nil, nil, fmt.Errorf("xattr %q does not exist: %w", name, syscall.ENODATA)
+			return nil, 0, nil, fmt.Errorf("xattr %q does not exist: %w", name, syscall.ENODATA)
 		}
 
 		now := time.Now()
@@ -3742,33 +3769,33 @@ func (v *Volume) SetXAttr(ctx context.Context, request *pb.SetXAttrRequest) erro
 		}
 		if exists {
 			if _, err := tx.Update(ctx, xattrMsg); err != nil {
-				return nil, nil, fmt.Errorf("failed to log xattr update: %w", err)
+				return nil, 0, nil, fmt.Errorf("failed to log xattr update: %w", err)
 			}
 		} else {
 			if _, err := tx.Insert(ctx, xattrMsg); err != nil {
-				return nil, nil, fmt.Errorf("failed to log xattr insert: %w", err)
+				return nil, 0, nil, fmt.Errorf("failed to log xattr insert: %w", err)
 			}
 		}
 
 		if _, err := tx.Update(ctx, node.Row); err != nil {
-			return nil, nil, fmt.Errorf("failed to log inode ctime update: %w", err)
+			return nil, 0, nil, fmt.Errorf("failed to log inode ctime update: %w", err)
 		}
 
 		commitSeq, err := v.commitTxLocked(ctx, tx)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to commit setxattr transaction: %w", err)
+			return nil, 0, nil, fmt.Errorf("failed to commit setxattr transaction: %w", err)
 		}
 
 		waitFn := v.makeMetadataWaitFn(commitSeq)
 		attr := v.toEntryAttr(node.Row, "", node.RedirectURL)
-		return waitFn, attr, nil
+		return waitFn, commitSeq, attr, nil
 	}()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if waitFn != nil {
 		if err := waitFn(ctx); err != nil {
-			return err
+			return 0, err
 		}
 	}
 	if attr != nil && v.broadcaster != nil {
@@ -3779,7 +3806,7 @@ func (v *Volume) SetXAttr(ctx context.Context, request *pb.SetXAttrRequest) erro
 			StreamPosition: attr.GetStreamPosition(),
 		})
 	}
-	return nil
+	return commitSequence, nil
 }
 
 // ListXAttr returns all extended attributes set on inodeID as name and value pairs.
@@ -3810,41 +3837,41 @@ func (v *Volume) ListXAttr(ctx context.Context, inodeID uint64) ([]*pb.XAttr, er
 }
 
 // RemoveXAttr removes the named extended attribute from the target inode.
-func (v *Volume) RemoveXAttr(ctx context.Context, request *pb.RemoveXAttrRequest) error {
+func (v *Volume) RemoveXAttr(ctx context.Context, request *pb.RemoveXAttrRequest) (uint64, error) {
 	inodeID := request.GetInode()
 	name := request.GetName()
 	requestID := request.GetRequestId()
 
 	if len(name) > MaxXAttrNameLength {
-		return fmt.Errorf("xattr name %q exceeds maximum length: %w", name, syscall.ENAMETOOLONG)
+		return 0, fmt.Errorf("xattr name %q exceeds maximum length: %w", name, syscall.ENAMETOOLONG)
 	}
 	if strings.HasPrefix(name, "system.") {
-		return fmt.Errorf("system xattrs not supported: %w", syscall.ENOTSUP)
+		return 0, fmt.Errorf("system xattrs not supported: %w", syscall.ENOTSUP)
 	}
 
-	waitFn, attr, err := func() (func(context.Context) error, *pb.EntryAttr, error) {
+	waitFn, commitSequence, attr, err := func() (func(context.Context) error, uint64, *pb.EntryAttr, error) {
 		if err := v.rejectMutation(); err != nil {
-			return nil, nil, err
+			return nil, 0, nil, err
 		}
 		v.mu.Lock()
 		defer v.mu.Unlock()
 
 		tx := v.beginTxLocked("RemoveXAttr")
 		if err := v.checkBackpressureLocked(ctx); err != nil {
-			return nil, nil, err
+			return nil, 0, nil, err
 		}
 
 		inodeID = v.normalizeInodeID(inodeID)
 		node, err := v.getOrLoadInodeLocked(ctx, tx, inodeID)
 		if err != nil {
-			return nil, nil, err
+			return nil, 0, nil, err
 		}
 
 		key := pb.XAttrKey(inodeID, name)
 
 		_, exists, err := v.getSQLiteRowLocked(ctx, tx, "objectfs.v1alpha1.XAttr", key)
 		if err != nil {
-			return nil, nil, err
+			return nil, 0, nil, err
 		}
 		if !exists {
 			if inodeXAttrChangedByRequest(node.Row, requestID) {
@@ -3856,9 +3883,10 @@ func (v *Volume) RemoveXAttr(ctx context.Context, request *pb.RemoveXAttrRequest
 				// wait for durability of the prior commit.
 				scoped.Log(ctx).V(2).Info("returning success for repeat RemoveXAttr",
 					"volume", v.volumeID, "inode", inodeID, "name", name)
-				return v.makeMetadataWaitFn(v.lastCommitSeq.Load()), nil, nil
+				commitSequence := v.lastCommitSeq.Load()
+				return v.makeMetadataWaitFn(commitSequence), commitSequence, nil, nil
 			}
-			return nil, nil, fmt.Errorf("xattr %q not found on inode %d: %w", name, inodeID, syscall.ENODATA)
+			return nil, 0, nil, fmt.Errorf("xattr %q not found on inode %d: %w", name, inodeID, syscall.ENODATA)
 		}
 
 		now := time.Now()
@@ -3876,28 +3904,28 @@ func (v *Volume) RemoveXAttr(ctx context.Context, request *pb.RemoveXAttrRequest
 		})
 
 		if _, err := tx.Delete(ctx, &pb.XAttr{Ino: proto.Uint64(inodeID), Name: proto.String(name)}); err != nil {
-			return nil, nil, fmt.Errorf("failed to log xattr deletion: %w", err)
+			return nil, 0, nil, fmt.Errorf("failed to log xattr deletion: %w", err)
 		}
 
 		if _, err := tx.Update(ctx, node.Row); err != nil {
-			return nil, nil, fmt.Errorf("failed to log inode ctime update: %w", err)
+			return nil, 0, nil, fmt.Errorf("failed to log inode ctime update: %w", err)
 		}
 
 		commitSeq, err := v.commitTxLocked(ctx, tx)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to commit removexattr transaction: %w", err)
+			return nil, 0, nil, fmt.Errorf("failed to commit removexattr transaction: %w", err)
 		}
 
 		waitFn := v.makeMetadataWaitFn(commitSeq)
 		attr := v.toEntryAttr(node.Row, "", node.RedirectURL)
-		return waitFn, attr, nil
+		return waitFn, commitSeq, attr, nil
 	}()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if waitFn != nil {
 		if err := waitFn(ctx); err != nil {
-			return err
+			return 0, err
 		}
 	}
 	if attr != nil && v.broadcaster != nil {
@@ -3908,7 +3936,7 @@ func (v *Volume) RemoveXAttr(ctx context.Context, request *pb.RemoveXAttrRequest
 			StreamPosition: attr.GetStreamPosition(),
 		})
 	}
-	return nil
+	return commitSequence, nil
 }
 
 func (v *Volume) Lookup(ctx context.Context, parentInodeID uint64, name string) (*pb.EntryAttr, error) {
@@ -8074,6 +8102,13 @@ func (v *Volume) replayStreamLocked(ctx context.Context, snapPos uint64) (highes
 			return 0, err
 		}
 	}
+
+	// Record the highest committed sequence recovered from the snapshot,
+	// authoritative WAL tail, and local recovered segments (before any
+	// post-recovery transactions such as orphan cleanup). SafeSnapshotPosition
+	// advances to TxCommit sequences so multi-record transactions match the
+	// stream_position returned by commitTxLocked.
+	v.recoveredHead = max(snapPos, cr.SafeSnapshotPosition(), v.lastCommitSeq.Load())
 
 	cr.DiscardPending()
 	return highestReplayedIno, nil

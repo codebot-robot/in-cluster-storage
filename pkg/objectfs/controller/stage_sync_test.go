@@ -2345,6 +2345,10 @@ func (s *durabilityCountingStream) Degraded() *walclient.DegradedError {
 	return nil
 }
 
+func (s *durabilityCountingStream) Epoch() uint64 {
+	return 0
+}
+
 func (s *durabilityCountingStream) Close() error {
 	return nil
 }
@@ -2815,9 +2819,9 @@ func TestVolume_Stop_RejectsMutations(t *testing.T) {
 			return retErr(volume.Link(ctx, &pb.LinkRequest{OldInode: 1, NewParentInode: 1, NewName: "l"}))
 		},
 		"SetAttr":        func() error { return retErr(volume.SetAttr(ctx, 1, nil, nil, nil, nil, false, nil, false, nil, false)) },
-		"SetXAttr":       func() error { return volume.SetXAttr(ctx, &pb.SetXAttrRequest{Inode: 1, Name: "k"}) },
-		"RemoveXAttr":    func() error { return volume.RemoveXAttr(ctx, &pb.RemoveXAttrRequest{Inode: 1, Name: "k"}) },
-		"FsyncWithEpoch": func() error { return retErr3(volume.FsyncWithEpoch(ctx, 1, true, 0, 0)) },
+		"SetXAttr":       func() error { return retErr(volume.SetXAttr(ctx, &pb.SetXAttrRequest{Inode: 1, Name: "k"})) },
+		"RemoveXAttr":    func() error { return retErr(volume.RemoveXAttr(ctx, &pb.RemoveXAttrRequest{Inode: 1, Name: "k"})) },
+		"FsyncWithEpoch": func() error { return retErr3(volume.FsyncWithEpoch(ctx, 1, true, 0, 0, 0, 0)) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			if err := call(); !errors.Is(err, ErrVolumeStopping) {

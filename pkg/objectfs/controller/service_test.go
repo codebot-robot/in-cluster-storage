@@ -3335,6 +3335,10 @@ func (s *fakeBlockingStream) Degraded() *walclient.DegradedError {
 	return nil
 }
 
+func (s *fakeBlockingStream) Epoch() uint64 {
+	return 0
+}
+
 func (s *fakeBlockingStream) Close() error {
 	return nil
 }

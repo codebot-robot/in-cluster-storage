@@ -34,6 +34,7 @@ type recordingStream struct {
 	waitCount        atomic.Int64
 	lastWaitSequence atomic.Uint64
 	level            walclient.Level
+	epoch            uint64
 	flushError       atomic.Pointer[error]
 	lastWaitLevel    atomic.Value
 	waitError        atomic.Pointer[error]
@@ -102,6 +103,8 @@ func (s *recordingStream) Tail(ctx context.Context, fromSequence uint64) (iter.S
 }
 
 func (s *recordingStream) Degraded() *walclient.DegradedError { return nil }
+
+func (s *recordingStream) Epoch() uint64 { return s.epoch }
 
 func (s *recordingStream) Close() error { return nil }
 
@@ -293,7 +296,7 @@ func TestSyncBarrier_EmptySyncFlushFailureReturnsError(t *testing.T) {
 
 		stream.flushError.Store(&expectedError)
 
-		_, _, fsyncErr := volume.FsyncWithEpoch(ctx, fileInodeID, true, 0, pb.FsyncRequest_SYNC_TRIGGER_UNSPECIFIED)
+		_, _, fsyncErr := volume.FsyncWithEpoch(ctx, fileInodeID, true, 0, pb.FsyncRequest_SYNC_TRIGGER_UNSPECIFIED, 0, 0)
 		if !errors.Is(fsyncErr, expectedError) {
 			t.Fatalf("expected FsyncWithEpoch error %v, got: %v", expectedError, fsyncErr)
 		}

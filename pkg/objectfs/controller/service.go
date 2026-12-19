@@ -1292,7 +1292,11 @@ func (s *Server) SetAttr(ctx context.Context, req *pb.SetAttrRequest) (*pb.SetAt
 				}
 				return &pb.SetAttrResponse{Error: volErrToSyscall(err)}, nil
 			}
-			return &pb.SetAttrResponse{Attr: attr}, nil
+			return &pb.SetAttrResponse{
+				Attr:           attr,
+				StreamPosition: attr.GetStreamPosition(),
+				WriterEpoch:    volume.WriterEpoch(),
+			}, nil
 		})
 }
 
@@ -1328,7 +1332,11 @@ func (s *Server) Mkdir(ctx context.Context, req *pb.MkdirRequest) (*pb.MkdirResp
 				}
 				return &pb.MkdirResponse{Error: volErrToSyscall(err)}, nil
 			}
-			return &pb.MkdirResponse{Attr: attr, StreamPosition: attr.GetStreamPosition()}, nil
+			return &pb.MkdirResponse{
+				Attr:           attr,
+				StreamPosition: attr.GetStreamPosition(),
+				WriterEpoch:    volume.WriterEpoch(),
+			}, nil
 		})
 }
 
@@ -1346,7 +1354,12 @@ func (s *Server) CreateFile(ctx context.Context, req *pb.CreateFileRequest) (*pb
 			if !req.GetNoHandle() {
 				fh = volume.AllocFh(attr.GetInode().GetIno())
 			}
-			return &pb.CreateFileResponse{Attr: attr, Fh: fh, StreamPosition: attr.GetStreamPosition()}, nil
+			return &pb.CreateFileResponse{
+				Attr:           attr,
+				Fh:             fh,
+				StreamPosition: attr.GetStreamPosition(),
+				WriterEpoch:    volume.WriterEpoch(),
+			}, nil
 		})
 }
 
@@ -1401,7 +1414,11 @@ func (s *Server) TruncateFile(ctx context.Context, req *pb.TruncateFileRequest) 
 				}
 				return &pb.TruncateFileResponse{Error: volErrToSyscall(err)}, nil
 			}
-			return &pb.TruncateFileResponse{Attr: attr, StreamPosition: attr.GetStreamPosition()}, nil
+			return &pb.TruncateFileResponse{
+				Attr:           attr,
+				StreamPosition: attr.GetStreamPosition(),
+				WriterEpoch:    volume.WriterEpoch(),
+			}, nil
 		})
 }
 
@@ -1415,35 +1432,47 @@ func (s *Server) PunchHole(ctx context.Context, req *pb.PunchHoleRequest) (*pb.P
 				}
 				return &pb.PunchHoleResponse{Error: volErrToSyscall(err)}, nil
 			}
-			return &pb.PunchHoleResponse{Attr: attr, StreamPosition: attr.GetStreamPosition()}, nil
+			return &pb.PunchHoleResponse{
+				Attr:           attr,
+				StreamPosition: attr.GetStreamPosition(),
+				WriterEpoch:    volume.WriterEpoch(),
+			}, nil
 		})
 }
 
 func (s *Server) Unlink(ctx context.Context, req *pb.UnlinkRequest) (*pb.UnlinkResponse, error) {
 	return withVolume(ctx, s, req.GetVolumeId(),
 		func(volume *Volume) (*pb.UnlinkResponse, error) {
-			pos, err := volume.Unlink(ctx, req)
+			position, err := volume.Unlink(ctx, req)
 			if err != nil {
 				if rpcErr := checkRPCErr(err); rpcErr != nil {
 					return nil, rpcErr
 				}
 				return &pb.UnlinkResponse{Success: false, Error: volErrToSyscall(err)}, nil
 			}
-			return &pb.UnlinkResponse{Success: true, StreamPosition: pos}, nil
+			return &pb.UnlinkResponse{
+				Success:        true,
+				StreamPosition: position,
+				WriterEpoch:    volume.WriterEpoch(),
+			}, nil
 		})
 }
 
 func (s *Server) Rmdir(ctx context.Context, req *pb.RmdirRequest) (*pb.RmdirResponse, error) {
 	return withVolume(ctx, s, req.GetVolumeId(),
 		func(volume *Volume) (*pb.RmdirResponse, error) {
-			pos, err := volume.Rmdir(ctx, req)
+			position, err := volume.Rmdir(ctx, req)
 			if err != nil {
 				if rpcErr := checkRPCErr(err); rpcErr != nil {
 					return nil, rpcErr
 				}
 				return &pb.RmdirResponse{Success: false, Error: volErrToSyscall(err)}, nil
 			}
-			return &pb.RmdirResponse{Success: true, StreamPosition: pos}, nil
+			return &pb.RmdirResponse{
+				Success:        true,
+				StreamPosition: position,
+				WriterEpoch:    volume.WriterEpoch(),
+			}, nil
 		})
 }
 
@@ -1457,21 +1486,33 @@ func (s *Server) Rename(ctx context.Context, req *pb.RenameRequest) (*pb.RenameR
 				}
 				return &pb.RenameResponse{Error: volErrToSyscall(err)}, nil
 			}
-			return &pb.RenameResponse{Attr: attr, StreamPosition: attr.GetStreamPosition()}, nil
+			return &pb.RenameResponse{
+				Attr:           attr,
+				StreamPosition: attr.GetStreamPosition(),
+				WriterEpoch:    volume.WriterEpoch(),
+			}, nil
 		})
 }
 
 func (s *Server) Fsync(ctx context.Context, req *pb.FsyncRequest) (*pb.FsyncResponse, error) {
 	return withVolume(ctx, s, req.GetVolumeId(),
 		func(volume *Volume) (*pb.FsyncResponse, error) {
-			stagingEpoch, pos, err := volume.FsyncWithEpoch(ctx, req.GetInode(), req.GetBlocking(), req.GetStagingEpoch(), req.GetTrigger())
+			stagingEpoch, position, err := volume.FsyncWithEpoch(
+				ctx,
+				req.GetInode(),
+				req.GetBlocking(),
+				req.GetStagingEpoch(),
+				req.GetTrigger(),
+				req.GetPendingMetadataEpoch(),
+				req.GetPendingMetadataPosition(),
+			)
 			if err != nil {
 				if rpcErr := checkRPCErr(err); rpcErr != nil {
 					return nil, rpcErr
 				}
-				return &pb.FsyncResponse{Success: false, Error: volErrToSyscall(err), StagingEpoch: stagingEpoch, StreamPosition: pos}, nil
+				return &pb.FsyncResponse{Success: false, Error: volErrToSyscall(err), StagingEpoch: stagingEpoch, StreamPosition: position}, nil
 			}
-			return &pb.FsyncResponse{Success: true, StagingEpoch: stagingEpoch, StreamPosition: pos}, nil
+			return &pb.FsyncResponse{Success: true, StagingEpoch: stagingEpoch, StreamPosition: position}, nil
 		})
 }
 
@@ -1485,7 +1526,11 @@ func (s *Server) Symlink(ctx context.Context, req *pb.SymlinkRequest) (*pb.Symli
 				}
 				return &pb.SymlinkResponse{Error: volErrToSyscall(err)}, nil
 			}
-			return &pb.SymlinkResponse{Attr: attr, StreamPosition: attr.GetStreamPosition()}, nil
+			return &pb.SymlinkResponse{
+				Attr:           attr,
+				StreamPosition: attr.GetStreamPosition(),
+				WriterEpoch:    volume.WriterEpoch(),
+			}, nil
 		})
 }
 
@@ -1510,7 +1555,11 @@ func (s *Server) Link(ctx context.Context, req *pb.LinkRequest) (*pb.LinkRespons
 				}
 				return &pb.LinkResponse{Error: volErrToSyscall(err)}, nil
 			}
-			return &pb.LinkResponse{Attr: attr, StreamPosition: attr.GetStreamPosition()}, nil
+			return &pb.LinkResponse{
+				Attr:           attr,
+				StreamPosition: attr.GetStreamPosition(),
+				WriterEpoch:    volume.WriterEpoch(),
+			}, nil
 		})
 }
 
@@ -1549,13 +1598,17 @@ func (s *Server) GetXAttr(ctx context.Context, req *pb.GetXAttrRequest) (*pb.Get
 func (s *Server) SetXAttr(ctx context.Context, req *pb.SetXAttrRequest) (*pb.SetXAttrResponse, error) {
 	return withVolume(ctx, s, req.GetVolumeId(),
 		func(volume *Volume) (*pb.SetXAttrResponse, error) {
-			if err := volume.SetXAttr(ctx, req); err != nil {
+			position, err := volume.SetXAttr(ctx, req)
+			if err != nil {
 				if rpcErr := checkRPCErr(err); rpcErr != nil {
 					return nil, rpcErr
 				}
 				return &pb.SetXAttrResponse{Error: volErrToSyscall(err)}, nil
 			}
-			return &pb.SetXAttrResponse{}, nil
+			return &pb.SetXAttrResponse{
+				StreamPosition: position,
+				WriterEpoch:    volume.WriterEpoch(),
+			}, nil
 		})
 }
 
@@ -1573,13 +1626,17 @@ func (s *Server) ListXAttr(ctx context.Context, req *pb.ListXAttrRequest) (*pb.L
 func (s *Server) RemoveXAttr(ctx context.Context, req *pb.RemoveXAttrRequest) (*pb.RemoveXAttrResponse, error) {
 	return withVolume(ctx, s, req.GetVolumeId(),
 		func(volume *Volume) (*pb.RemoveXAttrResponse, error) {
-			if err := volume.RemoveXAttr(ctx, req); err != nil {
+			position, err := volume.RemoveXAttr(ctx, req)
+			if err != nil {
 				if rpcErr := checkRPCErr(err); rpcErr != nil {
 					return nil, rpcErr
 				}
 				return &pb.RemoveXAttrResponse{Error: volErrToSyscall(err)}, nil
 			}
-			return &pb.RemoveXAttrResponse{}, nil
+			return &pb.RemoveXAttrResponse{
+				StreamPosition: position,
+				WriterEpoch:    volume.WriterEpoch(),
+			}, nil
 		})
 }
 
