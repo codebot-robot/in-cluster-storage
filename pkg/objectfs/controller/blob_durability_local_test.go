@@ -24,6 +24,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -395,4 +396,607 @@ func TestBlobDurabilityLocal_LostLocalPackBeforeUploadReturnsError(t *testing.T)
 
 	// File A (already uploaded) remains readable.
 	assertReadFileMatches(t, ctx, server2, volumeID, inodeA, payloadA)
+}
+
+// blockingPackPutBackend wraps an ObjectStorageBackend and holds pack/blob
+// PutObject calls open until unblockPackPuts is called or ctx ends.
+type blockingPackPutBackend struct {
+	ObjectStorageBackend
+	mu             sync.Mutex
+	block          chan struct{}
+	packPutEntered chan struct{}
+}
+
+func newBlockingPackPutBackend() *blockingPackPutBackend {
+	return &blockingPackPutBackend{
+		ObjectStorageBackend: NewMemoryBackend(),
+		block:                make(chan struct{}),
+		packPutEntered:       make(chan struct{}, 16),
+	}
+}
+
+func (b *blockingPackPutBackend) blockPackPuts() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.block == nil {
+		b.block = make(chan struct{})
+	}
+}
+
+func (b *blockingPackPutBackend) unblockPackPuts() {
+	b.mu.Lock()
+	block := b.block
+	b.block = nil
+	b.mu.Unlock()
+	if block != nil {
+		close(block)
+	}
+}
+
+func (b *blockingPackPutBackend) waitForPackPutEntered(t *testing.T) {
+	t.Helper()
+	select {
+	case <-b.packPutEntered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for background pack upload to enter PutObject")
+	}
+}
+
+func (b *blockingPackPutBackend) PutObject(ctx context.Context, volumeID, key string, data blob.ByteStream) (blob.ObjectVersion, error) {
+	if strings.HasPrefix(key, "packs/") || strings.HasPrefix(key, "blobs/") {
+		b.mu.Lock()
+		block := b.block
+		b.mu.Unlock()
+		if block != nil {
+			select {
+			case b.packPutEntered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-block:
+			case <-ctx.Done():
+				return blob.ObjectVersion{}, ctx.Err()
+			}
+		}
+	}
+	return b.ObjectStorageBackend.PutObject(ctx, volumeID, key, data)
+}
+
+func TestBlobDurabilityLocal_ExplicitFsyncWaitsForObjectStoreUpload(t *testing.T) {
+	ctx := t.Context()
+	const volumeID = "vol-local-explicit-fsync"
+
+	backend := newBlockingPackPutBackend()
+	defer backend.unblockPackPuts()
+	server := NewTestServer(t, backend)
+	volume := createLocalDurabilityVolume(t, ctx, server, volumeID)
+
+	payload := makeIncompressiblePayload(128*1024, 300)
+	createResponse, err := testCreateFile(ctx, server, volumeID, "/client.bin", 0644, nil, 0, 0)
+	if err != nil || createResponse.GetError() != 0 {
+		t.Fatalf("CreateFile failed: err=%v code=%d", err, createResponse.GetError())
+	}
+	inodeID := createResponse.GetAttr().GetInode().GetIno()
+
+	writeResponse, err := server.WriteFile(ctx, &pb.WriteFileRequest{
+		VolumeId:  volumeID,
+		Inode:     inodeID,
+		Offset:    0,
+		Data:      payload,
+		WriteMode: pb.WriteMode_LAZY,
+	})
+	if err != nil || writeResponse.GetError() != 0 {
+		t.Fatalf("WriteFile failed: err=%v code=%d", err, writeResponse.GetError())
+	}
+
+	// Non-blocking CLOSE sync must return immediately while PutObject is blocked.
+	closeResponse, err := server.Fsync(ctx, &pb.FsyncRequest{
+		VolumeId: volumeID,
+		Inode:    inodeID,
+		Blocking: false,
+		Trigger:  pb.FsyncRequest_SYNC_TRIGGER_CLOSE,
+	})
+	if err != nil || closeResponse.GetError() != 0 {
+		t.Fatalf("non-blocking CLOSE Fsync failed: err=%v code=%d", err, closeResponse.GetError())
+	}
+	backend.waitForPackPutEntered(t)
+	if packCount := countVolumePacksInBackend(t, ctx, backend, volumeID); packCount != 0 {
+		t.Fatalf("backend pack count while blocked = %d, want 0", packCount)
+	}
+
+	// Blocking SYNC_TRIGGER_CLIENT_REQUEST Fsync must block until PutObject completes
+	// and fail promptly if ctx is cancelled.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancelledDone := make(chan error, 1)
+	go func() {
+		_, fsyncErr := server.Fsync(cancelCtx, &pb.FsyncRequest{
+			VolumeId: volumeID,
+			Inode:    inodeID,
+			Blocking: true,
+			Trigger:  pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST,
+		})
+		cancelledDone <- fsyncErr
+	}()
+
+	select {
+	case fsyncErr := <-cancelledDone:
+		t.Fatalf("blocking client Fsync returned before PutObject unblocked: %v", fsyncErr)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	cancel()
+	select {
+	case fsyncErr := <-cancelledDone:
+		if status.Code(fsyncErr) != codes.Canceled {
+			t.Fatalf("cancelled blocking client Fsync code = %v, want Canceled (err=%v)", status.Code(fsyncErr), fsyncErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for cancelled blocking client Fsync to return")
+	}
+
+	// A blocking client Fsync without cancellation completes once PutObject unblocks.
+	clientDone := make(chan error, 1)
+	go func() {
+		response, fsyncErr := server.Fsync(ctx, &pb.FsyncRequest{
+			VolumeId: volumeID,
+			Inode:    inodeID,
+			Blocking: true,
+			Trigger:  pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST,
+		})
+		if fsyncErr == nil && response.GetError() != 0 {
+			fsyncErr = syscall.Errno(response.GetError())
+		}
+		clientDone <- fsyncErr
+	}()
+
+	select {
+	case fsyncErr := <-clientDone:
+		t.Fatalf("blocking client Fsync returned while PutObject still blocked: %v", fsyncErr)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	backend.unblockPackPuts()
+	select {
+	case fsyncErr := <-clientDone:
+		if fsyncErr != nil {
+			t.Fatalf("blocking client Fsync failed after unblock: %v", fsyncErr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for blocking client Fsync after unblock")
+	}
+	if packCount := countVolumePacksInBackend(t, ctx, backend, volumeID); packCount != 1 {
+		t.Fatalf("backend pack count after client Fsync = %d, want 1", packCount)
+	}
+
+	// Packs written via TruncateFile (putBlobs) must also be waited on by Volume.Fsync.
+	backend.blockPackPuts()
+	truncateResponse, err := server.TruncateFile(ctx, &pb.TruncateFileRequest{
+		VolumeId: volumeID,
+		Inode:    inodeID,
+		Size:     96 * 1024,
+	})
+	if err != nil || truncateResponse.GetError() != 0 {
+		t.Fatalf("TruncateFile failed: err=%v code=%d", err, truncateResponse.GetError())
+	}
+	backend.waitForPackPutEntered(t)
+
+	truncateFsyncDone := make(chan error, 1)
+	go func() {
+		truncateFsyncDone <- volume.Fsync(ctx, inodeID)
+	}()
+
+	select {
+	case fsyncErr := <-truncateFsyncDone:
+		t.Fatalf("Volume.Fsync returned before TruncateFile pack uploaded: %v", fsyncErr)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	backend.unblockPackPuts()
+	select {
+	case fsyncErr := <-truncateFsyncDone:
+		if fsyncErr != nil {
+			t.Fatalf("Volume.Fsync after TruncateFile failed: %v", fsyncErr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for Volume.Fsync after TruncateFile")
+	}
+	if packCount := countVolumePacksInBackend(t, ctx, backend, volumeID); packCount != 2 {
+		t.Fatalf("backend pack count after TruncateFile Fsync = %d, want 2", packCount)
+	}
+
+	// PunchHole must stay local-only while PutObject is blocked (including its
+	// internal pre-punch sync and modified boundary chunk pack), and Volume.Fsync
+	// waits for those packs once unblocked.
+	backend.blockPackPuts()
+	punchWriteResponse, err := server.WriteFile(ctx, &pb.WriteFileRequest{
+		VolumeId:  volumeID,
+		Inode:     inodeID,
+		Offset:    0,
+		Data:      makeIncompressiblePayload(8*1024, 325),
+		WriteMode: pb.WriteMode_LAZY,
+	})
+	if err != nil || punchWriteResponse.GetError() != 0 {
+		t.Fatalf("WriteFile before PunchHole failed: err=%v code=%d", err, punchWriteResponse.GetError())
+	}
+	if _, err := volume.PunchHole(ctx, inodeID, 1024, 4096, true); err != nil {
+		t.Fatalf("PunchHole blocked or failed while PutObject was blocked: %v", err)
+	}
+	backend.waitForPackPutEntered(t)
+	if packCount := countVolumePacksInBackend(t, ctx, backend, volumeID); packCount != 2 {
+		t.Fatalf("backend pack count while PunchHole packs blocked = %d, want 2", packCount)
+	}
+
+	punchFsyncDone := make(chan error, 1)
+	go func() {
+		punchFsyncDone <- volume.Fsync(ctx, inodeID)
+	}()
+
+	select {
+	case fsyncErr := <-punchFsyncDone:
+		t.Fatalf("Volume.Fsync returned before PunchHole packs uploaded: %v", fsyncErr)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	backend.unblockPackPuts()
+	select {
+	case fsyncErr := <-punchFsyncDone:
+		if fsyncErr != nil {
+			t.Fatalf("Volume.Fsync after PunchHole failed: %v", fsyncErr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for Volume.Fsync after PunchHole")
+	}
+	if packCount := countVolumePacksInBackend(t, ctx, backend, volumeID); packCount != 4 {
+		t.Fatalf("backend pack count after PunchHole Fsync = %d, want 4", packCount)
+	}
+
+	// Blocking SYNC_TRIGGER_CLIENT_REQUEST Fsync directly after WriteFile (real-sync
+	// path) also waits for the newly sealed pack to upload before returning.
+	backend.blockPackPuts()
+	directCreateResponse, err := testCreateFile(ctx, server, volumeID, "/direct.bin", 0644, nil, 0, 0)
+	if err != nil || directCreateResponse.GetError() != 0 {
+		t.Fatalf("CreateFile(/direct.bin) failed: err=%v code=%d", err, directCreateResponse.GetError())
+	}
+	directInodeID := directCreateResponse.GetAttr().GetInode().GetIno()
+	directWriteResponse, err := server.WriteFile(ctx, &pb.WriteFileRequest{
+		VolumeId:  volumeID,
+		Inode:     directInodeID,
+		Offset:    0,
+		Data:      makeIncompressiblePayload(128*1024, 350),
+		WriteMode: pb.WriteMode_LAZY,
+	})
+	if err != nil || directWriteResponse.GetError() != 0 {
+		t.Fatalf("WriteFile(/direct.bin) failed: err=%v code=%d", err, directWriteResponse.GetError())
+	}
+
+	directDone := make(chan error, 1)
+	go func() {
+		response, fsyncErr := server.Fsync(ctx, &pb.FsyncRequest{
+			VolumeId: volumeID,
+			Inode:    directInodeID,
+			Blocking: true,
+			Trigger:  pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST,
+		})
+		if fsyncErr == nil && response.GetError() != 0 {
+			fsyncErr = syscall.Errno(response.GetError())
+		}
+		directDone <- fsyncErr
+	}()
+
+	backend.waitForPackPutEntered(t)
+	select {
+	case fsyncErr := <-directDone:
+		t.Fatalf("direct blocking client Fsync returned while PutObject still blocked: %v", fsyncErr)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	backend.unblockPackPuts()
+	select {
+	case fsyncErr := <-directDone:
+		if fsyncErr != nil {
+			t.Fatalf("direct blocking client Fsync failed after unblock: %v", fsyncErr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for direct blocking client Fsync after unblock")
+	}
+	if packCount := countVolumePacksInBackend(t, ctx, backend, volumeID); packCount != 5 {
+		t.Fatalf("backend pack count after direct client Fsync = %d, want 5", packCount)
+	}
+}
+
+func TestBlobDurabilityLocal_CreateSnapshotWaitsForUploadsAndRestoresCleanly(t *testing.T) {
+	ctx := t.Context()
+	const volumeID = "vol-local-snapshot"
+
+	backend := newBlockingPackPutBackend()
+	defer backend.unblockPackPuts()
+	server1 := NewTestServer(t, backend, WithServerMetadataDir(t.TempDir()))
+	volume1 := createLocalDurabilityVolume(t, ctx, server1, volumeID)
+
+	payload := makeIncompressiblePayload(128*1024, 400)
+	createResponse, err := testCreateFile(ctx, server1, volumeID, "/snap.bin", 0644, nil, 0, 0)
+	if err != nil || createResponse.GetError() != 0 {
+		t.Fatalf("CreateFile failed: err=%v code=%d", err, createResponse.GetError())
+	}
+	inodeID := createResponse.GetAttr().GetInode().GetIno()
+
+	writeResponse, err := server1.WriteFile(ctx, &pb.WriteFileRequest{
+		VolumeId:  volumeID,
+		Inode:     inodeID,
+		Offset:    0,
+		Data:      payload,
+		WriteMode: pb.WriteMode_LAZY,
+	})
+	if err != nil || writeResponse.GetError() != 0 {
+		t.Fatalf("WriteFile failed: err=%v code=%d", err, writeResponse.GetError())
+	}
+
+	closeResponse, err := server1.Fsync(ctx, &pb.FsyncRequest{
+		VolumeId: volumeID,
+		Inode:    inodeID,
+		Blocking: false,
+		Trigger:  pb.FsyncRequest_SYNC_TRIGGER_CLOSE,
+	})
+	if err != nil || closeResponse.GetError() != 0 {
+		t.Fatalf("CLOSE Fsync failed: err=%v code=%d", err, closeResponse.GetError())
+	}
+	backend.waitForPackPutEntered(t)
+
+	snapshotDone := make(chan error, 1)
+	go func() {
+		_, snapshotErr := server1.CreateSnapshot(ctx, &pb.CreateSnapshotRequest{
+			VolumeId: volumeID,
+			Name:     "snap-local",
+		})
+		snapshotDone <- snapshotErr
+	}()
+
+	select {
+	case snapshotErr := <-snapshotDone:
+		t.Fatalf("CreateSnapshot completed while pack upload was still blocked: %v", snapshotErr)
+	case <-time.After(100 * time.Millisecond):
+	}
+	snapshotPrefix := "streams/" + volume1.StreamID().String() + "/snapshots/"
+	for entry, listErr := range backend.ListObjects(ctx, "", snapshotPrefix) {
+		if listErr != nil {
+			t.Fatalf("ListObjects(%q) failed: %v", snapshotPrefix, listErr)
+		}
+		t.Fatalf("snapshot object %q published before pack upload completed", entry.Key)
+	}
+
+	backend.unblockPackPuts()
+	select {
+	case snapshotErr := <-snapshotDone:
+		if snapshotErr != nil {
+			t.Fatalf("CreateSnapshot failed after unblock: %v", snapshotErr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for CreateSnapshot after unblock")
+	}
+
+	if packCount := countVolumePacksInBackend(t, ctx, backend, volumeID); packCount != 1 {
+		t.Fatalf("backend pack count after CreateSnapshot = %d, want 1", packCount)
+	}
+	if err := server1.Close(); err != nil {
+		t.Fatalf("server1.Close failed: %v", err)
+	}
+
+	// Open the volume on a fresh controller with an empty local directory so reads
+	// must load metadata from the published snapshot and blobs from object storage.
+	server2 := NewTestServer(t, backend, WithServerMetadataDir(t.TempDir()))
+	assertReadFileMatches(t, ctx, server2, volumeID, inodeID, payload)
+}
+
+func TestBlobDurabilityLocal_FlushToBackendWaitsForUploads(t *testing.T) {
+	ctx := t.Context()
+	const volumeID = "vol-local-flush-backend"
+
+	backend := newBlockingPackPutBackend()
+	defer backend.unblockPackPuts()
+	server1 := NewTestServer(t, backend, WithServerMetadataDir(t.TempDir()))
+	volume1 := createLocalDurabilityVolume(t, ctx, server1, volumeID)
+
+	payload := makeIncompressiblePayload(128*1024, 450)
+	createResponse, err := testCreateFile(ctx, server1, volumeID, "/flush.bin", 0644, nil, 0, 0)
+	if err != nil || createResponse.GetError() != 0 {
+		t.Fatalf("CreateFile failed: err=%v code=%d", err, createResponse.GetError())
+	}
+	inodeID := createResponse.GetAttr().GetInode().GetIno()
+
+	writeResponse, err := server1.WriteFile(ctx, &pb.WriteFileRequest{
+		VolumeId:  volumeID,
+		Inode:     inodeID,
+		Offset:    0,
+		Data:      payload,
+		WriteMode: pb.WriteMode_LAZY,
+	})
+	if err != nil || writeResponse.GetError() != 0 {
+		t.Fatalf("WriteFile failed: err=%v code=%d", err, writeResponse.GetError())
+	}
+
+	flushDone := make(chan error, 1)
+	go func() {
+		flushDone <- volume1.FlushToBackend(ctx)
+	}()
+
+	backend.waitForPackPutEntered(t)
+	select {
+	case flushErr := <-flushDone:
+		t.Fatalf("FlushToBackend completed while pack upload was still blocked: %v", flushErr)
+	case <-time.After(100 * time.Millisecond):
+	}
+	snapshotPrefix := "streams/" + volume1.StreamID().String() + "/snapshots/"
+	for entry, listErr := range backend.ListObjects(ctx, "", snapshotPrefix) {
+		if listErr != nil {
+			t.Fatalf("ListObjects(%q) failed: %v", snapshotPrefix, listErr)
+		}
+		t.Fatalf("FlushToBackend published snapshot object %q before pack upload completed", entry.Key)
+	}
+
+	backend.unblockPackPuts()
+	select {
+	case flushErr := <-flushDone:
+		if flushErr != nil {
+			t.Fatalf("FlushToBackend failed after unblock: %v", flushErr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for FlushToBackend after unblock")
+	}
+	if packCount := countVolumePacksInBackend(t, ctx, backend, volumeID); packCount != 1 {
+		t.Fatalf("backend pack count after FlushToBackend = %d, want 1", packCount)
+	}
+	if err := server1.Close(); err != nil {
+		t.Fatalf("server1.Close failed: %v", err)
+	}
+
+	server2 := NewTestServer(t, backend, WithServerMetadataDir(t.TempDir()))
+	assertReadFileMatches(t, ctx, server2, volumeID, inodeID, payload)
+}
+
+func TestBlobDurabilityNone_CreateSnapshotRejected(t *testing.T) {
+	ctx := t.Context()
+	const volumeID = "vol-none-no-snapshot"
+
+	backend := NewMemoryBackend()
+	server := NewTestServer(t, backend)
+	csiController := NewCSIController(server)
+	if _, err := csiController.CreateVolume(ctx, &csi.CreateVolumeRequest{
+		Name: volumeID,
+		VolumeCapabilities: []*csi.VolumeCapability{
+			{AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER}},
+		},
+		Parameters: map[string]string{"blob-durability": "none"},
+	}); err != nil {
+		t.Fatalf("CreateVolume(none) failed: %v", err)
+	}
+	volume, err := server.getOrCreateVolume(ctx, volumeID)
+	if err != nil {
+		t.Fatalf("getOrCreateVolume failed: %v", err)
+	}
+
+	payload := makeIncompressiblePayload(128*1024, 500)
+	createWriteAndFsyncFile(t, ctx, server, volumeID, "/ephemeral.bin", payload)
+
+	if _, err := server.CreateSnapshot(ctx, &pb.CreateSnapshotRequest{
+		VolumeId: volumeID,
+		Name:     "snap-none",
+	}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("Server.CreateSnapshot on NONE volume code = %v, want FailedPrecondition (err=%v)", status.Code(err), err)
+	}
+
+	if _, err := volume.CreateSnapshot(ctx, "snap-none"); !errors.Is(err, ErrSnapshotUnsupported) || !errors.Is(err, syscall.ENOTSUP) {
+		t.Fatalf("Volume.CreateSnapshot on NONE volume err = %v, want wrapping ErrSnapshotUnsupported and ENOTSUP", err)
+	}
+
+	// FlushAll / FlushToBackend must succeed on NONE volumes without publishing
+	// snapshots referencing local-only packs.
+	if err := server.FlushAll(ctx); err != nil {
+		t.Fatalf("FlushAll on NONE volume failed: %v", err)
+	}
+
+	pointers, err := volume.ListSnapshots(ctx)
+	if err != nil {
+		t.Fatalf("ListSnapshots failed: %v", err)
+	}
+	if len(pointers) != 0 {
+		t.Fatalf("ListSnapshots count on NONE volume = %d, want 0", len(pointers))
+	}
+	snapshotPrefix := "streams/" + volume.StreamID().String() + "/snapshots/"
+	for entry, listErr := range backend.ListObjects(ctx, "", snapshotPrefix) {
+		if listErr != nil {
+			t.Fatalf("ListObjects(%q) failed: %v", snapshotPrefix, listErr)
+		}
+		t.Fatalf("unexpected snapshot object %q published for NONE volume", entry.Key)
+	}
+}
+
+func TestBlobDurabilityLocal_StopDrainsPendingUploads(t *testing.T) {
+	ctx := t.Context()
+	const volumeID = "vol-local-stop-drain"
+
+	backend := newBlockingPackPutBackend()
+	defer backend.unblockPackPuts()
+	server := NewTestServer(t, backend)
+	volume := createLocalDurabilityVolume(t, ctx, server, volumeID)
+
+	payload := makeIncompressiblePayload(128*1024, 600)
+	createResponse, err := testCreateFile(ctx, server, volumeID, "/drain.bin", 0644, nil, 0, 0)
+	if err != nil || createResponse.GetError() != 0 {
+		t.Fatalf("CreateFile failed: err=%v code=%d", err, createResponse.GetError())
+	}
+	inodeID := createResponse.GetAttr().GetInode().GetIno()
+
+	writeResponse, err := server.WriteFile(ctx, &pb.WriteFileRequest{
+		VolumeId:  volumeID,
+		Inode:     inodeID,
+		Offset:    0,
+		Data:      payload,
+		WriteMode: pb.WriteMode_LAZY,
+	})
+	if err != nil || writeResponse.GetError() != 0 {
+		t.Fatalf("WriteFile failed: err=%v code=%d", err, writeResponse.GetError())
+	}
+
+	closeResponse, err := server.Fsync(ctx, &pb.FsyncRequest{
+		VolumeId: volumeID,
+		Inode:    inodeID,
+		Blocking: false,
+		Trigger:  pb.FsyncRequest_SYNC_TRIGGER_CLOSE,
+	})
+	if err != nil || closeResponse.GetError() != 0 {
+		t.Fatalf("CLOSE Fsync failed: err=%v code=%d", err, closeResponse.GetError())
+	}
+	backend.waitForPackPutEntered(t)
+
+	// Stop respects ctx cancellation while uploads are blocked.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancelStopDone := make(chan error, 1)
+	go func() {
+		cancelStopDone <- volume.Stop(cancelCtx)
+	}()
+
+	select {
+	case stopErr := <-cancelStopDone:
+		t.Fatalf("Stop returned while pack upload was still blocked: %v", stopErr)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	cancel()
+	select {
+	case stopErr := <-cancelStopDone:
+		if !errors.Is(stopErr, context.Canceled) {
+			t.Fatalf("cancelled Stop err = %v, want wrapping context.Canceled", stopErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for cancelled Stop to return")
+	}
+
+	// Retrying Stop drains pending uploads and returns nil once PutObject unblocks.
+	stopDone := make(chan error, 1)
+	go func() {
+		stopDone <- volume.Stop(ctx)
+	}()
+
+	select {
+	case stopErr := <-stopDone:
+		t.Fatalf("Stop completed before PutObject unblocked: %v", stopErr)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	backend.unblockPackPuts()
+	select {
+	case stopErr := <-stopDone:
+		if stopErr != nil {
+			t.Fatalf("Stop failed after unblock: %v", stopErr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for Stop after unblock")
+	}
+
+	if packCount := countVolumePacksInBackend(t, ctx, backend, volumeID); packCount != 1 {
+		t.Fatalf("backend pack count after Stop = %d, want 1", packCount)
+	}
+	if remaining := volume.UnuploadedPackBytes(); remaining != 0 {
+		t.Fatalf("UnuploadedPackBytes after Stop = %d, want 0", remaining)
+	}
 }
