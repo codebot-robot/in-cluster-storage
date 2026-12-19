@@ -8048,3 +8048,83 @@ func firstDiffOffset(got, want []byte) int {
 	}
 	return limit
 }
+
+func TestSyncWithDiskCacheEvictsOnlySyncedInode(t *testing.T) {
+	client, cleanup := createTestClient(t)
+	defer cleanup()
+
+	diskCache, err := NewDiskBlobCache(t.Context(), t.TempDir(), 16*1024*1024)
+	if err != nil {
+		t.Fatalf("NewDiskBlobCache failed: %v", err)
+	}
+	defer func() {
+		if err := diskCache.Close(); err != nil {
+			t.Errorf("diskCache.Close failed: %v", err)
+		}
+	}()
+
+	cache := NewNodeCache(4 * 1024 * 1024)
+	rawFS := NewObjectFS(client, "vol-sync-evict-scoped", pb.WriteMode_FSYNC, cache)
+	rawFS.SetDiskBlobCache(diskCache)
+
+	createFile := func(name string) uint64 {
+		var out fuse.CreateOut
+		if status := rawFS.Create(nil, &fuse.CreateIn{
+			InHeader: fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID},
+			Mode:     0644,
+		}, name, &out); status != fuse.OK {
+			t.Fatalf("Create %s failed: %v", name, status)
+		}
+		return out.EntryOut.NodeId
+	}
+
+	fileA := createFile("a.bin")
+	fileB := createFile("b.bin")
+
+	cleanContentB := []byte("clean-cached-content-for-b")
+	cache.Put(fileB, cleanContentB, time.Now(), "")
+	generationB := cache.GetGeneration(fileB)
+
+	contentA := []byte("synced-content-for-a")
+	if written, status := rawFS.Write(nil, &fuse.WriteIn{
+		InHeader: fuse.InHeader{NodeId: fileA},
+		Offset:   0,
+	}, contentA); status != fuse.OK || int(written) != len(contentA) {
+		t.Fatalf("Write fileA failed: written=%d status=%v", written, status)
+	}
+	if status := rawFS.Fsync(nil, &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: fileA}}); status != fuse.OK {
+		t.Fatalf("Fsync fileA failed: %v", status)
+	}
+
+	if _, ok := cache.Get(fileA); ok {
+		t.Fatalf("expected synced fileA clean RAM entry to be evicted when DiskBlobCache is enabled")
+	}
+	entryB, ok := cache.Get(fileB)
+	if !ok {
+		t.Fatalf("expected unrelated clean fileB to remain in NodeCache after syncing fileA")
+	}
+	if !bytes.Equal(entryB.Data, cleanContentB) || entryB.Size != int64(len(cleanContentB)) {
+		t.Fatalf("fileB cached content changed: got %q (size %d), want %q", entryB.Data, entryB.Size, cleanContentB)
+	}
+	if got := cache.GetGeneration(fileB); got != generationB {
+		t.Fatalf("fileB generation changed after syncing fileA: got %d, want %d", got, generationB)
+	}
+
+	// Volume-wide blocking sync should likewise evict only the synced dirty inode.
+	updatedA := []byte("updated-content-for-a")
+	if written, status := rawFS.Write(nil, &fuse.WriteIn{
+		InHeader: fuse.InHeader{NodeId: fileA},
+		Offset:   0,
+	}, updatedA); status != fuse.OK || int(written) != len(updatedA) {
+		t.Fatalf("second Write fileA failed: written=%d status=%v", written, status)
+	}
+	if err := rawFS.syncVolumeBlocking(t.Context(), pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST); err != nil {
+		t.Fatalf("syncVolumeBlocking failed: %v", err)
+	}
+	if _, ok := cache.Get(fileA); ok {
+		t.Fatalf("expected fileA clean RAM entry to be evicted after syncVolumeBlocking")
+	}
+	if entryB, ok := cache.Get(fileB); !ok || !bytes.Equal(entryB.Data, cleanContentB) {
+		t.Fatalf("expected unrelated clean fileB to remain cached after syncVolumeBlocking")
+	}
+}
