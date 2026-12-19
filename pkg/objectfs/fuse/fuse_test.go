@@ -4672,6 +4672,8 @@ func TestDirtyReadSurvivesControllerRestartWhileSyncInFlight(t *testing.T) {
 	ctrl1 := controllertest.NewTestServer(backend,
 		controller.WithServerWAL(clientDir1, bt.Target, walclient.Witness),
 		controller.WithServerWALDialOptions(bt.DialOpts...),
+		// Ensure Create(final.txt) is witness-acknowledged before simulating ctrl1 crash.
+		controller.WithServerMetadataDurability(pb.MetadataDurability_OPERATION),
 	)
 	pb.RegisterObjectFSControllerServer(grpcServer1, ctrl1)
 	go func() { _ = grpcServer1.Serve(lis1) }()

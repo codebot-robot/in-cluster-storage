@@ -35,6 +35,8 @@ func TestVolumeRelease_GetAttrCompletesWhileDurabilityWaitBlocked(t *testing.T) 
 			return stream, nil
 		}),
 		WithServerDurability(walclient.Witness),
+		// Release only waits for WAL durability per operation in operation mode.
+		WithServerMetadataDurability(pb.MetadataDurability_OPERATION),
 	)
 
 	createResp, err := server.CreateFile(ctx, &pb.CreateFileRequest{

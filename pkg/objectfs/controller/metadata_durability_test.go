@@ -162,7 +162,7 @@ func runMetadataOperations(t *testing.T, ctx context.Context, server *Server, vo
 
 // TestMetadataDurability_Modes verifies that for each durability mode (barrier, per-operation,
 // unset), each of the 14 metadata operations makes the expected number of durability wait calls
-// (0 in barrier mode, 1 in per-operation and unset modes), and that a subsequent fsync barrier
+// (0 in barrier and unset modes, 1 in per-operation mode), and that a subsequent fsync barrier
 // in barrier mode collects durability by waiting on the newest commit sequence.
 func TestMetadataDurability_Modes(t *testing.T) {
 	testCases := []struct {
@@ -172,7 +172,7 @@ func TestMetadataDurability_Modes(t *testing.T) {
 	}{
 		{name: "barrier", mode: pb.MetadataDurability_BARRIER, wantWaits: 0},
 		{name: "operation", mode: pb.MetadataDurability_OPERATION, wantWaits: 1},
-		{name: "unset", mode: pb.MetadataDurability_METADATA_DURABILITY_UNSPECIFIED, wantWaits: 1},
+		{name: "unset", mode: pb.MetadataDurability_METADATA_DURABILITY_UNSPECIFIED, wantWaits: 0},
 	}
 
 	for _, testCase := range testCases {

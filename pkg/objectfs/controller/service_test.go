@@ -2964,8 +2964,12 @@ func TestStreamsDurabilityModes(t *testing.T) {
 	backend := NewMemoryBackend()
 	volumeID := "durability-vol"
 
-	// Create server with Witness durability
-	server := NewTestServer(t, backend, WithServerWAL(clientDir, target, walclient.Witness))
+	// Create server with Witness WAL durability and operation metadata durability so Mkdir
+	// synchronously waits for witness acknowledgment before step 3 triggers permanent Fsync.
+	server := NewTestServer(t, backend,
+		WithServerWAL(clientDir, target, walclient.Witness),
+		WithServerMetadataDurability(pb.MetadataDurability_OPERATION),
+	)
 	defer func() { _ = server.Close() }()
 
 	ctx := t.Context()
@@ -3357,6 +3361,8 @@ func TestStreamsDurabilityConcurrency(t *testing.T) {
 			return fakeStream, nil
 		}),
 		WithServerDurability(walclient.Witness),
+		// Exercise per-operation WAL durability waits on CreateFile.
+		WithServerMetadataDurability(pb.MetadataDurability_OPERATION),
 	)
 	defer func() { _ = server.Close() }()
 
@@ -3451,6 +3457,8 @@ func TestStreamsDurabilityConcurrency(t *testing.T) {
 			return fakeStream2, nil
 		}),
 		WithServerDurability(walclient.Witness),
+		// Exercise per-operation WAL durability wait cancellation on CreateFile.
+		WithServerMetadataDurability(pb.MetadataDurability_OPERATION),
 	)
 	defer func() { _ = server2.Close() }()
 
@@ -3506,6 +3514,8 @@ func TestStreamsDurabilityConcurrencyAllMutations(t *testing.T) {
 			return fakeStream, nil
 		}),
 		WithServerDurability(walclient.Witness),
+		// Exercise per-operation WAL durability waits across all metadata mutations.
+		WithServerMetadataDurability(pb.MetadataDurability_OPERATION),
 	)
 	defer func() { _ = server.Close() }()
 
@@ -3890,6 +3900,8 @@ func TestSDSStepReplayScratch(t *testing.T) {
 	server := NewTestServer(t, backend,
 		WithServerWAL(walDir, bt.Target, walclient.Witness),
 		WithServerWALDialOptions(bt.DialOpts...),
+		// Ensure all mutations are witness-acknowledged before legStream opens and replays the stream.
+		WithServerMetadataDurability(pb.MetadataDurability_OPERATION),
 	)
 
 	// 1. Create hierarchy of directories and files
@@ -5320,6 +5332,8 @@ func TestAuthoritativeRecoveryOnNewNodeWithoutSnapshot(t *testing.T) {
 	metaDir1 := t.TempDir()
 	server1 := NewTestServer(t, backend,
 		WithServerWAL(walDir1, target, walclient.Witness),
+		// Wait for witness acknowledgment per operation so writes survive unclean node moves without S3 flushes.
+		WithServerMetadataDurability(pb.MetadataDurability_OPERATION),
 		WithServerMetadataDir(metaDir1),
 		WithServerMetadataIndex("sqlite"),
 	)
@@ -5350,6 +5364,8 @@ func TestAuthoritativeRecoveryOnNewNodeWithoutSnapshot(t *testing.T) {
 	metaDir2 := t.TempDir()
 	server2 := NewTestServer(t, backend,
 		WithServerWAL(walDir2, target, walclient.Witness),
+		// Wait for witness acknowledgment per operation so writes survive before Server 3 fences Server 2.
+		WithServerMetadataDurability(pb.MetadataDurability_OPERATION),
 		WithServerMetadataDir(metaDir2),
 		WithServerMetadataIndex("sqlite"),
 	)
@@ -5449,6 +5465,8 @@ func TestAuthoritativeRecoveryIgnoresStaleNodeSegments(t *testing.T) {
 	node2MetaDir := t.TempDir()
 	server2 := NewTestServer(t, backend,
 		WithServerWAL(node2WalDir, target, walclient.Witness),
+		// Wait for witness acknowledgment per operation before closing server2 and failing back to Node 1.
+		WithServerMetadataDurability(pb.MetadataDurability_OPERATION),
 		WithServerMetadataDir(node2MetaDir),
 		WithServerMetadataIndex("sqlite"),
 	)
@@ -6997,6 +7015,16 @@ func TestSharedWALBufferConnectionAcrossVolumes(t *testing.T) {
 	_, err = testMkdir(ctx, server, "vol-2", "/dir2", 0755, 0, 0)
 	if err != nil {
 		t.Fatalf("vol-2 mkdir failed: %v", err)
+	}
+	for _, volumeID := range []string{"vol-1", "vol-2"} {
+		fsyncResponse, err := server.Fsync(ctx, &pb.FsyncRequest{
+			VolumeId: volumeID,
+			Inode:    1,
+			Blocking: true,
+		})
+		if err != nil || !fsyncResponse.GetSuccess() {
+			t.Fatalf("%s Fsync failed: err=%v resp=%v", volumeID, err, fsyncResponse)
+		}
 	}
 
 	vol1 := mustGetVolume(t, server, "vol-1")

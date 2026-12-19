@@ -504,8 +504,8 @@ When `--wal-durability=witness` is used, metadata transactions are acknowledged 
 
 The metadata durability mode can be configured per StorageClass via `parameters: metadata-durability`:
 
-- **`operation` (default):** Waits for WAL durability per operation before returning. When no parameter is specified, nothing is stored on the volume and the controller default applies (`--metadata-durability`, default `operation`).
-- **`barrier`:** Barrier mode returns before the change is durable; durability is collected by fsync and at shutdown.
+- **`barrier` (default):** Returns before the change is durable; durability is collected by `fsync` and at shutdown. When no parameter is specified, nothing is stored on the volume and the controller default applies (`--metadata-durability`, default `barrier`).
+- **`operation`:** Opt-in per-operation synchronous mode that waits for WAL durability on every metadata mutation before returning.
 
 ### 5. Configurable Write-Through Modes
 ObjectFS supports three distinct write synchronization modes:

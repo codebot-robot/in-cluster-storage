@@ -666,7 +666,7 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) (*Server, err
 			defaultDurability: walclient.Local,
 		},
 		metadata: serverMetadataConfig{
-			defaultDurability: pb.MetadataDurability_OPERATION,
+			defaultDurability: pb.MetadataDurability_BARRIER,
 		},
 		defaultBlobDurability: pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE,
 		diskLimits: serverDiskLimits{
