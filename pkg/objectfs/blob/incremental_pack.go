@@ -19,8 +19,11 @@ package blob
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"os"
@@ -280,6 +283,102 @@ func (p *IncrementalPack) LastRead() time.Time {
 		return time.Time{}
 	}
 	return time.Unix(0, nanoseconds)
+}
+
+// OpenSealedIncrementalPack opens an existing sealed v2 packfile read-only and
+// verifies its v2 sealed header, slot table bounds, entry bounds, and full-file
+// SHA-256 digest against expectedSHA256.
+func OpenSealedIncrementalPack(packPath, expectedSHA256 string) (*IncrementalPack, error) {
+	if expectedSHA256 == "" {
+		return nil, fmt.Errorf("expected SHA-256 hash is required to open sealed pack %s", packPath)
+	}
+	file, err := os.Open(packPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open sealed pack %s: %w", packPath, err)
+	}
+	keepOpen := false
+	defer func() {
+		if !keepOpen {
+			errutil.CloseAndLog(file, "sealed incremental pack")
+		}
+	}()
+
+	fileInfo, err := file.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("failed to stat sealed pack %s: %w", packPath, err)
+	}
+	fileSize := fileInfo.Size()
+	if fileSize < PackV2HeaderSize {
+		return nil, fmt.Errorf("sealed pack %s is truncated: size %d < header size %d", packPath, fileSize, PackV2HeaderSize)
+	}
+
+	headerBytes := make([]byte, PackV2HeaderSize)
+	if _, err := io.ReadFull(file, headerBytes); err != nil {
+		return nil, fmt.Errorf("failed to read sealed pack header %s: %w", packPath, err)
+	}
+	baseHeader, err := ParseFileHeader(headerBytes[:FileHeaderSize])
+	if err != nil {
+		return nil, fmt.Errorf("invalid sealed pack header %s: %w", packPath, err)
+	}
+	if baseHeader.FileType != FileTypePack || baseHeader.Version != VersionV2 {
+		return nil, fmt.Errorf("sealed pack %s has unsupported type %d version %d", packPath, baseHeader.FileType, baseHeader.Version)
+	}
+	slots := binary.BigEndian.Uint32(headerBytes[8:12])
+	used := binary.BigEndian.Uint32(headerBytes[12:16])
+	flags := binary.BigEndian.Uint32(headerBytes[16:20])
+	if flags&PackFlagSealed == 0 {
+		return nil, fmt.Errorf("pack %s is not sealed (flags=%#x)", packPath, flags)
+	}
+	if used > slots {
+		return nil, fmt.Errorf("invalid sealed pack %s: used %d exceeds slots %d", packPath, used, slots)
+	}
+	tableEnd := int64(PackV2HeaderSize) + int64(slots)*int64(PackV2SlotSize)
+	if tableEnd > fileSize {
+		return nil, fmt.Errorf("sealed pack %s slot table end %d exceeds file size %d", packPath, tableEnd, fileSize)
+	}
+
+	hasher := sha256.New()
+	if _, err := hasher.Write(headerBytes); err != nil {
+		return nil, fmt.Errorf("failed to hash sealed pack header %s: %w", packPath, err)
+	}
+	packFile, err := DecodePackTable(io.MultiReader(bytes.NewReader(headerBytes), io.TeeReader(file, hasher)))
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode sealed pack table %s: %w", packPath, err)
+	}
+	for _, entry := range packFile.Entries {
+		entryStart := int64(entry.DataOffset)
+		entryEnd := entryStart + int64(entry.StoredLength)
+		if entryStart < tableEnd+int64(BlobItemHeaderSize) || entryEnd > fileSize {
+			return nil, fmt.Errorf("sealed pack %s entry %s out of bounds [%d,%d) for data range [%d,%d)",
+				packPath, entry.SHA256Hex(), entryStart, entryEnd, tableEnd+int64(BlobItemHeaderSize), fileSize)
+		}
+	}
+	if _, err := io.Copy(hasher, file); err != nil {
+		return nil, fmt.Errorf("failed to hash sealed pack %s: %w", packPath, err)
+	}
+	actualSHA256 := hex.EncodeToString(hasher.Sum(nil))
+	if actualSHA256 != expectedSHA256 {
+		return nil, fmt.Errorf("sealed pack %s SHA-256 mismatch: got %s, want %s", packPath, actualSHA256, expectedSHA256)
+	}
+
+	keepOpen = true
+	return &IncrementalPack{
+		file:    file,
+		slots:   packFile.Slots,
+		offset:  fileSize,
+		sealed:  true,
+		entries: packFile.Entries,
+	}, nil
+}
+
+// Sync flushes the pack file contents and metadata to stable storage.
+func (p *IncrementalPack) Sync() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.verifyOpenLocked(); err != nil {
+		return err
+	}
+	return p.file.Sync()
 }
 
 func (p *IncrementalPack) Close() error {

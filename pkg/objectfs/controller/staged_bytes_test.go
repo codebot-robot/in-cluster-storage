@@ -25,6 +25,8 @@ import (
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestControllerStagedBytesAccounting(t *testing.T) {
@@ -278,11 +280,12 @@ func TestControllerStagedBytesAccounting_CloseVolumeWithInFlightSync(t *testing.
 	// Release the upload.
 	close(backend.releaseUpload)
 
-	// Wait for sync to finish.
+	// Wait for sync to finish. Closing volume 1 while the upload is in flight stops the
+	// sync before it can register the closed pack or commit metadata.
 	select {
 	case err := <-syncDone:
-		if err != nil {
-			t.Fatalf("sync returned unexpected error: %v", err)
+		if status.Code(err) != codes.Unavailable {
+			t.Fatalf("expected Unavailable error after closing volume mid-sync, got: %v", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for sync to finish")

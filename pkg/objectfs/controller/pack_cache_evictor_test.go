@@ -684,7 +684,7 @@ func TestPackCacheEviction_NoInlineEviction_AllPacksRetainedWhenTargetZero(t *te
 			volume.stagingMu.Unlock()
 			t.Fatalf("expected pack %d to exist in packUploaded state", packID)
 		}
-		path := volume.scratchPackPath(packID)
+		path := volume.packPathLocked(packID)
 		if _, err := os.Stat(path); err != nil {
 			volume.stagingMu.Unlock()
 			t.Fatalf("expected pack %d to exist on local disk at %s: %v", packID, path, err)

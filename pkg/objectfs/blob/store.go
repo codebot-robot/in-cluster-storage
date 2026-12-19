@@ -225,10 +225,39 @@ func (s *Store) blobKey(sha256Hex string) string {
 	return path.Join("blobs", sha256Hex)
 }
 
+// PackFileName returns the basename of a sealed packfile covering the inclusive
+// Unix-nanosecond range [first, last] with the given content hash.
+func PackFileName(first, last time.Time, hash string) string {
+	return fmt.Sprintf("%019d-%019d-%s.pack", first.UnixNano(), last.UnixNano(), hash)
+}
+
 // PackKey returns the object storage key for a volume packfile covering the
 // inclusive Unix-nanosecond range [first, last] with the given content hash.
 func PackKey(volumeID string, first, last time.Time, hash string) string {
-	return path.Join("packs", volumeID, fmt.Sprintf("%019d-%019d-%s.pack", first.UnixNano(), last.UnixNano(), hash))
+	return path.Join("packs", volumeID, PackFileName(first, last, hash))
+}
+
+// ParsePackFileName parses a sealed pack basename "<first>-<last>-<hash>.pack".
+// It validates non-negative Unix-nanosecond timestamps with first <= last and a
+// non-empty hash segment.
+func ParsePackFileName(fileName string) (first, last int64, hash string, ok bool) {
+	if strings.Contains(fileName, "/") {
+		return 0, 0, "", false
+	}
+	stem, hasSuffix := strings.CutSuffix(fileName, ".pack")
+	if !hasSuffix {
+		return 0, 0, "", false
+	}
+	parts := strings.SplitN(stem, "-", 3)
+	if len(parts) != 3 || parts[2] == "" {
+		return 0, 0, "", false
+	}
+	firstValue, firstErr := strconv.ParseInt(parts[0], 10, 64)
+	lastValue, lastErr := strconv.ParseInt(parts[1], 10, 64)
+	if firstErr != nil || lastErr != nil || firstValue < 0 || lastValue < firstValue {
+		return 0, 0, "", false
+	}
+	return firstValue, lastValue, parts[2], true
 }
 
 // RegisterLocalPack indexes a sealed local packfile and retains localPack for
@@ -777,14 +806,11 @@ type packRange struct {
 func parsePackKey(key string) (string, packRange, bool) {
 	rest, ok := strings.CutPrefix(key, "packs/")
 	volumeID, fileName, hasSlash := strings.Cut(rest, "/")
-	stem, hasSuffix := strings.CutSuffix(fileName, ".pack")
-	parts := strings.SplitN(stem, "-", 3)
-	if !ok || !hasSlash || !hasSuffix || volumeID == "" || strings.Contains(fileName, "/") || len(parts) != 3 || parts[2] == "" {
+	if !ok || !hasSlash || volumeID == "" {
 		return "", packRange{}, false
 	}
-	first, firstErr := strconv.ParseInt(parts[0], 10, 64)
-	last, lastErr := strconv.ParseInt(parts[1], 10, 64)
-	if firstErr != nil || lastErr != nil || first < 0 || last < first {
+	first, last, _, ok := ParsePackFileName(fileName)
+	if !ok {
 		return "", packRange{}, false
 	}
 	return volumeID, packRange{first: first, last: last, key: key}, true

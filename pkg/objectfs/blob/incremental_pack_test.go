@@ -19,6 +19,7 @@ package blob
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"os"
@@ -59,8 +60,14 @@ func TestIncrementalPack(t *testing.T) {
 	if pack.Count() != 2 || pack.ByteSize() == 0 || pack.Entries()[0].SHA256 != sha256.Sum256(c1) || pack.Seal(t.Context()) != nil {
 		t.Fatalf("unexpected pack state or seal failed")
 	}
+	if err := pack.Sync(); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
 
 	data, err := os.ReadFile(packPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
 	parsed, err := DecodePackTable(bytes.NewReader(data))
 	if err != nil || len(parsed.Entries) != 2 || parsed.Entries[0].DataOffset < parsed.Entries[1].DataOffset {
 		t.Fatalf("parsed pack: %v", err)
@@ -74,6 +81,107 @@ func TestIncrementalPack(t *testing.T) {
 		got, rErr := io.ReadAll(s)
 		if err := errors.Join(rErr, s.Close()); err != nil || !bytes.Equal(got, c) {
 			t.Fatalf("mismatch: got %q, want %q, err: %v", got, c, err)
+		}
+	}
+}
+
+func TestOpenSealedIncrementalPack(t *testing.T) {
+	ctx := t.Context()
+	directory := t.TempDir()
+
+	// Create an unsealed pack and verify OpenSealedIncrementalPack rejects it.
+	unsealedPath := filepath.Join(directory, "unsealed.pack")
+	unsealedPack, err := NewIncrementalPack(ctx, unsealedPath, 4)
+	if err != nil {
+		t.Fatalf("NewIncrementalPack(unsealed): %v", err)
+	}
+	payloadA := []byte("alpha-payload")
+	payloadB := []byte("beta-payload")
+	if _, err := unsealedPack.Append(ctx, payloadA); err != nil {
+		t.Fatalf("Append(A): %v", err)
+	}
+	if _, err := unsealedPack.Append(ctx, payloadB); err != nil {
+		t.Fatalf("Append(B): %v", err)
+	}
+	unsealedBytes, err := os.ReadFile(unsealedPath)
+	if err != nil {
+		t.Fatalf("ReadFile(unsealed): %v", err)
+	}
+	unsealedDigest := sha256.Sum256(unsealedBytes)
+	if _, err := OpenSealedIncrementalPack(unsealedPath, hex.EncodeToString(unsealedDigest[:])); err == nil {
+		t.Fatal("expected OpenSealedIncrementalPack to reject unsealed pack")
+	}
+
+	// Seal the pack, verify it opens cleanly and serves all blobs.
+	if err := unsealedPack.Seal(ctx); err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	if err := unsealedPack.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	sealedBytes, err := os.ReadFile(unsealedPath)
+	if err != nil {
+		t.Fatalf("ReadFile(sealed): %v", err)
+	}
+	sealedDigest := sha256.Sum256(sealedBytes)
+	expectedHash := hex.EncodeToString(sealedDigest[:])
+
+	reopened, err := OpenSealedIncrementalPack(unsealedPath, expectedHash)
+	if err != nil {
+		t.Fatalf("OpenSealedIncrementalPack(valid): %v", err)
+	}
+	defer reopened.Close()
+	if reopened.Count() != 2 || reopened.ByteSize() != int64(len(sealedBytes)) {
+		t.Fatalf("reopened pack count=%d bytes=%d, want 2 and %d", reopened.Count(), reopened.ByteSize(), len(sealedBytes))
+	}
+	for _, want := range [][]byte{payloadA, payloadB} {
+		entry, ok := reopened.Lookup(sha256.Sum256(want))
+		if !ok {
+			t.Fatalf("Lookup failed for %q", want)
+		}
+		stream, err := reopened.ReadBlob(ctx, entry)
+		if err != nil {
+			t.Fatalf("ReadBlob(%q): %v", want, err)
+		}
+		got, readErr := io.ReadAll(stream)
+		if err := errors.Join(readErr, stream.Close()); err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("ReadBlob mismatch: got %q, want %q, err=%v", got, want, err)
+		}
+	}
+
+	// Flip a byte in a copy and verify hash mismatch is rejected.
+	tamperedPath := filepath.Join(directory, "tampered.pack")
+	tamperedBytes := append([]byte(nil), sealedBytes...)
+	tamperedBytes[len(tamperedBytes)-1] ^= 0xff
+	if err := os.WriteFile(tamperedPath, tamperedBytes, 0644); err != nil {
+		t.Fatalf("WriteFile(tampered): %v", err)
+	}
+	if _, err := OpenSealedIncrementalPack(tamperedPath, expectedHash); err == nil {
+		t.Fatal("expected OpenSealedIncrementalPack to reject tampered pack")
+	}
+}
+
+func TestParsePackFileName(t *testing.T) {
+	timestamp := time.Unix(0, 1734567890123456789)
+	hash := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	fileName := PackFileName(timestamp, timestamp, hash)
+
+	first, last, gotHash, ok := ParsePackFileName(fileName)
+	if !ok || first != timestamp.UnixNano() || last != timestamp.UnixNano() || gotHash != hash {
+		t.Fatalf("ParsePackFileName(%q) = (%d, %d, %q, %v), want (%d, %d, %q, true)",
+			fileName, first, last, gotHash, ok, timestamp.UnixNano(), timestamp.UnixNano(), hash)
+	}
+
+	for _, invalid := range []string{
+		"pack-0000000000000001.pack",
+		"scratch.pack",
+		"100-50-" + hash + ".pack",
+		"100-200-.pack",
+		"packs/vol/" + fileName,
+		fileName + ".tmp",
+	} {
+		if _, _, _, ok := ParsePackFileName(invalid); ok {
+			t.Fatalf("ParsePackFileName(%q) = ok, want false", invalid)
 		}
 	}
 }
