@@ -29,6 +29,27 @@ import (
 	"time"
 )
 
+func putCompactTestPack(t *testing.T, backend *testMemoryBackend, key string, slots uint32, modified time.Time, payloads ...[]byte) string {
+	t.Helper()
+	ctx := t.Context()
+	encoded := make([]*EncodedBlob, len(payloads))
+	for i, payload := range payloads {
+		blob, err := EncodeBlob(ctx, NewByteStreamFromBytes(payload), true)
+		if err != nil {
+			t.Fatalf("EncodeBlob: %v", err)
+		}
+		encoded[i] = blob
+	}
+	packBytes, _, err := writePackfileWithSlotsForTest(t, encoded, slots)
+	if err != nil {
+		t.Fatalf("writePackfileWithSlotsForTest: %v", err)
+	}
+	backend.mu.Lock()
+	backend.objects[key] = testMemoryObject{data: packBytes, modTime: modified}
+	backend.mu.Unlock()
+	return key
+}
+
 func TestCompactPacks(t *testing.T) {
 	ctx := t.Context()
 	backend := newTestMemoryBackend()
@@ -44,6 +65,7 @@ func TestCompactPacks(t *testing.T) {
 		{VolumeID: volumeID, MaxInputPackBytes: 100 * 1024, TargetPackBytes: 50 * 1024},
 		{VolumeID: volumeID, MaxInputPackBytes: 1, TargetPackBytes: math.MaxUint32},
 		{VolumeID: volumeID, MaxInputPackBytes: 1 << 31, TargetPackBytes: (1 << 31) + 1},
+		{VolumeID: volumeID, MaxInputPackBytes: 1024, TargetPackBytes: 2048, DeleteGracePeriod: -time.Second},
 	} {
 		if _, err := store.CompactPacks(ctx, invalid); !errors.Is(err, ErrInvalidCompactOptions) {
 			t.Fatalf("CompactPacks(%+v) error = %v, want ErrInvalidCompactOptions", invalid, err)
@@ -58,23 +80,7 @@ func TestCompactPacks(t *testing.T) {
 	payloadOther := []byte("other-payload")
 
 	putPack := func(key string, slots uint32, payloads ...[]byte) string {
-		t.Helper()
-		encoded := make([]*EncodedBlob, len(payloads))
-		for i, payload := range payloads {
-			blob, err := EncodeBlob(ctx, NewByteStreamFromBytes(payload), true)
-			if err != nil {
-				t.Fatalf("EncodeBlob: %v", err)
-			}
-			encoded[i] = blob
-		}
-		packBytes, _, err := writePackfileWithSlotsForTest(t, encoded, slots)
-		if err != nil {
-			t.Fatalf("writePackfileWithSlotsForTest: %v", err)
-		}
-		backend.mu.Lock()
-		backend.objects[key] = testMemoryObject{data: packBytes}
-		backend.mu.Unlock()
-		return key
+		return putCompactTestPack(t, backend, key, slots, time.Time{}, payloads...)
 	}
 
 	baseTime := time.Date(2026, 12, 15, 1, 0, 0, 0, time.UTC)
@@ -235,4 +241,157 @@ func TestCompactPacks(t *testing.T) {
 
 	freshStore := NewStore(backend, DefaultLargeBlobThreshold)
 	readCheck(freshStore, append(initialBlobs, expectedBlob{payloadE, at(10)}))
+}
+
+type testManualClock struct {
+	now time.Time
+}
+
+func (c *testManualClock) Now() time.Time { return c.now }
+
+func TestCompactPacks_DeleteGracePeriod(t *testing.T) {
+	ctx := t.Context()
+	baseTime := time.Date(2026, 12, 15, 1, 0, 0, 0, time.UTC)
+	clock := &testManualClock{now: baseTime}
+	backend := newTestMemoryBackend()
+	backend.clock = clock
+	store := NewStore(backend, DefaultLargeBlobThreshold)
+	store.SetClock(clock)
+	const volumeID = "vol-grace"
+	const gracePeriod = 15 * time.Minute
+
+	at := func(seconds int) time.Time { return baseTime.Add(time.Duration(seconds) * time.Second) }
+	payloadA, payloadB, payloadC, payloadOther := []byte("grace-a"), []byte("grace-b"), []byte("grace-c"), []byte("grace-other")
+
+	// A cover with zero LastModified still excludes its covered pack without deleting it.
+	putCompactTestPack(t, backend, PackKey(volumeID, at(0), at(2), "zero-time-cover"), DefaultPackSlots*4, time.Time{}, payloadOther)
+	zeroTimeCoveredKey := putCompactTestPack(t, backend, PackKey(volumeID, at(1), at(1), "zero-time-covered"), DefaultPackSlots, baseTime, payloadOther)
+
+	pack1Key := putCompactTestPack(t, backend, PackKey(volumeID, at(5), at(5), "p1"), DefaultPackSlots, baseTime, payloadA)
+	pack2Key := putCompactTestPack(t, backend, PackKey(volumeID, at(6), at(6), "p2"), DefaultPackSlots, baseTime, payloadB)
+	pack3Key := putCompactTestPack(t, backend, PackKey(volumeID, at(7), at(7), "p3"), DefaultPackSlots, baseTime, payloadC)
+	if err := store.RefreshIndexes(ctx); err != nil {
+		t.Fatalf("RefreshIndexes: %v", err)
+	}
+
+	options := CompactPacksOptions{
+		VolumeID:          volumeID,
+		MaxInputPackBytes: 100 * 1024,
+		TargetPackBytes:   1024 * 1024,
+		DeleteGracePeriod: gracePeriod,
+	}
+	hasObject := func(key string) bool {
+		backend.mu.RLock()
+		defer backend.mu.RUnlock()
+		_, ok := backend.objects[key]
+		return ok
+	}
+
+	// Pass 1 writes output pack and leaves inputs in backend during the grace period.
+	first, err := store.CompactPacks(ctx, options)
+	wantInputs := []string{pack1Key, pack2Key, pack3Key}
+	if err != nil || !reflect.DeepEqual(first.InputPackKeys, wantInputs) || first.OutputPackKey == "" {
+		t.Fatalf("pass 1 = (%+v, %v), want inputs %v and non-empty output", first, err, wantInputs)
+	}
+	for _, key := range append([]string{zeroTimeCoveredKey, first.OutputPackKey}, wantInputs...) {
+		if !hasObject(key) {
+			t.Fatalf("pack %s missing immediately after pass 1", key)
+		}
+	}
+
+	// Pass 2 just before gracePeriod elapses: covered inputs stay and are not re-compacted.
+	clock.now = baseTime.Add(gracePeriod - time.Second)
+	if second, err := store.CompactPacks(ctx, options); err != nil || second.OutputPackKey != "" || len(second.InputPackKeys) != 0 {
+		t.Fatalf("pass 2 before grace period = (%+v, %v), want no-op", second, err)
+	}
+	for _, key := range append([]string{zeroTimeCoveredKey, first.OutputPackKey}, wantInputs...) {
+		if !hasObject(key) {
+			t.Fatalf("pack %s deleted before DeleteGracePeriod elapsed", key)
+		}
+	}
+
+	// Pass 3 once gracePeriod elapses: covered inputs are deleted; output and zero-time covered pack stay.
+	clock.now = baseTime.Add(gracePeriod)
+	if third, err := store.CompactPacks(ctx, options); err != nil || third.OutputPackKey != "" || len(third.InputPackKeys) != 0 {
+		t.Fatalf("pass 3 after grace period = (%+v, %v), want cleanup only", third, err)
+	}
+	for _, key := range wantInputs {
+		if hasObject(key) {
+			t.Fatalf("covered input pack %s still exists after DeleteGracePeriod", key)
+		}
+	}
+	if !hasObject(first.OutputPackKey) || !hasObject(zeroTimeCoveredKey) {
+		t.Fatalf("expected output %s and zero-time covered %s to remain", first.OutputPackKey, zeroTimeCoveredKey)
+	}
+
+	sumA := sha256.Sum256(payloadA)
+	stream, err := NewStore(backend, DefaultLargeBlobThreshold).GetBlobByPackTime(ctx, volumeID, hex.EncodeToString(sumA[:]), at(5).UnixNano())
+	if err != nil {
+		t.Fatalf("GetBlobByPackTime after deferred delete: %v", err)
+	}
+	got, readErr := io.ReadAll(stream)
+	if closeErr := stream.Close(); readErr != nil || closeErr != nil || !bytes.Equal(got, payloadA) {
+		t.Fatalf("read blob after deferred delete: read=%v close=%v got=%q want=%q", readErr, closeErr, got, payloadA)
+	}
+
+	// Chained compaction: compacting P1 with a new neighbour into P2 before P1
+	// matures must not starve deletion of P1's inputs once P1 reaches gracePeriod.
+	const chainVolume = "vol-grace-chain"
+	chainStart := clock.now
+	chainPack1 := putCompactTestPack(t, backend, PackKey(chainVolume, at(10), at(10), "c1"), DefaultPackSlots, chainStart, payloadA)
+	chainPack2 := putCompactTestPack(t, backend, PackKey(chainVolume, at(11), at(11), "c2"), DefaultPackSlots, chainStart, payloadB)
+	if err := store.RefreshIndexes(ctx); err != nil {
+		t.Fatalf("RefreshIndexes for chain: %v", err)
+	}
+	chainOptions := CompactPacksOptions{
+		VolumeID:          chainVolume,
+		MaxInputPackBytes: 100 * 1024,
+		TargetPackBytes:   1024 * 1024,
+		DeleteGracePeriod: gracePeriod,
+	}
+	passP1, err := store.CompactPacks(ctx, chainOptions)
+	if err != nil || passP1.OutputPackKey == "" {
+		t.Fatalf("chain pass P1 = (%+v, %v), want output pack", passP1, err)
+	}
+
+	// Advance 5m (< gracePeriod), add c3, and compact [P1, c3] -> P2.
+	clock.now = chainStart.Add(5 * time.Minute)
+	chainPack3 := putCompactTestPack(t, backend, PackKey(chainVolume, at(12), at(12), "c3"), DefaultPackSlots, clock.now, payloadC)
+	if err := store.RefreshIndexes(ctx); err != nil {
+		t.Fatalf("RefreshIndexes for chain c3: %v", err)
+	}
+	passP2, err := store.CompactPacks(ctx, chainOptions)
+	if err != nil || !reflect.DeepEqual(passP2.InputPackKeys, []string{passP1.OutputPackKey, chainPack3}) || passP2.OutputPackKey == "" {
+		t.Fatalf("chain pass P2 = (%+v, %v), want inputs [%s %s]", passP2, err, passP1.OutputPackKey, chainPack3)
+	}
+
+	// Advance past P1's gracePeriod (15m) while P2 is only 10m old: c1 and c2 are deleted; P1, c3, and P2 remain.
+	clock.now = chainStart.Add(gracePeriod)
+	if cleanup, err := store.CompactPacks(ctx, chainOptions); err != nil || cleanup.OutputPackKey != "" {
+		t.Fatalf("chain cleanup after P1 matures = (%+v, %v), want cleanup only", cleanup, err)
+	}
+	for _, key := range []string{chainPack1, chainPack2} {
+		if hasObject(key) {
+			t.Fatalf("chained input pack %s still exists after covering pack P1 matured", key)
+		}
+	}
+	for _, key := range []string{passP1.OutputPackKey, chainPack3, passP2.OutputPackKey} {
+		if !hasObject(key) {
+			t.Fatalf("pack %s missing while covering pack P2 is still within grace period", key)
+		}
+	}
+
+	// Advance past P2's gracePeriod (20m): P1 and c3 are deleted; only P2 remains.
+	clock.now = chainStart.Add(5*time.Minute + gracePeriod)
+	if cleanup, err := store.CompactPacks(ctx, chainOptions); err != nil || cleanup.OutputPackKey != "" {
+		t.Fatalf("chain cleanup after P2 matures = (%+v, %v), want cleanup only", cleanup, err)
+	}
+	for _, key := range []string{passP1.OutputPackKey, chainPack3} {
+		if hasObject(key) {
+			t.Fatalf("pack %s still exists after covering pack P2 matured", key)
+		}
+	}
+	if !hasObject(passP2.OutputPackKey) {
+		t.Fatalf("final chained output pack %s missing", passP2.OutputPackKey)
+	}
 }

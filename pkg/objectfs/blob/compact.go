@@ -58,6 +58,10 @@ type CompactPacksOptions struct {
 	VolumeID          string
 	MaxInputPackBytes int64
 	TargetPackBytes   int64
+	// DeleteGracePeriod is the minimum age of a covering pack before covered
+	// input packs are deleted from the backend. Zero deletes inputs immediately
+	// after verification; negative values return ErrInvalidCompactOptions.
+	DeleteGracePeriod time.Duration
 }
 
 // CompactPacksResult summarizes a completed pack compaction pass.
@@ -71,7 +75,8 @@ type CompactPacksResult struct {
 
 type compactCandidate struct {
 	packRange
-	size int64
+	size         int64
+	lastModified time.Time
 }
 
 type compactInputPack struct {
@@ -79,14 +84,17 @@ type compactInputPack struct {
 	entries []BlobEntry
 }
 
-// CompactPacks cleans up duplicate packs covered by another pack of the volume,
+// CompactPacks cleans up duplicate packs covered by another pack of the volume
+// (deleting them only once a covering pack is at least DeleteGracePeriod old),
 // then merges a contiguous run of neighbouring small version-2 packs under
 // packs/<volume>/ into one sealed version-2 pack covering the union of their
 // pack-time ranges with as many slots as unique entries. Only packs already
 // recorded in the store's in-memory tables are considered so a pass never races
 // with an upload whose index entry has not been recorded yet. After verifying
 // the uploaded output table from the store, it updates the store's in-memory
-// index and deletes the input packs. Legacy packs under blobs/ are left alone.
+// index and either deletes input packs immediately (when DeleteGracePeriod is
+// zero) or leaves them for deletion on a later pass once the grace period
+// elapses. Legacy packs under blobs/ are left alone.
 func (s *Store) CompactPacks(ctx context.Context, options CompactPacksOptions) (CompactPacksResult, error) {
 	ctx, span := scoped.StartSpan(ctx, spanCompactPacks,
 		scoped.VolumeID(options.VolumeID),
@@ -119,6 +127,9 @@ func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (
 	if options.TargetPackBytes > int64(math.MaxUint32)-options.MaxInputPackBytes {
 		return CompactPacksResult{}, 0, fmt.Errorf("%w: target pack bytes (%d) plus max input pack bytes (%d) exceeds uint32 pack offset limit", ErrInvalidCompactOptions, options.TargetPackBytes, options.MaxInputPackBytes)
 	}
+	if options.DeleteGracePeriod < 0 {
+		return CompactPacksResult{}, 0, fmt.Errorf("%w: delete grace period (%v) must be non-negative", ErrInvalidCompactOptions, options.DeleteGracePeriod)
+	}
 	var objects []ObjectEntry
 	for object, err := range s.backend.ListObjects(ctx, "", "packs/"+options.VolumeID+"/") {
 		if err != nil {
@@ -133,7 +144,7 @@ func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (
 			continue
 		}
 		if parsedVolume, item, ok := parsePackKey(object.Key); ok && parsedVolume == options.VolumeID {
-			packs = append(packs, compactCandidate{packRange: item, size: object.Size})
+			packs = append(packs, compactCandidate{packRange: item, size: object.Size, lastModified: object.LastModified})
 		}
 	}
 	s.mu.RUnlock()
@@ -160,7 +171,7 @@ func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (
 		return packFile, nil
 	}
 
-	packs, err := s.deleteCoveredPacks(ctx, packs, loadTable)
+	packs, err := s.deleteCoveredPacks(ctx, packs, options.DeleteGracePeriod, loadTable)
 	if err != nil {
 		return result, 0, err
 	}
@@ -257,12 +268,15 @@ func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (
 	result.BytesWritten = bytesWritten
 
 	s.replacePacksInMemory(outputPackKey, verifiedOutput, result.InputPackKeys)
-	for _, input := range inputs {
-		if input.key == outputPackKey {
-			continue
-		}
-		if err := s.backend.DeleteObject(ctx, "", input.key); err != nil {
-			return result, candidateCount, fmt.Errorf("delete input pack %s: %w", input.key, err)
+	if options.DeleteGracePeriod == 0 {
+		for _, input := range inputs {
+			if input.key == outputPackKey {
+				continue
+			}
+			if err := s.backend.DeleteObject(ctx, "", input.key); err != nil {
+				return result, candidateCount, fmt.Errorf("delete input pack %s: %w", input.key, err)
+			}
+			s.removePackIndex(input.key)
 		}
 	}
 	return result, candidateCount, nil
@@ -281,57 +295,106 @@ func packCoversEntries(cover *PackFile, entries []BlobEntry) bool {
 	return true
 }
 
-func (s *Store) deleteCoveredPacks(ctx context.Context, packs []compactCandidate, loadTable func(string) (*PackFile, error)) ([]compactCandidate, error) {
+func coverReadyForDelete(now, coverLastModified time.Time, deleteGracePeriod time.Duration) bool {
+	if deleteGracePeriod <= 0 {
+		return true
+	}
+	if coverLastModified.IsZero() {
+		return false
+	}
+	return now.Sub(coverLastModified) >= deleteGracePeriod
+}
+
+type activeCover struct {
+	index    int
+	deferred bool
+}
+
+func (s *Store) deleteCoveredPacks(ctx context.Context, packs []compactCandidate, deleteGracePeriod time.Duration, loadTable func(string) (*PackFile, error)) ([]compactCandidate, error) {
+	now := s.now()
 	surviving := make([]compactCandidate, 0, len(packs))
-	var active []int
+	var active []activeCover
 	for i, pack := range packs {
 		keptActive := active[:0]
-		var containing []int
-		for _, activeIndex := range active {
-			if packs[activeIndex].last >= pack.first {
-				keptActive = append(keptActive, activeIndex)
-				if packs[activeIndex].last >= pack.last {
-					containing = append(containing, activeIndex)
+		var containing []activeCover
+		for _, entry := range active {
+			cover := packs[entry.index]
+			if cover.last >= pack.first {
+				keptActive = append(keptActive, entry)
+				if cover.last >= pack.last {
+					// Skip equal-range deferred covers so equal-range packs cannot form a coverage cycle.
+					if entry.deferred && cover.first == pack.first && cover.last == pack.last {
+						continue
+					}
+					containing = append(containing, entry)
 				}
 			}
 		}
 		active = keptActive
 		for j := i + 1; j < len(packs) && packs[j].first == pack.first && packs[j].last == pack.last; j++ {
-			containing = append(containing, j)
+			containing = append(containing, activeCover{index: j})
 		}
 
 		covered := false
+		deleted := false
 		if len(containing) > 0 {
 			packFile, err := loadTable(pack.key)
 			if err != nil {
 				return nil, err
 			}
 			if packFile.Version == VersionV2 {
-				for _, coverIndex := range containing {
-					coverKey := packs[coverIndex].key
-					coverFile, err := loadTable(coverKey)
+				var routingCoverKey string
+				var routingCoverFile *PackFile
+				routingIsSurviving := false
+				readyToDelete := false
+				for _, entry := range containing {
+					cover := packs[entry.index]
+					coverFile, err := loadTable(cover.key)
 					if err != nil {
 						return nil, err
 					}
-					if packCoversEntries(coverFile, packFile.Entries) {
-						s.replacePacksInMemory(coverKey, coverFile, []string{pack.key})
+					if !packCoversEntries(coverFile, packFile.Entries) {
+						continue
+					}
+					covered = true
+					if routingCoverKey == "" || (!entry.deferred && !routingIsSurviving) {
+						routingCoverKey = cover.key
+						routingCoverFile = coverFile
+						routingIsSurviving = !entry.deferred
+					}
+					if coverReadyForDelete(now, cover.lastModified, deleteGracePeriod) {
+						readyToDelete = true
+					}
+					if readyToDelete && routingIsSurviving {
+						break
+					}
+				}
+				if covered {
+					s.replacePacksInMemory(routingCoverKey, routingCoverFile, []string{pack.key})
+					if readyToDelete {
 						if err := s.backend.DeleteObject(ctx, "", pack.key); err != nil {
 							return nil, fmt.Errorf("delete covered pack %s: %w", pack.key, err)
 						}
-						covered = true
-						break
+						s.removePackIndex(pack.key)
+						deleted = true
 					}
 				}
 			}
 		}
 		if !covered {
 			surviving = append(surviving, pack)
-			active = append(active, i)
+			active = append(active, activeCover{index: i})
+		} else if !deleted {
+			active = append(active, activeCover{index: i, deferred: true})
 		}
 	}
 	return surviving, nil
 }
 
+// replacePacksInMemory routes in-memory lookups from removedKeys to coverKey.
+// removedKeys remain in packIndexes until deleted from the backend so later
+// compaction passes still see them for deferred deletion and RefreshIndexes
+// does not re-download their tables.
 func (s *Store) replacePacksInMemory(coverKey string, coverPack *PackFile, removedKeys []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -339,7 +402,6 @@ func (s *Store) replacePacksInMemory(coverKey string, coverPack *PackFile, remov
 		if removedKey == coverKey {
 			continue
 		}
-		delete(s.packIndexes, removedKey)
 		delete(s.localPacks, removedKey)
 		if volumeID, item, ok := parsePackKey(removedKey); ok {
 			ranges := s.volumePacks[volumeID]
@@ -355,6 +417,12 @@ func (s *Store) replacePacksInMemory(coverKey string, coverPack *PackFile, remov
 	}
 	s.recordPackRangeLocked(coverKey)
 	s.indexPackLocked(coverKey, coverPack.Version, coverPack.Entries)
+}
+
+func (s *Store) removePackIndex(packKey string) {
+	s.mu.Lock()
+	delete(s.packIndexes, packKey)
+	s.mu.Unlock()
 }
 
 func selectCompactRun(packs []compactCandidate, maxInputPackBytes, targetPackBytes int64) ([]compactCandidate, int64) {
