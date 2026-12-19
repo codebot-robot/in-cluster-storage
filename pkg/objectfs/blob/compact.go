@@ -403,17 +403,7 @@ func (s *Store) replacePacksInMemory(coverKey string, coverPack *PackFile, remov
 			continue
 		}
 		delete(s.localPacks, removedKey)
-		if volumeID, item, ok := parsePackKey(removedKey); ok {
-			ranges := s.volumePacks[volumeID]
-			if index, found := slices.BinarySearchFunc(ranges, item, comparePackRanges); found {
-				ranges = slices.Delete(ranges, index, index+1)
-				if len(ranges) == 0 {
-					delete(s.volumePacks, volumeID)
-				} else {
-					s.volumePacks[volumeID] = ranges
-				}
-			}
-		}
+		s.removePackRangeLocked(removedKey)
 	}
 	s.recordPackRangeLocked(coverKey)
 	s.indexPackLocked(coverKey, coverPack.Version, coverPack.Entries)

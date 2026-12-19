@@ -23,9 +23,15 @@ import (
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/consistency"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/metadatadurability"
+	"github.com/gke-labs/in-cluster-storage/pkg/protoenum"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+func parseBlobDurability(value string) (pb.BlobDurability, error) {
+	number, err := protoenum.Parse(pb.BlobDurability(0).Descriptor(), value)
+	return pb.BlobDurability(number), err
+}
 
 // CSIController implements the CSI IdentityServer and ControllerServer interfaces.
 type CSIController struct {
@@ -99,6 +105,14 @@ func (c *CSIController) CreateVolume(ctx context.Context, req *csi.CreateVolumeR
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
+	blobDurability, err := parseBlobDurability(req.GetParameters()["blob-durability"])
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL {
+		return nil, status.Error(codes.Unimplemented, `blob-durability "local" is not yet implemented`)
+	}
+
 	// Initialize the volume in the server
 	volume, err := c.server.getOrCreateVolume(ctx, volumeID)
 	if err != nil {
@@ -115,6 +129,13 @@ func (c *CSIController) CreateVolume(ctx context.Context, req *csi.CreateVolumeR
 		}
 	}
 
+	storedBlobDurability := volume.StoredBlobDurability()
+	if blobDurability != pb.BlobDurability_BLOB_DURABILITY_UNSPECIFIED {
+		if storedBlobDurability != pb.BlobDurability_BLOB_DURABILITY_UNSPECIFIED && storedBlobDurability != blobDurability {
+			return nil, status.Errorf(codes.AlreadyExists, "volume %q already exists with blob durability %v, requested %v", volumeID, storedBlobDurability, blobDurability)
+		}
+	}
+
 	if consistencyMode != pb.ConsistencyMode_CONSISTENCY_MODE_UNSPECIFIED {
 		if err := volume.PersistConsistencyMode(ctx, consistencyMode); err != nil {
 			return nil, status.Errorf(codes.Internal, "failed to persist consistency mode: %v", err)
@@ -124,6 +145,12 @@ func (c *CSIController) CreateVolume(ctx context.Context, req *csi.CreateVolumeR
 	if metadataDurability != pb.MetadataDurability_METADATA_DURABILITY_UNSPECIFIED && storedMode == pb.MetadataDurability_METADATA_DURABILITY_UNSPECIFIED {
 		if err := volume.PersistMetadataDurability(ctx, metadataDurability); err != nil {
 			return nil, status.Errorf(codes.Internal, "failed to persist metadata durability: %v", err)
+		}
+	}
+
+	if blobDurability != pb.BlobDurability_BLOB_DURABILITY_UNSPECIFIED && storedBlobDurability == pb.BlobDurability_BLOB_DURABILITY_UNSPECIFIED {
+		if err := volume.PersistBlobDurability(ctx, blobDurability); err != nil {
+			return nil, status.Errorf(codes.Internal, "failed to persist blob durability: %v", err)
 		}
 	}
 

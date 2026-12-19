@@ -2136,3 +2136,83 @@ func TestStore_RegisterLocalPackAndUploadPackFile(t *testing.T) {
 		t.Fatalf("GetBlob after failed PutPackFile err = %v, want ErrNotFound", err)
 	}
 }
+
+func TestStore_RemoveLocalOnlyPack(t *testing.T) {
+	ctx := t.Context()
+	backend := newTestMemoryBackend()
+	store := NewStore(backend, DefaultLargeBlobThreshold)
+
+	// Seed a surviving V1 pack in the backend and index it.
+	v1Data, err := os.ReadFile(filepath.Join("testdata", "v1_fixture.pack"))
+	if err != nil {
+		t.Fatalf("ReadFile v1 fixture: %v", err)
+	}
+	const survivingV1Key = "blobs/surviving-v1.pack"
+	if _, err := backend.PutObject(ctx, "", survivingV1Key, NewByteStreamFromBytes(v1Data)); err != nil {
+		t.Fatalf("PutObject surviving V1 pack: %v", err)
+	}
+	if err := store.RefreshIndexes(ctx); err != nil {
+		t.Fatalf("RefreshIndexes: %v", err)
+	}
+
+	// Register a local-only V2 pack containing a blob shared with the V1 pack and a unique blob.
+	sharedPayload := []byte("fixture-v1-blob-1-plain-text")
+	uniquePayload := []byte("ephemeral-only-blob-content")
+	packPath := filepath.Join(t.TempDir(), "local-only.pack")
+	localPack, err := NewIncrementalPack(ctx, packPath, 4)
+	if err != nil {
+		t.Fatalf("NewIncrementalPack: %v", err)
+	}
+	sharedEntry, err := localPack.Append(ctx, sharedPayload)
+	if err != nil {
+		t.Fatalf("Append shared: %v", err)
+	}
+	uniqueEntry, err := localPack.Append(ctx, uniquePayload)
+	if err != nil {
+		t.Fatalf("Append unique: %v", err)
+	}
+	if err := localPack.Seal(ctx); err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	packBytes, err := os.ReadFile(packPath)
+	if err != nil {
+		t.Fatalf("ReadFile local pack: %v", err)
+	}
+	packTime := time.Date(2026, 12, 19, 15, 0, 0, 0, time.UTC)
+	localPackKey := PackKey("vol-none", packTime, packTime, fmt.Sprintf("%x", sha256.Sum256(packBytes)))
+
+	store.RegisterLocalPack(localPackKey, localPack.Entries(), localPack)
+	store.RemoveLocalOnlyPack(localPackKey)
+	if err := localPack.Close(); err != nil {
+		t.Fatalf("localPack.Close: %v", err)
+	}
+
+	// Verify all map entries for the local-only pack were removed.
+	store.mu.RLock()
+	_, inPackIndexes := store.packIndexes[localPackKey]
+	_, inLocalPacks := store.localPacks[localPackKey]
+	_, inVolumePacks := store.volumePacks["vol-none"]
+	restoredLocation, hasShared := store.shaToLocation[sharedEntry.SHA256Hex()]
+	_, hasUnique := store.shaToLocation[uniqueEntry.SHA256Hex()]
+	store.mu.RUnlock()
+	if inPackIndexes || inLocalPacks || inVolumePacks || hasUnique {
+		t.Fatalf("local-only pack leaked state: packIndexes=%v localPacks=%v volumePacks=%v uniqueSHA=%v", inPackIndexes, inLocalPacks, inVolumePacks, hasUnique)
+	}
+	if !hasShared || restoredLocation.PackKey != survivingV1Key || restoredLocation.PackVersion != VersionV1 {
+		t.Fatalf("restored shared location = %+v (ok=%v), want key=%s version=%d", restoredLocation, hasShared, survivingV1Key, VersionV1)
+	}
+
+	// Unique blob must return ErrNotFound; shared blob must remain readable from the surviving V1 pack.
+	if _, err := store.GetBlob(ctx, uniqueEntry.SHA256Hex()); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetBlob(unique) err = %v, want ErrNotFound", err)
+	}
+	stream, err := store.GetBlob(ctx, sharedEntry.SHA256Hex())
+	if err != nil {
+		t.Fatalf("GetBlob(shared) after RemoveLocalOnlyPack failed: %v", err)
+	}
+	got, readErr := io.ReadAll(stream)
+	closeErr := stream.Close()
+	if readErr != nil || closeErr != nil || !bytes.Equal(got, sharedPayload) {
+		t.Fatalf("GetBlob(shared) read=%v close=%v data=%q, want %q", readErr, closeErr, got, sharedPayload)
+	}
+}

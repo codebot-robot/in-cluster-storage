@@ -138,6 +138,12 @@ func (systemClock) Now() time.Time {
 	return time.Now()
 }
 
+// indexedPack stores the decoded version and entry table for an indexed packfile.
+type indexedPack struct {
+	version uint8
+	entries []BlobEntry
+}
+
 // Store manages reading and writing blobs and packfiles.
 type Store struct {
 	backend        ObjectStorageBackend
@@ -147,7 +153,7 @@ type Store struct {
 	clock Clock
 
 	mu            sync.RWMutex
-	packIndexes   map[string][]BlobEntry      // packKey -> sorted entries
+	packIndexes   map[string]indexedPack      // packKey -> version and entries
 	shaToLocation map[string]BlobLocation     // sha256Hex -> location
 	localPacks    map[string]*IncrementalPack // packKey -> local open or sealed pack
 	volumePacks   map[string][]packRange      // volumeID -> sorted by first, last, key
@@ -165,7 +171,7 @@ func NewStore(backend ObjectStorageBackend, largeThreshold int64) *Store {
 		backend:        backend,
 		largeThreshold: largeThreshold,
 		clock:          systemClock{},
-		packIndexes:    make(map[string][]BlobEntry),
+		packIndexes:    make(map[string]indexedPack),
 		shaToLocation:  make(map[string]BlobLocation),
 		localPacks:     make(map[string]*IncrementalPack),
 		volumePacks:    make(map[string][]packRange),
@@ -185,7 +191,7 @@ func (s *Store) SetPackTableCacheDirectory(directory string) {
 }
 
 func (s *Store) indexPackLocked(packKey string, packVersion uint8, entries []BlobEntry) {
-	s.packIndexes[packKey] = entries
+	s.packIndexes[packKey] = indexedPack{version: packVersion, entries: entries}
 	for _, entry := range entries {
 		s.shaToLocation[entry.SHA256Hex()] = BlobLocation{
 			IsStandalone: false,
@@ -245,6 +251,52 @@ func (s *Store) UnregisterLocalPack(key string) {
 	s.mu.Lock()
 	delete(s.localPacks, key)
 	s.mu.Unlock()
+}
+
+// RemoveLocalOnlyPack completely removes a pack that was never uploaded to
+// object storage from localPacks, packIndexes, volumePacks, and shaToLocation,
+// restoring any orphaned SHA-256 entry that still exists in a surviving pack.
+func (s *Store) RemoveLocalOnlyPack(packKey string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	removed, existed := s.packIndexes[packKey]
+	delete(s.localPacks, packKey)
+	delete(s.packIndexes, packKey)
+	s.removePackRangeLocked(packKey)
+
+	if !existed {
+		return
+	}
+
+	orphaned := make(map[[32]byte]string)
+	for _, entry := range removed.entries {
+		shaHex := entry.SHA256Hex()
+		if location, ok := s.shaToLocation[shaHex]; ok && !location.IsStandalone && location.PackKey == packKey {
+			delete(s.shaToLocation, shaHex)
+			orphaned[entry.SHA256] = shaHex
+		}
+	}
+	if len(orphaned) == 0 {
+		return
+	}
+
+	for otherPackKey, otherPack := range s.packIndexes {
+		for _, entry := range otherPack.entries {
+			if shaHex, needsRestore := orphaned[entry.SHA256]; needsRestore {
+				s.shaToLocation[shaHex] = BlobLocation{
+					IsStandalone: false,
+					PackKey:      otherPackKey,
+					PackVersion:  otherPack.version,
+					Entry:        entry,
+				}
+				delete(orphaned, entry.SHA256)
+				if len(orphaned) == 0 {
+					return
+				}
+			}
+		}
+	}
 }
 
 // UploadPackFile uploads an already-constructed packfile stream to object storage at packKey
@@ -357,16 +409,8 @@ func (s *Store) PutBlobs(ctx context.Context, volumeID string, packTime time.Tim
 	}
 
 	s.mu.Lock()
-	s.packIndexes[packFileKey] = packFile.Entries
+	s.indexPackLocked(packFileKey, packFile.Version, packFile.Entries)
 	s.recordPackRangeLocked(packFileKey)
-	for _, entry := range packFile.Entries {
-		s.shaToLocation[entry.SHA256Hex()] = BlobLocation{
-			IsStandalone: false,
-			PackKey:      packFileKey,
-			PackVersion:  packFile.Version,
-			Entry:        entry,
-		}
-	}
 	s.mu.Unlock()
 
 	return nil
@@ -761,6 +805,22 @@ func (s *Store) recordPackRangeLocked(packKey string) {
 	}
 }
 
+func (s *Store) removePackRangeLocked(packKey string) {
+	volumeID, item, ok := parsePackKey(packKey)
+	if !ok {
+		return
+	}
+	ranges := s.volumePacks[volumeID]
+	if index, found := slices.BinarySearchFunc(ranges, item, comparePackRanges); found {
+		ranges = slices.Delete(ranges, index, index+1)
+		if len(ranges) == 0 {
+			delete(s.volumePacks, volumeID)
+		} else {
+			s.volumePacks[volumeID] = ranges
+		}
+	}
+}
+
 func (s *Store) candidatePackKeys(volumeID string, packTimeUnixNano int64) []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -804,12 +864,12 @@ func (s *Store) listVolumePacks(ctx context.Context, volumeID string) error {
 
 func (s *Store) loadCandidatePackTable(ctx context.Context, packKey string) (*PackFile, *IncrementalPack, error) {
 	s.mu.RLock()
-	entries, indexed := s.packIndexes[packKey]
+	indexed, ok := s.packIndexes[packKey]
 	localPack := s.localPacks[packKey]
 	cache := s.tableCache
 	s.mu.RUnlock()
-	if indexed {
-		return &PackFile{Version: VersionV2, Entries: entries}, localPack, nil
+	if ok {
+		return &PackFile{Version: indexed.version, Entries: indexed.entries}, localPack, nil
 	}
 	var packFile *PackFile
 	if cache != nil {

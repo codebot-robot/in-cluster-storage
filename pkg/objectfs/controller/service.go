@@ -330,6 +330,8 @@ type Server struct {
 	compactDeleteGracePeriod time.Duration
 	// acceptUnversioned configures whether unversioned segments, streams, and snapshots are accepted.
 	acceptUnversioned bool
+	// defaultBlobDurability configures the default blob durability level for volumes whose catalogue info leaves it unspecified.
+	defaultBlobDurability pb.BlobDurability
 
 	// diskLimits groups configuration, accounting, and synchronization for controller-wide staging limits.
 	diskLimits serverDiskLimits
@@ -604,6 +606,15 @@ func WithServerAcceptUnversioned(accept bool) ServerOption {
 	}
 }
 
+// WithServerBlobDurability configures the default blob durability level for volumes on this server.
+func WithServerBlobDurability(durability pb.BlobDurability) ServerOption {
+	return func(s *Server) {
+		if durability != pb.BlobDurability_BLOB_DURABILITY_UNSPECIFIED {
+			s.defaultBlobDurability = durability
+		}
+	}
+}
+
 // WithServerWithoutFsync configures the server's WAL client streams to skip per-record fsync.
 // This is intended only for tests and benchmarks.
 func WithServerWithoutFsync() ServerOption {
@@ -657,6 +668,7 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) (*Server, err
 		metadata: serverMetadataConfig{
 			defaultDurability: pb.MetadataDurability_OPERATION,
 		},
+		defaultBlobDurability: pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE,
 		diskLimits: serverDiskLimits{
 			maxStagingBytes:      DefaultMaxLocalStagingBytes,
 			packCacheTargetBytes: DefaultLocalPackCacheTargetBytes,
@@ -753,6 +765,7 @@ func (s *Server) createVolumeInstanceLocked(ctx context.Context, volumeID string
 	}
 	volumeOptions = append(volumeOptions, WithWalDurability(waldurability.FromLevel(s.wal.defaultDurability)))
 	volumeOptions = append(volumeOptions, WithMetadataDurability(s.metadata.defaultDurability))
+	volumeOptions = append(volumeOptions, WithBlobDurability(s.defaultBlobDurability))
 	volumeOptions = append(volumeOptions, withConfiguredVolumeInfo(volumeInfo))
 	if s.metadata.index != "" {
 		volumeOptions = append(volumeOptions, WithMetadataIndex(s.metadata.index))
@@ -2164,6 +2177,17 @@ func (s *Server) pruneCatalogCache(listed map[string]string) {
 	}
 }
 
+func validateBlobDurability(durability pb.BlobDurability) error {
+	switch durability {
+	case pb.BlobDurability_BLOB_DURABILITY_NONE, pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE:
+		return nil
+	case pb.BlobDurability_BLOB_DURABILITY_LOCAL:
+		return errors.New("blob durability local is not yet implemented")
+	default:
+		return fmt.Errorf("unsupported blob durability %v", durability)
+	}
+}
+
 func validateVolumeInfo(info *pb.VolumeInfo) error {
 	if mode := info.GetConsistencyMode(); mode != pb.ConsistencyMode_CONSISTENCY_MODE_UNSPECIFIED && mode != pb.ConsistencyMode_STANDARD && mode != pb.ConsistencyMode_CLOSE_TO_OPEN {
 		return fmt.Errorf("unsupported consistency mode %v", mode)
@@ -2174,6 +2198,11 @@ func validateVolumeInfo(info *pb.VolumeInfo) error {
 	if durability := info.GetWalDurability(); durability != pb.WalDurability_WAL_DURABILITY_UNSPECIFIED {
 		if _, err := waldurability.ToLevel(durability); err != nil {
 			return fmt.Errorf("unsupported WAL durability: %w", err)
+		}
+	}
+	if durability := info.GetBlobDurability(); durability != pb.BlobDurability_BLOB_DURABILITY_UNSPECIFIED {
+		if err := validateBlobDurability(durability); err != nil {
+			return err
 		}
 	}
 	return nil
