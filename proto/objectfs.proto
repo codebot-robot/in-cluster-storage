@@ -169,6 +169,8 @@ message SetAttrRequest {
 message SetAttrResponse {
   EntryAttr attr = 1;
   int32 error = 2;
+  uint64 stream_position = 3;
+  uint64 writer_epoch = 4;
 }
 
 message LookupRequest {
@@ -207,6 +209,7 @@ message MkdirResponse {
   EntryAttr attr = 1;
   int32 error = 2;
   uint64 stream_position = 3;
+  uint64 writer_epoch = 4;
 }
 
 message CreateFileRequest {
@@ -233,6 +236,7 @@ message CreateFileResponse {
   int32 error = 2;
   uint64 fh = 3;
   uint64 stream_position = 4;
+  uint64 writer_epoch = 5;
 }
 
 message ReadFileRequest {
@@ -281,6 +285,7 @@ message TruncateFileResponse {
   EntryAttr attr = 1;
   int32 error = 2;
   uint64 stream_position = 3;
+  uint64 writer_epoch = 4;
 }
 
 message PunchHoleRequest {
@@ -295,6 +300,7 @@ message PunchHoleResponse {
   EntryAttr attr = 1;
   int32 error = 2;
   uint64 stream_position = 3;
+  uint64 writer_epoch = 4;
 }
 
 message UnlinkRequest {
@@ -309,6 +315,7 @@ message UnlinkResponse {
   bool success = 1;
   int32 error = 2;
   uint64 stream_position = 3;
+  uint64 writer_epoch = 4;
 }
 
 message RmdirRequest {
@@ -323,6 +330,7 @@ message RmdirResponse {
   bool success = 1;
   int32 error = 2;
   uint64 stream_position = 3;
+  uint64 writer_epoch = 4;
 }
 
 message RenameRequest {
@@ -339,6 +347,7 @@ message RenameResponse {
   EntryAttr attr = 1;
   int32 error = 2;
   uint64 stream_position = 3;
+  uint64 writer_epoch = 4;
 }
 
 message FsyncRequest {
@@ -361,6 +370,13 @@ message FsyncRequest {
     SYNC_TRIGGER_BEFORE_OPERATION = 4;
   }
   SyncTrigger trigger = 5;
+  // Earliest unverified WAL writer epoch and highest stream position of
+  // barrier-mode metadata mutations acknowledged to this mount. When both are
+  // non-zero, the controller verifies that they belong to the current writer
+  // epoch or survived into recovered history on the immediate successor epoch,
+  // failing with EIO otherwise.
+  uint64 pending_metadata_epoch = 6;
+  uint64 pending_metadata_position = 7;
 }
 
 message FsyncResponse {
@@ -416,6 +432,7 @@ message SymlinkResponse {
   EntryAttr attr = 1;
   int32 error = 2;
   uint64 stream_position = 3;
+  uint64 writer_epoch = 4;
 }
 
 message ReadlinkRequest {
@@ -441,6 +458,7 @@ message LinkResponse {
   EntryAttr attr = 1;
   int32 error = 2;
   uint64 stream_position = 3;
+  uint64 writer_epoch = 4;
 }
 
 message OpenRequest {
@@ -495,6 +513,8 @@ message SetXAttrRequest {
 
 message SetXAttrResponse {
   int32 error = 1;
+  uint64 stream_position = 2;
+  uint64 writer_epoch = 3;
 }
 
 message ListXAttrRequest {
@@ -517,6 +537,8 @@ message RemoveXAttrRequest {
 
 message RemoveXAttrResponse {
   int32 error = 1;
+  uint64 stream_position = 2;
+  uint64 writer_epoch = 3;
 }
 
 message ListBlobsRequest {
