@@ -48,6 +48,7 @@ type testMemoryObject struct {
 
 type testMemoryBackend struct {
 	mu      sync.RWMutex
+	clock   Clock
 	objects map[string]testMemoryObject
 }
 
@@ -55,6 +56,13 @@ func newTestMemoryBackend() *testMemoryBackend {
 	return &testMemoryBackend{
 		objects: make(map[string]testMemoryObject),
 	}
+}
+
+func (backend *testMemoryBackend) now() time.Time {
+	if backend.clock != nil {
+		return backend.clock.Now().UTC()
+	}
+	return time.Now().UTC()
 }
 
 func (backend *testMemoryBackend) storageKey(volumeID, key string) string {
@@ -78,7 +86,7 @@ func (backend *testMemoryBackend) PutObject(ctx context.Context, volumeID, key s
 	}
 	backend.objects[storageKey] = testMemoryObject{
 		data:    buf,
-		modTime: time.Now().UTC(),
+		modTime: backend.now(),
 	}
 
 	h := sha256.Sum256(buf)
