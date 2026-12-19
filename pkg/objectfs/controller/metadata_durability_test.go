@@ -242,6 +242,70 @@ func TestMetadataDurability_BarrierMode_StopCollectsDurability(t *testing.T) {
 	}
 }
 
+// TestMetadataResponses_ReportWriterEpochAndStreamPosition verifies that all 12
+// mutating metadata responses carry the volume's WAL writer_epoch and a
+// non-zero stream_position.
+func TestMetadataResponses_ReportWriterEpochAndStreamPosition(t *testing.T) {
+	ctx := t.Context()
+	const wantEpoch uint64 = 42
+	stream := &recordingStream{epoch: wantEpoch}
+	server, volume := newMetadataDurabilityTestServer(t, stream, pb.MetadataDurability_BARRIER)
+
+	check := func(operation string, err error, responseError int32, writerEpoch, streamPosition uint64) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s RPC failed: %v", operation, err)
+		}
+		if responseError != 0 {
+			t.Fatalf("%s returned error %d", operation, responseError)
+		}
+		if writerEpoch != wantEpoch {
+			t.Fatalf("%s writer_epoch = %d, want %d", operation, writerEpoch, wantEpoch)
+		}
+		if streamPosition == 0 {
+			t.Fatalf("%s stream_position = 0, want > 0", operation)
+		}
+	}
+
+	mkdirResponse, err := server.Mkdir(ctx, &pb.MkdirRequest{VolumeId: volume.volumeID, ParentInode: 1, Name: "d", Mode: 0755})
+	check("Mkdir", err, mkdirResponse.GetError(), mkdirResponse.GetWriterEpoch(), mkdirResponse.GetStreamPosition())
+
+	createResponse, err := server.CreateFile(ctx, &pb.CreateFileRequest{VolumeId: volume.volumeID, ParentInode: 1, Name: "f", Mode: 0644, InitialContent: []byte("hello world")})
+	check("CreateFile", err, createResponse.GetError(), createResponse.GetWriterEpoch(), createResponse.GetStreamPosition())
+	fileInode := createResponse.GetAttr().GetInode().GetIno()
+
+	mode := uint32(0600)
+	setAttrResponse, err := server.SetAttr(ctx, &pb.SetAttrRequest{VolumeId: volume.volumeID, Inode: fileInode, Mode: &mode})
+	check("SetAttr", err, setAttrResponse.GetError(), setAttrResponse.GetWriterEpoch(), setAttrResponse.GetStreamPosition())
+
+	setXAttrResponse, err := server.SetXAttr(ctx, &pb.SetXAttrRequest{VolumeId: volume.volumeID, Inode: fileInode, Name: "user.k", Value: []byte("v")})
+	check("SetXAttr", err, setXAttrResponse.GetError(), setXAttrResponse.GetWriterEpoch(), setXAttrResponse.GetStreamPosition())
+
+	removeXAttrResponse, err := server.RemoveXAttr(ctx, &pb.RemoveXAttrRequest{VolumeId: volume.volumeID, Inode: fileInode, Name: "user.k"})
+	check("RemoveXAttr", err, removeXAttrResponse.GetError(), removeXAttrResponse.GetWriterEpoch(), removeXAttrResponse.GetStreamPosition())
+
+	symlinkResponse, err := server.Symlink(ctx, &pb.SymlinkRequest{VolumeId: volume.volumeID, ParentInode: 1, Name: "sym", Target: "f"})
+	check("Symlink", err, symlinkResponse.GetError(), symlinkResponse.GetWriterEpoch(), symlinkResponse.GetStreamPosition())
+
+	linkResponse, err := server.Link(ctx, &pb.LinkRequest{VolumeId: volume.volumeID, OldInode: fileInode, NewParentInode: 1, NewName: "lnk"})
+	check("Link", err, linkResponse.GetError(), linkResponse.GetWriterEpoch(), linkResponse.GetStreamPosition())
+
+	truncateResponse, err := server.TruncateFile(ctx, &pb.TruncateFileRequest{VolumeId: volume.volumeID, Inode: fileInode, Size: 20})
+	check("TruncateFile", err, truncateResponse.GetError(), truncateResponse.GetWriterEpoch(), truncateResponse.GetStreamPosition())
+
+	punchHoleResponse, err := server.PunchHole(ctx, &pb.PunchHoleRequest{VolumeId: volume.volumeID, Inode: fileInode, Offset: 0, Length: 5})
+	check("PunchHole", err, punchHoleResponse.GetError(), punchHoleResponse.GetWriterEpoch(), punchHoleResponse.GetStreamPosition())
+
+	renameResponse, err := server.Rename(ctx, &pb.RenameRequest{VolumeId: volume.volumeID, OldParentInode: 1, OldName: "lnk", NewParentInode: 1, NewName: "lnk2"})
+	check("Rename", err, renameResponse.GetError(), renameResponse.GetWriterEpoch(), renameResponse.GetStreamPosition())
+
+	unlinkResponse, err := server.Unlink(ctx, &pb.UnlinkRequest{VolumeId: volume.volumeID, ParentInode: 1, Name: "lnk2"})
+	check("Unlink", err, unlinkResponse.GetError(), unlinkResponse.GetWriterEpoch(), unlinkResponse.GetStreamPosition())
+
+	rmdirResponse, err := server.Rmdir(ctx, &pb.RmdirRequest{VolumeId: volume.volumeID, ParentInode: 1, Name: "d"})
+	check("Rmdir", err, rmdirResponse.GetError(), rmdirResponse.GetWriterEpoch(), rmdirResponse.GetStreamPosition())
+}
+
 // runBenchmarkCreateFile measures CreateFile performance across b.N iterations under
 // the specified metadata durability mode. Takes no locks.
 func runBenchmarkCreateFile(b *testing.B, mode pb.MetadataDurability) {

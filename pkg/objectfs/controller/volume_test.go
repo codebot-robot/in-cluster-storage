@@ -59,7 +59,7 @@ func TestMetadataStreamTypeResolution_ReversedTableOrder(t *testing.T) {
 		t.Fatalf("CreateFile failed: %v", err)
 	}
 	insertLegacyVolumeInfoRow(t, vol1, volumeID)
-	if err := vol1.SetXAttr(ctx, &pb.SetXAttrRequest{Inode: 1, Name: "user.tag", Value: []byte("val")}); err != nil {
+	if _, err := vol1.SetXAttr(ctx, &pb.SetXAttrRequest{Inode: 1, Name: "user.tag", Value: []byte("val")}); err != nil {
 		t.Fatalf("SetXAttr failed: %v", err)
 	}
 	if err := vol1.stream.Flush(ctx); err != nil {

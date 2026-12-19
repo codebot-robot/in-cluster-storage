@@ -74,7 +74,7 @@ func TestVolumeSyncTracing(t *testing.T) {
 	}
 
 	trigger := pb.FsyncRequest_SYNC_TRIGGER_CLOSE
-	if _, _, err := volume.FsyncWithEpoch(ctx, inodeID, true, 0, trigger); err != nil {
+	if _, _, err := volume.FsyncWithEpoch(ctx, inodeID, true, 0, trigger, 0, 0); err != nil {
 		t.Fatalf("FsyncWithEpoch failed: %v", err)
 	}
 
