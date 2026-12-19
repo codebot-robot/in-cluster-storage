@@ -122,6 +122,18 @@ enum WalDurability {
   PERMANENT = 3;
 }
 
+// BlobDurability controls where a blob must be stored before metadata rows may reference it.
+enum BlobDurability {
+  // Use the server default blob durability level.
+  BLOB_DURABILITY_UNSPECIFIED = 0;
+  // Blobs are kept on local disk only and never uploaded to object storage.
+  BLOB_DURABILITY_NONE = 1;
+  // Blobs are stored on local disk first and uploaded to object storage in the background.
+  BLOB_DURABILITY_LOCAL = 2;
+  // Blobs must be uploaded to object storage before metadata rows may reference them.
+  BLOB_DURABILITY_OBJECT_STORE = 3;
+}
+
 message EntryAttr {
   Inode inode = 1;
   string name = 2;
@@ -582,6 +594,7 @@ message VolumeInfo {
   MetadataDurability metadata_durability = 7;
   WalDurability wal_durability = 8;
   google.protobuf.Timestamp deleted_at = 9;
+  BlobDurability blob_durability = 10;
 }
 
 message ListVolumesResponse {
