@@ -191,6 +191,7 @@ func TestControllerStagedBytesAccounting_CloseVolumeWithInFlightSync(t *testing.
 	stream2 := &durabilityCountingStream{}
 	server := NewTestServer(t, backend,
 		WithServerMetadataIndex("memory"),
+		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE),
 		WithServerStreamFactory(func(volumeID string) (walclient.Stream, error) {
 			if volumeID == volume1ID {
 				return stream1, nil

@@ -53,7 +53,11 @@ func TestTruncateDuringInFlightSync(t *testing.T) {
 			bufferTest, _ := buffertest.Start(ctx, t, buffertest.WithBackend(backend))
 			volumeID := "truncate-inflight-" + testCase.name
 			openVolume := func() (*Server, *Volume) {
-				server := NewTestServer(t, backend, WithServerWAL(t.TempDir(), bufferTest.Target, walclient.Witness), WithServerWALDialOptions(bufferTest.DialOpts...))
+				server := NewTestServer(t, backend,
+					WithServerWAL(t.TempDir(), bufferTest.Target, walclient.Witness),
+					WithServerWALDialOptions(bufferTest.DialOpts...),
+					WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE),
+				)
 				volume, err := server.getOrCreateVolume(ctx, volumeID)
 				must(err)
 				return server, volume

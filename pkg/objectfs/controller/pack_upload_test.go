@@ -153,7 +153,7 @@ func TestSync_FailedBackgroundUploadRetriedBySync(t *testing.T) {
 
 	t.Run("retry succeeds", func(t *testing.T) {
 		backend := newRecordingBackend(NewMemoryBackend())
-		server := NewTestServer(t, backend)
+		server := NewTestServer(t, backend, WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE))
 		defer func() {
 			if closeError := server.Close(); closeError != nil {
 				t.Errorf("server.Close failed: %v", closeError)
@@ -221,7 +221,7 @@ func TestSync_FailedBackgroundUploadRetriedBySync(t *testing.T) {
 
 	t.Run("retry fails and surfaces", func(t *testing.T) {
 		backend := newRecordingBackend(NewMemoryBackend())
-		server := NewTestServer(t, backend)
+		server := NewTestServer(t, backend, WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE))
 		defer func() {
 			if closeError := server.Close(); closeError != nil {
 				t.Errorf("server.Close failed: %v", closeError)

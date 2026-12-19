@@ -370,6 +370,7 @@ func TestRegression_TruncateFilePutBlobsFailure(t *testing.T) {
 
 	vol := MustNewVolume(t, "test-vol-truncate-fail", backend, NewEventBroadcaster(),
 		WithChunkSize(1024),
+		WithBlobDurability(pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE),
 	)
 	defer vol.Close()
 
@@ -638,7 +639,10 @@ func (b *snapshotSyncFaultBackend) PutObject(ctx context.Context, volumeID, key 
 func TestCreateSnapshot_FailsWhenSyncUploadFails(t *testing.T) {
 	ctx := t.Context()
 	backend := &snapshotSyncFaultBackend{Backend: inmemorystorage.New()}
-	server := NewTestServer(t, backend, WithServerSyncCoalesceWindow(10*time.Minute))
+	server := NewTestServer(t, backend,
+		WithServerSyncCoalesceWindow(10*time.Minute),
+		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE),
+	)
 
 	volumeID := "test-vol-create-snapshot-sync-fail"
 	volume, err := server.GetVolume(volumeID)

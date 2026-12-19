@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 )
 
@@ -92,8 +93,10 @@ func assertStagedDataIntact(t *testing.T, volume *Volume) {
 	volume.stagingMu.Lock()
 	stagedFiles, stagingDir := len(volume.stagedFiles), volume.stagingDir
 	volume.stagingMu.Unlock()
-	if closed || stagedFiles == 0 || volume.StagedBytes() == 0 {
-		t.Fatalf("expected open volume with staged data, got closed=%v files=%d bytes=%d", closed, stagedFiles, volume.StagedBytes())
+	hasStaged := stagedFiles > 0 && volume.StagedBytes() > 0
+	hasUnuploaded := volume.UnuploadedPackBytes() > 0
+	if closed || (!hasStaged && !hasUnuploaded) {
+		t.Fatalf("expected open volume with unsynced data, got closed=%v files=%d stagedBytes=%d unuploadedBytes=%d", closed, stagedFiles, volume.StagedBytes(), volume.UnuploadedPackBytes())
 	}
 	if _, err := os.Stat(stagingDir); err != nil {
 		t.Fatalf("expected staging directory %s intact: %v", stagingDir, err)
@@ -173,7 +176,7 @@ func TestVolume_Stop_RetriesWithNewFinalSyncAfterFailure(t *testing.T) {
 	ctx := t.Context()
 	backend := newSwitchableUploadBackend(t)
 	backend.failUploads.Store(true)
-	server, volume, _ := setupStagedVolume(t, backend)
+	server, volume, _ := setupStagedVolume(t, backend, WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE))
 
 	if err := volume.Stop(ctx); err == nil {
 		t.Fatal("expected first Volume.Stop to fail while uploads fail")

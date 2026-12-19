@@ -41,6 +41,7 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/metadatadurability"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/waldurability"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
+	"github.com/gke-labs/in-cluster-storage/pkg/protoenum"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped/otlp"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds"
@@ -79,6 +80,7 @@ type Options struct {
 	WALTarget                 string
 	WALDurability             pb.WalDurability
 	MetadataDurability        pb.MetadataDurability
+	BlobDurability            pb.BlobDurability
 	MetadataIndex             string
 	MetadataIndexCacheMB      int
 	MetadataCacheEntries      int
@@ -106,6 +108,7 @@ func NewOptions() *Options {
 		FlushInterval:             1 * time.Hour,
 		WALDurability:             pb.WalDurability_LOCAL,
 		MetadataDurability:        pb.MetadataDurability_OPERATION,
+		BlobDurability:            pb.BlobDurability_BLOB_DURABILITY_LOCAL,
 		MetadataIndex:             "sqlite",
 		MetadataIndexCacheMB:      64,
 		MetadataCacheBytes:        64 * 1024 * 1024,
@@ -163,6 +166,7 @@ func (o *Options) AddFlags(flagSet *flag.FlagSet) {
 	flagSet.StringVar(&o.WALTarget, "wal-target", o.WALTarget, "Target gRPC address for central WAL buffer (e.g. wal-buffer-client:50051)")
 	flagSet.Var(waldurability.NewValue(&o.WALDurability), waldurability.ParameterName, "Default WAL durability level (local, witness, permanent)")
 	flagSet.Var(metadatadurability.NewValue(&o.MetadataDurability), "metadata-durability", "Default metadata durability mode (barrier mode returns before the change is durable, durability is collected by fsync and at shutdown; operation mode waits for WAL durability per operation)")
+	flagSet.Var(protoenum.NewValue(&o.BlobDurability), "blob-durability", "Default blob durability level (none: local only, never uploaded; local: fsynced locally with background upload, waited on by fsync and snapshots; object-store: uploaded to object storage before metadata commit)")
 	flagSet.Var(&metadataIndexValue{target: &o.MetadataIndex}, "metadata-index", "Metadata local index type (sqlite, table)")
 	flagSet.IntVar(&o.MetadataIndexCacheMB, "metadata-index-cache-mb", o.MetadataIndexCacheMB, "Pebble shared block cache size in megabytes for table metadata index")
 	flagSet.IntVar(&o.MetadataCacheEntries, "metadata-cache-entries", o.MetadataCacheEntries, "Maximum number of entries in metadata read cache (0 for unconstrained, governed by --metadata-cache-bytes)")
@@ -352,6 +356,7 @@ func startup(ctx context.Context, options Options) (started *startedController, 
 		serverOptions = append(serverOptions, controller.WithServerAcceptUnversioned(true))
 	}
 	serverOptions = append(serverOptions, controller.WithServerMetadataDurability(options.MetadataDurability))
+	serverOptions = append(serverOptions, controller.WithServerBlobDurability(options.BlobDurability))
 	walDurabilityLevel, err := waldurability.ToLevel(options.WALDurability)
 	if err != nil {
 		return nil, fmt.Errorf("invalid WAL durability: %w", err)

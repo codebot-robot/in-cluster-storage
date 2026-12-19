@@ -628,7 +628,11 @@ func TestStagingDrain_InFlightBytesCoverGap(t *testing.T) {
 	ctx := t.Context()
 	backend := newRecordingBackend(NewMemoryBackend())
 	ceilingBytes := int64(8 * 1024 * 1024)
-	server := NewTestServer(t, backend, WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10*time.Minute))
+	server := NewTestServer(t, backend,
+		WithServerMaxLocalStagingBytes(ceilingBytes),
+		WithServerSyncCoalesceWindow(10*time.Minute),
+		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE),
+	)
 
 	gateEntered := make(chan struct{}, 1)
 	gateRelease := make(chan struct{})
@@ -709,7 +713,11 @@ func TestStagingDrain_FailedSyncAdvancesToNextCandidate(t *testing.T) {
 		recordingBackend: newRecordingBackend(NewMemoryBackend()),
 	}
 	ceilingBytes := int64(8 * 1024 * 1024)
-	server := NewTestServer(t, backend, WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10*time.Minute))
+	server := NewTestServer(t, backend,
+		WithServerMaxLocalStagingBytes(ceilingBytes),
+		WithServerSyncCoalesceWindow(10*time.Minute),
+		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE),
+	)
 
 	var highStartCount, midStartCount atomic.Int32
 	midStarted := make(chan struct{}, 1)
@@ -786,7 +794,11 @@ func TestStagingDrain_ExternalSyncWakeContinuesDrain(t *testing.T) {
 		gateRelease:      gateRelease,
 	}
 	ceilingBytes := int64(12 * 1024 * 1024)
-	server := NewTestServer(t, backend, WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10*time.Minute))
+	server := NewTestServer(t, backend,
+		WithServerMaxLocalStagingBytes(ceilingBytes),
+		WithServerSyncCoalesceWindow(10*time.Minute),
+		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE),
+	)
 
 	volume1ID := "test-ext-vol-1"
 	volume2ID := "test-ext-vol-2"
@@ -865,7 +877,11 @@ func TestStagingDrain_FailedSyncAfterEpisodeEndsDoesNotStaleSkip(t *testing.T) {
 
 	ceilingBytes := int64(8 * 1024 * 1024)
 	spans := watchSpans(t)
-	server := NewTestServer(t, backend, WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10*time.Minute))
+	server := NewTestServer(t, backend,
+		WithServerMaxLocalStagingBytes(ceilingBytes),
+		WithServerSyncCoalesceWindow(10*time.Minute),
+		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE),
+	)
 
 	// Ceiling: 8 MiB (8192 KiB). High-water (75%): 6144 KiB. Low-water (50%): 4096 KiB.
 	// Step 1: Drain-started sync on the largest volume is gated:
@@ -1030,7 +1046,11 @@ func TestStagingDrain_AtMostFourSyncsAtOnce(t *testing.T) {
 	backend := newTokenGateBackend(NewMemoryBackend())
 	ceilingBytes := int64(32 * 1024 * 1024)
 	spans := watchSpans(t)
-	server := NewTestServer(t, backend, WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10*time.Minute))
+	server := NewTestServer(t, backend,
+		WithServerMaxLocalStagingBytes(ceilingBytes),
+		WithServerSyncCoalesceWindow(10*time.Minute),
+		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE),
+	)
 
 	// Ceiling: 32 MiB (32768 KiB). High-water (75%): 24576 KiB. Low-water (50%): 16384 KiB.
 	// Minimum eligible for background drain: 1 MiB (1024 KiB).
@@ -1160,7 +1180,11 @@ func TestStagingDrain_ExternalSyncsDoNotCountTowardLimit(t *testing.T) {
 	ctx := t.Context()
 	backend := newTokenGateBackend(NewMemoryBackend())
 	ceilingBytes := int64(32 * 1024 * 1024)
-	server := NewTestServer(t, backend, WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10*time.Minute))
+	server := NewTestServer(t, backend,
+		WithServerMaxLocalStagingBytes(ceilingBytes),
+		WithServerSyncCoalesceWindow(10*time.Minute),
+		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE),
+	)
 
 	// Ceiling: 32 MiB (32768 KiB). High-water (75%): 24576 KiB. Low-water (50%): 16384 KiB.
 	// Minimum eligible for background drain: 1 MiB (1024 KiB).
@@ -1311,7 +1335,11 @@ func TestStagingCeiling_FailingBackendDoesNotReTriggerUploadsOnWake(t *testing.T
 		ObjectStorageBackend: NewMemoryBackend(),
 		failPacks:            true,
 	}
-	server := NewTestServer(t, backend, WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10*time.Minute))
+	server := NewTestServer(t, backend,
+		WithServerMaxLocalStagingBytes(ceilingBytes),
+		WithServerSyncCoalesceWindow(10*time.Minute),
+		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE),
+	)
 
 	volume1ID := "test-fail-retry-vol1"
 	volume2ID := "test-fail-retry-vol2"

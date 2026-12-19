@@ -424,9 +424,11 @@ To achieve both high write throughput and optimal packing in cloud object storag
    - Chunks remain **dirty** in the node daemon's cache until an `Fsync` RPC acknowledges durability.
 
 2. **Sync and Pack Consolidation:**
-   - A sync (`Fsync` RPC) takes **every staged chunk across all files on the volume** and uploads them as consolidated packfiles using `PutBlobs` (capped at 64 MiB per pack).
-   - Only after `PutBlobs` returns successfully does the controller commit all `FileChunk` records and updated inode sizes/mtimes in a single atomic transaction and wait for WAL durability.
-   - This ensures **no logged row ever references a blob that is not durable** in cloud storage, preventing dangling references and read I/O errors after crashes.
+   - A sync (`Fsync` RPC) takes **every staged chunk across all files on the volume** (or a single inode on a close-triggered or open-barrier sync) and seals them into consolidated packfiles (capped at 64 MiB per pack).
+   - How pack persistence and object-store upload interact with metadata commit depends on the volume's configured **blob durability** mode (see item 9 below):
+     - Under the default **`local`** mode, non-fsync syncs, truncates, and hole-punches seal and `fsync` the packfile on controller local disk, commit `FileChunk` metadata rows to the WAL stream, and upload the packfile to object storage asynchronously in the background. Explicit `fsync(2)`, snapshots (`CreateSnapshot` and periodic `FlushToBackend`), and graceful shutdown (`SIGTERM`) wait for pending pack uploads to complete in object storage.
+     - Under **`object-store`** mode, the controller uploads every packfile to cloud object storage before committing metadata rows to the WAL stream, guaranteeing that no logged row ever references an unuploaded blob.
+     - Under **`none`** mode, packfiles remain on controller local disk only and are never uploaded to object storage.
 
 3. **Consistency Contract & Modes:**
 
@@ -482,12 +484,13 @@ To achieve both high write throughput and optimal packing in cloud object storag
    - On `SIGTERM`, the controller drains every volume in a loop until all staged data and metadata durability are flushed (retrying failed volumes every 1 s, with `--shutdown-timeout`, default 20s, bounding how long each drain attempt waits before logging and retrying) and only then closes and exits; it never discards staged data on its own.
 
 6. **Crash Recovery & Client Re-Push:**
-   - The open packfile is scratch: if the controller restarts before an `Fsync` completes, open packs are deleted on startup and the staging epoch is bumped as today.
-   - When the client next contacts the restarted controller for `Fsync`, it detects a staging epoch change (`ESTALE`) and automatically re-pushes its still-dirty chunks from local client cache, ensuring no data loss.
+   - Unsealed open packfiles are scratch: if the controller restarts before a sync seals them, open packs are deleted on startup and the staging epoch is bumped.
+   - Under `blob-durability=local`, packs that were already sealed and `fsync`ed on local disk are recovered on restart (with the controller's local metadata/staging directory intact), served immediately for reads, and re-queued for background upload to object storage.
+   - When the client next contacts the restarted controller for `Fsync`, it detects a staging epoch change (`ESTALE`) and automatically re-pushes any still-dirty chunks from local client cache, ensuring no data loss for unsealed writes.
 
 7. **Durability Matrix (controller WAL permanent / witness / local):**
 
-The durability of an `fsync` operation depends on the configured controller WAL stream replication level (both `--wal-dir` and `--wal-target` are required):
+The durability of an `fsync` operation depends on the configured controller WAL stream replication level (both `--wal-dir` and `--wal-target` are required) together with blob durability (for `local` and `object-store`, explicit `fsync` waits for pack upload to object storage):
 
 | Durability Mode | Configuration | Fsync Ack Guarantee | Failure Mode & Recovery Guarantee | Recommended Use Case |
 | :--- | :--- | :--- | :--- | :--- |
@@ -506,6 +509,18 @@ The metadata durability mode can be configured per StorageClass via `parameters:
 
 - **`operation` (default):** Waits for WAL durability per operation before returning. When no parameter is specified, nothing is stored on the volume and the controller default applies (`--metadata-durability`, default `operation`).
 - **`barrier`:** Barrier mode returns before the change is durable; durability is collected by fsync and at shutdown.
+
+9. **Blob Durability Modes (`--blob-durability`, `parameters: blob-durability`):**
+
+Blob durability controls where a volume's sealed packfiles must be persisted before metadata referencing them is committed. It can be set cluster-wide via the controller flag `--blob-durability` (default `local`) and overridden per StorageClass via `parameters: blob-durability`. When no parameter is specified on a StorageClass, nothing is stored on the volume and the controller default applies; an explicit `local`, `object-store`, or `none` parameter is persisted on the volume and takes precedence over the controller default.
+
+| Blob Durability Mode | Configuration | Non-Fsync Write / Close / Truncate / PunchHole | Explicit `fsync(2)`, Snapshots & Graceful `SIGTERM` | Controller Node / Local Disk Loss Before Background Upload Finishes |
+| :--- | :--- | :--- | :--- | :--- |
+| **`local`** *(default)* | `--blob-durability=local` or `parameters: blob-durability: local` | Seals packfile, `fsync`s pack and staging directory on controller local disk, commits metadata to WAL, and uploads pack asynchronously in the background (retrying with backoff). | Waits until all pending local packs reach object storage before returning `fsync(2)`, publishing a snapshot (`CreateSnapshot` / periodic `FlushToBackend`), or completing graceful shutdown. | **Un-fsynced files** whose metadata rows already reached the WAL stream return **`EIO` on read** (missing blob) rather than returning zeros or reverting to an earlier version. **`fsync`ed files and published snapshots** are unaffected because their packs are already durable in object storage. Controller restarts with the local disk intact recover sealed packs, serve reads immediately, and finish uploading them in the background. |
+| **`object-store`** *(strict opt-in)* | `--blob-durability=object-store` or `parameters: blob-durability: object-store` | Uploads every packfile to cloud object storage synchronously before committing metadata rows to the WAL stream. | Already uploaded to object storage before metadata commit. | **No missing-blob `EIO` window:** no logged metadata row ever references a blob that is not already durable in object storage. Incurs object-store PUT latency on non-fsync syncs, truncates, hole-punches, and close-to-open barriers. |
+| **`none`** *(throwaway / ephemeral)* | `--blob-durability=none` or `parameters: blob-durability: none` | Persists packfiles on controller local disk only; never uploads blobs to object storage. | Blobs are never uploaded to object storage; `CreateSnapshot` is rejected and periodic `FlushToBackend` skips publishing index snapshots to object storage. | All blob data resides solely on controller local disk and is lost if the controller node or local disk is lost (reads of missing blobs return `EIO`). Intended for ephemeral/scratch volumes only. |
+
+Under `local` mode, unuploaded sealed packs count against the controller's `--max-local-staging-bytes` ceiling and are not evicted by the local pack cache evictor until their background upload to object storage succeeds.
 
 ### 5. Configurable Write-Through Modes
 ObjectFS supports three distinct write synchronization modes:

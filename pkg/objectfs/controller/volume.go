@@ -824,7 +824,7 @@ func NewVolume(volumeID string, backend ObjectStorageBackend, broadcaster *Event
 			consistencyMode:    pb.ConsistencyMode_STANDARD,
 			metadataDurability: pb.MetadataDurability_OPERATION,
 			walDurability:      pb.WalDurability_LOCAL,
-			blobDurability:     pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE,
+			blobDurability:     pb.BlobDurability_BLOB_DURABILITY_LOCAL,
 		},
 		limits: volumeLimits{
 			syncTimeout:        10 * time.Minute,

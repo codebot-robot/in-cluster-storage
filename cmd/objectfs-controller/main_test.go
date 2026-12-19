@@ -195,6 +195,42 @@ func TestMetadataDurabilityFlag(t *testing.T) {
 	}
 }
 
+func TestBlobDurabilityFlag(t *testing.T) {
+	options := NewOptions()
+	flagSet := flag.NewFlagSet("test", flag.ContinueOnError)
+	flagSet.SetOutput(io.Discard)
+	options.AddFlags(flagSet)
+	flagOption := flagSet.Lookup("blob-durability")
+	if flagOption == nil {
+		t.Fatal("flag --blob-durability not registered")
+	}
+	if flagOption.DefValue != "local" {
+		t.Errorf("default value = %q, want local", flagOption.DefValue)
+	}
+	for _, testCase := range []struct {
+		input string
+		want  pb.BlobDurability
+	}{
+		{"none", pb.BlobDurability_BLOB_DURABILITY_NONE},
+		{"local", pb.BlobDurability_BLOB_DURABILITY_LOCAL},
+		{"object-store", pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE},
+	} {
+		if err := flagOption.Value.Set(testCase.input); err != nil {
+			t.Fatalf("Set(%q) failed: %v", testCase.input, err)
+		}
+		if options.BlobDurability != testCase.want {
+			t.Errorf("Set(%q): options.BlobDurability = %v, want %v", testCase.input, options.BlobDurability, testCase.want)
+		}
+	}
+	err := flagOption.Value.Set("invalid")
+	if err == nil || !strings.Contains(err.Error(), "none") || !strings.Contains(err.Error(), "local") || !strings.Contains(err.Error(), "object-store") {
+		t.Errorf("Set(invalid) error = %v, want error naming accepted values none, local, object-store", err)
+	}
+	if err := flagSet.Parse([]string{"--blob-durability=invalid"}); err == nil {
+		t.Fatal("expected flagSet.Parse to fail for --blob-durability=invalid")
+	}
+}
+
 func TestOpenBarrierTimeoutFlag(t *testing.T) {
 	options := NewOptions()
 	flagSet := flag.NewFlagSet("test", flag.ContinueOnError)
@@ -259,6 +295,7 @@ func TestOptionsParseAndValidate(t *testing.T) {
 		"--port=8080",
 		"--wal-durability=permanent",
 		"--metadata-durability=barrier",
+		"--blob-durability=object-store",
 		"--csi-endpoint=unix:///tmp/csi.sock",
 	}
 	if err := flagSet.Parse(arguments); err != nil {
@@ -269,6 +306,7 @@ func TestOptionsParseAndValidate(t *testing.T) {
 		options.WALDir != "/tmp/wal" || options.WALTarget != "127.0.0.1:50051" ||
 		options.Port != 8080 || options.WALDurability != pb.WalDurability_PERMANENT ||
 		options.MetadataDurability != pb.MetadataDurability_BARRIER ||
+		options.BlobDurability != pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE ||
 		options.CSIEndpoint != "unix:///tmp/csi.sock" {
 		t.Fatalf("parsed options mismatch: %+v", options)
 	}

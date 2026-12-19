@@ -1001,7 +1001,10 @@ func TestStageAndSync_NonBlockingSyncFailureSurfacesOnBlockingFsync(t *testing.T
 	ctx := t.Context()
 	rawBackend := NewMemoryBackend()
 	backend := newRecordingBackend(rawBackend)
-	server := NewTestServer(t, backend, WithServerSyncCoalesceWindow(50*time.Millisecond))
+	server := NewTestServer(t, backend,
+		WithServerSyncCoalesceWindow(50*time.Millisecond),
+		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE),
+	)
 	volumeID := "test-error-surface-vol"
 	defer func() { _ = server.Close() }()
 
@@ -2532,7 +2535,10 @@ func TestCloseToOpen_MultiChunkBarrierRepro(t *testing.T) {
 	ctx := t.Context()
 	rawBackend := NewMemoryBackend()
 	backend := newRecordingBackend(rawBackend)
-	server := NewTestServer(t, backend, WithServerMaxStagingBytes(64*1024*1024))
+	server := NewTestServer(t, backend,
+		WithServerMaxStagingBytes(64*1024*1024),
+		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE),
+	)
 	volumeID := "test-c2o-repro-vol"
 	t.Cleanup(func() {
 		if closeError := server.Close(); closeError != nil {
@@ -2686,7 +2692,7 @@ func setupStagedVolume(t *testing.T, backend ObjectStorageBackend, opts ...Serve
 	return server, volume, inodeID
 }
 
-func setupParkedSync(t *testing.T) (*Volume, uint64, <-chan error, func()) {
+func setupParkedSync(t *testing.T, opts ...ServerOption) (*Volume, uint64, <-chan error, func()) {
 	t.Helper()
 	backend := newRecordingBackend(NewMemoryBackend())
 	gateEntered, gateRelease := make(chan struct{}, 1), make(chan struct{})
@@ -2694,7 +2700,8 @@ func setupParkedSync(t *testing.T) (*Volume, uint64, <-chan error, func()) {
 	unblock := sync.OnceFunc(func() { close(gateRelease) })
 	t.Cleanup(unblock)
 
-	_, volume, inodeID := setupStagedVolume(t, backend, WithServerSyncTimeout(50*time.Millisecond))
+	serverOpts := append([]ServerOption{WithServerSyncTimeout(50 * time.Millisecond)}, opts...)
+	_, volume, inodeID := setupStagedVolume(t, backend, serverOpts...)
 	syncDone := make(chan error, 1)
 	go func() { syncDone <- volume.Fsync(t.Context(), inodeID) }()
 
@@ -2741,7 +2748,7 @@ func TestVolume_Stop_TimesOutAndIsRetryable(t *testing.T) {
 }
 
 func TestVolume_Close_WithoutStopCancelsParkedSync(t *testing.T) {
-	volume, _, syncDone, unblock := setupParkedSync(t)
+	volume, _, syncDone, unblock := setupParkedSync(t, WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE))
 
 	closeDone := make(chan error, 1)
 	go func() { closeDone <- volume.Close() }()
@@ -2841,7 +2848,11 @@ func TestVolume_Stop_Guards(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			backend := newRecordingBackend(NewMemoryBackend())
-			_, volume, _ := setupStagedVolume(t, backend)
+			var serverOpts []ServerOption
+			if tc.failPut {
+				serverOpts = append(serverOpts, WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE))
+			}
+			_, volume, _ := setupStagedVolume(t, backend, serverOpts...)
 
 			stopCtx := t.Context()
 			if tc.doneCtx {
