@@ -452,8 +452,11 @@ func TestNodeCacheEvictIfClean(t *testing.T) {
 	}
 
 	entryB, ok := cache.Get(inodeB)
-	if !ok || string(entryB.Data) != "clean-b" {
-		t.Fatalf("expected clean inode %d to remain cached, got ok=%v data=%q", inodeB, ok, string(entryB.Data))
+	if !ok {
+		t.Fatalf("expected clean inode %d to remain cached", inodeB)
+	}
+	if string(entryB.Data) != "clean-b" {
+		t.Fatalf("expected clean inode %d data to be %q, got %q", inodeB, "clean-b", string(entryB.Data))
 	}
 	if got := cache.GetGeneration(inodeB); got != generationB {
 		t.Fatalf("expected generation for inode %d to remain %d, got %d", inodeB, generationB, got)

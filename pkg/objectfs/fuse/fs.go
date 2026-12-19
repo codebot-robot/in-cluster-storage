@@ -2372,11 +2372,13 @@ func (fs *ObjectFS) completeSync(inode uint64, position uint64, runs [][]int, ge
 				fs.cache.MarkChunkClean(inode, idx, generations[idx])
 			}
 		}
-		if fs.diskCache != nil {
-			fs.cache.EvictIfClean(inode)
-		}
 	}
+	// Invalidate the cached manifest before evicting the RAM entry so a concurrent
+	// Read that misses NodeCache cannot serve stale pre-sync manifest/diskCache data.
 	fs.invalidateManifest(inode)
+	if fs.cache != nil && fs.diskCache != nil {
+		fs.cache.EvictIfClean(inode)
+	}
 }
 
 type uncleanedItem struct {
