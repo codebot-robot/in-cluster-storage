@@ -271,6 +271,10 @@ message TruncateFileRequest {
   string volume_id = 1;
   uint64 inode = 2;
   int64 size = 3;
+  // When true, only extend the file if its current size is smaller than size;
+  // if the file is already at least size bytes, leave it untouched and return
+  // its current attributes.
+  bool grow_only = 4;
 }
 
 message TruncateFileResponse {
