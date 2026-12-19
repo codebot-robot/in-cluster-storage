@@ -101,6 +101,51 @@ type prefetchHandle struct {
 	inode  uint64
 }
 
+// metadataDurabilityState tracks the earliest unverified WAL writer epoch and
+// highest stream position of barrier-mode metadata mutations acknowledged to
+// this mount. Across an epoch jump it retains the earlier (pendingEpoch,
+// pendingPosition) until an explicit Fsync or FsyncDir verifies it with the
+// controller.
+type metadataDurabilityState struct {
+	mu              sync.Mutex
+	pendingEpoch    uint64
+	pendingPosition uint64
+}
+
+func (s *metadataDurabilityState) recordMutation(writerEpoch, streamPosition uint64) {
+	if writerEpoch == 0 || streamPosition == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pendingEpoch == 0 {
+		s.pendingEpoch = writerEpoch
+		s.pendingPosition = streamPosition
+		return
+	}
+	if s.pendingEpoch == writerEpoch && streamPosition > s.pendingPosition {
+		s.pendingPosition = streamPosition
+	}
+}
+
+func (s *metadataDurabilityState) pending() (uint64, uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pendingEpoch, s.pendingPosition
+}
+
+func (s *metadataDurabilityState) clearVerified(checkedEpoch, checkedPosition uint64) {
+	if checkedEpoch == 0 || checkedPosition == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pendingEpoch == checkedEpoch && s.pendingPosition <= checkedPosition {
+		s.pendingEpoch = 0
+		s.pendingPosition = 0
+	}
+}
+
 type ObjectFS struct {
 	client                 pb.ObjectFSControllerClient
 	volumeID               string
@@ -118,6 +163,8 @@ type ObjectFS struct {
 	closedInodes           map[uint64]struct{}
 	errMu                  sync.Mutex
 	lastLoggedErr          time.Time
+
+	metadataDurability metadataDurabilityState
 
 	manifestMu         sync.RWMutex
 	manifests          map[uint64]*fileManifest
@@ -926,6 +973,7 @@ func (fs *ObjectFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *
 			if resp.GetError() != 0 {
 				return fuse.Status(resp.GetError())
 			}
+			fs.metadataDurability.recordMutation(resp.GetWriterEpoch(), resp.GetStreamPosition())
 			if fs.cache != nil && resp.GetStreamPosition() > 0 {
 				fs.cache.RecordPosition(input.NodeId, resp.GetStreamPosition())
 			}
@@ -1001,6 +1049,11 @@ func (fs *ObjectFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *
 		if resp.GetError() != 0 {
 			return fuse.Status(resp.GetError())
 		}
+		streamPosition := resp.GetStreamPosition()
+		if streamPosition == 0 {
+			streamPosition = resp.GetAttr().GetStreamPosition()
+		}
+		fs.metadataDurability.recordMutation(resp.GetWriterEpoch(), streamPosition)
 		finalAttr = resp.GetAttr()
 	}
 
@@ -1104,6 +1157,7 @@ func (fs *ObjectFS) Fallocate(cancel <-chan struct{}, input *fuse.FallocateIn) f
 			if resp.GetError() != 0 {
 				return fuse.Status(resp.GetError())
 			}
+			fs.metadataDurability.recordMutation(resp.GetWriterEpoch(), resp.GetStreamPosition())
 			if fs.cache != nil && resp.GetStreamPosition() > 0 {
 				fs.cache.RecordPosition(input.NodeId, resp.GetStreamPosition())
 			}
@@ -1154,6 +1208,7 @@ func (fs *ObjectFS) Fallocate(cancel <-chan struct{}, input *fuse.FallocateIn) f
 			if response.GetError() != 0 {
 				return fuse.Status(response.GetError())
 			}
+			fs.metadataDurability.recordMutation(response.GetWriterEpoch(), response.GetStreamPosition())
 			// Invalidate the cached manifest before updating NodeCache so a
 			// concurrent Read that misses NodeCache after SyncSize drops clean
 			// chunks cannot load a stale pre-grow manifest.
@@ -1223,6 +1278,7 @@ func (fs *ObjectFS) Mkdir(cancel <-chan struct{}, input *fuse.MkdirIn, name stri
 	if resp.GetError() != 0 {
 		return fuse.Status(resp.GetError())
 	}
+	fs.metadataDurability.recordMutation(resp.GetWriterEpoch(), resp.GetStreamPosition())
 	attr := resp.GetAttr()
 	if attr == nil {
 		return fuse.EIO
@@ -1262,6 +1318,7 @@ func (fs *ObjectFS) Create(cancel <-chan struct{}, input *fuse.CreateIn, name st
 	if resp.GetError() != 0 {
 		return fuse.Status(resp.GetError())
 	}
+	fs.metadataDurability.recordMutation(resp.GetWriterEpoch(), resp.GetStreamPosition())
 	attr := resp.GetAttr()
 	if attr == nil {
 		return fuse.EIO
@@ -1312,6 +1369,7 @@ func (fs *ObjectFS) Mknod(cancel <-chan struct{}, input *fuse.MknodIn, name stri
 	if resp.GetError() != 0 {
 		return fuse.Status(resp.GetError())
 	}
+	fs.metadataDurability.recordMutation(resp.GetWriterEpoch(), resp.GetStreamPosition())
 	attr := resp.GetAttr()
 	if attr == nil {
 		return fuse.EIO
@@ -1345,6 +1403,7 @@ func (fs *ObjectFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name s
 	if resp.GetError() != 0 {
 		return fuse.Status(resp.GetError())
 	}
+	fs.metadataDurability.recordMutation(resp.GetWriterEpoch(), resp.GetStreamPosition())
 	if fs.cache != nil && resp.GetStreamPosition() > 0 {
 		fs.cache.RecordPosition(header.NodeId, resp.GetStreamPosition())
 	}
@@ -1373,6 +1432,7 @@ func (fs *ObjectFS) Rmdir(cancel <-chan struct{}, header *fuse.InHeader, name st
 	if resp.GetError() != 0 {
 		return fuse.Status(resp.GetError())
 	}
+	fs.metadataDurability.recordMutation(resp.GetWriterEpoch(), resp.GetStreamPosition())
 	if fs.cache != nil && resp.GetStreamPosition() > 0 {
 		fs.cache.RecordPosition(header.NodeId, resp.GetStreamPosition())
 	}
@@ -1403,6 +1463,7 @@ func (fs *ObjectFS) Rename(cancel <-chan struct{}, input *fuse.RenameIn, oldName
 	if resp.GetError() != 0 {
 		return fuse.Status(resp.GetError())
 	}
+	fs.metadataDurability.recordMutation(resp.GetWriterEpoch(), resp.GetStreamPosition())
 	if fs.cache != nil && resp.GetStreamPosition() > 0 {
 		pos := resp.GetStreamPosition()
 		fs.cache.RecordPosition(input.NodeId, pos)
@@ -1585,6 +1646,7 @@ func (fs *ObjectFS) Symlink(cancel <-chan struct{}, header *fuse.InHeader, point
 	if resp.GetError() != 0 {
 		return fuse.Status(resp.GetError())
 	}
+	fs.metadataDurability.recordMutation(resp.GetWriterEpoch(), resp.GetStreamPosition())
 	attr := resp.GetAttr()
 	if attr == nil {
 		return fuse.EIO
@@ -1639,6 +1701,7 @@ func (fs *ObjectFS) Link(cancel <-chan struct{}, input *fuse.LinkIn, filename st
 	if resp.GetError() != 0 {
 		return fuse.Status(resp.GetError())
 	}
+	fs.metadataDurability.recordMutation(resp.GetWriterEpoch(), resp.GetStreamPosition())
 	attr := resp.GetAttr()
 	if attr == nil {
 		return fuse.EIO
@@ -1759,6 +1822,7 @@ func (fs *ObjectFS) SetXAttr(cancel <-chan struct{}, input *fuse.SetXAttrIn, att
 	if resp.GetError() != 0 {
 		return fuse.Status(resp.GetError())
 	}
+	fs.metadataDurability.recordMutation(resp.GetWriterEpoch(), resp.GetStreamPosition())
 	fs.removeInodeAttr(input.NodeId)
 	return fuse.OK
 }
@@ -1782,6 +1846,7 @@ func (fs *ObjectFS) RemoveXAttr(cancel <-chan struct{}, header *fuse.InHeader, a
 	if resp.GetError() != 0 {
 		return fuse.Status(resp.GetError())
 	}
+	fs.metadataDurability.recordMutation(resp.GetWriterEpoch(), resp.GetStreamPosition())
 	fs.removeInodeAttr(header.NodeId)
 	return fuse.OK
 }
@@ -2214,6 +2279,7 @@ func (fs *ObjectFS) pushDirtyChunksToStaging(ctx context.Context, inode uint64) 
 		if resp.GetError() != 0 {
 			return 0, nil, nil, syscall.Errno(resp.GetError())
 		}
+		fs.metadataDurability.recordMutation(resp.GetWriterEpoch(), resp.GetStreamPosition())
 		if fs.cache != nil && resp.GetStreamPosition() > 0 {
 			fs.cache.RecordPosition(inode, resp.GetStreamPosition())
 		}
@@ -2637,12 +2703,19 @@ func (fs *ObjectFS) syncAndFsyncLocked(ctx context.Context, inode uint64, blocki
 		return nil
 	}
 
+	var pendingMetadataEpoch, pendingMetadataPosition uint64
+	if trigger == pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST {
+		pendingMetadataEpoch, pendingMetadataPosition = fs.metadataDurability.pending()
+	}
+
 	request := &pb.FsyncRequest{
-		VolumeId:     fs.volumeID,
-		Inode:        inode,
-		Blocking:     blocking,
-		StagingEpoch: epoch,
-		Trigger:      trigger,
+		VolumeId:                fs.volumeID,
+		Inode:                   inode,
+		Blocking:                blocking,
+		StagingEpoch:            epoch,
+		Trigger:                 trigger,
+		PendingMetadataEpoch:    pendingMetadataEpoch,
+		PendingMetadataPosition: pendingMetadataPosition,
 	}
 	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
 		return fs.client.Fsync(ctx, request)
@@ -2651,6 +2724,10 @@ func (fs *ObjectFS) syncAndFsyncLocked(ctx context.Context, inode uint64, blocki
 		fs.logRPCError(ctx, "Fsync", err)
 		return err
 	}
+	if resp.GetError() == int32(syscall.EIO) {
+		fs.metadataDurability.clearVerified(pendingMetadataEpoch, pendingMetadataPosition)
+		return syscall.EIO
+	}
 	if resp.GetError() == int32(syscall.ESTALE) || (resp.GetStagingEpoch() != 0 && epoch != 0 && resp.GetStagingEpoch() != epoch) {
 		// Controller restarted / staging epoch changed; re-push dirty chunks and retry Fsync
 		newEpoch, newRuns, newGens, reErr := fs.pushDirtyChunksToStaging(ctx, inode)
@@ -2658,11 +2735,13 @@ func (fs *ObjectFS) syncAndFsyncLocked(ctx context.Context, inode uint64, blocki
 			return reErr
 		}
 		retryRequest := &pb.FsyncRequest{
-			VolumeId:     fs.volumeID,
-			Inode:        inode,
-			Blocking:     blocking,
-			StagingEpoch: newEpoch,
-			Trigger:      trigger,
+			VolumeId:                fs.volumeID,
+			Inode:                   inode,
+			Blocking:                blocking,
+			StagingEpoch:            newEpoch,
+			Trigger:                 trigger,
+			PendingMetadataEpoch:    pendingMetadataEpoch,
+			PendingMetadataPosition: pendingMetadataPosition,
 		}
 		retryResp, rErr := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
 			return fs.client.Fsync(ctx, retryRequest)
@@ -2670,6 +2749,9 @@ func (fs *ObjectFS) syncAndFsyncLocked(ctx context.Context, inode uint64, blocki
 		if rErr != nil {
 			fs.logRPCError(ctx, "Fsync(retry)", rErr)
 			return rErr
+		}
+		if retryResp.GetError() == 0 || retryResp.GetError() == int32(syscall.EIO) {
+			fs.metadataDurability.clearVerified(pendingMetadataEpoch, pendingMetadataPosition)
 		}
 		if retryResp.GetError() != 0 {
 			return syscall.Errno(retryResp.GetError())
@@ -2680,6 +2762,7 @@ func (fs *ObjectFS) syncAndFsyncLocked(ctx context.Context, inode uint64, blocki
 	if resp.GetError() != 0 {
 		return syscall.Errno(resp.GetError())
 	}
+	fs.metadataDurability.clearVerified(pendingMetadataEpoch, pendingMetadataPosition)
 
 	fs.completeSync(inode, resp.GetStreamPosition(), runs, chunkGens)
 	return nil
@@ -2723,17 +2806,23 @@ func (fs *ObjectFS) FsyncDir(cancel <-chan struct{}, input *fuse.FsyncIn) fuse.S
 	ctx, cancelFunc := fs.makeSyncContext(cancel)
 	defer cancelFunc()
 
+	pendingMetadataEpoch, pendingMetadataPosition := fs.metadataDurability.pending()
 	request := &pb.FsyncRequest{
-		VolumeId: fs.volumeID,
-		Inode:    input.NodeId,
-		Blocking: true,
-		Trigger:  pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST,
+		VolumeId:                fs.volumeID,
+		Inode:                   input.NodeId,
+		Blocking:                true,
+		Trigger:                 pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST,
+		PendingMetadataEpoch:    pendingMetadataEpoch,
+		PendingMetadataPosition: pendingMetadataPosition,
 	}
 	response, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
 		return fs.client.Fsync(ctx, request)
 	})
 	if err != nil {
 		return fs.grpcErrorToStatus(ctx, "FsyncDir", err)
+	}
+	if response.GetError() == 0 || response.GetError() == int32(syscall.EIO) {
+		fs.metadataDurability.clearVerified(pendingMetadataEpoch, pendingMetadataPosition)
 	}
 	if response.GetError() != 0 {
 		return fuse.Status(response.GetError())
