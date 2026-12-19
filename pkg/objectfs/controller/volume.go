@@ -71,6 +71,8 @@ var (
 	ErrInvalidSnapshotName = errors.New("invalid snapshot name")
 	// ErrSnapshotObjectMissing indicates that a snapshot exists in the catalogue but its snapshot object is missing.
 	ErrSnapshotObjectMissing = errors.New("snapshot object missing")
+	// ErrSnapshotUnsupported indicates that snapshots are not supported on a volume (for example, BLOB_DURABILITY_NONE volumes).
+	ErrSnapshotUnsupported = fmt.Errorf("snapshots are not supported: %w", syscall.ENOTSUP)
 )
 
 const (
@@ -202,6 +204,7 @@ type packInfo struct {
 	directorySynced      bool
 	localDurable         bool
 	localPersisting      bool
+	retryWake            chan struct{}
 	uploadError          error
 }
 
@@ -1260,7 +1263,7 @@ func (v *Volume) triggerCloseSync() {
 }
 
 func (v *Volume) Fsync(ctx context.Context, inodeID uint64) error {
-	_, _, err := v.FsyncWithEpoch(ctx, inodeID, true, 0, pb.FsyncRequest_SYNC_TRIGGER_UNSPECIFIED)
+	_, _, err := v.FsyncWithEpoch(ctx, inodeID, true, 0, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST)
 	return err
 }
 
@@ -1271,6 +1274,7 @@ func (v *Volume) FsyncWithEpoch(ctx context.Context, inodeID uint64, blocking bo
 	}
 	inodeID = v.normalizeInodeID(inodeID)
 	_, err := v.getOrLoadInodeLocked(ctx, nil, inodeID)
+	blobDurability := v.effective.blobDurability
 	v.mu.RUnlock()
 	if err != nil {
 		return 0, 0, err
@@ -1307,10 +1311,15 @@ func (v *Volume) FsyncWithEpoch(ctx context.Context, inodeID uint64, blocking bo
 
 		v.waitForSyncIdleLocked()
 
+		waitForObjectStoreUploads := trigger == pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST && blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL
 		requirePermanent := v.stream.ReplicationLevel() >= walclient.Permanent
 		if len(v.stagedFiles) == 0 {
 			snapSeq := v.stagingSeq
 			pos := v.Position()
+			var pendingPackIDs []uint64
+			if waitForObjectStoreUploads {
+				pendingPackIDs = v.pendingLocalPackIDsLocked()
+			}
 			v.stagingMu.Unlock()
 			if err := v.waitForSequence(ctx, pos); err != nil {
 				return epoch, 0, v.finishEmptySync(snapSeq, err, 0, nil)
@@ -1320,11 +1329,30 @@ func (v *Volume) FsyncWithEpoch(ctx context.Context, inodeID uint64, blocking bo
 					return epoch, 0, v.finishEmptySync(snapSeq, err, 0, nil)
 				}
 			}
-			return epoch, pos, v.finishEmptySync(snapSeq, nil, pos, nil)
+			if err := v.finishEmptySync(snapSeq, nil, pos, nil); err != nil {
+				return epoch, 0, err
+			}
+			if waitForObjectStoreUploads {
+				if err := v.waitForLocalPackUploads(ctx, pendingPackIDs); err != nil {
+					return epoch, 0, err
+				}
+			}
+			return epoch, pos, nil
 		}
 
 		pos, err := v.executeSyncLocked(ctx, trigger, requirePermanent, nil)
-		return epoch, pos, err
+		if err != nil {
+			return epoch, pos, err
+		}
+		if waitForObjectStoreUploads {
+			v.stagingMu.Lock()
+			pendingPackIDs := v.pendingLocalPackIDsLocked()
+			v.stagingMu.Unlock()
+			if err := v.waitForLocalPackUploads(ctx, pendingPackIDs); err != nil {
+				return epoch, 0, err
+			}
+		}
+		return epoch, pos, nil
 	}
 
 	// Non-blocking sync request
@@ -2863,6 +2891,10 @@ func (v *Volume) Stop(ctx context.Context) error {
 
 	sequence, err := v.drainStagedData(ctx)
 	if err != nil {
+		return err
+	}
+
+	if err := v.drainLocalPackUploads(ctx); err != nil {
 		return err
 	}
 
@@ -5590,13 +5622,20 @@ func (v *Volume) startPackUploadLocked(packID uint64, blobDurability pb.BlobDura
 	}
 	info.state = packUploading
 	uploadContext := v.uploadContext
+	var retryWake chan struct{}
+	if blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL {
+		if info.retryWake == nil {
+			info.retryWake = make(chan struct{}, 1)
+		}
+		retryWake = info.retryWake
+	}
 
 	v.uploadWaitGroup.Add(1)
 	go func() {
 		defer v.uploadWaitGroup.Done()
 
 		if blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL {
-			v.runLocalPackUploadLoop(uploadContext, packID)
+			v.runLocalPackUploadLoop(uploadContext, packID, retryWake)
 			return
 		}
 
@@ -5653,7 +5692,7 @@ func (v *Volume) resetUploadingPackState(packID uint64, newState packState, uplo
 // and then uploads it to object storage in the background, retrying failed uploads
 // with exponential backoff while keeping the pack locally registered and pinned
 // against cache eviction until upload succeeds or uploadContext is cancelled.
-func (v *Volume) runLocalPackUploadLoop(uploadContext context.Context, packID uint64) {
+func (v *Volume) runLocalPackUploadLoop(uploadContext context.Context, packID uint64, retryWake <-chan struct{}) {
 	if err := v.persistLocalPack(uploadContext, packID); err != nil {
 		if uploadContext.Err() != nil || errors.Is(err, ErrVolumeStopping) {
 			v.resetUploadingPackState(packID, packNotStarted, nil)
@@ -5704,9 +5743,145 @@ func (v *Volume) runLocalPackUploadLoop(uploadContext context.Context, packID ui
 			timer.Stop()
 			v.resetUploadingPackState(packID, packNotStarted, nil)
 			return
+		case <-retryWake:
+			timer.Stop()
+			backoff = localUploadInitialBackoff
 		case <-timer.C:
+			backoff = min(backoff*2, localUploadMaxBackoff)
 		}
-		backoff = min(backoff*2, localUploadMaxBackoff)
+	}
+}
+
+// pendingLocalPackIDsLocked returns sorted pack IDs of all sealed (non-active)
+// packs that have not yet reached packUploaded or packLocalOnly.
+// Requires v.stagingMu held.
+func (v *Volume) pendingLocalPackIDsLocked() []uint64 {
+	var packIDs []uint64
+	for packID, info := range v.packs {
+		if info == nil || info.pack == nil {
+			continue
+		}
+		if v.activePack != nil && packID == v.activePackID {
+			continue
+		}
+		if info.state == packUploaded || info.state == packLocalOnly {
+			continue
+		}
+		packIDs = append(packIDs, packID)
+	}
+	sort.Slice(packIDs, func(i, j int) bool {
+		return packIDs[i] < packIDs[j]
+	})
+	return packIDs
+}
+
+// waitForLocalPackUploads waits until every pack in packIDs has reached
+// packUploaded in object storage (or been evicted after upload), respecting
+// ctx cancellation/deadline and volume close.
+// Requires no locks held.
+func (v *Volume) waitForLocalPackUploads(ctx context.Context, packIDs []uint64) error {
+	if len(packIDs) == 0 || v.blobStore == nil {
+		return nil
+	}
+
+	v.stagingMu.Lock()
+	if v.stagingClosed {
+		v.stagingMu.Unlock()
+		return ErrVolumeStopping
+	}
+	uploadContext := v.uploadContext
+	for _, packID := range packIDs {
+		info, ok := v.packs[packID]
+		if !ok || info == nil || info.pack == nil {
+			continue
+		}
+		if info.state == packNotStarted {
+			v.startPackUploadLocked(packID, pb.BlobDurability_BLOB_DURABILITY_LOCAL)
+		} else if info.state == packUploading && info.retryWake != nil {
+			select {
+			case info.retryWake <- struct{}{}:
+			default:
+			}
+		}
+	}
+	v.stagingMu.Unlock()
+
+	broadcast := func() {
+		v.stagingMu.Lock()
+		v.syncCond.Broadcast()
+		v.stagingMu.Unlock()
+	}
+	stopContext := context.AfterFunc(ctx, broadcast)
+	defer stopContext()
+	stopUploadContext := context.AfterFunc(uploadContext, broadcast)
+	defer stopUploadContext()
+
+	v.stagingMu.Lock()
+	defer v.stagingMu.Unlock()
+	for {
+		if v.stagingClosed {
+			return ErrVolumeStopping
+		}
+		if err := uploadContext.Err(); err != nil {
+			return err
+		}
+		allUploaded := true
+		var lastError error
+		for _, packID := range packIDs {
+			info, ok := v.packs[packID]
+			if !ok || info == nil || info.pack == nil {
+				// Evicted packs must have reached packUploaded before eviction.
+				continue
+			}
+			switch info.state {
+			case packUploaded, packLocalOnly:
+				continue
+			case packFailed:
+				if info.uploadError != nil {
+					return fmt.Errorf("local pack %d upload failed: %w", packID, info.uploadError)
+				}
+				return fmt.Errorf("local pack %d upload failed", packID)
+			case packNotStarted:
+				v.startPackUploadLocked(packID, pb.BlobDurability_BLOB_DURABILITY_LOCAL)
+				allUploaded = false
+			case packUploading:
+				allUploaded = false
+				if info.uploadError != nil && lastError == nil {
+					lastError = info.uploadError
+				}
+			}
+		}
+		if allUploaded {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			if lastError != nil {
+				return fmt.Errorf("waiting for local pack upload: %w (last upload error: %v)", err, lastError)
+			}
+			return err
+		}
+		v.syncCond.Wait()
+	}
+}
+
+func (v *Volume) drainLocalPackUploads(ctx context.Context) error {
+	if v.BlobDurability() != pb.BlobDurability_BLOB_DURABILITY_LOCAL || v.blobStore == nil {
+		return nil
+	}
+	for {
+		v.stagingMu.Lock()
+		if v.stagingClosed {
+			v.stagingMu.Unlock()
+			return nil
+		}
+		pendingPackIDs := v.pendingLocalPackIDsLocked()
+		v.stagingMu.Unlock()
+		if len(pendingPackIDs) == 0 {
+			return nil
+		}
+		if err := v.waitForLocalPackUploads(ctx, pendingPackIDs); err != nil {
+			return fmt.Errorf("volume %s stop failed to drain local pack uploads: %w", v.volumeID, err)
+		}
 	}
 }
 
@@ -6381,7 +6556,9 @@ func (v *Volume) PunchHole(ctx context.Context, inodeID uint64, offset, length i
 	v.mu.RUnlock()
 
 	// Sync any staged state for this inode first so we operate on committed state only.
-	if err := v.Fsync(ctx, inodeID); err != nil {
+	// Use SYNC_TRIGGER_BEFORE_OPERATION so non-fsync mutations stay local-only on
+	// BLOB_DURABILITY_LOCAL volumes without blocking on background object-store uploads.
+	if _, _, err := v.FsyncWithEpoch(ctx, inodeID, true, 0, pb.FsyncRequest_SYNC_TRIGGER_BEFORE_OPERATION); err != nil {
 		return nil, err
 	}
 
@@ -7516,6 +7693,10 @@ func (v *Volume) flushToBackendLocked(ctx context.Context) error {
 		}
 	}
 
+	if v.effective.blobDurability == pb.BlobDurability_BLOB_DURABILITY_NONE {
+		return nil
+	}
+
 	if snap, ok := v.metadataView.Index().(sds.Snapshotter); ok {
 		if err := v.flushOverlayLocked(ctx); err != nil {
 			return err
@@ -7572,7 +7753,9 @@ func (v *Volume) FlushToBackend(ctx context.Context) error {
 	v.snapshotMu.Lock()
 	defer v.snapshotMu.Unlock()
 
-	v.mu.Lock()
+	if err := v.lockForSnapshotPublishLocked(ctx); err != nil {
+		return err
+	}
 	defer v.mu.Unlock()
 	return v.flushToBackendLocked(ctx)
 }
@@ -8507,11 +8690,37 @@ func isValidSnapshotName(name string) bool {
 	return isValidVolumeID(name)
 }
 
+// lockForSnapshotPublishLocked acquires v.mu after ensuring that, on
+// BLOB_DURABILITY_LOCAL volumes, no sealed local packs remain pending upload.
+// When it returns nil, v.mu is held for writing and the caller must unlock it.
+// Requires v.snapshotMu held and v.mu not held.
+func (v *Volume) lockForSnapshotPublishLocked(ctx context.Context) error {
+	for {
+		v.mu.Lock()
+		if v.effective.blobDurability != pb.BlobDurability_BLOB_DURABILITY_LOCAL {
+			return nil
+		}
+		v.stagingMu.Lock()
+		pendingPackIDs := v.pendingLocalPackIDsLocked()
+		v.stagingMu.Unlock()
+		if len(pendingPackIDs) == 0 {
+			return nil
+		}
+		v.mu.Unlock()
+		if err := v.waitForLocalPackUploads(ctx, pendingPackIDs); err != nil {
+			return fmt.Errorf("failed waiting for local pack uploads before snapshot: %w", err)
+		}
+	}
+}
+
 // writeSnapshotPointer publishes a snapshot to backend and records its pointer under locks.
 // Takes snapshotMu and v.mu.
 func (v *Volume) writeSnapshotPointer(ctx context.Context, name string) (string, uint64, error) {
 	if name != "" && !isValidSnapshotName(name) {
 		return "", 0, fmt.Errorf("%w: %q (must match [A-Za-z0-9._-] and not be '.' or '..')", ErrInvalidSnapshotName, name)
+	}
+	if v.BlobDurability() == pb.BlobDurability_BLOB_DURABILITY_NONE {
+		return "", 0, fmt.Errorf("volume %s uses blob durability none: %w", v.volumeID, ErrSnapshotUnsupported)
 	}
 
 	if err := v.Fsync(ctx, v.rootInodeID); err != nil {
@@ -8521,8 +8730,14 @@ func (v *Volume) writeSnapshotPointer(ctx context.Context, name string) (string,
 	v.snapshotMu.Lock()
 	defer v.snapshotMu.Unlock()
 
-	v.mu.Lock()
+	if err := v.lockForSnapshotPublishLocked(ctx); err != nil {
+		return "", 0, err
+	}
 	defer v.mu.Unlock()
+
+	if v.effective.blobDurability == pb.BlobDurability_BLOB_DURABILITY_NONE {
+		return "", 0, fmt.Errorf("volume %s uses blob durability none: %w", v.volumeID, ErrSnapshotUnsupported)
+	}
 
 	snap, ok := v.metadataView.Index().(sds.Snapshotter)
 	if !ok {

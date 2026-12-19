@@ -2028,6 +2028,9 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *pb.CreateSnapshotReque
 				if errors.Is(err, ErrSnapshotAlreadyExists) {
 					return nil, status.Errorf(codes.AlreadyExists, "%v", err)
 				}
+				if errors.Is(err, ErrSnapshotUnsupported) {
+					return nil, status.Errorf(codes.FailedPrecondition, "%v", err)
+				}
 				return nil, status.Errorf(codes.Internal, "failed to create snapshot: %v", err)
 			}
 
