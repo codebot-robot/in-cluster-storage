@@ -882,11 +882,13 @@ func (x *SetAttrRequest) GetCtimeNow() bool {
 }
 
 type SetAttrResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Attr          *EntryAttr             `protobuf:"bytes,1,opt,name=attr,proto3" json:"attr,omitempty"`
-	Error         int32                  `protobuf:"varint,2,opt,name=error,proto3" json:"error,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Attr           *EntryAttr             `protobuf:"bytes,1,opt,name=attr,proto3" json:"attr,omitempty"`
+	Error          int32                  `protobuf:"varint,2,opt,name=error,proto3" json:"error,omitempty"`
+	StreamPosition uint64                 `protobuf:"varint,3,opt,name=stream_position,json=streamPosition,proto3" json:"stream_position,omitempty"`
+	WriterEpoch    uint64                 `protobuf:"varint,4,opt,name=writer_epoch,json=writerEpoch,proto3" json:"writer_epoch,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *SetAttrResponse) Reset() {
@@ -929,6 +931,20 @@ func (x *SetAttrResponse) GetAttr() *EntryAttr {
 func (x *SetAttrResponse) GetError() int32 {
 	if x != nil {
 		return x.Error
+	}
+	return 0
+}
+
+func (x *SetAttrResponse) GetStreamPosition() uint64 {
+	if x != nil {
+		return x.StreamPosition
+	}
+	return 0
+}
+
+func (x *SetAttrResponse) GetWriterEpoch() uint64 {
+	if x != nil {
+		return x.WriterEpoch
 	}
 	return 0
 }
@@ -1247,6 +1263,7 @@ type MkdirResponse struct {
 	Attr           *EntryAttr             `protobuf:"bytes,1,opt,name=attr,proto3" json:"attr,omitempty"`
 	Error          int32                  `protobuf:"varint,2,opt,name=error,proto3" json:"error,omitempty"`
 	StreamPosition uint64                 `protobuf:"varint,3,opt,name=stream_position,json=streamPosition,proto3" json:"stream_position,omitempty"`
+	WriterEpoch    uint64                 `protobuf:"varint,4,opt,name=writer_epoch,json=writerEpoch,proto3" json:"writer_epoch,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -1298,6 +1315,13 @@ func (x *MkdirResponse) GetError() int32 {
 func (x *MkdirResponse) GetStreamPosition() uint64 {
 	if x != nil {
 		return x.StreamPosition
+	}
+	return 0
+}
+
+func (x *MkdirResponse) GetWriterEpoch() uint64 {
+	if x != nil {
+		return x.WriterEpoch
 	}
 	return 0
 }
@@ -1444,6 +1468,7 @@ type CreateFileResponse struct {
 	Error          int32                  `protobuf:"varint,2,opt,name=error,proto3" json:"error,omitempty"`
 	Fh             uint64                 `protobuf:"varint,3,opt,name=fh,proto3" json:"fh,omitempty"`
 	StreamPosition uint64                 `protobuf:"varint,4,opt,name=stream_position,json=streamPosition,proto3" json:"stream_position,omitempty"`
+	WriterEpoch    uint64                 `protobuf:"varint,5,opt,name=writer_epoch,json=writerEpoch,proto3" json:"writer_epoch,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -1502,6 +1527,13 @@ func (x *CreateFileResponse) GetFh() uint64 {
 func (x *CreateFileResponse) GetStreamPosition() uint64 {
 	if x != nil {
 		return x.StreamPosition
+	}
+	return 0
+}
+
+func (x *CreateFileResponse) GetWriterEpoch() uint64 {
+	if x != nil {
+		return x.WriterEpoch
 	}
 	return 0
 }
@@ -1875,6 +1907,7 @@ type TruncateFileResponse struct {
 	Attr           *EntryAttr             `protobuf:"bytes,1,opt,name=attr,proto3" json:"attr,omitempty"`
 	Error          int32                  `protobuf:"varint,2,opt,name=error,proto3" json:"error,omitempty"`
 	StreamPosition uint64                 `protobuf:"varint,3,opt,name=stream_position,json=streamPosition,proto3" json:"stream_position,omitempty"`
+	WriterEpoch    uint64                 `protobuf:"varint,4,opt,name=writer_epoch,json=writerEpoch,proto3" json:"writer_epoch,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -1926,6 +1959,13 @@ func (x *TruncateFileResponse) GetError() int32 {
 func (x *TruncateFileResponse) GetStreamPosition() uint64 {
 	if x != nil {
 		return x.StreamPosition
+	}
+	return 0
+}
+
+func (x *TruncateFileResponse) GetWriterEpoch() uint64 {
+	if x != nil {
+		return x.WriterEpoch
 	}
 	return 0
 }
@@ -2011,6 +2051,7 @@ type PunchHoleResponse struct {
 	Attr           *EntryAttr             `protobuf:"bytes,1,opt,name=attr,proto3" json:"attr,omitempty"`
 	Error          int32                  `protobuf:"varint,2,opt,name=error,proto3" json:"error,omitempty"`
 	StreamPosition uint64                 `protobuf:"varint,3,opt,name=stream_position,json=streamPosition,proto3" json:"stream_position,omitempty"`
+	WriterEpoch    uint64                 `protobuf:"varint,4,opt,name=writer_epoch,json=writerEpoch,proto3" json:"writer_epoch,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -2062,6 +2103,13 @@ func (x *PunchHoleResponse) GetError() int32 {
 func (x *PunchHoleResponse) GetStreamPosition() uint64 {
 	if x != nil {
 		return x.StreamPosition
+	}
+	return 0
+}
+
+func (x *PunchHoleResponse) GetWriterEpoch() uint64 {
+	if x != nil {
+		return x.WriterEpoch
 	}
 	return 0
 }
@@ -2140,6 +2188,7 @@ type UnlinkResponse struct {
 	Success        bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
 	Error          int32                  `protobuf:"varint,2,opt,name=error,proto3" json:"error,omitempty"`
 	StreamPosition uint64                 `protobuf:"varint,3,opt,name=stream_position,json=streamPosition,proto3" json:"stream_position,omitempty"`
+	WriterEpoch    uint64                 `protobuf:"varint,4,opt,name=writer_epoch,json=writerEpoch,proto3" json:"writer_epoch,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -2191,6 +2240,13 @@ func (x *UnlinkResponse) GetError() int32 {
 func (x *UnlinkResponse) GetStreamPosition() uint64 {
 	if x != nil {
 		return x.StreamPosition
+	}
+	return 0
+}
+
+func (x *UnlinkResponse) GetWriterEpoch() uint64 {
+	if x != nil {
+		return x.WriterEpoch
 	}
 	return 0
 }
@@ -2269,6 +2325,7 @@ type RmdirResponse struct {
 	Success        bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
 	Error          int32                  `protobuf:"varint,2,opt,name=error,proto3" json:"error,omitempty"`
 	StreamPosition uint64                 `protobuf:"varint,3,opt,name=stream_position,json=streamPosition,proto3" json:"stream_position,omitempty"`
+	WriterEpoch    uint64                 `protobuf:"varint,4,opt,name=writer_epoch,json=writerEpoch,proto3" json:"writer_epoch,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -2320,6 +2377,13 @@ func (x *RmdirResponse) GetError() int32 {
 func (x *RmdirResponse) GetStreamPosition() uint64 {
 	if x != nil {
 		return x.StreamPosition
+	}
+	return 0
+}
+
+func (x *RmdirResponse) GetWriterEpoch() uint64 {
+	if x != nil {
+		return x.WriterEpoch
 	}
 	return 0
 }
@@ -2414,6 +2478,7 @@ type RenameResponse struct {
 	Attr           *EntryAttr             `protobuf:"bytes,1,opt,name=attr,proto3" json:"attr,omitempty"`
 	Error          int32                  `protobuf:"varint,2,opt,name=error,proto3" json:"error,omitempty"`
 	StreamPosition uint64                 `protobuf:"varint,3,opt,name=stream_position,json=streamPosition,proto3" json:"stream_position,omitempty"`
+	WriterEpoch    uint64                 `protobuf:"varint,4,opt,name=writer_epoch,json=writerEpoch,proto3" json:"writer_epoch,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -2469,15 +2534,29 @@ func (x *RenameResponse) GetStreamPosition() uint64 {
 	return 0
 }
 
+func (x *RenameResponse) GetWriterEpoch() uint64 {
+	if x != nil {
+		return x.WriterEpoch
+	}
+	return 0
+}
+
 type FsyncRequest struct {
-	state         protoimpl.MessageState   `protogen:"open.v1"`
-	VolumeId      string                   `protobuf:"bytes,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
-	Inode         uint64                   `protobuf:"varint,2,opt,name=inode,proto3" json:"inode,omitempty"`
-	Blocking      bool                     `protobuf:"varint,3,opt,name=blocking,proto3" json:"blocking,omitempty"`
-	StagingEpoch  int64                    `protobuf:"varint,4,opt,name=staging_epoch,json=stagingEpoch,proto3" json:"staging_epoch,omitempty"`
-	Trigger       FsyncRequest_SyncTrigger `protobuf:"varint,5,opt,name=trigger,proto3,enum=objectfs.v1alpha1.FsyncRequest_SyncTrigger" json:"trigger,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state        protoimpl.MessageState   `protogen:"open.v1"`
+	VolumeId     string                   `protobuf:"bytes,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
+	Inode        uint64                   `protobuf:"varint,2,opt,name=inode,proto3" json:"inode,omitempty"`
+	Blocking     bool                     `protobuf:"varint,3,opt,name=blocking,proto3" json:"blocking,omitempty"`
+	StagingEpoch int64                    `protobuf:"varint,4,opt,name=staging_epoch,json=stagingEpoch,proto3" json:"staging_epoch,omitempty"`
+	Trigger      FsyncRequest_SyncTrigger `protobuf:"varint,5,opt,name=trigger,proto3,enum=objectfs.v1alpha1.FsyncRequest_SyncTrigger" json:"trigger,omitempty"`
+	// Earliest unverified WAL writer epoch and highest stream position of
+	// barrier-mode metadata mutations acknowledged to this mount. When both are
+	// non-zero, the controller verifies that they belong to the current writer
+	// epoch or survived into recovered history on the immediate successor epoch,
+	// failing with EIO otherwise.
+	PendingMetadataEpoch    uint64 `protobuf:"varint,6,opt,name=pending_metadata_epoch,json=pendingMetadataEpoch,proto3" json:"pending_metadata_epoch,omitempty"`
+	PendingMetadataPosition uint64 `protobuf:"varint,7,opt,name=pending_metadata_position,json=pendingMetadataPosition,proto3" json:"pending_metadata_position,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *FsyncRequest) Reset() {
@@ -2543,6 +2622,20 @@ func (x *FsyncRequest) GetTrigger() FsyncRequest_SyncTrigger {
 		return x.Trigger
 	}
 	return FsyncRequest_SYNC_TRIGGER_UNSPECIFIED
+}
+
+func (x *FsyncRequest) GetPendingMetadataEpoch() uint64 {
+	if x != nil {
+		return x.PendingMetadataEpoch
+	}
+	return 0
+}
+
+func (x *FsyncRequest) GetPendingMetadataPosition() uint64 {
+	if x != nil {
+		return x.PendingMetadataPosition
+	}
+	return 0
 }
 
 type FsyncResponse struct {
@@ -2879,6 +2972,7 @@ type SymlinkResponse struct {
 	Attr           *EntryAttr             `protobuf:"bytes,1,opt,name=attr,proto3" json:"attr,omitempty"`
 	Error          int32                  `protobuf:"varint,2,opt,name=error,proto3" json:"error,omitempty"`
 	StreamPosition uint64                 `protobuf:"varint,3,opt,name=stream_position,json=streamPosition,proto3" json:"stream_position,omitempty"`
+	WriterEpoch    uint64                 `protobuf:"varint,4,opt,name=writer_epoch,json=writerEpoch,proto3" json:"writer_epoch,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -2930,6 +3024,13 @@ func (x *SymlinkResponse) GetError() int32 {
 func (x *SymlinkResponse) GetStreamPosition() uint64 {
 	if x != nil {
 		return x.StreamPosition
+	}
+	return 0
+}
+
+func (x *SymlinkResponse) GetWriterEpoch() uint64 {
+	if x != nil {
+		return x.WriterEpoch
 	}
 	return 0
 }
@@ -3120,6 +3221,7 @@ type LinkResponse struct {
 	Attr           *EntryAttr             `protobuf:"bytes,1,opt,name=attr,proto3" json:"attr,omitempty"`
 	Error          int32                  `protobuf:"varint,2,opt,name=error,proto3" json:"error,omitempty"`
 	StreamPosition uint64                 `protobuf:"varint,3,opt,name=stream_position,json=streamPosition,proto3" json:"stream_position,omitempty"`
+	WriterEpoch    uint64                 `protobuf:"varint,4,opt,name=writer_epoch,json=writerEpoch,proto3" json:"writer_epoch,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -3171,6 +3273,13 @@ func (x *LinkResponse) GetError() int32 {
 func (x *LinkResponse) GetStreamPosition() uint64 {
 	if x != nil {
 		return x.StreamPosition
+	}
+	return 0
+}
+
+func (x *LinkResponse) GetWriterEpoch() uint64 {
+	if x != nil {
+		return x.WriterEpoch
 	}
 	return 0
 }
@@ -3605,10 +3714,12 @@ func (x *SetXAttrRequest) GetRequestId() []byte {
 }
 
 type SetXAttrResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Error         int32                  `protobuf:"varint,1,opt,name=error,proto3" json:"error,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Error          int32                  `protobuf:"varint,1,opt,name=error,proto3" json:"error,omitempty"`
+	StreamPosition uint64                 `protobuf:"varint,2,opt,name=stream_position,json=streamPosition,proto3" json:"stream_position,omitempty"`
+	WriterEpoch    uint64                 `protobuf:"varint,3,opt,name=writer_epoch,json=writerEpoch,proto3" json:"writer_epoch,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *SetXAttrResponse) Reset() {
@@ -3644,6 +3755,20 @@ func (*SetXAttrResponse) Descriptor() ([]byte, []int) {
 func (x *SetXAttrResponse) GetError() int32 {
 	if x != nil {
 		return x.Error
+	}
+	return 0
+}
+
+func (x *SetXAttrResponse) GetStreamPosition() uint64 {
+	if x != nil {
+		return x.StreamPosition
+	}
+	return 0
+}
+
+func (x *SetXAttrResponse) GetWriterEpoch() uint64 {
+	if x != nil {
+		return x.WriterEpoch
 	}
 	return 0
 }
@@ -3822,10 +3947,12 @@ func (x *RemoveXAttrRequest) GetRequestId() []byte {
 }
 
 type RemoveXAttrResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Error         int32                  `protobuf:"varint,1,opt,name=error,proto3" json:"error,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Error          int32                  `protobuf:"varint,1,opt,name=error,proto3" json:"error,omitempty"`
+	StreamPosition uint64                 `protobuf:"varint,2,opt,name=stream_position,json=streamPosition,proto3" json:"stream_position,omitempty"`
+	WriterEpoch    uint64                 `protobuf:"varint,3,opt,name=writer_epoch,json=writerEpoch,proto3" json:"writer_epoch,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *RemoveXAttrResponse) Reset() {
@@ -3861,6 +3988,20 @@ func (*RemoveXAttrResponse) Descriptor() ([]byte, []int) {
 func (x *RemoveXAttrResponse) GetError() int32 {
 	if x != nil {
 		return x.Error
+	}
+	return 0
+}
+
+func (x *RemoveXAttrResponse) GetStreamPosition() uint64 {
+	if x != nil {
+		return x.StreamPosition
+	}
+	return 0
+}
+
+func (x *RemoveXAttrResponse) GetWriterEpoch() uint64 {
+	if x != nil {
+		return x.WriterEpoch
 	}
 	return 0
 }
@@ -6758,10 +6899,12 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x05_modeB\x06\n" +
 	"\x04_uidB\x06\n" +
 	"\x04_gidB\a\n" +
-	"\x05_size\"Y\n" +
+	"\x05_size\"\xa5\x01\n" +
 	"\x0fSetAttrResponse\x120\n" +
 	"\x04attr\x18\x01 \x01(\v2\x1c.objectfs.v1alpha1.EntryAttrR\x04attr\x12\x14\n" +
-	"\x05error\x18\x02 \x01(\x05R\x05error\"c\n" +
+	"\x05error\x18\x02 \x01(\x05R\x05error\x12'\n" +
+	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\x12!\n" +
+	"\fwriter_epoch\x18\x04 \x01(\x04R\vwriterEpoch\"c\n" +
 	"\rLookupRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12!\n" +
 	"\fparent_inode\x18\x02 \x01(\x04R\vparentInode\x12\x12\n" +
@@ -6783,11 +6926,12 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x03uid\x18\x05 \x01(\rR\x03uid\x12\x10\n" +
 	"\x03gid\x18\x06 \x01(\rR\x03gid\x12\x1d\n" +
 	"\n" +
-	"request_id\x18\a \x01(\fR\trequestId\"\x80\x01\n" +
+	"request_id\x18\a \x01(\fR\trequestId\"\xa3\x01\n" +
 	"\rMkdirResponse\x120\n" +
 	"\x04attr\x18\x01 \x01(\v2\x1c.objectfs.v1alpha1.EntryAttrR\x04attr\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\x05R\x05error\x12'\n" +
-	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\"\xd2\x02\n" +
+	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\x12!\n" +
+	"\fwriter_epoch\x18\x04 \x01(\x04R\vwriterEpoch\"\xd2\x02\n" +
 	"\x11CreateFileRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12!\n" +
 	"\fparent_inode\x18\x02 \x01(\x04R\vparentInode\x12\x12\n" +
@@ -6802,12 +6946,13 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\texclusive\x18\n" +
 	" \x01(\bR\texclusive\x12\x1a\n" +
 	"\btruncate\x18\v \x01(\bR\btruncate\x12\x1b\n" +
-	"\tno_handle\x18\f \x01(\bR\bnoHandle\"\x95\x01\n" +
+	"\tno_handle\x18\f \x01(\bR\bnoHandle\"\xb8\x01\n" +
 	"\x12CreateFileResponse\x120\n" +
 	"\x04attr\x18\x01 \x01(\v2\x1c.objectfs.v1alpha1.EntryAttrR\x04attr\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\x05R\x05error\x12\x0e\n" +
 	"\x02fh\x18\x03 \x01(\x04R\x02fh\x12'\n" +
-	"\x0fstream_position\x18\x04 \x01(\x04R\x0estreamPosition\"p\n" +
+	"\x0fstream_position\x18\x04 \x01(\x04R\x0estreamPosition\x12!\n" +
+	"\fwriter_epoch\x18\x05 \x01(\x04R\vwriterEpoch\"p\n" +
 	"\x0fReadFileRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x14\n" +
 	"\x05inode\x18\x02 \x01(\x04R\x05inode\x12\x16\n" +
@@ -6837,41 +6982,45 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x13TruncateFileRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x14\n" +
 	"\x05inode\x18\x02 \x01(\x04R\x05inode\x12\x12\n" +
-	"\x04size\x18\x03 \x01(\x03R\x04size\"\x87\x01\n" +
+	"\x04size\x18\x03 \x01(\x03R\x04size\"\xaa\x01\n" +
 	"\x14TruncateFileResponse\x120\n" +
 	"\x04attr\x18\x01 \x01(\v2\x1c.objectfs.v1alpha1.EntryAttrR\x04attr\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\x05R\x05error\x12'\n" +
-	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\"\x92\x01\n" +
+	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\x12!\n" +
+	"\fwriter_epoch\x18\x04 \x01(\x04R\vwriterEpoch\"\x92\x01\n" +
 	"\x10PunchHoleRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x14\n" +
 	"\x05inode\x18\x02 \x01(\x04R\x05inode\x12\x16\n" +
 	"\x06offset\x18\x03 \x01(\x03R\x06offset\x12\x16\n" +
 	"\x06length\x18\x04 \x01(\x03R\x06length\x12\x1b\n" +
-	"\tkeep_size\x18\x05 \x01(\bR\bkeepSize\"\x84\x01\n" +
+	"\tkeep_size\x18\x05 \x01(\bR\bkeepSize\"\xa7\x01\n" +
 	"\x11PunchHoleResponse\x120\n" +
 	"\x04attr\x18\x01 \x01(\v2\x1c.objectfs.v1alpha1.EntryAttrR\x04attr\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\x05R\x05error\x12'\n" +
-	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\"\x82\x01\n" +
+	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\x12!\n" +
+	"\fwriter_epoch\x18\x04 \x01(\x04R\vwriterEpoch\"\x82\x01\n" +
 	"\rUnlinkRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12!\n" +
 	"\fparent_inode\x18\x02 \x01(\x04R\vparentInode\x12\x12\n" +
 	"\x04name\x18\x03 \x01(\tR\x04name\x12\x1d\n" +
 	"\n" +
-	"request_id\x18\x04 \x01(\fR\trequestId\"i\n" +
+	"request_id\x18\x04 \x01(\fR\trequestId\"\x8c\x01\n" +
 	"\x0eUnlinkResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\x05R\x05error\x12'\n" +
-	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\"\x81\x01\n" +
+	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\x12!\n" +
+	"\fwriter_epoch\x18\x04 \x01(\x04R\vwriterEpoch\"\x81\x01\n" +
 	"\fRmdirRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12!\n" +
 	"\fparent_inode\x18\x02 \x01(\x04R\vparentInode\x12\x12\n" +
 	"\x04name\x18\x03 \x01(\tR\x04name\x12\x1d\n" +
 	"\n" +
-	"request_id\x18\x04 \x01(\fR\trequestId\"h\n" +
+	"request_id\x18\x04 \x01(\fR\trequestId\"\x8b\x01\n" +
 	"\rRmdirResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\x05R\x05error\x12'\n" +
-	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\"\xd5\x01\n" +
+	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\x12!\n" +
+	"\fwriter_epoch\x18\x04 \x01(\x04R\vwriterEpoch\"\xd5\x01\n" +
 	"\rRenameRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12(\n" +
 	"\x10old_parent_inode\x18\x02 \x01(\x04R\x0eoldParentInode\x12\x19\n" +
@@ -6879,17 +7028,20 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x10new_parent_inode\x18\x04 \x01(\x04R\x0enewParentInode\x12\x19\n" +
 	"\bnew_name\x18\x05 \x01(\tR\anewName\x12\x1d\n" +
 	"\n" +
-	"request_id\x18\x06 \x01(\fR\trequestId\"\x81\x01\n" +
+	"request_id\x18\x06 \x01(\fR\trequestId\"\xa4\x01\n" +
 	"\x0eRenameResponse\x120\n" +
 	"\x04attr\x18\x01 \x01(\v2\x1c.objectfs.v1alpha1.EntryAttrR\x04attr\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\x05R\x05error\x12'\n" +
-	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\"\xee\x02\n" +
+	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\x12!\n" +
+	"\fwriter_epoch\x18\x04 \x01(\x04R\vwriterEpoch\"\xe0\x03\n" +
 	"\fFsyncRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x14\n" +
 	"\x05inode\x18\x02 \x01(\x04R\x05inode\x12\x1a\n" +
 	"\bblocking\x18\x03 \x01(\bR\bblocking\x12#\n" +
 	"\rstaging_epoch\x18\x04 \x01(\x03R\fstagingEpoch\x12E\n" +
-	"\atrigger\x18\x05 \x01(\x0e2+.objectfs.v1alpha1.FsyncRequest.SyncTriggerR\atrigger\"\xa2\x01\n" +
+	"\atrigger\x18\x05 \x01(\x0e2+.objectfs.v1alpha1.FsyncRequest.SyncTriggerR\atrigger\x124\n" +
+	"\x16pending_metadata_epoch\x18\x06 \x01(\x04R\x14pendingMetadataEpoch\x12:\n" +
+	"\x19pending_metadata_position\x18\a \x01(\x04R\x17pendingMetadataPosition\"\xa2\x01\n" +
 	"\vSyncTrigger\x12\x1c\n" +
 	"\x18SYNC_TRIGGER_UNSPECIFIED\x10\x00\x12\x19\n" +
 	"\x15SYNC_TRIGGER_PERIODIC\x10\x01\x12\x16\n" +
@@ -6924,11 +7076,12 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x03uid\x18\x05 \x01(\rR\x03uid\x12\x10\n" +
 	"\x03gid\x18\x06 \x01(\rR\x03gid\x12\x1d\n" +
 	"\n" +
-	"request_id\x18\a \x01(\fR\trequestId\"\x82\x01\n" +
+	"request_id\x18\a \x01(\fR\trequestId\"\xa5\x01\n" +
 	"\x0fSymlinkResponse\x120\n" +
 	"\x04attr\x18\x01 \x01(\v2\x1c.objectfs.v1alpha1.EntryAttrR\x04attr\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\x05R\x05error\x12'\n" +
-	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\"D\n" +
+	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\x12!\n" +
+	"\fwriter_epoch\x18\x04 \x01(\x04R\vwriterEpoch\"D\n" +
 	"\x0fReadlinkRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x14\n" +
 	"\x05inode\x18\x02 \x01(\x04R\x05inode\"@\n" +
@@ -6941,11 +7094,12 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x10new_parent_inode\x18\x03 \x01(\x04R\x0enewParentInode\x12\x19\n" +
 	"\bnew_name\x18\x04 \x01(\tR\anewName\x12\x1d\n" +
 	"\n" +
-	"request_id\x18\x05 \x01(\fR\trequestId\"\x7f\n" +
+	"request_id\x18\x05 \x01(\fR\trequestId\"\xa2\x01\n" +
 	"\fLinkResponse\x120\n" +
 	"\x04attr\x18\x01 \x01(\v2\x1c.objectfs.v1alpha1.EntryAttrR\x04attr\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\x05R\x05error\x12'\n" +
-	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\"V\n" +
+	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\x12!\n" +
+	"\fwriter_epoch\x18\x04 \x01(\x04R\vwriterEpoch\"V\n" +
 	"\vOpenRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x14\n" +
 	"\x05inode\x18\x02 \x01(\x04R\x05inode\x12\x14\n" +
@@ -6980,9 +7134,11 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\n" +
 	"FLAGS_NONE\x10\x00\x12\x10\n" +
 	"\fFLAGS_CREATE\x10\x01\x12\x11\n" +
-	"\rFLAGS_REPLACE\x10\x02\"(\n" +
+	"\rFLAGS_REPLACE\x10\x02\"t\n" +
 	"\x10SetXAttrResponse\x12\x14\n" +
-	"\x05error\x18\x01 \x01(\x05R\x05error\"E\n" +
+	"\x05error\x18\x01 \x01(\x05R\x05error\x12'\n" +
+	"\x0fstream_position\x18\x02 \x01(\x04R\x0estreamPosition\x12!\n" +
+	"\fwriter_epoch\x18\x03 \x01(\x04R\vwriterEpoch\"E\n" +
 	"\x10ListXAttrRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x14\n" +
 	"\x05inode\x18\x02 \x01(\x04R\x05inode\"[\n" +
@@ -6994,9 +7150,11 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x05inode\x18\x02 \x01(\x04R\x05inode\x12\x12\n" +
 	"\x04name\x18\x03 \x01(\tR\x04name\x12\x1d\n" +
 	"\n" +
-	"request_id\x18\x04 \x01(\fR\trequestId\"+\n" +
+	"request_id\x18\x04 \x01(\fR\trequestId\"w\n" +
 	"\x13RemoveXAttrResponse\x12\x14\n" +
-	"\x05error\x18\x01 \x01(\x05R\x05error\"b\n" +
+	"\x05error\x18\x01 \x01(\x05R\x05error\x12'\n" +
+	"\x0fstream_position\x18\x02 \x01(\x04R\x0estreamPosition\x12!\n" +
+	"\fwriter_epoch\x18\x03 \x01(\x04R\vwriterEpoch\"b\n" +
 	"\x10ListBlobsRequest\x12\x19\n" +
 	"\bfrom_sha\x18\x01 \x01(\tR\afromSha\x12\x14\n" +
 	"\x05limit\x18\x02 \x01(\x05R\x05limit\x12\x1d\n" +
