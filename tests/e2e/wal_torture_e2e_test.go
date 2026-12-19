@@ -47,7 +47,9 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/wal/client"
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -56,6 +58,7 @@ const (
 	walTortureClientSegmentBytes = 32 * 1024
 	walTortureBufferFlushBytes   = 256 * 1024
 	walTortureBufferTailCache    = 1024 * 1024
+	walTortureWriterLockGrace    = 1 * time.Second
 )
 
 type walTortureConfig struct {
@@ -209,6 +212,7 @@ func (p *walBufferProcess) start(ctx context.Context) error {
 		"--flush-interval=2s",
 		fmt.Sprintf("--flush-bytes=%d", walTortureBufferFlushBytes),
 		fmt.Sprintf("--tail-cache-bytes=%d", walTortureBufferTailCache),
+		fmt.Sprintf("--writer-lock-grace=%s", walTortureWriterLockGrace),
 		"--batch-max-delay=2ms",
 		"--v=2",
 	)
@@ -1107,11 +1111,157 @@ type walTortureChaos struct {
 	workers       []*walTortureWorker
 	random        *rand.Rand
 
-	bufferKillCount     int
-	clientTeardownCount int
-	s3OutageCount       int
-	serverTornCount     int
-	clientTornCount     int
+	bufferKillCount      int
+	clientTeardownCount  int
+	s3OutageCount        int
+	serverTornCount      int
+	clientTornCount      int
+	fencingTakeoverCount int
+}
+
+type cuttableTCPDialer struct {
+	mu          sync.Mutex
+	cut         bool
+	connections []net.Conn
+}
+
+func (d *cuttableTCPDialer) dialOption() grpc.DialOption {
+	return grpc.WithContextDialer(func(ctx context.Context, address string) (net.Conn, error) {
+		d.mu.Lock()
+		if d.cut {
+			d.mu.Unlock()
+			return nil, errors.New("simulated network partition")
+		}
+		d.mu.Unlock()
+
+		var dialer net.Dialer
+		connection, err := dialer.DialContext(ctx, "tcp", address)
+		if err != nil {
+			return nil, err
+		}
+
+		d.mu.Lock()
+		if d.cut {
+			d.mu.Unlock()
+			errutil.CloseAndLog(connection, "partitioned tcp connection")
+			return nil, errors.New("simulated network partition")
+		}
+		d.connections = append(d.connections, connection)
+		d.mu.Unlock()
+		return connection, nil
+	})
+}
+
+func (d *cuttableTCPDialer) cutConnections() {
+	d.mu.Lock()
+	d.cut = true
+	connections := d.connections
+	d.connections = nil
+	d.mu.Unlock()
+
+	for _, connection := range connections {
+		errutil.CloseAndLog(connection, "cut tcp connection")
+	}
+}
+
+func (d *cuttableTCPDialer) restore() {
+	d.mu.Lock()
+	d.cut = false
+	d.mu.Unlock()
+}
+
+func openFencingWriter(ctx context.Context, directory string, streamID uuid.UUID, bufferAddress, clientID string, extraOptions ...client.Option) (client.Stream, error) {
+	deadline := time.NewTimer(15 * time.Second)
+	defer deadline.Stop()
+
+	openOptions := append([]client.Option{
+		client.WithClientID(clientID),
+		client.WithMaxSegmentSize(walTortureClientSegmentBytes),
+	}, extraOptions...)
+
+	for {
+		attemptCtx, cancelAttempt := context.WithTimeout(ctx, 5*time.Second)
+		stream, err := client.Open(attemptCtx, directory, streamID, bufferAddress, openOptions...)
+		cancelAttempt()
+		if err == nil {
+			return stream, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		select {
+		case <-deadline.C:
+			return nil, fmt.Errorf("timed out opening fencing writer %q for stream %s: %w", clientID, streamID, err)
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+}
+
+func verifyFencedError(err error, streamID uuid.UUID, label string) (*client.FencedError, error) {
+	if err == nil {
+		return nil, fmt.Errorf("%s: expected ErrFenced, got nil", label)
+	}
+	if !errors.Is(err, client.ErrFenced) {
+		return nil, fmt.Errorf("%s: expected errors.Is(err, client.ErrFenced), got: %w", label, err)
+	}
+	var fencedError *client.FencedError
+	if !errors.As(err, &fencedError) {
+		return nil, fmt.Errorf("%s: expected *client.FencedError, got: %w", label, err)
+	}
+	if fencedError.StreamID != streamID {
+		return nil, fmt.Errorf("%s: FencedError.StreamID = %s, want %s", label, fencedError.StreamID, streamID)
+	}
+	if fencedError.WriterEpoch == 0 || fencedError.AcceptedEpoch <= fencedError.WriterEpoch {
+		return nil, fmt.Errorf("%s: unexpected FencedError epochs (writer=%d accepted=%d)",
+			label, fencedError.WriterEpoch, fencedError.AcceptedEpoch)
+	}
+	return fencedError, nil
+}
+
+func verifyWriterTerminallyFenced(ctx context.Context, stream client.Stream, streamID uuid.UUID, waitSequence uint64, label string) error {
+	if degraded := stream.Degraded(); degraded != nil {
+		return fmt.Errorf("%s: expected Degraded() == nil on fenced writer, got: %w", label, degraded)
+	}
+	if _, err := stream.Append(ctx, []byte("fenced-post-takeover-append")); err == nil {
+		return fmt.Errorf("%s: post-fence Append succeeded unexpectedly", label)
+	} else if _, checkErr := verifyFencedError(err, streamID, label+" Append"); checkErr != nil {
+		return checkErr
+	}
+	if err := stream.Wait(ctx, waitSequence, client.Witness, false); err == nil {
+		return fmt.Errorf("%s: post-fence Wait(%d) succeeded unexpectedly", label, waitSequence)
+	} else if _, checkErr := verifyFencedError(err, streamID, label+" Wait"); checkErr != nil {
+		return checkErr
+	}
+	if err := stream.Flush(ctx); err == nil {
+		return fmt.Errorf("%s: post-fence Flush succeeded unexpectedly", label)
+	} else if _, checkErr := verifyFencedError(err, streamID, label+" Flush"); checkErr != nil {
+		return checkErr
+	}
+	return nil
+}
+
+func appendVerifiableRecords(ctx context.Context, stream client.Stream, worker *walTortureWorker, random *rand.Rand, count int) error {
+	for i := 0; i < count; i++ {
+		worker.mu.Lock()
+		nextSequence := worker.maximumAppended + 1
+		worker.mu.Unlock()
+
+		payload := buildTorturePayload(worker.seed, worker.streamIndex, nextSequence, 128+random.IntN(1024))
+		sequence, err := stream.Append(ctx, payload)
+		if err != nil {
+			return fmt.Errorf("append sequence %d failed: %w", nextSequence, err)
+		}
+		if err := stream.Wait(ctx, sequence, client.Witness, false); err != nil {
+			return fmt.Errorf("wait Witness for sequence %d failed: %w", sequence, err)
+		}
+		if err := worker.recordAppend(sequence, payload); err != nil {
+			return err
+		}
+		worker.recordAck(sequence, client.Witness)
+	}
+	return nil
 }
 
 func (c *walTortureChaos) totalWitnessAcks() int64 {
@@ -1400,6 +1550,174 @@ func (c *walTortureChaos) runFakeS3Outage(workloadCtx, testCtx context.Context, 
 	return nil
 }
 
+func (c *walTortureChaos) runCompetingWriterFencing(testCtx context.Context, clientsRoot string, fencingWorker *walTortureWorker) error {
+	stepCtx, cancelStep := context.WithTimeout(testCtx, 45*time.Second)
+	defer cancelStep()
+
+	streamID := fencingWorker.streamID
+	bufferAddress := c.bufferProcess.address()
+	clientIDA := fmt.Sprintf("torture-fencing-writer-a-%d", fencingWorker.seed)
+	clientIDB := fmt.Sprintf("torture-fencing-writer-b-%d", fencingWorker.seed)
+	clientIDC := fmt.Sprintf("torture-fencing-writer-c-%d", fencingWorker.seed)
+
+	var (
+		writerA   client.Stream
+		writerB   client.Stream
+		writerC   client.Stream
+		waitGroup sync.WaitGroup
+	)
+	defer func() {
+		cancelStep()
+		if writerC != nil {
+			errutil.CloseAndLog(writerC, "fencing writer C")
+		}
+		if writerB != nil {
+			errutil.CloseAndLog(writerB, "fencing writer B")
+		}
+		if writerA != nil {
+			errutil.CloseAndLog(writerA, "fencing writer A")
+		}
+		waitGroup.Wait()
+	}()
+
+	// Phase 1: writer A commits records, gets partitioned past --writer-lock-grace,
+	// competing writer B takes over, writer A is fenced while B is active, and B
+	// survives a real wal-buffer SIGKILL/restart.
+	dialerA := &cuttableTCPDialer{}
+	var err error
+	writerA, err = openFencingWriter(stepCtx, filepath.Join(clientsRoot, "fencing-writer-a"), streamID, bufferAddress, clientIDA,
+		client.WithDialOptions(dialerA.dialOption()))
+	if err != nil {
+		return fmt.Errorf("opening writer A: %w", err)
+	}
+	if err := appendVerifiableRecords(stepCtx, writerA, fencingWorker, c.random, 4); err != nil {
+		return fmt.Errorf("writer A pre-takeover writes: %w", err)
+	}
+
+	probeCtx, cancelProbe := context.WithTimeout(stepCtx, 5*time.Second)
+	probeStream, probeErr := client.Open(probeCtx, filepath.Join(clientsRoot, "fencing-writer-b-probe"), streamID, bufferAddress,
+		client.WithClientID(clientIDB), client.WithMaxSegmentSize(walTortureClientSegmentBytes))
+	cancelProbe()
+	if probeErr == nil {
+		errutil.CloseAndLog(probeStream, "unexpected competing probe stream")
+		return errors.New("competing writer B acquired stream while writer A was actively connected")
+	}
+	if status.Code(probeErr) != codes.Unavailable {
+		return fmt.Errorf("expected Unavailable while writer A holds lock, got code=%v err=%w", status.Code(probeErr), probeErr)
+	}
+
+	dialerA.cutConnections()
+	divergentSequenceA, err := writerA.Append(stepCtx, []byte("fenced-divergent-record-from-writer-A"))
+	if err != nil {
+		return fmt.Errorf("writer A local divergent append while partitioned: %w", err)
+	}
+	waitErrorA := make(chan error, 1)
+	waitGroup.Add(1)
+	go func() {
+		defer waitGroup.Done()
+		waitErrorA <- writerA.Wait(stepCtx, divergentSequenceA, client.Witness, false)
+	}()
+
+	dialerB := &cuttableTCPDialer{}
+	writerB, err = openFencingWriter(stepCtx, filepath.Join(clientsRoot, "fencing-writer-b"), streamID, bufferAddress, clientIDB,
+		client.WithDialOptions(dialerB.dialOption()))
+	if err != nil {
+		return fmt.Errorf("opening competing writer B after grace period: %w", err)
+	}
+	if err := appendVerifiableRecords(stepCtx, writerB, fencingWorker, c.random, 4); err != nil {
+		return fmt.Errorf("writer B pre-restart writes: %w", err)
+	}
+
+	dialerA.restore()
+	select {
+	case waitErr := <-waitErrorA:
+		if _, err := verifyFencedError(waitErr, streamID, "writer A pending Wait while B active"); err != nil {
+			return err
+		}
+	case <-time.After(15 * time.Second):
+		return errors.New("timed out waiting for writer A to fail with ErrFenced while writer B is active")
+	}
+	if err := verifyWriterTerminallyFenced(stepCtx, writerA, streamID, divergentSequenceA, "writer A while B active"); err != nil {
+		return err
+	}
+
+	if err := c.killAndRestartBuffer(testCtx, false, tornRecordTruncated, true); err != nil {
+		return fmt.Errorf("SIGKILL/restart wal-buffer while writer B active: %w", err)
+	}
+	if err := appendVerifiableRecords(stepCtx, writerB, fencingWorker, c.random, 4); err != nil {
+		return fmt.Errorf("writer B post-restart writes: %w", err)
+	}
+	if err := writerB.Flush(stepCtx); err != nil {
+		return fmt.Errorf("writer B Flush after wal-buffer restart: %w", err)
+	}
+	if err := verifyWriterTerminallyFenced(stepCtx, writerA, streamID, divergentSequenceA, "writer A after wal-buffer restart"); err != nil {
+		return err
+	}
+	if err := writerA.Close(); err != nil {
+		return fmt.Errorf("closing fenced writer A: %w", err)
+	}
+	writerA = nil
+
+	// Phase 2: partition writer B, let competing writer C take over, flush, and
+	// close cleanly, then SIGKILL/restart wal-buffer before restoring writer B so
+	// fencing is verified against the persisted epoch with no active writer.
+	dialerB.cutConnections()
+	divergentSequenceB, err := writerB.Append(stepCtx, []byte("fenced-divergent-record-from-writer-B"))
+	if err != nil {
+		return fmt.Errorf("writer B local divergent append while partitioned: %w", err)
+	}
+	waitErrorB := make(chan error, 1)
+	waitGroup.Add(1)
+	go func() {
+		defer waitGroup.Done()
+		waitErrorB <- writerB.Wait(stepCtx, divergentSequenceB, client.Witness, false)
+	}()
+
+	writerC, err = openFencingWriter(stepCtx, filepath.Join(clientsRoot, "fencing-writer-c"), streamID, bufferAddress, clientIDC)
+	if err != nil {
+		return fmt.Errorf("opening competing writer C after grace period: %w", err)
+	}
+	if err := appendVerifiableRecords(stepCtx, writerC, fencingWorker, c.random, 4); err != nil {
+		return fmt.Errorf("writer C post-takeover writes: %w", err)
+	}
+	if err := writerC.Flush(stepCtx); err != nil {
+		return fmt.Errorf("writer C Flush: %w", err)
+	}
+	fencingWorker.mu.Lock()
+	settledSequence := fencingWorker.maximumAppended
+	fencingWorker.mu.Unlock()
+	fencingWorker.recordAck(settledSequence, client.Permanent)
+
+	if err := writerC.Close(); err != nil {
+		return fmt.Errorf("closing writer C: %w", err)
+	}
+	writerC = nil
+
+	if err := c.killAndRestartBuffer(testCtx, false, tornRecordTruncated, false); err != nil {
+		return fmt.Errorf("SIGKILL/restart wal-buffer after writer C closed: %w", err)
+	}
+
+	dialerB.restore()
+	select {
+	case waitErr := <-waitErrorB:
+		if _, err := verifyFencedError(waitErr, streamID, "writer B pending Wait after C closed and buffer restarted"); err != nil {
+			return err
+		}
+	case <-time.After(15 * time.Second):
+		return errors.New("timed out waiting for writer B to fail with ErrFenced after writer C closed and wal-buffer restarted")
+	}
+	if err := verifyWriterTerminallyFenced(stepCtx, writerB, streamID, divergentSequenceB, "writer B after C closed and buffer restarted"); err != nil {
+		return err
+	}
+	if err := writerB.Close(); err != nil {
+		return fmt.Errorf("closing fenced writer B: %w", err)
+	}
+	writerB = nil
+
+	c.fencingTakeoverCount += 2
+	return nil
+}
+
 func TestWALTortureE2E(t *testing.T) {
 	requireE2EGroup(t, "torture")
 
@@ -1497,6 +1815,14 @@ func TestWALTortureE2E(t *testing.T) {
 		}(worker)
 	}
 
+	fencingWorker := newWALTortureWorker(
+		configuration.streamCount,
+		deterministicStreamID(configuration.seed, configuration.streamCount),
+		"",
+		bufferProcess.address(),
+		configuration.seed,
+	)
+
 	chaos := &walTortureChaos{
 		t:             t,
 		bufferProcess: bufferProcess,
@@ -1539,6 +1865,10 @@ func TestWALTortureE2E(t *testing.T) {
 			return chaos.runClientTeardown(chaos.random.IntN(len(workers)), false)
 		})
 	}
+
+	runChaosStep("competing-writer fencing across grace period and buffer restart", func() error {
+		return chaos.runCompetingWriterFencing(testCtx, clientsRoot, fencingWorker)
+	})
 
 	runChaosStep("transient fakes3 outage and recovery", func() error {
 		return chaos.runFakeS3Outage(workloadCtx, testCtx, 1+chaos.random.IntN(len(workers)-1))
@@ -1625,9 +1955,12 @@ func TestWALTortureE2E(t *testing.T) {
 	if chaos.clientTornCount < 1 {
 		t.Fatalf("expected at least 1 client torn trailing record injection, got %d", chaos.clientTornCount)
 	}
+	if chaos.fencingTakeoverCount < 2 {
+		t.Fatalf("expected competing-writer fencing takeovers (>= 2), got %d", chaos.fencingTakeoverCount)
+	}
 
-	t.Logf("Disruptions finished (kills=%d clientTeardowns=%d s3Outages=%d serverTorn=%d clientTorn=%d); settling replication...",
-		chaos.bufferKillCount, chaos.clientTeardownCount, chaos.s3OutageCount, chaos.serverTornCount, chaos.clientTornCount)
+	t.Logf("Disruptions finished (kills=%d clientTeardowns=%d s3Outages=%d serverTorn=%d clientTorn=%d fencingTakeovers=%d); settling replication...",
+		chaos.bufferKillCount, chaos.clientTeardownCount, chaos.s3OutageCount, chaos.serverTornCount, chaos.clientTornCount, chaos.fencingTakeoverCount)
 
 	settleCtx, cancelSettle := context.WithTimeout(testCtx, 30*time.Second)
 	defer cancelSettle()
@@ -1655,15 +1988,23 @@ func TestWALTortureE2E(t *testing.T) {
 			worker.localAckCount.Load(), worker.witnessAckCount.Load(), worker.permanentAckCount.Load())
 	}
 
+	fencingWorker.mu.Lock()
+	fencingTotal := fencingWorker.maximumAppended
+	fencingWorker.mu.Unlock()
+	totalRecords += fencingTotal
+	t.Logf("Fencing stream %d (%s) settled: records=%d takeovers=%d",
+		fencingWorker.streamIndex, fencingWorker.streamID, fencingTotal, chaos.fencingTakeoverCount)
+
 	// Verify end-to-end invariants via both per-stream TailStream and global Tail.
 	verifyCtx, cancelVerify := context.WithTimeout(testCtx, 30*time.Second)
 	defer cancelVerify()
 
-	for _, worker := range workers {
+	allWorkers := append(append([]*walTortureWorker(nil), workers...), fencingWorker)
+	for _, worker := range allWorkers {
 		verifyPerStreamTail(t, verifyCtx, bufferProcess.address(), worker)
 	}
-	verifyGlobalTail(t, verifyCtx, bufferProcess.address(), workers)
+	verifyGlobalTail(t, verifyCtx, bufferProcess.address(), allWorkers)
 
 	t.Logf("WAL Torture E2E PASSED: verified %d total records across %d streams (seed=%d)",
-		totalRecords, len(workers), configuration.seed)
+		totalRecords, len(allWorkers), configuration.seed)
 }
