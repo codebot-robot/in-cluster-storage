@@ -150,7 +150,8 @@ type Stream interface {
 	Append(ctx context.Context, payload []byte) (uint64, error)
 	// Wait blocks until seq has reached level. If requestFlush is true and level is Permanent,
 	// a Flush RPC is triggered on the active buffer once seq reaches Witness durability,
-	// rather than relying solely on the periodic flush.
+	// rather than relying solely on the periodic flush. After losing leadership, Wait still
+	// succeeds for sequences that already reached level and fails immediately otherwise.
 	Wait(ctx context.Context, seq uint64, level Level, requestFlush bool) error
 	// Flush asks the service to flush to permanent storage and waits for the permanent ack of everything appended so far.
 	Flush(ctx context.Context) error
@@ -280,6 +281,7 @@ type syncWaiter struct {
 // compile until it handles each one.
 type streamState interface {
 	UnusableError() error
+	WaitError(reachedWatermark bool) error
 	DegradedError() *DegradedError
 	LostLeadershipError() *NotLeaderError
 }
@@ -289,6 +291,7 @@ type streamState interface {
 type stateConnecting struct{}
 
 func (stateConnecting) UnusableError() error                 { return nil }
+func (stateConnecting) WaitError(bool) error                 { return nil }
 func (stateConnecting) DegradedError() *DegradedError        { return nil }
 func (stateConnecting) LostLeadershipError() *NotLeaderError { return nil }
 
@@ -298,6 +301,7 @@ func (stateConnecting) LostLeadershipError() *NotLeaderError { return nil }
 type stateVerifying struct{}
 
 func (stateVerifying) UnusableError() error                 { return nil }
+func (stateVerifying) WaitError(bool) error                 { return nil }
 func (stateVerifying) DegradedError() *DegradedError        { return nil }
 func (stateVerifying) LostLeadershipError() *NotLeaderError { return nil }
 
@@ -308,6 +312,7 @@ type stateReady struct {
 }
 
 func (stateReady) UnusableError() error                 { return nil }
+func (stateReady) WaitError(bool) error                 { return nil }
 func (stateReady) DegradedError() *DegradedError        { return nil }
 func (stateReady) LostLeadershipError() *NotLeaderError { return nil }
 
@@ -319,17 +324,25 @@ type stateDegraded struct {
 }
 
 func (s stateDegraded) UnusableError() error               { return s.err }
+func (s stateDegraded) WaitError(bool) error               { return s.err }
 func (s stateDegraded) DegradedError() *DegradedError      { return s.err }
 func (stateDegraded) LostLeadershipError() *NotLeaderError { return nil }
 
 // stateRefused is terminal until Close: the stream server refused this handle
-// with a non-retryable error, every call fails with err, and the replication
-// loop has stopped.
+// with a non-retryable error, and the replication loop has stopped. Append and
+// Flush fail with err; when leadership was lost, Wait still succeeds for
+// sequences that already reached the requested durability watermark.
 type stateRefused struct {
 	err error
 }
 
-func (s stateRefused) UnusableError() error        { return s.err }
+func (s stateRefused) UnusableError() error { return s.err }
+func (s stateRefused) WaitError(reachedWatermark bool) error {
+	if reachedWatermark && s.LostLeadershipError() != nil {
+		return nil
+	}
+	return s.err
+}
 func (stateRefused) DegradedError() *DegradedError { return nil }
 func (s stateRefused) LostLeadershipError() *NotLeaderError {
 	var lostLeadershipError *NotLeaderError
@@ -348,6 +361,7 @@ type stateClosed struct {
 }
 
 func (stateClosed) UnusableError() error                   { return ErrClosed }
+func (stateClosed) WaitError(bool) error                   { return ErrClosed }
 func (s stateClosed) DegradedError() *DegradedError        { return s.degraded }
 func (s stateClosed) LostLeadershipError() *NotLeaderError { return s.lostLeadership }
 
@@ -633,6 +647,24 @@ func (s *streamImpl) Append(ctx context.Context, payload []byte) (uint64, error)
 	return seq, nil
 }
 
+// reachedWatermarkLocked reports whether seq is already known to have reached
+// level. s.mu must be held.
+func (s *streamImpl) reachedWatermarkLocked(seq uint64, level Level) bool {
+	if seq > s.localSeq {
+		return false
+	}
+	switch level {
+	case Local:
+		return true
+	case Witness:
+		return seq <= s.witnessSeq
+	case Permanent:
+		return seq <= s.s3Seq
+	default:
+		return false
+	}
+}
+
 // waitFor blocks until seq has reached level (Witness or Permanent).
 // If requestFlush is true and level is Permanent, triggerFlushLocked is called.
 func (s *streamImpl) waitFor(ctx context.Context, seq uint64, level Level, requestFlush bool) error {
@@ -641,7 +673,8 @@ func (s *streamImpl) waitFor(ctx context.Context, seq uint64, level Level, reque
 	}
 
 	s.mu.Lock()
-	if err := s.unusableErrorLocked(); err != nil {
+	reached := s.reachedWatermarkLocked(seq, level)
+	if err := s.state.WaitError(reached); err != nil {
 		s.mu.Unlock()
 		return err
 	}
@@ -649,11 +682,7 @@ func (s *streamImpl) waitFor(ctx context.Context, seq uint64, level Level, reque
 		s.mu.Unlock()
 		return fmt.Errorf("sequence %d was discarded due to divergence: %w", seq, ErrRecordDiscarded)
 	}
-	if level == Witness && s.witnessSeq >= seq {
-		s.mu.Unlock()
-		return nil
-	}
-	if level == Permanent && s.s3Seq >= seq {
+	if reached {
 		s.mu.Unlock()
 		return nil
 	}
@@ -754,7 +783,8 @@ func (s *streamImpl) notifyWaitersLocked() {
 // rather than relying solely on the periodic flush.
 func (s *streamImpl) Wait(ctx context.Context, seq uint64, level Level, requestFlush bool) error {
 	s.mu.RLock()
-	if err := s.unusableErrorLocked(); err != nil {
+	reached := s.reachedWatermarkLocked(seq, level)
+	if err := s.state.WaitError(reached); err != nil {
 		s.mu.RUnlock()
 		return err
 	}
@@ -781,6 +811,19 @@ func (s *streamImpl) Wait(ctx context.Context, seq uint64, level Level, requestF
 
 	if level > s.replicationLevel {
 		return fmt.Errorf("durability level %s requested but %w", level, ErrDurabilityUnavailable)
+	}
+
+	if level == Permanent {
+		s.mu.RLock()
+		permanentReached := s.reachedWatermarkLocked(seq, Permanent)
+		err := s.state.WaitError(permanentReached)
+		s.mu.RUnlock()
+		if err != nil {
+			return err
+		}
+		if permanentReached {
+			return nil
+		}
 	}
 
 	// 1. Always reach Witness first, even for Permanent.
