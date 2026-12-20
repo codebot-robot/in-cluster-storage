@@ -57,7 +57,6 @@ const (
 	walTortureDefaultStreamCount = 4
 	walTortureClientSegmentBytes = 32 * 1024
 	walTortureBufferFlushBytes   = 256 * 1024
-	walTortureBufferTailCache    = 1024 * 1024
 	walTortureWriterLockGrace    = 1 * time.Second
 )
 
@@ -211,7 +210,6 @@ func (p *walBufferProcess) start(ctx context.Context) error {
 		fmt.Sprintf("--backend=%s", p.backendURL),
 		"--flush-interval=2s",
 		fmt.Sprintf("--flush-bytes=%d", walTortureBufferFlushBytes),
-		fmt.Sprintf("--tail-cache-bytes=%d", walTortureBufferTailCache),
 		fmt.Sprintf("--writer-lock-grace=%s", walTortureWriterLockGrace),
 		"--batch-max-delay=2ms",
 		"--v=2",
@@ -438,7 +436,8 @@ func appendTornBytes(segmentPath string, encoded []byte, headerSize int, mode to
 }
 
 func injectServerTornTrailingRecord(dataDirectory string, streamID uuid.UUID, mode tornRecordMode) (string, error) {
-	segmentPath, size, err := newestSegmentFile(dataDirectory, "log")
+	segmentsDirectory := filepath.Join(dataDirectory, "segments")
+	segmentPath, size, err := newestSegmentFile(segmentsDirectory, "log")
 	if err != nil {
 		return "", err
 	}
@@ -1317,11 +1316,12 @@ func (c *walTortureChaos) killAndRestartBuffer(testCtx context.Context, injectTo
 	}
 	c.bufferKillCount++
 
+	segmentsDirectory := filepath.Join(c.dataDirectory, "segments")
 	recoverBefore := 0
 	injectedTorn := false
 	if injectTorn {
 		var err error
-		recoverBefore, err = countRecoverBackups(c.dataDirectory, "log")
+		recoverBefore, err = countRecoverBackups(segmentsDirectory, "log")
 		if err != nil {
 			return err
 		}
@@ -1344,13 +1344,13 @@ func (c *walTortureChaos) killAndRestartBuffer(testCtx context.Context, injectTo
 	}
 
 	if injectedTorn {
-		recoverAfter, err := countRecoverBackups(c.dataDirectory, "log")
+		recoverAfter, err := countRecoverBackups(segmentsDirectory, "log")
 		if err != nil {
 			return err
 		}
 		if recoverAfter <= recoverBefore {
 			return fmt.Errorf("expected server torn-tail recovery backup in %s (before=%d, after=%d)",
-				c.dataDirectory, recoverBefore, recoverAfter)
+				segmentsDirectory, recoverBefore, recoverAfter)
 		}
 	}
 	return nil
@@ -1395,7 +1395,8 @@ func (c *walTortureChaos) runCombinedBufferKillAndClientTeardown(testCtx context
 	}
 	c.bufferKillCount++
 
-	serverRecoverBefore, err := countRecoverBackups(c.dataDirectory, "log")
+	segmentsDirectory := filepath.Join(c.dataDirectory, "segments")
+	serverRecoverBefore, err := countRecoverBackups(segmentsDirectory, "log")
 	if err != nil {
 		return err
 	}
@@ -1429,7 +1430,7 @@ func (c *walTortureChaos) runCombinedBufferKillAndClientTeardown(testCtx context
 	}
 
 	if injectedServerPath != "" {
-		serverRecoverAfter, err := countRecoverBackups(c.dataDirectory, "log")
+		serverRecoverAfter, err := countRecoverBackups(segmentsDirectory, "log")
 		if err != nil {
 			close(holdReopen)
 			return err
@@ -1437,7 +1438,7 @@ func (c *walTortureChaos) runCombinedBufferKillAndClientTeardown(testCtx context
 		if serverRecoverAfter <= serverRecoverBefore {
 			close(holdReopen)
 			return fmt.Errorf("expected server torn-tail recovery backup in %s (before=%d, after=%d)",
-				c.dataDirectory, serverRecoverBefore, serverRecoverAfter)
+				segmentsDirectory, serverRecoverBefore, serverRecoverAfter)
 		}
 	}
 

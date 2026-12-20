@@ -212,24 +212,24 @@ func TestAppend_EpochDiscardPrecedesDeduplication(t *testing.T) {
 		},
 	})
 
-	server.unflushedMu.Lock()
-	unflushedCount := len(server.unflushedRecords)
-	var unflushedPayload []byte
-	if unflushedCount > 0 {
-		unflushedPayload = server.unflushedRecords[0].Payload
+	var localRecords []*wal.LogRecord
+	if err := server.localStore.ReadFrom(1, func(record *wal.LogRecord) error {
+		localRecords = append(localRecords, record)
+		return nil
+	}); err != nil {
+		t.Fatalf("localStore.ReadFrom failed: %v", err)
 	}
-	server.unflushedMu.Unlock()
 
 	stream.mu.Lock()
 	witnessSeq := stream.witnessSeq
 	inFlight := stream.inFlight
 	stream.mu.Unlock()
 
-	if unflushedCount != 1 {
-		t.Fatalf("expected 1 unflushed record, got %d", unflushedCount)
+	if len(localRecords) != 1 {
+		t.Fatalf("expected 1 committed local record, got %d", len(localRecords))
 	}
-	if !bytes.Equal(unflushedPayload, []byte("new")) {
-		t.Fatalf("expected unflushed payload %q, got %q", "new", unflushedPayload)
+	if !bytes.Equal(localRecords[0].Payload, []byte("new")) {
+		t.Fatalf("expected committed payload %q, got %q", "new", localRecords[0].Payload)
 	}
 	if witnessSeq != 1 {
 		t.Fatalf("expected witness watermark 1, got %d", witnessSeq)

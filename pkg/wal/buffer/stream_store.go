@@ -529,7 +529,8 @@ type StreamStore struct {
 	coverageMu  sync.Mutex
 	segmentReqs map[string]map[string]uint64 // segPath -> streamID string -> maxSeq
 
-	evictHook func(context.Context)
+	localStore *wal.LogSegmentStore
+	evictHook  func(context.Context)
 }
 
 // SetAcceptUnversioned configures whether unversioned segments/streams are accepted during recovery.
@@ -537,6 +538,14 @@ func (s *StreamStore) SetAcceptUnversioned(accept bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.acceptUnversioned = accept
+}
+
+// SetLocalStore registers the local aggregated log segment store so segment GC
+// deletes the local closed segment file alongside its object in permanent storage.
+func (s *StreamStore) SetLocalStore(localStore *wal.LogSegmentStore) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.localStore = localStore
 }
 
 // SetEvictHook registers a callback invoked on each idle eviction pass before writers are evicted.
@@ -963,6 +972,16 @@ func (s *StreamStore) checkSegmentGC(ctx context.Context) (int, []string, error)
 			}
 		}
 		if allCovered && len(reqs) > 0 {
+			s.mu.RLock()
+			localStore := s.localStore
+			s.mu.RUnlock()
+			if localStore != nil {
+				if err := localStore.DeleteSegment(filepath.Base(segPath)); err != nil {
+					scoped.Log(ctx).Error(err, "failed to delete local aggregated segment", "segment", segPath)
+					errs = append(errs, err)
+					continue
+				}
+			}
 			if s.backend != nil {
 				if err := s.backend.DeleteObject(ctx, "", segPath); err != nil {
 					klog.Warningf("Failed to delete covered aggregated segment %s: %v", segPath, err)

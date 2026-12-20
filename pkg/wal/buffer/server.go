@@ -17,11 +17,11 @@ limitations under the License.
 package buffer
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -48,7 +48,6 @@ import (
 const (
 	DefaultFlushInterval   = 60 * time.Second
 	DefaultFlushBytes      = 64 * 1024 * 1024
-	DefaultTailCache       = 64 * 1024 * 1024
 	DefaultBatchDelay      = 5 * time.Millisecond
 	DefaultBatchSize       = 1024 * 1024
 	DefaultWriterLockGrace = 15 * time.Second
@@ -112,7 +111,6 @@ type ServerConfig struct {
 	DataDirLockTimeout time.Duration
 	FlushInterval      time.Duration
 	FlushBytes         int64
-	TailCacheBytes     int64
 	BatchMaxDelay      time.Duration
 	BatchMaxSize       int64
 	StreamSealInterval time.Duration
@@ -357,22 +355,13 @@ type Server struct {
 	// streams maps stream ID strings to active streamState instances. Guarded by mu.
 	streams map[string]*streamState
 
-	// unflushedMu guards in-memory unflushed log records awaiting upload to object storage.
-	unflushedMu sync.Mutex
-
-	// unflushedRecords holds committed records retained in memory until flushed to object storage. Guarded by unflushedMu.
-	unflushedRecords []*wal.LogRecord
-
-	// unflushedBytes is the total byte size of unflushedRecords, used to trigger threshold flushes. Guarded by unflushedMu.
-	unflushedBytes int64
-
 	// tailMu guards tail wait channels registered by streaming readers.
 	tailMu sync.RWMutex
 
 	// tailWaiters tracks notification channels signaled when new records are committed. Guarded by tailMu.
 	tailWaiters map[chan struct{}]struct{}
 
-	// flushMu coordinates flushes of buffered records to object storage.
+	// flushMu coordinates flushes of closed local segment files to object storage.
 	flushMu sync.Mutex
 
 	// flushCond coordinates goroutines waiting for an in-progress flush to complete.
@@ -380,6 +369,9 @@ type Server struct {
 
 	// isFlushing indicates whether a flush to object storage is currently in progress. Guarded by flushMu.
 	isFlushing bool
+
+	// pendingUpload holds closed local segments awaiting upload to object storage in ascending position order. Guarded by flushMu.
+	pendingUpload []wal.SegmentMeta
 
 	// flushSeq is incremented on each successful flush. Guarded by flushMu.
 	flushSeq uint64
@@ -389,7 +381,7 @@ type Server struct {
 	// flushRetry schedules a retry flush after a failed flush and is stopped on success.
 	flushRetry *time.Timer
 
-	// flushNotify wakes periodicFlushLoop when unflushedBytes reaches cfg.FlushBytes.
+	// flushNotify wakes periodicFlushLoop when the active local segment size reaches cfg.FlushBytes.
 	flushNotify chan struct{}
 
 	// stopCtx is cancelled when Run exits cleanly or fail stops the server with a fatal error.
@@ -426,9 +418,6 @@ func NewServer(ctx context.Context, cfg ServerConfig) (server *Server, err error
 	}
 	if cfg.FlushBytes <= 0 {
 		cfg.FlushBytes = DefaultFlushBytes
-	}
-	if cfg.TailCacheBytes <= 0 {
-		cfg.TailCacheBytes = DefaultTailCache
 	}
 	if cfg.BatchMaxDelay <= 0 {
 		cfg.BatchMaxDelay = DefaultBatchDelay
@@ -477,7 +466,7 @@ func NewServer(ctx context.Context, cfg ServerConfig) (server *Server, err error
 		return nil, err
 	}
 
-	// 2. Setup local segment store and recover local segments
+	// 2. Setup local segment store under <data-dir>/segments and recover local segments
 	var scanOpts []wal.ScanOption
 	if cfg.AcceptUnversioned {
 		scanOpts = append(scanOpts, wal.WithAcceptUnversioned(true))
@@ -485,10 +474,12 @@ func NewServer(ctx context.Context, cfg ServerConfig) (server *Server, err error
 	if cfg.NoFsync {
 		scanOpts = append(scanOpts, wal.WithNoFsync(true))
 	}
-	localStore, localRecords, localWatermarks, localMaxPos, err := scanLocalSegments(ctx, dataDir, cfg.FlushBytes, lastFlushedPos, scanOpts)
+	segmentsDir := filepath.Join(dataDir, "segments")
+	localStore, localRecords, localWatermarks, localMaxPos, err := scanLocalSegments(ctx, segmentsDir, lastFlushedPos, scanOpts)
 	if err != nil {
 		return nil, err
 	}
+	streamStore.SetLocalStore(localStore)
 
 	// Build combined stream watermarks across backend and local segments
 	allStreams := make(map[string]struct{})
@@ -525,14 +516,16 @@ func NewServer(ctx context.Context, cfg ServerConfig) (server *Server, err error
 	klog.Infof("WAL Buffer initializing: assigning positions starting at %d (last_flushed_position=%d, local_max_position=%d, segments=%d, streams=%d)",
 		nextPosition, lastFlushedPos, localMaxPos, len(discoveredSegments), len(streamWatermarks))
 
-	// All unflushed local records are held in memory until flushed to backend.
-	// This in-memory retention is bounded by cfg.FlushBytes (the maximum size of unflushed local segments).
-	var unflushed []*wal.LogRecord
-	var unflushedBytes int64
-	for _, rec := range localRecords {
-		if rec.Position > lastFlushedPos {
-			unflushed = append(unflushed, rec)
-			unflushedBytes += int64(wal.LogHeaderSize + len(rec.Payload))
+	discoveredSet := make(map[string]struct{}, len(discoveredSegments))
+	for _, segPath := range discoveredSegments {
+		discoveredSet[segPath] = struct{}{}
+	}
+
+	var pendingUpload []wal.SegmentMeta
+	for _, seg := range localStore.Segments() {
+		segKey := SegmentsPrefix + filepath.Base(seg.Path)
+		if _, uploaded := discoveredSet[segKey]; !uploaded && seg.LastSeq > lastFlushedPos {
+			pendingUpload = append(pendingUpload, seg)
 		}
 	}
 
@@ -550,8 +543,7 @@ func NewServer(ctx context.Context, cfg ServerConfig) (server *Server, err error
 		streams:             make(map[string]*streamState),
 		streamStore:         streamStore,
 		localStore:          localStore,
-		unflushedRecords:    unflushed,
-		unflushedBytes:      unflushedBytes,
+		pendingUpload:       pendingUpload,
 		incomingChan:        make(chan incomingItem, 1024),
 		tailWaiters:         make(map[chan struct{}]struct{}),
 		flushRetry:          time.NewTimer(defaultFlushRetryInterval),
@@ -569,7 +561,7 @@ func NewServer(ctx context.Context, cfg ServerConfig) (server *Server, err error
 	s.streamStore.SetEvictHook(s.evictIdleStreams)
 
 	// Flush the local-only tail before serving
-	if len(unflushed) > 0 {
+	if len(pendingUpload) > 0 {
 		if _, err := s.flushInternal(ctx, flushTriggerStartup); err != nil {
 			klog.Warningf("Failed to flush local-only tail during startup recovery: %v", err)
 		}
@@ -684,8 +676,7 @@ func readBackendSegments(
 
 func scanLocalSegments(
 	ctx context.Context,
-	dataDir string,
-	flushBytes int64,
+	segmentsDir string,
 	lastFlushedPos uint64,
 	scanOptions []wal.ScanOption,
 ) (localStore *wal.LogSegmentStore, localRecords []*wal.LogRecord, localWatermarks map[string]uint64, localMaxPos uint64, err error) {
@@ -701,7 +692,7 @@ func scanLocalSegments(
 		scoped.EndSpan(span, &err)
 	}()
 
-	localStore, localRecords, err = wal.NewLogSegmentStore(dataDir, "log", flushBytes, scanOptions...)
+	localStore, localRecords, err = wal.NewLogSegmentStore(segmentsDir, scanOptions...)
 	if err != nil {
 		return nil, nil, nil, 0, fmt.Errorf("failed to initialize local segment store: %w", err)
 	}
@@ -1794,14 +1785,8 @@ func (s *Server) commitItems(ctx context.Context, items []incomingItem) {
 
 	s.streamStore.AppendRecords(plan.records)
 
-	// 2. Add to unflushed queue and notify tail waiters
-	s.unflushedMu.Lock()
-	for _, record := range plan.records {
-		s.unflushedRecords = append(s.unflushedRecords, record)
-		s.unflushedBytes += int64(wal.LogHeaderSize + len(record.Payload))
-	}
-	triggerFlush := s.unflushedBytes >= s.cfg.FlushBytes
-	s.unflushedMu.Unlock()
+	// 2. Check size threshold and notify tail waiters
+	triggerFlush := s.localStore.ActiveSize() >= s.cfg.FlushBytes
 
 	s.tailMu.Lock()
 	for waiter := range s.tailWaiters {
@@ -1868,40 +1853,40 @@ func (s *Server) flushInternal(ctx context.Context, trigger flushTrigger) (*pb.F
 			continue
 		}
 
-		s.unflushedMu.Lock()
-		if len(s.unflushedRecords) == 0 {
-			s.unflushedMu.Unlock()
-			s.flushMu.Unlock()
-			s.mu.RLock()
-			resp := &pb.FlushResponse{
-				LastPosition: s.lastPosition,
+		if len(s.pendingUpload) == 0 {
+			rolled, err := s.localStore.Roll()
+			if err != nil {
+				s.flushRetry.Reset(defaultFlushRetryInterval)
+				s.flushMu.Unlock()
+				return nil, err
 			}
-			s.mu.RUnlock()
-			return resp, nil
+			if rolled == nil {
+				s.flushMu.Unlock()
+				s.mu.RLock()
+				resp := &pb.FlushResponse{
+					LastPosition: s.lastPosition,
+				}
+				s.mu.RUnlock()
+				return resp, nil
+			}
+			s.pendingUpload = append(s.pendingUpload, *rolled)
 		}
 
-		recordsToFlush := s.unflushedRecords
-		s.unflushedRecords = nil
-		s.unflushedBytes = 0
-		s.unflushedMu.Unlock()
-
+		seg := s.pendingUpload[0]
 		s.isFlushing = true
 		s.flushMu.Unlock()
 
-		err := s.doFlush(ctx, recordsToFlush, trigger)
+		err := s.doFlush(ctx, seg, trigger)
 
 		s.flushMu.Lock()
 		s.isFlushing = false
 		if err == nil {
+			s.pendingUpload = s.pendingUpload[1:]
 			s.flushSeq++
-			s.flushRetry.Stop()
-		} else {
-			s.unflushedMu.Lock()
-			s.unflushedRecords = append(recordsToFlush, s.unflushedRecords...)
-			for _, r := range recordsToFlush {
-				s.unflushedBytes += int64(wal.LogHeaderSize + len(r.Payload))
+			if len(s.pendingUpload) == 0 {
+				s.flushRetry.Stop()
 			}
-			s.unflushedMu.Unlock()
+		} else {
 			s.flushRetry.Reset(defaultFlushRetryInterval)
 		}
 		s.flushCond.Broadcast()
@@ -1911,11 +1896,8 @@ func (s *Server) flushInternal(ctx context.Context, trigger flushTrigger) (*pb.F
 			return nil, err
 		}
 
-		// Check if new records arrived while doFlush was executing
-		s.unflushedMu.Lock()
-		unflushedLen := len(s.unflushedRecords)
-		s.unflushedMu.Unlock()
-		if unflushedLen == 0 {
+		// Check if additional closed segments remain or new records arrived while doFlush was executing
+		if len(s.pendingUpload) == 0 && s.localStore.ActiveSize() == 0 {
 			s.flushMu.Unlock()
 			s.mu.RLock()
 			resp := &pb.FlushResponse{
@@ -1927,16 +1909,13 @@ func (s *Server) flushInternal(ctx context.Context, trigger flushTrigger) (*pb.F
 	}
 }
 
-func (s *Server) doFlush(ctx context.Context, records []*wal.LogRecord, trigger flushTrigger) (err error) {
-	if len(records) == 0 {
-		return nil
-	}
-
+func (s *Server) doFlush(ctx context.Context, seg wal.SegmentMeta, trigger flushTrigger) (err error) {
 	ctx, span := scoped.StartSpan(ctx, spanFlush)
-	var flushedBytes int64
+	recordCount := int64(seg.RecordCount)
+	flushedBytes := seg.Size
 	defer func() {
 		span.SetAttributes(
-			attribute.Int64(attributeFlushRecords, int64(len(records))),
+			attribute.Int64(attributeFlushRecords, recordCount),
 			attribute.Int64(attributeFlushBytes, flushedBytes),
 			attribute.String(attributeFlushTrigger, string(trigger)),
 		)
@@ -1946,29 +1925,42 @@ func (s *Server) doFlush(ctx context.Context, records []*wal.LogRecord, trigger 
 		span.End()
 	}()
 
+	// 1. Read closed local segment file directly and decode its records
+	data, err := os.ReadFile(seg.Path)
+	if err != nil {
+		return fmt.Errorf("failed to read closed segment %s: %w", seg.Path, err)
+	}
+	flushedBytes = int64(len(data))
+
+	records, err := decodeSegmentBytes(data, seg.Path, s.cfg.AcceptUnversioned)
+	if err != nil {
+		return fmt.Errorf("failed to decode closed segment %s: %w", seg.Path, err)
+	}
+	if len(records) == 0 {
+		return fmt.Errorf("closed segment %s contains no records", seg.Path)
+	}
+	recordCount = int64(len(records))
+
 	firstPos := records[0].Position
 	lastPos := records[len(records)-1].Position
+	if firstPos != seg.FirstSeq || lastPos != seg.LastSeq {
+		return fmt.Errorf("closed segment %s yielded position range %d..%d, expected %d..%d",
+			seg.Path, firstPos, lastPos, seg.FirstSeq, seg.LastSeq)
+	}
 
-	// 1. Encode all records into segment byte buffer
-	var segBuf bytes.Buffer
-	segBuf.Write(wal.DefaultSegmentHeader().Encode())
 	streamMaxSeq := make(map[string]uint64)
-
 	for _, rec := range records {
-		encoded := rec.Encode()
-		segBuf.Write(encoded)
 		sid := rec.StreamID.String()
 		if rec.StreamSeq > streamMaxSeq[sid] {
 			streamMaxSeq[sid] = rec.StreamSeq
 		}
 	}
-	flushedBytes = int64(segBuf.Len())
 
-	segPath := fmt.Sprintf("%s%012d-%012d.wal", SegmentsPrefix, firstPos, lastPos)
-	segStream := blob.NewByteStreamFromBytes(segBuf.Bytes())
+	segPath := SegmentsPrefix + filepath.Base(seg.Path)
+	segStream := blob.NewByteStreamFromBytes(data)
 	defer errutil.CloseAndLog(segStream, fmt.Sprintf("segment stream %s", segPath))
 
-	// 2. Put segment object to object storage
+	// 2. Put segment object to object storage directly from the closed file bytes
 	if _, err := s.backend.PutObject(ctx, "", segPath, segStream); err != nil {
 		return fmt.Errorf("failed to upload segment %s: %w", segPath, err)
 	}
@@ -1979,7 +1971,6 @@ func (s *Server) doFlush(ctx context.Context, records []*wal.LogRecord, trigger 
 	if lastPos > s.lastFlushedPosition {
 		s.lastFlushedPosition = lastPos
 	}
-	lastFlushedPosition := s.lastFlushedPosition
 
 	var notifiedStreams []*streamState
 	for sid, maxSeq := range streamMaxSeq {
@@ -1997,18 +1988,13 @@ func (s *Server) doFlush(ctx context.Context, records []*wal.LogRecord, trigger 
 	s.streamStore.TrackSegmentCoverage(segPath, records)
 	s.checkAggregatedSegmentGC(ctx)
 
-	// 4. Clean up local segment files that have been flushed to permanent storage
-	if err := s.localStore.DeleteSegmentsThrough(lastFlushedPosition, s.cfg.TailCacheBytes); err != nil {
-		klog.Warningf("Error cleaning local segment files: %v", err)
-	}
-
-	// 5. Notify streams whose S3 acks advanced
+	// 4. Notify streams whose S3 acks advanced
 	for _, st := range notifiedStreams {
 		// Calling Broadcast without holding st.mu is allowed for sync.Cond; safe because the watermark was changed under the lock just before.
 		st.cond.Broadcast()
 	}
 
-	klog.Infof("Flushed WAL segment %s (%d records, %d bytes) to permanent storage", segPath, len(records), segBuf.Len())
+	klog.Infof("Flushed WAL segment %s (%d records, %d bytes) to permanent storage", segPath, len(records), len(data))
 	return nil
 }
 

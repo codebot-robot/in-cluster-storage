@@ -622,7 +622,7 @@ func TestAppend_FailedWriteLeavesHeadUnchangedAndRefusesNext(t *testing.T) {
 	if err := handleOne.srv.localStore.Close(); err != nil {
 		t.Fatalf("localStore.Close failed: %v", err)
 	}
-	blockingPath := filepath.Join(dataDir, "log-0000000000000000002.wal")
+	blockingPath := filepath.Join(dataDir, "segments", "log-0000000000000000002.wal")
 	if err := os.Mkdir(blockingPath, 0o755); err != nil {
 		t.Fatalf("os.Mkdir(%s) failed: %v", blockingPath, err)
 	}

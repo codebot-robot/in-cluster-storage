@@ -177,8 +177,7 @@ func TestTornTrailingRecordDropAndRecoverFile(t *testing.T) {
 
 func TestLogSegmentStoreReadFrom(t *testing.T) {
 	tmpDir := t.TempDir()
-	// Small maxSegmentSize so files rotate frequently (~100 bytes each)
-	store, _, err := NewLogSegmentStore(tmpDir, "log", 120)
+	store, _, err := NewLogSegmentStore(tmpDir)
 	if err != nil {
 		t.Fatalf("failed to create log segment store: %v", err)
 	}
@@ -196,11 +195,23 @@ func TestLogSegmentStoreReadFrom(t *testing.T) {
 		records = append(records, rec)
 	}
 
-	if err := store.AppendBatch(records); err != nil {
-		t.Fatalf("failed to append batch: %v", err)
+	if err := store.AppendBatch(records[:4]); err != nil {
+		t.Fatalf("failed to append first batch: %v", err)
+	}
+	if _, err := store.Roll(); err != nil {
+		t.Fatalf("failed to roll first segment: %v", err)
+	}
+	if err := store.AppendBatch(records[4:7]); err != nil {
+		t.Fatalf("failed to append second batch: %v", err)
+	}
+	if _, err := store.Roll(); err != nil {
+		t.Fatalf("failed to roll second segment: %v", err)
+	}
+	if err := store.AppendBatch(records[7:]); err != nil {
+		t.Fatalf("failed to append third batch: %v", err)
 	}
 
-	// 1. Read from position 1 (all records)
+	// 1. Read from position 1 (all records across closed and active segments)
 	var readFrom1 []uint64
 	err = store.ReadFrom(1, func(r *LogRecord) error {
 		readFrom1 = append(readFrom1, r.Position)
@@ -288,16 +299,21 @@ func TestLogSegmentStoreReadFrom(t *testing.T) {
 	}
 }
 
-func TestLogSegmentStoreDeleteSegmentsThrough(t *testing.T) {
+func TestLogSegmentStoreRollAndDeleteSegment(t *testing.T) {
 	tmpDir := t.TempDir()
-	store, _, err := NewLogSegmentStore(tmpDir, "log", 100)
+	store, _, err := NewLogSegmentStore(tmpDir)
 	if err != nil {
 		t.Fatalf("failed to create store: %v", err)
 	}
 	defer store.Close()
 
+	// Rolling when empty returns (nil, nil)
+	if rolled, err := store.Roll(); err != nil || rolled != nil {
+		t.Fatalf("Roll on empty store = (%v, %v), want (nil, nil)", rolled, err)
+	}
+
 	streamID := uuid.New()
-	for i := uint64(1); i <= 8; i++ {
+	for i := uint64(1); i <= 4; i++ {
 		rec := &LogRecord{
 			Position:  i,
 			StreamID:  streamID,
@@ -309,41 +325,63 @@ func TestLogSegmentStoreDeleteSegmentsThrough(t *testing.T) {
 		}
 	}
 
-	store.mu.RLock()
-	initialSegCount := len(store.segments)
-	store.mu.RUnlock()
-
-	if initialSegCount < 3 {
-		t.Fatalf("expected multiple segments rotated, got %d", initialSegCount)
+	if store.ActiveSize() == 0 {
+		t.Fatalf("expected non-zero ActiveSize before Roll")
 	}
 
-	// 1. Delete flushed through position 2 with maxRetainedBytes = 0
-	if err := store.DeleteSegmentsThrough(2, 0); err != nil {
-		t.Fatalf("DeleteSegmentsThrough failed: %v", err)
+	seg1, err := store.Roll()
+	if err != nil {
+		t.Fatalf("Roll failed: %v", err)
+	}
+	if seg1 == nil || !seg1.Closed || seg1.FirstSeq != 1 || seg1.LastSeq != 4 || seg1.RecordCount != 4 {
+		t.Fatalf("unexpected rolled segment: %+v", seg1)
+	}
+	wantPath := filepath.Join(tmpDir, FormatSegmentFileName(1, 4))
+	if seg1.Path != wantPath {
+		t.Fatalf("rolled path = %s, want %s", seg1.Path, wantPath)
+	}
+	if store.ActiveSize() != 0 {
+		t.Fatalf("expected ActiveSize 0 after Roll, got %d", store.ActiveSize())
 	}
 
-	store.mu.RLock()
-	for _, seg := range store.segments {
-		if seg.LastSeq <= 2 && seg != store.activeMeta {
-			t.Errorf("expected segment with LastSeq <= 2 to be deleted, but still present: %+v", seg)
+	// Append records 5..6 to a new active file
+	for i := uint64(5); i <= 6; i++ {
+		rec := &LogRecord{
+			Position:  i,
+			StreamID:  streamID,
+			StreamSeq: i,
+			Payload:   []byte("test-payload-456"),
+		}
+		if err := store.AppendBatch([]*LogRecord{rec}); err != nil {
+			t.Fatalf("append batch %d failed: %v", i, err)
 		}
 	}
-	store.mu.RUnlock()
 
-	// 2. Try to delete through position 100 with maxRetainedBytes = 0.
-	// Active segment must NEVER be deleted even though position 100 > all records.
-	if err := store.DeleteSegmentsThrough(100, 0); err != nil {
-		t.Fatalf("DeleteSegmentsThrough failed: %v", err)
-	}
-
+	// Deleting the active file must be refused
 	store.mu.RLock()
-	if len(store.segments) == 0 {
-		t.Fatalf("expected active segment to be retained, got 0 segments")
-	}
-	if store.activeMeta == nil {
-		t.Fatalf("expected activeMeta not nil")
-	}
+	activeName := filepath.Base(store.activeMeta.Path)
 	store.mu.RUnlock()
+	if err := store.DeleteSegment(activeName); err == nil {
+		t.Fatalf("expected DeleteSegment on active file to fail")
+	}
+
+	// Deleting the closed segment removes it from disk and in-memory metadata
+	if err := store.DeleteSegment(filepath.Base(seg1.Path)); err != nil {
+		t.Fatalf("DeleteSegment(%s) failed: %v", seg1.Path, err)
+	}
+	if _, err := os.Stat(seg1.Path); !os.IsNotExist(err) {
+		t.Fatalf("expected %s to be deleted, stat err = %v", seg1.Path, err)
+	}
+
+	// Deleting an already-deleted segment is idempotent
+	if err := store.DeleteSegment(filepath.Base(seg1.Path)); err != nil {
+		t.Fatalf("idempotent DeleteSegment failed: %v", err)
+	}
+
+	segs := store.Segments()
+	if len(segs) != 1 || segs[0].FirstSeq != 5 || segs[0].Closed {
+		t.Fatalf("unexpected remaining segments: %+v", segs)
+	}
 }
 
 func TestParseAndFormatStreamPath(t *testing.T) {
@@ -433,10 +471,11 @@ func TestNewLogSegmentStore_DamagedSegmentByPosition(t *testing.T) {
 		name          string
 		hasBefore     bool
 		hasAfter      bool
+		targetClosed  bool
 		targetContent []byte
 		wantSentinel  error
 		wantPositions []uint64 // nil means startup must fail without modifying disk
-		wantRemaining []byte   // non-nil means target stays with these bytes; nil means removed
+		wantRemaining []byte   // non-nil means target is renamed to closed 3-3.wal with these bytes; nil means removed
 	}{
 		{name: "empty/first", hasAfter: true, targetContent: []byte{}},
 		{name: "empty/middle", hasBefore: true, hasAfter: true, targetContent: []byte{}},
@@ -453,6 +492,8 @@ func TestNewLogSegmentStore_DamagedSegmentByPosition(t *testing.T) {
 		{name: "valid_then_torn/newest", hasBefore: true, targetContent: validThenTorn, wantPositions: []uint64{1, 2, 3}, wantRemaining: valid3Only},
 		{name: "valid_then_bad_crc/middle", hasBefore: true, hasAfter: true, targetContent: validThenBadCRC, wantSentinel: ErrChecksumMismatch},
 		{name: "valid_then_bad_crc/newest", hasBefore: true, targetContent: validThenBadCRC, wantPositions: []uint64{1, 2, 3}, wantRemaining: valid3Only},
+		{name: "closed_newest_torn", hasBefore: true, targetClosed: true, targetContent: validThenTorn, wantSentinel: ErrTruncatedRecord},
+		{name: "closed_newest_range_mismatch", hasBefore: true, targetClosed: true, targetContent: valid3Only},
 		{name: "position_gap_healthy_files", hasBefore: true, hasAfter: true, wantPositions: []uint64{1, 2, 4, 5}},
 	}
 
@@ -464,7 +505,11 @@ func TestNewLogSegmentStore_DamagedSegmentByPosition(t *testing.T) {
 			}
 			var targetPath string
 			if testCase.targetContent != nil {
-				targetPath = filepath.Join(directory, "log-0000000000000000003.wal")
+				if testCase.targetClosed {
+					targetPath = filepath.Join(directory, FormatSegmentFileName(3, 4))
+				} else {
+					targetPath = filepath.Join(directory, "log-0000000000000000003.wal")
+				}
 				if err := os.WriteFile(targetPath, testCase.targetContent, 0644); err != nil {
 					t.Fatalf("write target segment: %v", err)
 				}
@@ -473,7 +518,7 @@ func TestNewLogSegmentStore_DamagedSegmentByPosition(t *testing.T) {
 				writeSegment(t, directory, 4, 5)
 			}
 
-			store, records, err := NewLogSegmentStore(directory, "log", DefaultMaxSegmentSize)
+			store, records, err := NewLogSegmentStore(directory)
 			if testCase.wantPositions == nil {
 				if err == nil || !strings.Contains(err.Error(), targetPath) {
 					t.Fatalf("error = %v, want error naming %s", err, targetPath)
@@ -516,9 +561,83 @@ func TestNewLogSegmentStore_DamagedSegmentByPosition(t *testing.T) {
 				if _, statError := os.Stat(targetPath); !os.IsNotExist(statError) {
 					t.Fatalf("expected %s to be removed, stat err = %v", targetPath, statError)
 				}
-			} else if gotBytes, readError := os.ReadFile(targetPath); readError != nil || !bytes.Equal(gotBytes, testCase.wantRemaining) {
-				t.Fatalf("truncated segment mismatch: readError=%v, len=%d want %d", readError, len(gotBytes), len(testCase.wantRemaining))
+			} else {
+				closedPath := filepath.Join(directory, FormatSegmentFileName(3, 3))
+				if _, statError := os.Stat(targetPath); !os.IsNotExist(statError) {
+					t.Fatalf("expected un-rolled %s to be renamed, stat err = %v", targetPath, statError)
+				}
+				if gotBytes, readError := os.ReadFile(closedPath); readError != nil || !bytes.Equal(gotBytes, testCase.wantRemaining) {
+					t.Fatalf("truncated closed segment mismatch: readError=%v, len=%d want %d", readError, len(gotBytes), len(testCase.wantRemaining))
+				}
 			}
 		})
+	}
+}
+
+func TestLogSegmentStore_ConcurrentReadFromAndRoll(t *testing.T) {
+	dir := t.TempDir()
+	store, _, err := NewLogSegmentStore(dir, WithNoFsync(true))
+	if err != nil {
+		t.Fatalf("NewLogSegmentStore failed: %v", err)
+	}
+	defer store.Close()
+
+	streamID := uuid.New()
+	done := make(chan struct{})
+	errCh := make(chan error, 1)
+
+	go func() {
+		defer close(done)
+		for pos := uint64(1); pos <= 40; pos++ {
+			rec := &LogRecord{
+				Position:  pos,
+				StreamID:  streamID,
+				StreamSeq: pos,
+				Payload:   []byte("concurrent-payload"),
+			}
+			if err := store.AppendBatch([]*LogRecord{rec}); err != nil {
+				errCh <- err
+				return
+			}
+			if pos%4 == 0 {
+				if _, err := store.Roll(); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}
+	}()
+
+	for {
+		var prev uint64
+		if err := store.ReadFrom(1, func(r *LogRecord) error {
+			if r.Position <= prev {
+				return fmt.Errorf("non-monotonic position %d after %d", r.Position, prev)
+			}
+			prev = r.Position
+			return nil
+		}); err != nil {
+			t.Fatalf("ReadFrom failed during concurrent AppendBatch/Roll: %v", err)
+		}
+		select {
+		case <-done:
+			select {
+			case err := <-errCh:
+				t.Fatalf("writer failed: %v", err)
+			default:
+			}
+			var count int
+			if err := store.ReadFrom(1, func(r *LogRecord) error {
+				count++
+				return nil
+			}); err != nil {
+				t.Fatalf("final ReadFrom failed: %v", err)
+			}
+			if count != 40 {
+				t.Fatalf("final ReadFrom count = %d, want 40", count)
+			}
+			return
+		default:
+		}
 	}
 }
