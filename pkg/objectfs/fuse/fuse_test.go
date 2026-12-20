@@ -36,6 +36,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller/controllertest"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
@@ -3964,11 +3965,73 @@ func TestFUSEReadConcurrentChunks(t *testing.T) {
 	}
 }
 
+type gatedFirstPackPutBackend struct {
+	controller.ObjectStorageBackend
+	gateOnce sync.Once
+	entered  chan struct{}
+	release  chan struct{}
+}
+
+func (b *gatedFirstPackPutBackend) PutObject(ctx context.Context, volumeID, key string, data blob.ByteStream) (blob.ObjectVersion, error) {
+	if strings.HasPrefix(key, "packs/") {
+		gated := false
+		b.gateOnce.Do(func() {
+			gated = true
+		})
+		if gated {
+			close(b.entered)
+			select {
+			case <-b.release:
+			case <-ctx.Done():
+				return blob.ObjectVersion{}, ctx.Err()
+			}
+		}
+	}
+	return b.ObjectStorageBackend.PutObject(ctx, volumeID, key, data)
+}
+
 func TestPushDirtyChunksToStaging_DrainAndRetryOnInitialENOSPC(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		gatePackPut  bool
+		serverOption []controller.ServerOption
+	}{
+		{name: "default"},
+		{
+			name:         "local",
+			gatePackPut:  true,
+			serverOption: []controller.ServerOption{controller.WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL)},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testPushDirtyChunksToStagingDrainAndRetryOnInitialENOSPC(t, tc.gatePackPut, tc.serverOption)
+		})
+	}
+}
+
+func testPushDirtyChunksToStagingDrainAndRetryOnInitialENOSPC(t *testing.T, gatePackPut bool, serverOptions []controller.ServerOption) {
 	lis := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
+	var backend controller.ObjectStorageBackend = controller.NewMemoryBackend()
+	var packGate *gatedFirstPackPutBackend
+	if gatePackPut {
+		packGate = &gatedFirstPackPutBackend{
+			ObjectStorageBackend: backend,
+			entered:              make(chan struct{}),
+			release:              make(chan struct{}),
+		}
+		backend = packGate
+		defer func() {
+			select {
+			case <-packGate.release:
+			default:
+				close(packGate.release)
+			}
+		}()
+	}
 	// Set controller staging cap to 64 KiB
-	server := controllertest.NewTestServer(controller.NewMemoryBackend(), controller.WithServerMaxStagingBytes(64*1024))
+	options := append([]controller.ServerOption{controller.WithServerMaxStagingBytes(64 * 1024)}, serverOptions...)
+	server := controllertest.NewTestServer(backend, options...)
 	pb.RegisterObjectFSControllerServer(grpcServer, server)
 
 	go func() {
@@ -4039,8 +4102,49 @@ func TestPushDirtyChunksToStaging_DrainAndRetryOnInitialENOSPC(t *testing.T) {
 
 	// 3. Push File B's dirty chunks. Its very first run receives ENOSPC from the controller
 	// because File A occupies the staging cap. pushDirtyChunksToStaging must issue a blocking
-	// Fsync to drain File A's staged data, then successfully retry and stage File B.
-	epoch, runs, gens, err := rawFS.pushDirtyChunksToStaging(t.Context(), fileB)
+	// Fsync to drain File A's staged data (including local pack uploads on LOCAL volumes),
+	// then successfully retry and stage File B.
+	type pushResult struct {
+		epoch int64
+		runs  [][]int
+		gens  map[int]Generation
+		err   error
+	}
+	pushDone := make(chan pushResult, 1)
+	go func() {
+		epoch, runs, gens, err := rawFS.pushDirtyChunksToStaging(t.Context(), fileB)
+		pushDone <- pushResult{epoch: epoch, runs: runs, gens: gens, err: err}
+	}()
+	if packGate != nil {
+		select {
+		case <-packGate.entered:
+		case res := <-pushDone:
+			t.Fatalf("pushDirtyChunksToStaging returned before pack upload entered gate: err=%v", res.err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for local pack upload to enter gate")
+		}
+		// Wait for local sync commit to move File A's bytes from stagedBytes (64 KiB)
+		// to unuploadedPackBytes (< 64 KiB) while the upload is still parked in the gate.
+		deadline := time.Now().Add(5 * time.Second)
+		for server.Stats().LocalStagingBytes >= 64*1024 {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for local sync to commit while upload is gated (LocalStagingBytes=%d)", server.Stats().LocalStagingBytes)
+			}
+			select {
+			case res := <-pushDone:
+				t.Fatalf("pushDirtyChunksToStaging returned while local pack upload was still gated: err=%v", res.err)
+			case <-time.After(2 * time.Millisecond):
+			}
+		}
+		select {
+		case res := <-pushDone:
+			t.Fatalf("pushDirtyChunksToStaging returned before local pack upload finished: err=%v", res.err)
+		default:
+		}
+		close(packGate.release)
+	}
+	res := <-pushDone
+	epoch, runs, gens, err := res.epoch, res.runs, res.gens, res.err
 	if err != nil {
 		t.Fatalf("pushDirtyChunksToStaging failed on initial ENOSPC drain-and-retry: %v", err)
 	}

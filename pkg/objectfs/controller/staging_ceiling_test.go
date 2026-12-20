@@ -143,6 +143,37 @@ func startAsyncWrite(ctx context.Context, server *Server, volumeID string, inode
 	return responseChannel, errorChannel
 }
 
+func makeTestIncompressibleData(volumeID string, size int64) []byte {
+	state := uint64(0x9e3779b97f4a7c15)
+	for i := 0; i < len(volumeID); i++ {
+		state ^= uint64(volumeID[i])
+		state *= 0xbf58476d1ce4e5b9
+	}
+	if state == 0 {
+		state = 1
+	}
+	data := make([]byte, size)
+	for offset := 0; offset < len(data); offset += 8 {
+		state ^= state << 13
+		state ^= state >> 7
+		state ^= state << 17
+		remaining := len(data) - offset
+		for j := 0; j < 8 && j < remaining; j++ {
+			data[offset+j] = byte(state >> (j * 8))
+		}
+	}
+	return data
+}
+
+func forEachDrainBlobDurability(t *testing.T, run func(t *testing.T, serverOptions []ServerOption)) {
+	t.Run("default", func(t *testing.T) {
+		run(t, nil)
+	})
+	t.Run("local", func(t *testing.T) {
+		run(t, []ServerOption{WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL)})
+	})
+}
+
 // setupTestVolume creates a file, registers an optional sync hook, and writes dataBytes into it.
 // Requires no locks held.
 func setupTestVolume(ctx context.Context, t *testing.T, server *Server, volumeID string, dataBytes int64, hook func()) *Volume {
@@ -159,7 +190,7 @@ func setupTestVolume(ctx context.Context, t *testing.T, server *Server, volumeID
 		VolumeId:  volumeID,
 		Inode:     inode,
 		Offset:    0,
-		Data:      make([]byte, dataBytes),
+		Data:      makeTestIncompressibleData(volumeID, dataBytes),
 		WriteMode: pb.WriteMode_LAZY,
 	})
 	if err != nil || writeResponse.GetError() != 0 {
@@ -400,6 +431,15 @@ func (v *Volume) setSyncTriggerHook(hook func()) {
 	v.syncTriggerHook = hook
 }
 
+// setLocalUploadInitialBackoff overrides the initial retry backoff after a failed
+// BLOB_DURABILITY_LOCAL background upload (testing only).
+// Requires no locks held; acquires stagingMu.
+func (v *Volume) setLocalUploadInitialBackoff(backoff time.Duration) {
+	v.stagingMu.Lock()
+	defer v.stagingMu.Unlock()
+	v.localUploadInitialBackoff = backoff
+}
+
 // TestStagingCeiling_SyncsLargestStagedVolumesFirst verifies that when the staging ceiling is reached,
 // coalesce syncs are triggered in descending order of each volume's unuploaded staged bytes.
 // Candidate volume names are chosen so alphabetical order differs from staged byte order.
@@ -520,10 +560,15 @@ func TestStagingCeiling_ZeroLengthWriteDoesNotStage(t *testing.T) {
 // to or above the 1 MiB minimum signals the drain loop, which drains it without manual wake.
 // Requires no locks held.
 func TestStagingDrain_VolumeGrowingAboveHighWaterTriggersDrain(t *testing.T) {
+	forEachDrainBlobDurability(t, testStagingDrainVolumeGrowingAboveHighWaterTriggersDrain)
+}
+
+func testStagingDrainVolumeGrowingAboveHighWaterTriggersDrain(t *testing.T, serverOptions []ServerOption) {
 	ctx := t.Context()
 	backend := NewMemoryBackend()
 	ceilingBytes := int64(8 * 1024 * 1024)
-	server := NewTestServer(t, backend, WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10*time.Minute))
+	options := append([]ServerOption{WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10 * time.Minute)}, serverOptions...)
+	server := NewTestServer(t, backend, options...)
 
 	// Ceiling: 8 MiB (8192 KiB). High-water (75%): 6144 KiB. Low-water (50%): 4096 KiB.
 	// Step 1: 7 base volumes of 900 KiB = 6300 KiB (~76.9% of ceiling, > 6144 KiB).
@@ -569,11 +614,16 @@ func TestStagingDrain_VolumeGrowingAboveHighWaterTriggersDrain(t *testing.T) {
 // and that draining stops at 50% rather than 60% (catching a 60% low-water mutant).
 // Requires no locks held.
 func TestStagingDrain_HighAndLowWaterMarks(t *testing.T) {
+	forEachDrainBlobDurability(t, testStagingDrainHighAndLowWaterMarks)
+}
+
+func testStagingDrainHighAndLowWaterMarks(t *testing.T, serverOptions []ServerOption) {
 	ctx := t.Context()
 	backend := NewMemoryBackend()
 	ceilingBytes := int64(10 * 1024 * 1024)
 	spans := watchSpans(t)
-	server := NewTestServer(t, backend, WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10*time.Minute))
+	options := append([]ServerOption{WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10 * time.Minute)}, serverOptions...)
+	server := NewTestServer(t, backend, options...)
 
 	// Ceiling: 10 MiB (10240 KiB).
 	// High-water (75%): 7680 KiB.
@@ -625,10 +675,15 @@ func TestStagingDrain_HighAndLowWaterMarks(t *testing.T) {
 // sync cover the low-water gap, subsequent candidate volumes are not started in the same pass.
 // Requires no locks held.
 func TestStagingDrain_InFlightBytesCoverGap(t *testing.T) {
+	forEachDrainBlobDurability(t, testStagingDrainInFlightBytesCoverGap)
+}
+
+func testStagingDrainInFlightBytesCoverGap(t *testing.T, serverOptions []ServerOption) {
 	ctx := t.Context()
 	backend := newRecordingBackend(NewMemoryBackend())
 	ceilingBytes := int64(8 * 1024 * 1024)
-	server := NewTestServer(t, backend, WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10*time.Minute))
+	options := append([]ServerOption{WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10 * time.Minute)}, serverOptions...)
+	server := NewTestServer(t, backend, options...)
 
 	gateEntered := make(chan struct{}, 1)
 	gateRelease := make(chan struct{})
@@ -701,6 +756,10 @@ func (b *firstPutFailsBackend) PutObject(ctx context.Context, volumeID, key stri
 // Uses distinct candidate sizes (3500 KiB, 2600 KiB, 512 KiB).
 // Requires no locks held.
 func TestStagingDrain_FailedSyncAdvancesToNextCandidate(t *testing.T) {
+	forEachDrainBlobDurability(t, testStagingDrainFailedSyncAdvancesToNextCandidate)
+}
+
+func testStagingDrainFailedSyncAdvancesToNextCandidate(t *testing.T, serverOptions []ServerOption) {
 	ctx := t.Context()
 	volumeHighID := "test-fail-vol-high"
 	volumeMidID := "test-fail-vol-mid"
@@ -709,7 +768,8 @@ func TestStagingDrain_FailedSyncAdvancesToNextCandidate(t *testing.T) {
 		recordingBackend: newRecordingBackend(NewMemoryBackend()),
 	}
 	ceilingBytes := int64(8 * 1024 * 1024)
-	server := NewTestServer(t, backend, WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10*time.Minute))
+	options := append([]ServerOption{WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10 * time.Minute)}, serverOptions...)
+	server := NewTestServer(t, backend, options...)
 
 	var highStartCount, midStartCount atomic.Int32
 	midStarted := make(chan struct{}, 1)
@@ -720,6 +780,11 @@ func TestStagingDrain_FailedSyncAdvancesToNextCandidate(t *testing.T) {
 	// Volume Mid: 2600 KiB (succeeds)
 	// Volume High: 3500 KiB (fails first upload attempt)
 	// Total: 512 + 2600 + 3500 = 6612 KiB > 6144 KiB (high-water). Distinct sizes.
+	volumeHighPre, getErr := server.getOrCreateVolume(ctx, volumeHighID)
+	if getErr != nil {
+		t.Fatalf("getOrCreateVolume %s failed: %v", volumeHighID, getErr)
+	}
+	volumeHighPre.setLocalUploadInitialBackoff(10 * time.Minute)
 	setupTestVolume(ctx, t, server, "test-fail-vol-base", 512*1024, nil)
 	setupTestVolume(ctx, t, server, volumeMidID, 2600*1024, syncSignalHook(&midStartCount, midStarted))
 	volumeHigh := setupTestVolume(ctx, t, server, volumeHighID, 3500*1024, syncSignalHook(&highStartCount, nil))
@@ -742,8 +807,13 @@ func TestStagingDrain_FailedSyncAdvancesToNextCandidate(t *testing.T) {
 	if starts := midStartCount.Load(); starts != 1 {
 		t.Fatalf("Volume Mid started %d times in Episode 1, want exactly 1", starts)
 	}
-	if stagedHigh := volumeHigh.StagedBytes(); stagedHigh != 3500*1024 {
-		t.Fatalf("Volume High staged bytes = %d, want %d (failed data remains staged)", stagedHigh, 3500*1024)
+	remainingHigh := volumeHigh.StagedBytes() + volumeHigh.UnuploadedPackBytes()
+	if volumeHigh.BlobDurability() == pb.BlobDurability_BLOB_DURABILITY_LOCAL {
+		if remainingHigh < 3500*1024 {
+			t.Fatalf("Volume High unuploaded bytes = %d, want >= %d (failed pack remains unuploaded)", remainingHigh, 3500*1024)
+		}
+	} else if remainingHigh != 3500*1024 {
+		t.Fatalf("Volume High staged bytes = %d, want %d (failed data remains staged)", remainingHigh, 3500*1024)
 	}
 
 	// Episode 2 verification:
@@ -768,8 +838,8 @@ func TestStagingDrain_FailedSyncAdvancesToNextCandidate(t *testing.T) {
 	if starts := highStartCount.Load(); starts != 2 {
 		t.Fatalf("Volume High started %d times across two episodes, want 2 (must retry in new episode)", starts)
 	}
-	if stagedHigh := volumeHigh.StagedBytes(); stagedHigh != 0 {
-		t.Fatalf("Volume High staged bytes = %d after Episode 2, want 0", stagedHigh)
+	if remainingAfterRetry := volumeHigh.StagedBytes() + volumeHigh.UnuploadedPackBytes(); remainingAfterRetry != 0 {
+		t.Fatalf("Volume High remaining staged/unuploaded bytes = %d after Episode 2, want 0", remainingAfterRetry)
 	}
 }
 
@@ -777,6 +847,10 @@ func TestStagingDrain_FailedSyncAdvancesToNextCandidate(t *testing.T) {
 // during a drain episode, finishRealSync wakes the drain loop to continue draining remaining candidates.
 // Requires no locks held.
 func TestStagingDrain_ExternalSyncWakeContinuesDrain(t *testing.T) {
+	forEachDrainBlobDurability(t, testStagingDrainExternalSyncWakeContinuesDrain)
+}
+
+func testStagingDrainExternalSyncWakeContinuesDrain(t *testing.T, serverOptions []ServerOption) {
 	ctx := t.Context()
 	gateEntered := make(chan struct{}, 1)
 	gateRelease := make(chan struct{})
@@ -786,7 +860,8 @@ func TestStagingDrain_ExternalSyncWakeContinuesDrain(t *testing.T) {
 		gateRelease:      gateRelease,
 	}
 	ceilingBytes := int64(12 * 1024 * 1024)
-	server := NewTestServer(t, backend, WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10*time.Minute))
+	options := append([]ServerOption{WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10 * time.Minute)}, serverOptions...)
+	server := NewTestServer(t, backend, options...)
 
 	volume1ID := "test-ext-vol-1"
 	volume2ID := "test-ext-vol-2"
@@ -797,6 +872,7 @@ func TestStagingDrain_ExternalSyncWakeContinuesDrain(t *testing.T) {
 	// Ceiling: 12 MiB (12288 KiB). High-water (75%): 9216 KiB. Low-water (50%): 6144 KiB.
 	// Step 1: Stage Volume 1 (3500 KiB) below 75% high-water mark (9216 KiB).
 	volume1 := setupTestVolume(ctx, t, server, volume1ID, 3500*1024, nil)
+	volume1.setLocalUploadInitialBackoff(10 * time.Minute)
 
 	volume1SyncErr := make(chan error, 1)
 	// Start Volume 1 external sync, parking it in the upload gate.
@@ -820,17 +896,21 @@ func TestStagingDrain_ExternalSyncWakeContinuesDrain(t *testing.T) {
 
 	// Step 3: Release upload gate so Volume 1 external sync finishes with failure (firstPutFailsBackend).
 	// Because Volume 1 failed, 0 bytes are freed and total staged remains 9600 KiB > 6144 KiB (low-water mark).
-	// finishRealSync must wake the drain loop, which then selects Volume 2 (3600 KiB > 3500 KiB)
-	// and triggers its drain sync with no further write.
+	// finishRealSync (or runLocalPackUploadLoop on LOCAL) must wake the drain loop, which then selects
+	// Volume 2 (3600 KiB > 3500 KiB) and triggers its drain sync with no further write.
 	close(gateRelease)
 
 	select {
 	case err := <-volume1SyncErr:
-		if err == nil || !strings.Contains(err.Error(), "injected backend upload error") {
+		if volume1.BlobDurability() == pb.BlobDurability_BLOB_DURABILITY_LOCAL {
+			if err != nil {
+				t.Fatalf("expected Volume 1 local sync to return nil, got: %v", err)
+			}
+		} else if err == nil || !strings.Contains(err.Error(), "injected backend upload error") {
 			t.Fatalf("expected Volume 1 sync to fail with injected upload error, got: %v", err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for Volume 1 sync to complete with error")
+		t.Fatal("timed out waiting for Volume 1 sync to complete")
 	}
 
 	select {
@@ -851,6 +931,10 @@ func TestStagingDrain_ExternalSyncWakeContinuesDrain(t *testing.T) {
 // fails, and total then rises above the high-water mark, the failed volume is retried in the new episode.
 // Requires no locks held.
 func TestStagingDrain_FailedSyncAfterEpisodeEndsDoesNotStaleSkip(t *testing.T) {
+	forEachDrainBlobDurability(t, testStagingDrainFailedSyncAfterEpisodeEndsDoesNotStaleSkip)
+}
+
+func testStagingDrainFailedSyncAfterEpisodeEndsDoesNotStaleSkip(t *testing.T, serverOptions []ServerOption) {
 	ctx := t.Context()
 	volumeHighID := "test-stale-vol-high"
 	volumeMidID := "test-stale-vol-mid"
@@ -865,7 +949,8 @@ func TestStagingDrain_FailedSyncAfterEpisodeEndsDoesNotStaleSkip(t *testing.T) {
 
 	ceilingBytes := int64(8 * 1024 * 1024)
 	spans := watchSpans(t)
-	server := NewTestServer(t, backend, WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10*time.Minute))
+	options := append([]ServerOption{WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10 * time.Minute)}, serverOptions...)
+	server := NewTestServer(t, backend, options...)
 
 	// Ceiling: 8 MiB (8192 KiB). High-water (75%): 6144 KiB. Low-water (50%): 4096 KiB.
 	// Step 1: Drain-started sync on the largest volume is gated:
@@ -874,6 +959,11 @@ func TestStagingDrain_FailedSyncAfterEpisodeEndsDoesNotStaleSkip(t *testing.T) {
 	// Volume High: 3500 KiB (gated, largest).
 	// Total = 512 + 2600 + 3500 = 6612 KiB > 6144 KiB (high-water mark).
 	var highStartCount atomic.Int32
+	volumeHighPre, getErr := server.getOrCreateVolume(ctx, volumeHighID)
+	if getErr != nil {
+		t.Fatalf("getOrCreateVolume %s failed: %v", volumeHighID, getErr)
+	}
+	volumeHighPre.setLocalUploadInitialBackoff(10 * time.Minute)
 	setupTestVolume(ctx, t, server, "test-stale-vol-base", 512*1024, nil)
 	volumeMid := setupTestVolume(ctx, t, server, volumeMidID, 2600*1024, nil)
 	volumeHigh := setupTestVolume(ctx, t, server, volumeHighID, 3500*1024, syncSignalHook(&highStartCount, nil))
@@ -888,6 +978,7 @@ func TestStagingDrain_FailedSyncAfterEpisodeEndsDoesNotStaleSkip(t *testing.T) {
 		t.Fatalf("Volume Mid sync failed: %v", syncErr)
 	}
 	waitStagedAtOrBelow(t, server, 4096*1024)
+	wakeAndAwaitPass(t, server)
 
 	// Step 3: Total sits strictly between the marks (5512 KiB), and the gated sync fails:
 	// Stage 1500 KiB so total is strictly between low-water (4096 KiB) and high-water (6144 KiB).
@@ -921,8 +1012,8 @@ func TestStagingDrain_FailedSyncAfterEpisodeEndsDoesNotStaleSkip(t *testing.T) {
 	if starts := highStartCount.Load(); starts != 2 {
 		t.Fatalf("Volume High started %d times across two episodes, want 2 (must not be stale-skipped)", starts)
 	}
-	if stagedHigh := volumeHigh.StagedBytes(); stagedHigh != 0 {
-		t.Fatalf("Volume High staged bytes = %d after retry, want 0", stagedHigh)
+	if remainingAfterRetry := volumeHigh.StagedBytes() + volumeHigh.UnuploadedPackBytes(); remainingAfterRetry != 0 {
+		t.Fatalf("Volume High remaining staged/unuploaded bytes = %d after retry, want 0", remainingAfterRetry)
 	}
 }
 
@@ -1026,11 +1117,16 @@ func (b *tokenGateBackend) PutObject(ctx context.Context, volumeID, key string, 
 // in order of staged bytes and no fifth; releasing one starts exactly one more; and the test fails
 // if the limit is removed or raised. Driven entirely by signals with no sleeps.
 func TestStagingDrain_AtMostFourSyncsAtOnce(t *testing.T) {
+	forEachDrainBlobDurability(t, testStagingDrainAtMostFourSyncsAtOnce)
+}
+
+func testStagingDrainAtMostFourSyncsAtOnce(t *testing.T, serverOptions []ServerOption) {
 	ctx := t.Context()
 	backend := newTokenGateBackend(NewMemoryBackend())
 	ceilingBytes := int64(32 * 1024 * 1024)
 	spans := watchSpans(t)
-	server := NewTestServer(t, backend, WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10*time.Minute))
+	options := append([]ServerOption{WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10 * time.Minute)}, serverOptions...)
+	server := NewTestServer(t, backend, options...)
 
 	// Ceiling: 32 MiB (32768 KiB). High-water (75%): 24576 KiB. Low-water (50%): 16384 KiB.
 	// Minimum eligible for background drain: 1 MiB (1024 KiB).
@@ -1157,10 +1253,15 @@ func TestStagingDrain_AtMostFourSyncsAtOnce(t *testing.T) {
 // the drain concurrency limit of four, so the drain still starts four syncs of its own while
 // external syncs are running. Driven entirely by signals with no sleeps.
 func TestStagingDrain_ExternalSyncsDoNotCountTowardLimit(t *testing.T) {
+	forEachDrainBlobDurability(t, testStagingDrainExternalSyncsDoNotCountTowardLimit)
+}
+
+func testStagingDrainExternalSyncsDoNotCountTowardLimit(t *testing.T, serverOptions []ServerOption) {
 	ctx := t.Context()
 	backend := newTokenGateBackend(NewMemoryBackend())
 	ceilingBytes := int64(32 * 1024 * 1024)
-	server := NewTestServer(t, backend, WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10*time.Minute))
+	options := append([]ServerOption{WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10 * time.Minute)}, serverOptions...)
+	server := NewTestServer(t, backend, options...)
 
 	// Ceiling: 32 MiB (32768 KiB). High-water (75%): 24576 KiB. Low-water (50%): 16384 KiB.
 	// Minimum eligible for background drain: 1 MiB (1024 KiB).
