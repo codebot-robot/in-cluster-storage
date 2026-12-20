@@ -267,6 +267,11 @@ type Volume struct {
 	inodeContentGen map[uint64]uint64
 	contentGenEpoch uint64
 
+	// exclusiveLeaseTTL configures the lease duration for exclusive-local holds on this volume.
+	// Immutable after construction; defaults to defaultExclusiveLeaseTTL when <= 0.
+	exclusiveLeaseTTL time.Duration
+	exclusiveHold     exclusiveHoldState
+
 	stream   walclient.Stream
 	streamID uuid.UUID
 
@@ -492,6 +497,13 @@ func WithMetadataCacheDisabled(disabled bool) VolumeOption {
 func WithMaxUnappliedBytes(maxBytes int64) VolumeOption {
 	return func(v *Volume) {
 		v.viewOpts = append(v.viewOpts, view.WithOverlayMaxBytes(maxBytes))
+	}
+}
+
+// WithVolumeExclusiveLeaseTTL configures the lease duration for exclusive-local holds on this volume.
+func WithVolumeExclusiveLeaseTTL(ttl time.Duration) VolumeOption {
+	return func(v *Volume) {
+		v.exclusiveLeaseTTL = ttl
 	}
 }
 
@@ -1499,6 +1511,7 @@ var metadataStreamTypes = []metadataStreamType{
 	{message: &pb.Content{}, keyFields: []int32{1}},
 	{message: &pb.VolumeStats{}, keyFields: []int32{1}},
 	{message: &pb.XAttr{}, keyFields: pb.XAttrPrimaryKey.FieldNumbers()},
+	{message: &pb.ExclusiveHold{}, keyFields: pb.ExclusiveHoldPrimaryKey.FieldNumbers()},
 }
 
 func registerMetadataTypes(writer *sds.Writer) error {
@@ -2473,6 +2486,8 @@ func (v *Volume) scanLimitSQLiteRowsLocked(ctx context.Context, tx *sds.Tx, type
 				pk = pb.FileChunkPrimaryKey
 			case "objectfs.v1alpha1.XAttr":
 				pk = pb.XAttrPrimaryKey
+			case ExclusiveHoldTypeName:
+				pk = pb.ExclusiveHoldPrimaryKey
 			}
 			if pk != nil {
 				k, err := pk.Extract(msg)
@@ -6583,12 +6598,19 @@ func (v *Volume) initLiveStatsLocked() {
 	v.liveStats = &pb.VolumeStats{Name: VolumeStatsRowName}
 }
 
-func (v *Volume) rebuildRestoreSnapshot(ctx context.Context, oldIdx sds.LocalIndex, ptr *sdsv1.SnapshotPointer, seq uint64, highestReplayedIno uint64) (sds.LocalIndex, error) {
+func (v *Volume) rebuildRestoreSnapshot(ctx context.Context, oldIdx sds.LocalIndex, ptr *sdsv1.SnapshotPointer, seq uint64, highestReplayedIno uint64, preservedHold *pb.ExclusiveHold) (sds.LocalIndex, error) {
 	if oldIdx != nil {
 		statsPK := sds.NewKeyFromBytes([]byte(VolumeStatsRowName))
 		if msg, ok, sErr := oldIdx.Get(ctx, VolumeStatsTypeName, statsPK); sErr == nil && ok && msg != nil {
 			if vs, ok := msg.(*pb.VolumeStats); ok && vs != nil && vs.GetMaxIno() > highestReplayedIno {
 				highestReplayedIno = vs.GetMaxIno()
+			}
+		}
+		if preservedHold == nil {
+			if message, ok, holdError := oldIdx.Get(ctx, ExclusiveHoldTypeName, pb.ExclusiveHoldKey(v.volumeID)); holdError == nil && ok && message != nil {
+				if holdRow, ok := message.(*pb.ExclusiveHold); ok && holdRow != nil {
+					preservedHold = proto.CloneOf(holdRow)
+				}
 			}
 		}
 		if err := oldIdx.Close(); err != nil {
@@ -6654,6 +6676,12 @@ func (v *Volume) rebuildRestoreSnapshot(ctx context.Context, oldIdx sds.LocalInd
 		}
 		return nil, err
 	}
+	if err := v.preserveExclusiveHoldInIndexLocked(ctx, restoredIdx, seq, preservedHold); err != nil {
+		if closeError := restoredIdx.Close(); closeError != nil {
+			return nil, fmt.Errorf("%v (and close failed: %w)", err, closeError)
+		}
+		return nil, err
+	}
 	return restoredIdx, nil
 }
 
@@ -6661,6 +6689,10 @@ func (v *Volume) applyRestoreRecordLocked(ctx context.Context, ptr *sdsv1.Snapsh
 	var curHigh uint64
 	if highestReplayedIno != nil {
 		curHigh = *highestReplayedIno
+	}
+	preRestoreHold, err := v.readExclusiveHoldRowLocked(ctx)
+	if err != nil {
+		return err
 	}
 	var oldIdx sds.LocalIndex
 	if v.metadataView != nil {
@@ -6670,7 +6702,7 @@ func (v *Volume) applyRestoreRecordLocked(ctx context.Context, ptr *sdsv1.Snapsh
 		}
 		v.metadataView = nil
 	}
-	restoredIdx, err := v.rebuildRestoreSnapshot(ctx, oldIdx, ptr, seq, curHigh)
+	restoredIdx, err := v.rebuildRestoreSnapshot(ctx, oldIdx, ptr, seq, curHigh, preRestoreHold)
 	if err != nil {
 		return err
 	}
@@ -6825,7 +6857,7 @@ func (v *Volume) rebuildIndex(ctx context.Context) (sds.LocalIndex, uint64, erro
 			rec, decErr := dec.Decode(payload)
 			if decErr == nil && rec.TypeID == record.TypeIDSnapshotPointer {
 				if ptr, ok := rec.Message.(*sdsv1.SnapshotPointer); ok && ptr != nil && ptr.GetRestoredFrom() != "" {
-					newIdx, err := v.rebuildRestoreSnapshot(ctx, rebuiltIdx, ptr, seq, highestReplayedIno)
+					newIdx, err := v.rebuildRestoreSnapshot(ctx, rebuiltIdx, ptr, seq, highestReplayedIno, nil)
 					if err != nil {
 						return nil, 0, err
 					}
@@ -6872,7 +6904,7 @@ func (v *Volume) rebuildIndex(ctx context.Context) (sds.LocalIndex, uint64, erro
 		r, decErr := dec.Decode(rec.Payload)
 		if decErr == nil && r.TypeID == record.TypeIDSnapshotPointer {
 			if ptr, ok := r.Message.(*sdsv1.SnapshotPointer); ok && ptr != nil && ptr.GetRestoredFrom() != "" {
-				newIdx, err := v.rebuildRestoreSnapshot(ctx, rebuiltIdx, ptr, rec.StreamSeq, highestReplayedIno)
+				newIdx, err := v.rebuildRestoreSnapshot(ctx, rebuiltIdx, ptr, rec.StreamSeq, highestReplayedIno, nil)
 				if err != nil {
 					return nil, 0, err
 				}
@@ -7343,6 +7375,9 @@ func (v *Volume) loadFromBackendMetadataLocked(ctx context.Context) error {
 
 	if err := v.initNextInodeFromStatsLocked(ctx, highestReplayedIno); err != nil {
 		return fmt.Errorf("failed to initialize next inode from stats: %w", err)
+	}
+	if err := v.loadExclusiveHoldLocked(ctx); err != nil {
+		return fmt.Errorf("failed to load exclusive hold state: %w", err)
 	}
 	v.assertStatsMatchLocked("after loadFromBackendMetadataLocked")
 	return nil
@@ -7915,6 +7950,10 @@ func (v *Volume) writeRestoreRecord(ctx context.Context, snapshotName string) (*
 	if v.nextInode > preRestoreMaxIno {
 		preRestoreMaxIno = v.nextInode
 	}
+	preRestoreHold, err := v.readExclusiveHoldRowLocked(ctx)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to read exclusive hold before restore: %w", err)
+	}
 
 	restorePtr := &sdsv1.SnapshotPointer{
 		Position:     targetPtr.GetPosition(),
@@ -7952,7 +7991,7 @@ func (v *Volume) writeRestoreRecord(ctx context.Context, snapshotName string) (*
 		v.metadataView = nil
 	}
 
-	restoredIdx, err := v.rebuildRestoreSnapshot(ctx, oldIdx, restorePtr, restoreSeq, preRestoreMaxIno)
+	restoredIdx, err := v.rebuildRestoreSnapshot(ctx, oldIdx, restorePtr, restoreSeq, preRestoreMaxIno, preRestoreHold)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to restore snapshot %q: %w", snapshotName, err)
 	}
@@ -8067,10 +8106,21 @@ func (v *Volume) InitFromSnapshot(ctx context.Context, sourceVolumeID, snapshotN
 		return err
 	}
 
+	if err := v.clearExclusiveHoldRowsLocked(ctx, restoredIndex); err != nil {
+		if closeError := restoredIndex.Close(); closeError != nil {
+			return fmt.Errorf("failed to clear exclusive hold rows (%v) and close failed: %w", err, closeError)
+		}
+		return err
+	}
+
 	if err := v.initMetadataViewLocked(ctx, restoredIndex); err != nil {
 		return fmt.Errorf("failed to init metadata view from restored snapshot: %w", err)
 	}
 	v.lastCommitSeq.Store(0)
+
+	v.exclusiveHold.mu.Lock()
+	v.exclusiveHold.resetLocked()
+	v.exclusiveHold.mu.Unlock()
 
 	v.metadataView.ClearCache()
 	v.initLiveStatsLocked()

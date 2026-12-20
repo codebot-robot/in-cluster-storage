@@ -99,6 +99,7 @@ func TestVolumeMetadataPinnedTypeIDs(t *testing.T) {
 		{name: "objectfs.v1alpha1.Content", id: 19},
 		{name: "objectfs.v1alpha1.VolumeStats", id: 20},
 		{name: "objectfs.v1alpha1.XAttr", id: 21},
+		{name: "objectfs.v1alpha1.ExclusiveHold", id: 22},
 	}
 
 	for _, tc := range expectedPinned {
@@ -120,9 +121,9 @@ func TestVolumeMetadataPinnedTypeIDs(t *testing.T) {
 	}
 
 	// Verify all registered types: pinned types must have their exact IDs,
-	// and any future additions must be appended after XAttr (ID >= 22).
+	// and any future additions must be appended after ExclusiveHold (ID >= 23).
 	for _, def := range reg.Export().GetTypes() {
-		if def.GetId() <= 21 {
+		if def.GetId() <= 22 {
 			var found bool
 			for _, tc := range expectedPinned {
 				if tc.id == def.GetId() && tc.name == def.GetName() {
@@ -131,10 +132,10 @@ func TestVolumeMetadataPinnedTypeIDs(t *testing.T) {
 				}
 			}
 			if !found {
-				t.Errorf("unexpected type ID %d (%q) in pinned range [16..21]", def.GetId(), def.GetName())
+				t.Errorf("unexpected type ID %d (%q) in pinned range [16..22]", def.GetId(), def.GetName())
 			}
-		} else if def.GetId() < 22 {
-			t.Errorf("new table %q must be appended with ID >= 22, got %d", def.GetName(), def.GetId())
+		} else if def.GetId() < 23 {
+			t.Errorf("new table %q must be appended with ID >= 23, got %d", def.GetName(), def.GetId())
 		}
 	}
 

@@ -421,6 +421,7 @@ func newVolumesDescribeCommand(opts *options) *cobra.Command {
 				println("Exclusive Hold:")
 				printf("  Holder Node:  %s\n", hold.GetNodeId())
 				printf("  Mount ID:     %s\n", hold.GetMountId())
+				printf("  Generation:   %d\n", hold.GetGeneration())
 				if hold.GetAcquiredAt() != nil {
 					printf("  Acquired:     %s\n", hold.GetAcquiredAt().AsTime().Format(time.RFC3339))
 				}

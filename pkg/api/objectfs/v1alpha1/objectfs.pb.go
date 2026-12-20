@@ -5544,12 +5544,15 @@ func (x *AckCheckpointResponse) GetError() int32 {
 }
 
 type ExclusiveHold struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	VolumeId      string                 `protobuf:"bytes,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
-	NodeId        string                 `protobuf:"bytes,2,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	MountId       string                 `protobuf:"bytes,3,opt,name=mount_id,json=mountId,proto3" json:"mount_id,omitempty"`
-	AcquiredAt    *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=acquired_at,json=acquiredAt,proto3" json:"acquired_at,omitempty"`
-	LeaseExpiry   *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=lease_expiry,json=leaseExpiry,proto3" json:"lease_expiry,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	VolumeId   string                 `protobuf:"bytes,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
+	NodeId     string                 `protobuf:"bytes,2,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	MountId    string                 `protobuf:"bytes,3,opt,name=mount_id,json=mountId,proto3" json:"mount_id,omitempty"`
+	AcquiredAt *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=acquired_at,json=acquiredAt,proto3" json:"acquired_at,omitempty"`
+	// RPC-only: populated from live controller state; never persisted to the metadata stream.
+	LeaseExpiry *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=lease_expiry,json=leaseExpiry,proto3" json:"lease_expiry,omitempty"`
+	// Monotonically increasing generation issued by the controller on each new hold acquisition or takeover.
+	Generation    uint64 `protobuf:"varint,6,opt,name=generation,proto3" json:"generation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5617,6 +5620,13 @@ func (x *ExclusiveHold) GetLeaseExpiry() *timestamppb.Timestamp {
 		return x.LeaseExpiry
 	}
 	return nil
+}
+
+func (x *ExclusiveHold) GetGeneration() uint64 {
+	if x != nil {
+		return x.Generation
+	}
+	return 0
 }
 
 type AcquireExclusiveRequest struct {
@@ -7142,14 +7152,18 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"request_id\x18\x02 \x01(\tR\trequestId\x12'\n" +
 	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\"-\n" +
 	"\x15AckCheckpointResponse\x12\x14\n" +
-	"\x05error\x18\x01 \x01(\x05R\x05error\"\xdc\x01\n" +
+	"\x05error\x18\x01 \x01(\x05R\x05error\"\x85\x02\n" +
 	"\rExclusiveHold\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x17\n" +
 	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x12\x19\n" +
 	"\bmount_id\x18\x03 \x01(\tR\amountId\x12;\n" +
 	"\vacquired_at\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
 	"acquiredAt\x12=\n" +
-	"\flease_expiry\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\vleaseExpiry\"j\n" +
+	"\flease_expiry\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\vleaseExpiry\x12\x1e\n" +
+	"\n" +
+	"generation\x18\x06 \x01(\x04R\n" +
+	"generation:\a\x82\xb5\x18\x03\n" +
+	"\x01\x01\"j\n" +
 	"\x17AcquireExclusiveRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x17\n" +
 	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x12\x19\n" +

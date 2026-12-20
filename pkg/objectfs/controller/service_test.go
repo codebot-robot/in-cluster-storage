@@ -7151,6 +7151,9 @@ func TestExclusiveHold_AcquireRenewRelease(t *testing.T) {
 	if acqResp.GetHold().GetNodeId() != "node-1" || acqResp.GetHold().GetMountId() != "/mnt/target1" {
 		t.Fatalf("Unexpected hold in response: %v", acqResp.GetHold())
 	}
+	if acqResp.GetHold().GetGeneration() != 1 {
+		t.Fatalf("Expected generation 1 on first acquire, got %d", acqResp.GetHold().GetGeneration())
+	}
 	initialExpiry := acqResp.GetHold().GetLeaseExpiry().AsTime()
 
 	// 3. Re-acquire by same node/mount (idempotent)
@@ -7161,6 +7164,9 @@ func TestExclusiveHold_AcquireRenewRelease(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("Idempotent AcquireExclusive failed: %v", err)
+	}
+	if reacqResp.GetHold().GetGeneration() != 1 {
+		t.Fatalf("Expected idempotent re-acquire to keep generation 1, got %d", reacqResp.GetHold().GetGeneration())
 	}
 	if !reacqResp.GetHold().GetLeaseExpiry().AsTime().After(initialExpiry) && !reacqResp.GetHold().GetLeaseExpiry().AsTime().Equal(initialExpiry) {
 		t.Fatalf("Expected lease to be extended or equal, was %v vs %v", reacqResp.GetHold().GetLeaseExpiry().AsTime(), initialExpiry)
@@ -7175,7 +7181,7 @@ func TestExclusiveHold_AcquireRenewRelease(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RenewExclusive failed: %v", err)
 	}
-	if renewResp.GetHold().GetNodeId() != "node-1" {
+	if renewResp.GetHold().GetNodeId() != "node-1" || renewResp.GetHold().GetGeneration() != 1 {
 		t.Fatalf("Unexpected renew hold: %v", renewResp.GetHold())
 	}
 
@@ -7184,8 +7190,8 @@ func TestExclusiveHold_AcquireRenewRelease(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetExclusiveHold failed: %v", err)
 	}
-	if getResp.GetHold() == nil || getResp.GetHold().GetNodeId() != "node-1" {
-		t.Fatalf("Expected active hold for node-1, got: %v", getResp.GetHold())
+	if getResp.GetHold() == nil || getResp.GetHold().GetNodeId() != "node-1" || getResp.GetHold().GetGeneration() != 1 {
+		t.Fatalf("Expected active hold for node-1 at generation 1, got: %v", getResp.GetHold())
 	}
 
 	// 6. Release hold
@@ -7291,13 +7297,16 @@ func TestExclusiveHold_LeaseExpiry(t *testing.T) {
 	volumeID := "test-expiry-vol"
 
 	// Node 1 acquires hold
-	_, err := server.AcquireExclusive(ctx, &pb.AcquireExclusiveRequest{
+	firstAcquire, err := server.AcquireExclusive(ctx, &pb.AcquireExclusiveRequest{
 		VolumeId: volumeID,
 		NodeId:   "node-1",
 		MountId:  "/mnt/target1",
 	})
 	if err != nil {
 		t.Fatalf("AcquireExclusive failed: %v", err)
+	}
+	if firstAcquire.GetHold().GetGeneration() != 1 {
+		t.Fatalf("Expected initial generation 1, got %d", firstAcquire.GetHold().GetGeneration())
 	}
 
 	// Node 2 rejected immediately
@@ -7322,8 +7331,8 @@ func TestExclusiveHold_LeaseExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AcquireExclusive by node-2 failed after lease expiry: %v", err)
 	}
-	if acqResp2.GetHold().GetNodeId() != "node-2" {
-		t.Fatalf("Expected node-2 to be holder, got: %v", acqResp2.GetHold())
+	if acqResp2.GetHold().GetNodeId() != "node-2" || acqResp2.GetHold().GetGeneration() != 2 {
+		t.Fatalf("Expected node-2 at generation 2, got: %v", acqResp2.GetHold())
 	}
 }
 
@@ -8089,12 +8098,13 @@ func TestMetadataStreamRegisteredTypeIDs(t *testing.T) {
 	defer vol.Close()
 
 	expected := map[string]uint32{
-		"objectfs.v1alpha1.Inode":       16,
-		"objectfs.v1alpha1.DirEntry":    17,
-		"objectfs.v1alpha1.FileChunk":   18,
-		"objectfs.v1alpha1.Content":     19,
-		"objectfs.v1alpha1.VolumeStats": 20,
-		"objectfs.v1alpha1.XAttr":       21,
+		"objectfs.v1alpha1.Inode":         16,
+		"objectfs.v1alpha1.DirEntry":      17,
+		"objectfs.v1alpha1.FileChunk":     18,
+		"objectfs.v1alpha1.Content":       19,
+		"objectfs.v1alpha1.VolumeStats":   20,
+		"objectfs.v1alpha1.XAttr":         21,
+		"objectfs.v1alpha1.ExclusiveHold": 22,
 	}
 
 	reg := vol.metadataStream.Registry()

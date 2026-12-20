@@ -778,6 +778,9 @@ func TestVolumesDescribeCommand(t *testing.T) {
 	if !strings.Contains(out, "Mount ID:     /var/lib/kubelet/pods/uuid-1/volumes/mount") {
 		t.Errorf("expected mount ID in output, got: %s", out)
 	}
+	if !strings.Contains(out, "Generation:   1") {
+		t.Errorf("expected generation 1 in output, got: %s", out)
+	}
 	if !strings.Contains(out, "Lease Expiry:") {
 		t.Errorf("expected lease expiry in output, got: %s", out)
 	}
@@ -798,6 +801,26 @@ func TestVolumesDescribeCommand(t *testing.T) {
 	}
 	if !strings.Contains(out, "Exclusive Hold: none") {
 		t.Errorf("expected 'Exclusive Hold: none' after release, got: %s", out)
+	}
+
+	// 5. Re-acquire hold and verify describe displays incremented generation
+	_, err = server.AcquireExclusive(t.Context(), &pb.AcquireExclusiveRequest{
+		VolumeId: volumeID,
+		NodeId:   "node-worker-2",
+		MountId:  "/var/lib/kubelet/pods/uuid-2/volumes/mount",
+	})
+	if err != nil {
+		t.Fatalf("second AcquireExclusive failed: %v", err)
+	}
+	out, err = executeCommand("--server", serverAddr, "volumes", "describe", volumeID)
+	if err != nil {
+		t.Fatalf("volumes describe after second acquire failed: %v", err)
+	}
+	if !strings.Contains(out, "Holder Node:  node-worker-2") {
+		t.Errorf("expected second holder node in output, got: %s", out)
+	}
+	if !strings.Contains(out, "Generation:   2") {
+		t.Errorf("expected generation 2 in output, got: %s", out)
 	}
 }
 

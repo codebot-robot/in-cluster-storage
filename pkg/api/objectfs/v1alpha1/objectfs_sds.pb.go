@@ -21,6 +21,19 @@ func VolumeInfoKey(volumeId string) sdskey.Key {
 	return sdskey.NewKeyFromBytes(encoded)
 }
 
+// ExclusiveHoldPrimaryKey is the SDS primary key definition for ExclusiveHold.
+var ExclusiveHoldPrimaryKey = sdskey.NewPrimaryKey(1)
+
+// ExclusiveHoldKey builds the canonical SDS primary key for ExclusiveHold.
+func ExclusiveHoldKey(volumeId string) sdskey.Key {
+	encoded := make([]byte, 0, 1+protowire.SizeBytes(len(volumeId)))
+	if volumeId != "" {
+		encoded = protowire.AppendTag(encoded, 1, protowire.BytesType)
+		encoded = protowire.AppendString(encoded, volumeId)
+	}
+	return sdskey.NewKeyFromBytes(encoded)
+}
+
 // InodePrimaryKey is the SDS primary key definition for Inode.
 var InodePrimaryKey = sdskey.NewPrimaryKey(1)
 
