@@ -71,7 +71,7 @@ var (
 	ErrInvalidSnapshotName = errors.New("invalid snapshot name")
 	// ErrSnapshotObjectMissing indicates that a snapshot exists in the catalogue but its snapshot object is missing.
 	ErrSnapshotObjectMissing = errors.New("snapshot object missing")
-	// ErrSnapshotUnsupported indicates that snapshots are not supported on a volume (for example, BLOB_DURABILITY_NONE volumes).
+	// ErrSnapshotUnsupported indicates that snapshots are not supported on a volume.
 	ErrSnapshotUnsupported = fmt.Errorf("snapshots are not supported: %w", syscall.ENOTSUP)
 )
 
@@ -180,7 +180,8 @@ const (
 	packUploaded
 	packFailed
 	// packLocalOnly marks a sealed pack registered locally on a BLOB_DURABILITY_NONE
-	// volume; it is never uploaded to object storage or evicted by the pack cache evictor.
+	// volume; it is not evicted by the pack cache evictor and stays local unless an
+	// explicit CreateSnapshot uploads it to object storage (transitioning it to packUploaded).
 	packLocalOnly
 )
 
@@ -1942,43 +1943,81 @@ func (v *Volume) registerSealedPackInBlobStoreLocked(info *packInfo, sealedPackK
 	v.blobStore.RegisterLocalPack(sealedPackKey, info.pack.Entries(), info.pack)
 }
 
-func (v *Volume) registerLocalPackFile(ctx context.Context, packID uint64) error {
+func (v *Volume) acquireLocalRegister(ctx context.Context, packID uint64) (*blob.IncrementalPack, bool, error) {
 	v.stagingMu.Lock()
-	if v.stagingClosed {
-		v.stagingMu.Unlock()
-		return ErrVolumeStopping
+	defer v.stagingMu.Unlock()
+	for {
+		if v.stagingClosed {
+			return nil, false, ErrVolumeStopping
+		}
+		info, ok := v.packs[packID]
+		if !ok || info == nil || info.pack == nil || info.state == packLocalOnly || info.state == packUploaded {
+			return nil, false, nil
+		}
+		if !info.localPersisting {
+			info.localPersisting = true
+			return info.pack, true, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		if err := v.uploadContext.Err(); err != nil {
+			return nil, false, err
+		}
+		v.syncCond.Wait()
 	}
-	info, ok := v.packs[packID]
-	if !ok || info == nil || info.pack == nil {
-		v.stagingMu.Unlock()
-		return fmt.Errorf("pack %d not found", packID)
+}
+
+func (v *Volume) registerLocalPackFile(ctx context.Context, packID uint64) error {
+	defer v.watchSyncCancel(ctx)()
+
+	pack, acquired, err := v.acquireLocalRegister(ctx, packID)
+	if err != nil || !acquired {
+		return err
 	}
-	pack := info.pack
-	v.stagingMu.Unlock()
+
+	releaseLocalPersisting := func() {
+		v.stagingMu.Lock()
+		if info, ok := v.packs[packID]; ok && info != nil {
+			info.localPersisting = false
+		}
+		v.syncCond.Broadcast()
+		v.stagingMu.Unlock()
+	}
 
 	if err := pack.Seal(ctx); err != nil {
+		releaseLocalPersisting()
 		return fmt.Errorf("failed sealing local pack %d: %w", packID, err)
 	}
 	prepared, err := v.prepareSealedPack(packID, pb.BlobDurability_BLOB_DURABILITY_NONE)
 	if err != nil {
+		releaseLocalPersisting()
 		return err
 	}
 	errutil.CloseAndLog(prepared.file, "pack file")
 
 	v.stagingMu.Lock()
 	if v.stagingClosed {
+		if info, ok := v.packs[packID]; ok && info != nil {
+			info.localPersisting = false
+		}
+		v.syncCond.Broadcast()
 		v.stagingMu.Unlock()
 		return ErrVolumeStopping
 	}
-	info, ok = v.packs[packID]
-	if !ok || info.pack == nil {
+	info, ok := v.packs[packID]
+	if !ok || info == nil || info.pack == nil {
+		v.syncCond.Broadcast()
 		v.stagingMu.Unlock()
-		return fmt.Errorf("pack %d not found", packID)
+		return nil
 	}
 	v.registerSealedPackInBlobStoreLocked(info, prepared.packKey)
-	info.state = packLocalOnly
+	if info.state != packUploaded {
+		info.state = packLocalOnly
+	}
 	info.key = prepared.packKey
 	info.uploadError = nil
+	info.localPersisting = false
 	packBytes := info.pack.ByteSize()
 	packEntries := info.pack.Count()
 	v.syncCond.Broadcast()
@@ -6256,6 +6295,91 @@ func (v *Volume) pendingLocalPackIDsLocked() []uint64 {
 	return packIDs
 }
 
+// unuploadedNonePackIDsLocked returns sorted pack IDs of all non-active packs
+// on a BLOB_DURABILITY_NONE volume that have not yet reached packUploaded.
+// Requires v.stagingMu held.
+func (v *Volume) unuploadedNonePackIDsLocked() []uint64 {
+	var packIDs []uint64
+	for packID, info := range v.packs {
+		if info == nil || info.pack == nil {
+			continue
+		}
+		if v.activePack != nil && packID == v.activePackID {
+			continue
+		}
+		if info.state == packUploaded {
+			continue
+		}
+		packIDs = append(packIDs, packID)
+	}
+	sort.Slice(packIDs, func(i, j int) bool {
+		return packIDs[i] < packIDs[j]
+	})
+	return packIDs
+}
+
+// uploadNonePacksForSnapshot seals (if still registering asynchronously) and
+// synchronously uploads the given BLOB_DURABILITY_NONE packs to object storage
+// so that a published snapshot is self-contained in object storage. On failure
+// or context cancellation, unuploaded packs remain packLocalOnly on disk and no
+// background retry loop is started.
+// Requires v.snapshotMu held and neither v.mu nor v.stagingMu held.
+func (v *Volume) uploadNonePacksForSnapshot(ctx context.Context, packIDs []uint64) error {
+	if len(packIDs) == 0 || v.blobStore == nil {
+		return nil
+	}
+
+	v.stagingMu.Lock()
+	if v.stagingClosed {
+		v.stagingMu.Unlock()
+		return ErrVolumeStopping
+	}
+	uploadContext := v.uploadContext
+	v.uploadWaitGroup.Add(1)
+	v.stagingMu.Unlock()
+	defer v.uploadWaitGroup.Done()
+
+	for _, packID := range packIDs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := uploadContext.Err(); err != nil {
+			return err
+		}
+
+		if err := v.registerLocalPackFile(ctx, packID); err != nil {
+			return fmt.Errorf("failed sealing local pack %d before snapshot: %w", packID, err)
+		}
+
+		v.stagingMu.Lock()
+		if v.stagingClosed {
+			v.stagingMu.Unlock()
+			return ErrVolumeStopping
+		}
+		info, ok := v.packs[packID]
+		alreadyUploaded := !ok || info == nil || info.pack == nil || info.state == packUploaded
+		v.stagingMu.Unlock()
+		if alreadyUploaded {
+			continue
+		}
+
+		select {
+		case v.uploadSemaphore <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-uploadContext.Done():
+			return uploadContext.Err()
+		}
+
+		_, uploadErr := v.uploadPackFile(ctx, packID, pb.BlobDurability_BLOB_DURABILITY_NONE)
+		<-v.uploadSemaphore
+		if uploadErr != nil {
+			return fmt.Errorf("failed uploading local pack %d before snapshot: %w", packID, uploadErr)
+		}
+	}
+	return nil
+}
+
 // waitForLocalPackUploads waits until every pack in packIDs has reached
 // packUploaded in object storage (or been evicted after upload), respecting
 // ctx cancellation/deadline and volume close. When stopOnAttemptFailure is true,
@@ -8317,7 +8441,7 @@ func (v *Volume) FlushToBackend(ctx context.Context) error {
 	v.snapshotMu.Lock()
 	defer v.snapshotMu.Unlock()
 
-	if err := v.lockForSnapshotPublishLocked(ctx); err != nil {
+	if err := v.lockForSnapshotPublishLocked(ctx, false); err != nil {
 		return err
 	}
 	defer v.mu.Unlock()
@@ -9254,33 +9378,65 @@ func isValidSnapshotName(name string) bool {
 	return isValidVolumeID(name)
 }
 
-// lockForSnapshotPublishLocked acquires v.mu after ensuring that, on
-// BLOB_DURABILITY_LOCAL volumes, no sealed local packs remain pending upload.
+// lockForSnapshotPublishLocked acquires v.mu after ensuring that any local
+// packs needed for a self-contained snapshot have been sealed and uploaded to
+// object storage. On BLOB_DURABILITY_LOCAL volumes, it always seals any open
+// local pack and waits for pending background uploads. On BLOB_DURABILITY_NONE
+// volumes, when uploadLocalOnlyPacks is true (explicit CreateSnapshot), it
+// seals any open local pack and synchronously uploads local-only packs to
+// object storage; when false (periodic FlushToBackend), it skips pack uploads.
 // When it returns nil, v.mu is held for writing and the caller must unlock it.
 // Requires v.snapshotMu held and v.mu not held.
-func (v *Volume) lockForSnapshotPublishLocked(ctx context.Context) error {
+func (v *Volume) lockForSnapshotPublishLocked(ctx context.Context, uploadLocalOnlyPacks bool) error {
 	for {
 		v.mu.Lock()
-		if v.effective.blobDurability != pb.BlobDurability_BLOB_DURABILITY_LOCAL {
-			return nil
-		}
-		v.stagingMu.Lock()
-		hasOpenPack := v.activePack != nil && v.activePack.Count() > 0
-		pendingPackIDs := v.pendingLocalPackIDsLocked()
-		v.stagingMu.Unlock()
-		if !hasOpenPack && len(pendingPackIDs) == 0 {
-			return nil
-		}
-		v.mu.Unlock()
-		if hasOpenPack {
-			if err := v.sealOpenLocalPack(ctx, pb.BlobDurability_BLOB_DURABILITY_LOCAL); err != nil {
-				return fmt.Errorf("failed sealing open local pack before snapshot: %w", err)
+		switch v.effective.blobDurability {
+		case pb.BlobDurability_BLOB_DURABILITY_LOCAL:
+			v.stagingMu.Lock()
+			hasOpenPack := v.activePack != nil && v.activePack.Count() > 0
+			pendingPackIDs := v.pendingLocalPackIDsLocked()
+			v.stagingMu.Unlock()
+			if !hasOpenPack && len(pendingPackIDs) == 0 {
+				return nil
 			}
-		}
-		if len(pendingPackIDs) > 0 {
-			if err := v.waitForLocalPackUploads(ctx, pendingPackIDs, false, nil); err != nil {
-				return fmt.Errorf("failed waiting for local pack uploads before snapshot: %w", err)
+			v.mu.Unlock()
+			if hasOpenPack {
+				if err := v.sealOpenLocalPack(ctx, pb.BlobDurability_BLOB_DURABILITY_LOCAL); err != nil {
+					return fmt.Errorf("failed sealing open local pack before snapshot: %w", err)
+				}
 			}
+			if len(pendingPackIDs) > 0 {
+				if err := v.waitForLocalPackUploads(ctx, pendingPackIDs, false, nil); err != nil {
+					return fmt.Errorf("failed waiting for local pack uploads before snapshot: %w", err)
+				}
+			}
+		case pb.BlobDurability_BLOB_DURABILITY_NONE:
+			if !uploadLocalOnlyPacks {
+				return nil
+			}
+			v.stagingMu.Lock()
+			hasOpenPack := v.activePack != nil && v.activePack.Count() > 0
+			var pendingPackIDs []uint64
+			if v.blobStore != nil {
+				pendingPackIDs = v.unuploadedNonePackIDsLocked()
+			}
+			v.stagingMu.Unlock()
+			if !hasOpenPack && len(pendingPackIDs) == 0 {
+				return nil
+			}
+			v.mu.Unlock()
+			if hasOpenPack {
+				if err := v.sealOpenLocalPack(ctx, pb.BlobDurability_BLOB_DURABILITY_NONE); err != nil {
+					return fmt.Errorf("failed sealing open local pack before snapshot: %w", err)
+				}
+			}
+			if len(pendingPackIDs) > 0 {
+				if err := v.uploadNonePacksForSnapshot(ctx, pendingPackIDs); err != nil {
+					return fmt.Errorf("failed uploading local packs before snapshot: %w", err)
+				}
+			}
+		default:
+			return nil
 		}
 	}
 }
@@ -9291,9 +9447,6 @@ func (v *Volume) writeSnapshotPointer(ctx context.Context, name string) (string,
 	if name != "" && !isValidSnapshotName(name) {
 		return "", 0, fmt.Errorf("%w: %q (must match [A-Za-z0-9._-] and not be '.' or '..')", ErrInvalidSnapshotName, name)
 	}
-	if v.BlobDurability() == pb.BlobDurability_BLOB_DURABILITY_NONE {
-		return "", 0, fmt.Errorf("volume %s uses blob durability none: %w", v.volumeID, ErrSnapshotUnsupported)
-	}
 
 	if err := v.Fsync(ctx, v.rootInodeID); err != nil {
 		return "", 0, fmt.Errorf("failed to sync volume before snapshot: %w", err)
@@ -9302,14 +9455,10 @@ func (v *Volume) writeSnapshotPointer(ctx context.Context, name string) (string,
 	v.snapshotMu.Lock()
 	defer v.snapshotMu.Unlock()
 
-	if err := v.lockForSnapshotPublishLocked(ctx); err != nil {
+	if err := v.lockForSnapshotPublishLocked(ctx, true); err != nil {
 		return "", 0, err
 	}
 	defer v.mu.Unlock()
-
-	if v.effective.blobDurability == pb.BlobDurability_BLOB_DURABILITY_NONE {
-		return "", 0, fmt.Errorf("volume %s uses blob durability none: %w", v.volumeID, ErrSnapshotUnsupported)
-	}
 
 	snap, ok := v.metadataView.Index().(sds.Snapshotter)
 	if !ok {
