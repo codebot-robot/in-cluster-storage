@@ -1,6 +1,7 @@
 # Design Note: Close-to-Open Consistency as a StorageClass Option
 
 > **Project:** objectfs
+> **Status:** Historical / Superseded — Controller `openBarrier` and delayed close sync (Option C below) were removed in #1546. FUSE `Flush` (`close(2)`) now commits dirty chunks directly via `WriteFile` across all `BlobDurability` modes (`object-store`, `local`, and `none`), satisfying close-to-open visibility naturally without `openBarrier` (while retaining `Open` RPC `EntryAttr`/`stream_position` reader cache invalidation). For the current architecture, see [`docs/objectfs.md`](../objectfs.md).
 
 ## 1. Semantics
 

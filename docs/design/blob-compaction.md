@@ -74,11 +74,12 @@ Take a run of packs of one volume that are neighbours in time (sorted by range s
 
 ### 5.1 Write order and crashes
 
-1. Choose a run of adjacent packs.
-2. Write the output pack. Its range overlaps its inputs' ranges until they are removed; a lookup may use either.
-3. Delete the inputs once the output pack's table has been read back from the object store and checked.
+1. Clean up covered packs from earlier passes: find any pack whose range is contained in another pack whose table holds all of its blobs, route in-memory lookups to the covering pack, exclude the covered pack from new compaction runs, and delete it from the object store once a covering pack has reached `DeleteGracePeriod` (measured from the covering pack's last-modified time; 15 minutes by default in `objectfs-controller` via `--compact-delete-grace-period`, or immediate when `0`).
+2. Choose a run of adjacent surviving packs.
+3. Write the output pack, read its table back from the object store to check that every input blob is present, and route in-memory lookups to the output pack. Its range overlaps its inputs' ranges until they are removed; a lookup may use either.
+4. Defer deleting the inputs until a later pass after `DeleteGracePeriod` elapses (or delete immediately when `DeleteGracePeriod` is `0`) so concurrent readers still holding pre-compaction pack keys do not race with deletion (#1488).
 
-A crash after step 2 leaves duplicates and nothing else; the next pass finds a pack whose range contains other packs' ranges and whose table holds their blobs, and finishes the job. Nothing is deleted until a pack covering the same range is durable.
+A crash after step 3 leaves duplicates and nothing else; a later pass finds any pack whose range contains other packs' ranges and whose table holds their blobs, routes lookups to the covering pack, and deletes the covered packs once the grace period has elapsed. Nothing is deleted until a pack covering the same range is durable and past the grace period.
 
 ## 6. Garbage collection (later)
 
@@ -98,7 +99,7 @@ SHA-256 values are uniformly random. A pack filled in any order other than by SH
 
 - `Store.CompactPacks` (merged) copies and verifies blobs correctly and writes right-sized packs. It selects packs under `blobs/` by size and orders them by last-modified time; under this design it selects neighbouring ranges of one volume and orders by pack time.
 - Packs under `blobs/` are shared by all volumes and content-addressed. New packs move under `packs/<volume>/`. Large blobs stored as single objects are not affected.
-- `#391` (dropping dead chunks from the local open pack before upload) is a different step with the same name. `#475` (garbage collection rewrites packs with few live members) becomes section 6.
+- `#475` (garbage collection rewrites packs with few live members) becomes section 6.
 
 ## 9. Open questions
 
