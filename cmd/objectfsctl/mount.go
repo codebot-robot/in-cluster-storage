@@ -107,7 +107,7 @@ func runMount(ctx context.Context, opts *mountOptions, mountpoint string) error 
 	}
 
 	nodeCache := objectfuse.NewNodeCache(opts.cacheSizeMB * 1024 * 1024)
-	rawFS := objectfuse.NewObjectFS(client, opts.volumeID, writeMode, nodeCache)
+	rawFS := objectfuse.NewObjectFS(client, opts.volumeID, nodeCache)
 	mountLogger := scoped.Log(context.Background()).WithValues("volume", opts.volumeID, "target", mountpoint)
 	rawFS.SetLogger(mountLogger)
 	rawFS.SetEntryTimeout(opts.entryTimeout)

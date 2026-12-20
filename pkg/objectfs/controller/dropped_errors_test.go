@@ -660,8 +660,8 @@ func TestCreateSnapshot_FailsWhenSyncUploadFails(t *testing.T) {
 	inodeID := fileAttributes.GetInode().GetIno()
 
 	wantContent := bytes.Repeat([]byte("staged-snapshot-data"), 512)
-	if _, _, _, _, err := volume.WriteFileWithEpoch(ctx, inodeID, 0, wantContent, pb.WriteMode_LAZY); err != nil {
-		t.Fatalf("WriteFileWithEpoch failed: %v", err)
+	if _, _, _, err := volume.WriteFile(ctx, inodeID, 0, wantContent); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
 	}
 	if pending := server.Stats().LocalStagingBytes; pending <= 0 {
 		t.Fatalf("expected pending local pack bytes > 0 before snapshot, got %d", pending)

@@ -56,7 +56,7 @@ func createClosedFile(t *testing.T, server *Server, volume *Volume, path string)
 
 func stageWrite(t *testing.T, volume *Volume, inodeID uint64, payload []byte) {
 	t.Helper()
-	if _, _, _, err := volume.WriteFile(t.Context(), inodeID, 0, payload, pb.WriteMode_FSYNC); err != nil {
+	if _, _, _, err := volume.WriteFile(t.Context(), inodeID, 0, payload); err != nil {
 		t.Fatalf("WriteFile(inode=%d) failed: %v", inodeID, err)
 	}
 }
@@ -80,9 +80,6 @@ func TestStagedChunks_UnlinkWhileOpenPreservesData(t *testing.T) {
 	}
 	if err := volume.Release(ctx, inodeID, fileHandle); err != nil {
 		t.Fatalf("Release failed: %v", err)
-	}
-	if staged := volume.StagedBytes(); staged != 0 {
-		t.Fatalf("StagedBytes = %d, want 0", staged)
 	}
 }
 
@@ -113,9 +110,6 @@ func TestStagedChunks_UnlinkLastLinkNoOpenHandleDropsData(t *testing.T) {
 	server, volume := newStagedDropVolume(t, NewMemoryBackend())
 	inodeID := createClosedFile(t, server, volume, "/last.bin")
 	stageWrite(t, volume, inodeID, []byte("last-data"))
-	if staged := volume.StagedBytes(); staged != 0 {
-		t.Fatalf("expected 0 staged bytes after direct write, got %d", staged)
-	}
 
 	if _, err := volume.Unlink(ctx, &pb.UnlinkRequest{ParentInode: 1, Name: "last.bin"}); err != nil {
 		t.Fatalf("Unlink failed: %v", err)
@@ -187,7 +181,7 @@ func TestStagedChunks_SyncSkipsInodeDeletedDuringUpload(t *testing.T) {
 
 	writeDone := make(chan error, 1)
 	go func() {
-		_, _, _, _, err := volume.WriteFileWithEpoch(ctx, victimInodeID, 0, victimPayload, pb.WriteMode_LAZY)
+		_, _, _, err := volume.WriteFile(ctx, victimInodeID, 0, victimPayload)
 		writeDone <- err
 	}()
 
@@ -237,7 +231,7 @@ func TestRelease_RepeatedUnknownHandleIsNoOp(t *testing.T) {
 	}
 
 	appendedPayload := []byte("more-data")
-	if _, _, _, err := volume.WriteFile(ctx, inodeID, int64(len(initialPayload)), appendedPayload, pb.WriteMode_FSYNC); err != nil {
+	if _, _, _, err := volume.WriteFile(ctx, inodeID, int64(len(initialPayload)), appendedPayload); err != nil {
 		t.Fatalf("WriteFile after repeated Release failed: %v", err)
 	}
 	if err := volume.Fsync(ctx, inodeID); err != nil {

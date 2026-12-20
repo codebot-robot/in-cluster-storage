@@ -308,12 +308,12 @@ func TestControllerStagedBytesAccounting_CloseVolumeWithInFlightSync(t *testing.
 		t.Fatal("timed out waiting for sync to finish")
 	}
 
-	// Assert the closed volume's own staged/unuploaded bytes are zero.
+	// Assert the closed volume's own unuploaded bytes are zero.
 	volume1.stagingMu.Lock()
-	volume1StagedBytes := volume1.stagedBytes + volume1.unuploadedPackBytes
+	volume1StagedBytes := volume1.unuploadedPackBytes
 	volume1.stagingMu.Unlock()
 	if volume1StagedBytes != 0 {
-		t.Fatalf("expected volume 1 staged+unuploaded bytes = 0, got %d", volume1StagedBytes)
+		t.Fatalf("expected volume 1 unuploaded bytes = 0, got %d", volume1StagedBytes)
 	}
 
 	// Assert controller-wide staged total equals the second volume's unuploaded pack bytes.
@@ -322,7 +322,7 @@ func TestControllerStagedBytesAccounting_CloseVolumeWithInFlightSync(t *testing.
 		t.Fatalf("getOrCreateVolume vol2 failed: %v", err)
 	}
 	volume2.stagingMu.Lock()
-	volume2StagedBytes := volume2.stagedBytes + volume2.unuploadedPackBytes
+	volume2StagedBytes := volume2.unuploadedPackBytes
 	volume2.stagingMu.Unlock()
 
 	stats := server.Stats()

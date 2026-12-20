@@ -29,25 +29,16 @@ import (
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 )
 
-// TestSyncAndCloseFsyncLockOrder exercises the interleaving that triggered the
-// controller lock-order deadlock (issue #890):
+// TestSyncAndCloseFsyncLockOrder exercises concurrent WriteFile, blocking Fsync,
+// non-blocking close-triggered Fsync, Open on a CLOSE_TO_OPEN volume, and Lookup
+// on an unrelated volume to catch lock-order regressions between Volume.mu and
+// Volume.stagingMu (issue #890):
 //
-//  1. A blocking fsync after a 4096-byte (inline-sized) write enters
-//     executeSyncLocked, takes v.mu.Lock(), and in appendSyncRecordsLocked's
-//     inline-data branch calls readStagedChunkBytes, which acquires v.stagingMu.
-//  2. A close-triggered non-blocking fsync on an inode with no staged chunks
-//     enters FsyncWithEpoch, takes v.stagingMu.Lock(), and calls v.Position()
-//     while holding v.stagingMu. Previously Position() took v.mu.RLock(),
-//     inverting the lock order against (1).
-//  3. An Open on a file with staged data on a CLOSE_TO_OPEN volume enters
-//     openBarrier. Because the volume is CLOSE_TO_OPEN and the inode has staged
-//     chunks, openBarrier takes v.stagingMu and cannot take its clean-inode fast
-//     return: it either waits on v.syncCond while a sync is in flight and loops
-//     back to the top-of-loop v.Degraded() check, or runs syncInodesLocked and
-//     checks v.Degraded() right after. Moving either v.Degraded() call (which
-//     takes v.mu.RLock()) under v.stagingMu inverts the lock order against (1).
-//  4. A fourth goroutine calls Lookup on an unrelated volume to verify the
-//     controller stays responsive across volumes.
+//  1. Concurrent 4096-byte writes and blocking Fsync calls.
+//  2. Non-blocking close-triggered Fsync calls on another inode.
+//  3. Concurrent Open and WriteFile calls on a CLOSE_TO_OPEN volume.
+//  4. Lookup on an unrelated volume to verify the controller stays responsive
+//     across volumes.
 func TestSyncAndCloseFsyncLockOrder(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

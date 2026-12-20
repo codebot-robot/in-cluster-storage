@@ -81,7 +81,7 @@ func setupTestDriver(t *testing.T) *objectFSDriver {
 	}()
 	t.Cleanup(grpcServer.Stop)
 
-	driver, err := newDriver(ctx, "test-node", "passthrough://bufnet", t.TempDir(), 1024*1024, 10*1024*1024, 30*time.Second, 10*time.Minute, true, 30*time.Second, "", true, "/run/objectfs/fuse-holder.sock")
+	driver, err := newDriver(ctx, "test-node", "passthrough://bufnet", t.TempDir(), 1024*1024, 10*1024*1024, 30*time.Second, 10*time.Minute, 30*time.Second, "", true, "/run/objectfs/fuse-holder.sock")
 	if err != nil {
 		t.Fatalf("newDriver failed: %v", err)
 	}
@@ -187,7 +187,7 @@ func TestNodeDaemonSecurityFlags(t *testing.T) {
 	ctx := t.Context()
 	// 1. Without insecure, non-existent client cert dir -> fails closed
 	nonExistentDir := "/nonexistent/test/certs/client"
-	driver, err := newDriver(ctx, "test-node", "localhost:50051", t.TempDir(), 1024*1024, 10*1024*1024, 30*time.Second, 10*time.Minute, true, 30*time.Second, nonExistentDir, false, "")
+	driver, err := newDriver(ctx, "test-node", "localhost:50051", t.TempDir(), 1024*1024, 10*1024*1024, 30*time.Second, 10*time.Minute, 30*time.Second, nonExistentDir, false, "")
 	if err != nil {
 		t.Fatalf("newDriver failed: %v", err)
 	}
@@ -515,7 +515,7 @@ func TestNodeUnpublishVolume_HolderFailurePreservesMount(t *testing.T) {
 
 func TestNodePublishVolume_RequiresFuseHolderSocket(t *testing.T) {
 	ctx := t.Context()
-	driver, err := newDriver(ctx, "test-node", "localhost:50051", t.TempDir(), 1024*1024, 10*1024*1024, 30*time.Second, 10*time.Minute, true, 30*time.Second, "", true, "")
+	driver, err := newDriver(ctx, "test-node", "localhost:50051", t.TempDir(), 1024*1024, 10*1024*1024, 30*time.Second, 10*time.Minute, 30*time.Second, "", true, "")
 	if err != nil {
 		t.Fatalf("newDriver failed: %v", err)
 	}
@@ -759,7 +759,7 @@ func TestNodeUnpublishVolume_FlushesDirtyNodeCacheWithoutFsync(t *testing.T) {
 
 	const volumeID = "vol-unpublish-flush-dirty"
 	cache := objectfuse.NewNodeCache(4 * 1024 * 1024)
-	rawFS := objectfuse.NewObjectFS(traceClient, volumeID, pb.WriteMode_FSYNC, cache)
+	rawFS := objectfuse.NewObjectFS(traceClient, volumeID, cache)
 
 	var created gofuse.CreateOut
 	if st := rawFS.Create(nil, &gofuse.CreateIn{

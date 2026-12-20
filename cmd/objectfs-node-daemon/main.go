@@ -64,7 +64,6 @@ var (
 	cacheDir               = flag.String("cache-dir", "/var/cache/objectfs", "Path to node-local on-disk blob cache directory")
 	controllerRPCTimeout   = flag.Duration("controller-rpc-timeout", 30*time.Second, "Timeout for RPCs to ObjectFS controller")
 	controllerSyncTimeout  = flag.Duration("controller-sync-timeout", 10*time.Minute, "Timeout for sync RPCs (fsync, flush, write) to ObjectFS controller")
-	syncOnClose            = flag.Bool("sync-on-close", true, "Schedule non-blocking sync on file release")
 	backgroundSyncInterval = flag.Duration("background-sync-interval", 30*time.Second, "Background sync interval for dirty volumes")
 	fuseHolderSocket       = flag.String("fuse-holder-socket", "", "Path to FUSE holder Unix domain socket")
 	debug                  = flag.Bool("debug", false, "Log every FUSE request (for test/CI gates)")
@@ -109,7 +108,7 @@ func startup(ctx context.Context) (listener net.Listener, server *grpc.Server, d
 		grpc.StreamInterceptor(grpcutil.StreamServerInterceptor()),
 	)
 
-	driver, err = newDriver(startupCtx, *nodeID, *controllerAddress, *cacheDir, *cacheSizeMB*1024*1024, *diskCacheSizeMB*1024*1024, *controllerRPCTimeout, *controllerSyncTimeout, *syncOnClose, *backgroundSyncInterval, *clientCertDir, *insecureFlag, *fuseHolderSocket)
+	driver, err = newDriver(startupCtx, *nodeID, *controllerAddress, *cacheDir, *cacheSizeMB*1024*1024, *diskCacheSizeMB*1024*1024, *controllerRPCTimeout, *controllerSyncTimeout, *backgroundSyncInterval, *clientCertDir, *insecureFlag, *fuseHolderSocket)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to initialize driver: %w", err)
 	}
@@ -234,7 +233,6 @@ type objectFSDriver struct {
 	diskCache              *objectfuse.DiskBlobCache
 	rpcTimeout             time.Duration
 	syncTimeout            time.Duration
-	syncOnClose            bool
 	backgroundSyncInterval time.Duration
 	clientCertDir          string
 	insecure               bool
@@ -260,7 +258,7 @@ func dialFuseHolder(socketPath string) (fuseHolderClient, error) {
 	return client, nil
 }
 
-func newDriver(ctx context.Context, nodeID, controllerAddress, cacheDir string, cacheBytes, diskCacheBytes int64, rpcTimeout, syncTimeout time.Duration, syncOnClose bool, backgroundSyncInterval time.Duration, clientCertDir string, insecure bool, fuseHolderSocket string) (*objectFSDriver, error) {
+func newDriver(ctx context.Context, nodeID, controllerAddress, cacheDir string, cacheBytes, diskCacheBytes int64, rpcTimeout, syncTimeout time.Duration, backgroundSyncInterval time.Duration, clientCertDir string, insecure bool, fuseHolderSocket string) (*objectFSDriver, error) {
 	if rpcTimeout <= 0 {
 		rpcTimeout = 30 * time.Second
 	}
@@ -286,7 +284,6 @@ func newDriver(ctx context.Context, nodeID, controllerAddress, cacheDir string, 
 		diskCache:              diskCache,
 		rpcTimeout:             rpcTimeout,
 		syncTimeout:            syncTimeout,
-		syncOnClose:            syncOnClose,
 		backgroundSyncInterval: backgroundSyncInterval,
 		clientCertDir:          clientCertDir,
 		insecure:               insecure,
@@ -402,15 +399,14 @@ func (d *objectFSDriver) reattachHeldMounts(ctx context.Context) (err error) {
 	return nil
 }
 
-func (d *objectFSDriver) newObjectFS(ctx context.Context, volumeID string, writeMode pb.WriteMode, consistencyMode pb.ConsistencyMode) (pb.ObjectFSControllerClient, *objectfuse.NodeCache, *objectfuse.ObjectFS, error) {
+func (d *objectFSDriver) newObjectFS(ctx context.Context, volumeID string, consistencyMode pb.ConsistencyMode) (pb.ObjectFSControllerClient, *objectfuse.NodeCache, *objectfuse.ObjectFS, error) {
 	client, err := d.getClient(ctx)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 
 	nodeCache := objectfuse.NewNodeCache(d.cacheBytes)
-	rawFS := objectfuse.NewObjectFSWithTimeouts(client, volumeID, writeMode, nodeCache, d.rpcTimeout, d.syncTimeout)
-	rawFS.SetSyncOnClose(d.syncOnClose)
+	rawFS := objectfuse.NewObjectFSWithTimeouts(client, volumeID, nodeCache, d.rpcTimeout, d.syncTimeout)
 	rawFS.SetBackgroundSyncInterval(d.backgroundSyncInterval)
 	rawFS.SetConsistencyMode(consistencyMode)
 
@@ -422,7 +418,7 @@ func (d *objectFSDriver) newObjectFS(ctx context.Context, volumeID string, write
 
 // serveFUSE creates and serves a go-fuse server for the volume mounted at targetPath.
 func (d *objectFSDriver) serveFUSE(ctx context.Context, targetPath, volumeID string, descriptor int, maxWrite int, writeMode pb.WriteMode, consistencyMode pb.ConsistencyMode) error {
-	client, nodeCache, rawFS, err := d.newObjectFS(ctx, volumeID, writeMode, consistencyMode)
+	client, nodeCache, rawFS, err := d.newObjectFS(ctx, volumeID, consistencyMode)
 	if err != nil {
 		if closeErr := unix.Close(descriptor); closeErr != nil {
 			scoped.Log(ctx).Info("failed to close descriptor", "descriptor", descriptor, "err", closeErr)

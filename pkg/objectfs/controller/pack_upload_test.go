@@ -79,8 +79,8 @@ func fillAndSealPackWithSeed(t *testing.T, vol *Volume, ctx context.Context, ino
 		binary.BigEndian.PutUint64(payload[base:base+8], uint64(i)+seed)
 		binary.BigEndian.PutUint64(payload[base+8:base+16], uint64(i+1)+seed)
 	}
-	if _, _, _, _, err := vol.WriteFileWithEpoch(ctx, inodeID, 0, payload, pb.WriteMode_LAZY); err != nil {
-		t.Fatalf("WriteFileWithEpoch failed: %v", err)
+	if _, _, _, err := vol.WriteFile(ctx, inodeID, 0, payload); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
 	}
 }
 
@@ -343,8 +343,8 @@ func writeSeededPackPayload(t *testing.T, vol *Volume, ctx context.Context, inod
 	payload := makeTestIncompressibleData(fmt.Sprintf("%s-%d-%d", vol.volumeID, inodeID, seed), 80*1024)
 	binary.BigEndian.PutUint64(payload[0:8], seed)
 	binary.BigEndian.PutUint64(payload[8:16], seed+1)
-	if _, _, _, _, err := vol.WriteFileWithEpoch(ctx, inodeID, 0, payload, pb.WriteMode_LAZY); err != nil {
-		t.Fatalf("WriteFileWithEpoch failed: %v", err)
+	if _, _, _, err := vol.WriteFile(ctx, inodeID, 0, payload); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
 	}
 }
 
@@ -388,8 +388,8 @@ func TestSync_UploadsPackUnderVolumePrefix(t *testing.T) {
 	inodeID := createResponse.GetAttr().GetInode().GetIno()
 
 	payload := bytes.Repeat([]byte("pack-time-payload-"), 512)
-	if _, _, _, _, err := volume.WriteFileWithEpoch(ctx, inodeID, 0, payload, pb.WriteMode_LAZY); err != nil {
-		t.Fatalf("WriteFileWithEpoch failed: %v", err)
+	if _, _, _, err := volume.WriteFile(ctx, inodeID, 0, payload); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
 	}
 	if err := volume.Fsync(ctx, inodeID); err != nil {
 		t.Fatalf("Fsync failed: %v", err)
@@ -482,8 +482,8 @@ func TestFileChunk_RecordsPackTime(t *testing.T) {
 		t.Fatalf("CreateFile /packed.bin failed: err=%v code=%v", err, response.GetError())
 	}
 	packedIno := response.GetAttr().GetInode().GetIno()
-	if _, _, _, _, err := volume.WriteFileWithEpoch(ctx, packedIno, 0, bytes.Repeat([]byte("chunk-pack-time-"), 512), pb.WriteMode_LAZY); err != nil {
-		t.Fatalf("WriteFileWithEpoch failed: %v", err)
+	if _, _, _, err := volume.WriteFile(ctx, packedIno, 0, bytes.Repeat([]byte("chunk-pack-time-"), 512)); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
 	}
 	if err := volume.Fsync(ctx, packedIno); err != nil {
 		t.Fatalf("Fsync failed: %v", err)
@@ -498,8 +498,8 @@ func TestFileChunk_RecordsPackTime(t *testing.T) {
 		t.Fatalf("CreateFile /inline.txt failed: err=%v code=%v", err, response.GetError())
 	}
 	inlineIno := response.GetAttr().GetInode().GetIno()
-	if _, _, _, _, err := volume.WriteFileWithEpoch(ctx, inlineIno, 0, []byte("small"), pb.WriteMode_LAZY); err != nil {
-		t.Fatalf("WriteFileWithEpoch inline failed: %v", err)
+	if _, _, _, err := volume.WriteFile(ctx, inlineIno, 0, []byte("small")); err != nil {
+		t.Fatalf("WriteFile inline failed: %v", err)
 	}
 	if err := volume.Fsync(ctx, inlineIno); err != nil {
 		t.Fatalf("Fsync inline failed: %v", err)
@@ -545,8 +545,8 @@ func TestManifestAndGetBlob_CarryPackTime(t *testing.T) {
 	}
 	ino := createResponse.GetAttr().GetInode().GetIno()
 	for i, chunkBytes := range chunks {
-		if _, _, _, _, err := volume.WriteFileWithEpoch(ctx, ino, int64(i*chunkSize), chunkBytes, pb.WriteMode_LAZY); err != nil {
-			t.Fatalf("WriteFileWithEpoch chunk %d failed: %v", i, err)
+		if _, _, _, err := volume.WriteFile(ctx, ino, int64(i*chunkSize), chunkBytes); err != nil {
+			t.Fatalf("WriteFile chunk %d failed: %v", i, err)
 		}
 		if err := volume.Fsync(ctx, ino); err != nil {
 			t.Fatalf("Fsync chunk %d failed: %v", i, err)
@@ -613,8 +613,8 @@ func TestManifestAndGetBlob_CarryPackTime(t *testing.T) {
 		t.Fatalf("CreateFile /inline.bin failed: err=%v code=%v", err, inlineResp.GetError())
 	}
 	inlineIno := inlineResp.GetAttr().GetInode().GetIno()
-	if _, _, _, _, err := volume.WriteFileWithEpoch(ctx, inlineIno, 0, inlineData, pb.WriteMode_LAZY); err != nil {
-		t.Fatalf("WriteFileWithEpoch inline failed: %v", err)
+	if _, _, _, err := volume.WriteFile(ctx, inlineIno, 0, inlineData); err != nil {
+		t.Fatalf("WriteFile inline failed: %v", err)
 	}
 	if err := volume.Fsync(ctx, inlineIno); err != nil {
 		t.Fatalf("Fsync inline failed: %v", err)
