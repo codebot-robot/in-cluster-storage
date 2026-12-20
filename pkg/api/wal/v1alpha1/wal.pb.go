@@ -175,7 +175,7 @@ type Hello struct {
 	// Epoch is the writer epoch. Zero requests a fresh writer claim, for which
 	// the WAL buffer advances the stream's durable epoch and returns it in
 	// HelloAck. A non-zero epoch confirms an existing writer's epoch and is
-	// refused with Fenced if it does not match the stream's current epoch.
+	// refused with NotLeader if it does not match the stream's current epoch.
 	Epoch uint64 `protobuf:"varint,2,opt,name=epoch,proto3" json:"epoch,omitempty"`
 	// Client ID of the stream client instance (UUID made once per process).
 	// Must be non-empty.
@@ -235,10 +235,10 @@ func (x *Hello) GetClientId() []byte {
 	return nil
 }
 
-// Fenced is carried as a gRPC status detail when a stream writer is refused
+// NotLeader is carried as a gRPC status detail when a stream writer is refused
 // or a live session is superseded because its epoch does not match the
 // stream's current epoch on the WAL buffer.
-type Fenced struct {
+type NotLeader struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	StreamId      []byte                 `protobuf:"bytes,1,opt,name=stream_id,json=streamId,proto3" json:"stream_id,omitempty"`
 	WriterEpoch   uint64                 `protobuf:"varint,2,opt,name=writer_epoch,json=writerEpoch,proto3" json:"writer_epoch,omitempty"`
@@ -247,20 +247,20 @@ type Fenced struct {
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *Fenced) Reset() {
-	*x = Fenced{}
+func (x *NotLeader) Reset() {
+	*x = NotLeader{}
 	mi := &file_proto_wal_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *Fenced) String() string {
+func (x *NotLeader) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*Fenced) ProtoMessage() {}
+func (*NotLeader) ProtoMessage() {}
 
-func (x *Fenced) ProtoReflect() protoreflect.Message {
+func (x *NotLeader) ProtoReflect() protoreflect.Message {
 	mi := &file_proto_wal_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -272,26 +272,26 @@ func (x *Fenced) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use Fenced.ProtoReflect.Descriptor instead.
-func (*Fenced) Descriptor() ([]byte, []int) {
+// Deprecated: Use NotLeader.ProtoReflect.Descriptor instead.
+func (*NotLeader) Descriptor() ([]byte, []int) {
 	return file_proto_wal_proto_rawDescGZIP(), []int{2}
 }
 
-func (x *Fenced) GetStreamId() []byte {
+func (x *NotLeader) GetStreamId() []byte {
 	if x != nil {
 		return x.StreamId
 	}
 	return nil
 }
 
-func (x *Fenced) GetWriterEpoch() uint64 {
+func (x *NotLeader) GetWriterEpoch() uint64 {
 	if x != nil {
 		return x.WriterEpoch
 	}
 	return 0
 }
 
-func (x *Fenced) GetAcceptedEpoch() uint64 {
+func (x *NotLeader) GetAcceptedEpoch() uint64 {
 	if x != nil {
 		return x.AcceptedEpoch
 	}
@@ -833,8 +833,8 @@ const file_proto_wal_proto_rawDesc = "" +
 	"\x05Hello\x12\x1b\n" +
 	"\tstream_id\x18\x01 \x01(\fR\bstreamId\x12\x14\n" +
 	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12\x1b\n" +
-	"\tclient_id\x18\x03 \x01(\fR\bclientId\"o\n" +
-	"\x06Fenced\x12\x1b\n" +
+	"\tclient_id\x18\x03 \x01(\fR\bclientId\"r\n" +
+	"\tNotLeader\x12\x1b\n" +
 	"\tstream_id\x18\x01 \x01(\fR\bstreamId\x12!\n" +
 	"\fwriter_epoch\x18\x02 \x01(\x04R\vwriterEpoch\x12%\n" +
 	"\x0eaccepted_epoch\x18\x03 \x01(\x04R\racceptedEpoch\"u\n" +
@@ -899,7 +899,7 @@ var file_proto_wal_proto_goTypes = []any{
 	(DurabilityLevel)(0),   // 0: wal.v1alpha1.DurabilityLevel
 	(*AppendRequest)(nil),  // 1: wal.v1alpha1.AppendRequest
 	(*Hello)(nil),          // 2: wal.v1alpha1.Hello
-	(*Fenced)(nil),         // 3: wal.v1alpha1.Fenced
+	(*NotLeader)(nil),      // 3: wal.v1alpha1.NotLeader
 	(*AppendResponse)(nil), // 4: wal.v1alpha1.AppendResponse
 	(*HelloAck)(nil),       // 5: wal.v1alpha1.HelloAck
 	(*AppendRecord)(nil),   // 6: wal.v1alpha1.AppendRecord

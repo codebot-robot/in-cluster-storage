@@ -252,7 +252,7 @@ func TestWriterLock_EmptyClientIDRejected(t *testing.T) {
 	}
 }
 
-func TestWriterLock_FencedLeavesNoHolderOrSessionCount(t *testing.T) {
+func TestWriterLock_NotLeaderLeavesNoHolderOrSessionCount(t *testing.T) {
 	server := newTestServer(t)
 	ctx := t.Context()
 	streamID := uuid.New()
@@ -263,15 +263,15 @@ func TestWriterLock_FencedLeavesNoHolderOrSessionCount(t *testing.T) {
 	}
 	server.detachSession(ctx, streamID, state, epoch1, "client-1", false)
 
-	// Attempt confirmation with a stale epoch: refused with Fenced without altering state.
+	// Attempt confirmation with a stale epoch: refused with NotLeader without altering state.
 	staleEpoch := epoch1 - 1
 	if staleEpoch == 0 {
 		staleEpoch = epoch1 + 1
 	}
-	_, _, _, _, err = server.attachSession(ctx, streamID, staleEpoch, "client-fenced")
-	assertFencedError(t, err, streamID, staleEpoch, epoch1)
+	_, _, _, _, err = server.attachSession(ctx, streamID, staleEpoch, "client-not-leader")
+	assertNotLeaderError(t, err, streamID, staleEpoch, epoch1)
 	if delay, resend := grpcutil.ResendDelay(err); resend {
-		t.Fatalf("expected fenced status not to satisfy ResendDelay, got delay %v", delay)
+		t.Fatalf("expected not-leader status not to satisfy ResendDelay, got delay %v", delay)
 	}
 
 	state.mu.Lock()
@@ -1913,7 +1913,7 @@ func TestWriterLock_EpochSurvivesReleaseExpiryEvictionAndRestart(t *testing.T) {
 		t.Fatalf("stopServer1: %v", err)
 	}
 
-	// Restart server on the same DataDir: epoch 9 survives restart, stale epoch 8 is fenced,
+	// Restart server on the same DataDir: epoch 9 survives restart, stale epoch 8 is refused as not the leader,
 	// confirmation with epoch 9 succeeds without advancing, and a fresh claim advances to 10.
 	server2 := runServer(t, ctx, ServerConfig{
 		Backend:         backend,
@@ -1924,7 +1924,7 @@ func TestWriterLock_EpochSurvivesReleaseExpiryEvictionAndRestart(t *testing.T) {
 		Clock:           clock,
 	})
 	_, _, _, _, staleErr := server2.attachSession(ctx, streamID, 8, "client-1")
-	assertFencedError(t, staleErr, streamID, 8, 9)
+	assertNotLeaderError(t, staleErr, streamID, 8, 9)
 
 	state, _, _, confirmed9, err := server2.attachSession(ctx, streamID, 9, "client-2")
 	if err != nil || confirmed9 != 9 {

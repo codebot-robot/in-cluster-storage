@@ -905,7 +905,7 @@ func (e *terminalSessionError) Error() string { return e.err.Error() }
 func (e *terminalSessionError) Unwrap() error { return e.err }
 
 // fencedErrorFromStatus extracts a typed FencedError when err carries a gRPC
-// FailedPrecondition status with a pb.Fenced detail.
+// FailedPrecondition status with a pb.NotLeader detail.
 func fencedErrorFromStatus(err error) (*FencedError, bool) {
 	if err == nil {
 		return nil, false
@@ -915,18 +915,18 @@ func fencedErrorFromStatus(err error) (*FencedError, bool) {
 		return nil, false
 	}
 	for _, detail := range statusObject.Details() {
-		fenced, ok := detail.(*pb.Fenced)
+		notLeader, ok := detail.(*pb.NotLeader)
 		if !ok {
 			continue
 		}
 		var streamID uuid.UUID
-		if len(fenced.GetStreamId()) == len(streamID) {
-			copy(streamID[:], fenced.GetStreamId())
+		if len(notLeader.GetStreamId()) == len(streamID) {
+			copy(streamID[:], notLeader.GetStreamId())
 		}
 		return &FencedError{
 			StreamID:      streamID,
-			WriterEpoch:   fenced.GetWriterEpoch(),
-			AcceptedEpoch: fenced.GetAcceptedEpoch(),
+			WriterEpoch:   notLeader.GetWriterEpoch(),
+			AcceptedEpoch: notLeader.GetAcceptedEpoch(),
 			Cause:         err,
 		}, true
 	}

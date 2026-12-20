@@ -54,17 +54,17 @@ message Hello {
   // Epoch is the writer epoch. Zero requests a fresh writer claim, for which
   // the WAL buffer advances the stream's durable epoch and returns it in
   // HelloAck. A non-zero epoch confirms an existing writer's epoch and is
-  // refused with Fenced if it does not match the stream's current epoch.
+  // refused with NotLeader if it does not match the stream's current epoch.
   uint64 epoch = 2;
   // Client ID of the stream client instance (UUID made once per process).
   // Must be non-empty.
   bytes client_id = 3;
 }
 
-// Fenced is carried as a gRPC status detail when a stream writer is refused
+// NotLeader is carried as a gRPC status detail when a stream writer is refused
 // or a live session is superseded because its epoch does not match the
 // stream's current epoch on the WAL buffer.
-message Fenced {
+message NotLeader {
   bytes stream_id = 1;
   uint64 writer_epoch = 2;
   uint64 accepted_epoch = 3;

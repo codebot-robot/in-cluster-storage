@@ -334,13 +334,13 @@ func TestFencedErrorClassification(t *testing.T) {
 
 	plainFailedPrecondition := status.Error(codes.FailedPrecondition, "unrelated precondition")
 	if _, ok := fencedErrorFromStatus(plainFailedPrecondition); ok {
-		t.Fatalf("plain FailedPrecondition without pb.Fenced detail must not match fencedErrorFromStatus")
+		t.Fatalf("plain FailedPrecondition without pb.NotLeader detail must not match fencedErrorFromStatus")
 	}
 	if _, terminal := terminalRefusalError(plainFailedPrecondition); terminal {
-		t.Fatalf("plain FailedPrecondition without pb.Fenced detail must not be classified as terminal")
+		t.Fatalf("plain FailedPrecondition without pb.NotLeader detail must not be classified as terminal")
 	}
 
-	st, err := status.New(codes.FailedPrecondition, "stale epoch").WithDetails(&pb.Fenced{
+	st, err := status.New(codes.FailedPrecondition, "stale epoch").WithDetails(&pb.NotLeader{
 		StreamId:      streamID[:],
 		WriterEpoch:   4,
 		AcceptedEpoch: 9,
