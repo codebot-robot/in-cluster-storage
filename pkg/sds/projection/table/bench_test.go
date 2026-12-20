@@ -662,7 +662,7 @@ func TestBenchmarkMeasurements(t *testing.T) {
 		data64K := make([]byte, 64*1024)
 		ioBeforeWrite := readProcSelfWriteBytes()
 		for i := 0; i < opCount; i++ {
-			if _, _, _, err := vol.WriteFile(ctx, fAttr.GetInode().GetIno(), 0, data64K, 0); err != nil {
+			if _, _, _, err := vol.WriteFile(ctx, fAttr.GetInode().GetIno(), 0, data64K); err != nil {
 				t.Fatalf("WriteFile failed: %v", err)
 			}
 		}

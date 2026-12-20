@@ -67,7 +67,7 @@ func TestTruncateDuringInFlightSync(t *testing.T) {
 
 			writeDone := make(chan error, 1)
 			go func() {
-				_, _, _, err := volume1.WriteFile(ctx, inodeID, 0, initial, pb.WriteMode_LAZY)
+				_, _, _, err := volume1.WriteFile(ctx, inodeID, 0, initial)
 				writeDone <- err
 			}()
 			select {
@@ -134,7 +134,7 @@ func TestSetAttrDuringInFlightSyncAndMonotonicCtime(t *testing.T) {
 
 	writeDone := make(chan error, 1)
 	go func() {
-		_, _, _, err := volume.WriteFile(ctx, targetInode, 0, bytes.Repeat([]byte("X"), 200_000), pb.WriteMode_LAZY)
+		_, _, _, err := volume.WriteFile(ctx, targetInode, 0, bytes.Repeat([]byte("X"), 200_000))
 		writeDone <- err
 	}()
 	select {
@@ -173,7 +173,7 @@ func TestSetAttrDuringInFlightSyncAndMonotonicCtime(t *testing.T) {
 	if _, err := volume.SetAttr(ctx, unrelatedInode, nil, nil, nil, nil, false, nil, false, &futureCtime, false); err != nil {
 		t.Fatalf("SetAttr future ctime failed: %v", err)
 	}
-	if _, _, _, err := volume.WriteFile(ctx, unrelatedInode, 0, []byte("small-write"), pb.WriteMode_LAZY); err != nil {
+	if _, _, _, err := volume.WriteFile(ctx, unrelatedInode, 0, []byte("small-write")); err != nil {
 		t.Fatalf("WriteFile unrelated failed: %v", err)
 	}
 	afterInlineWrite, err := volume.GetAttr(ctx, unrelatedInode)
@@ -183,7 +183,7 @@ func TestSetAttrDuringInFlightSyncAndMonotonicCtime(t *testing.T) {
 	if got := afterInlineWrite.GetInode().GetCtime().AsTime(); got.Before(futureCtime) {
 		t.Fatalf("inline WriteFile regressed ctime: got %v, want >= %v", got, futureCtime)
 	}
-	if _, _, _, err := volume.WriteFile(ctx, unrelatedInode, 0, bytes.Repeat([]byte("B"), 8192), pb.WriteMode_LAZY); err != nil {
+	if _, _, _, err := volume.WriteFile(ctx, unrelatedInode, 0, bytes.Repeat([]byte("B"), 8192)); err != nil {
 		t.Fatalf("WriteFile chunked unrelated failed: %v", err)
 	}
 	afterChunkedWrite, err := volume.GetAttr(ctx, unrelatedInode)

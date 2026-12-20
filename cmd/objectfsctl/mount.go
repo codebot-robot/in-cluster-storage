@@ -79,7 +79,6 @@ func runMount(ctx context.Context, opts *mountOptions, mountpoint string) error 
 	if opts.volumeID == "" {
 		return fmt.Errorf("--volume is required")
 	}
-	writeMode := opts.writeMode
 	nodeID := opts.nodeID
 	if nodeID == "" {
 		var err error
@@ -107,7 +106,7 @@ func runMount(ctx context.Context, opts *mountOptions, mountpoint string) error 
 	}
 
 	nodeCache := objectfuse.NewNodeCache(opts.cacheSizeMB * 1024 * 1024)
-	rawFS := objectfuse.NewObjectFS(client, opts.volumeID, writeMode, nodeCache)
+	rawFS := objectfuse.NewObjectFS(client, opts.volumeID, nodeCache)
 	mountLogger := scoped.Log(context.Background()).WithValues("volume", opts.volumeID, "target", mountpoint)
 	rawFS.SetLogger(mountLogger)
 	rawFS.SetEntryTimeout(opts.entryTimeout)
@@ -138,7 +137,7 @@ func runMount(ctx context.Context, opts *mountOptions, mountpoint string) error 
 	defer cancelWatch()
 	objectfuse.StartWatcher(watchCtx, client, opts.volumeID, nodeID, opts.consistencyMode, nodeCache, rawFS)
 
-	fmt.Fprintf(os.Stderr, "Mounted volume %s at %s (writeMode=%v); press Ctrl-C to unmount\n", opts.volumeID, mountpoint, writeMode)
+	fmt.Fprintf(os.Stderr, "Mounted volume %s at %s; press Ctrl-C to unmount\n", opts.volumeID, mountpoint)
 
 	// Exit when the mount is torn down externally (e.g. umount) or when interrupted.
 	served := make(chan struct{})

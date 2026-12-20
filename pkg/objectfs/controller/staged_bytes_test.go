@@ -308,25 +308,20 @@ func TestControllerStagedBytesAccounting_CloseVolumeWithInFlightSync(t *testing.
 		t.Fatal("timed out waiting for sync to finish")
 	}
 
-	// Assert the closed volume's own staged/unuploaded bytes are zero.
-	volume1.stagingMu.Lock()
-	volume1StagedBytes := volume1.stagedBytes + volume1.unuploadedPackBytes
-	volume1.stagingMu.Unlock()
-	if volume1StagedBytes != 0 {
-		t.Fatalf("expected volume 1 staged+unuploaded bytes = 0, got %d", volume1StagedBytes)
+	// Assert the closed volume's own unuploaded pack bytes are zero.
+	if volume1UnuploadedBytes := volume1.UnuploadedPackBytes(); volume1UnuploadedBytes != 0 {
+		t.Fatalf("expected volume 1 unuploaded pack bytes = 0, got %d", volume1UnuploadedBytes)
 	}
 
-	// Assert controller-wide staged total equals the second volume's unuploaded pack bytes.
+	// Assert controller-wide local staging total equals the second volume's unuploaded pack bytes.
 	volume2, err := server.getOrCreateVolume(t.Context(), volume2ID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume vol2 failed: %v", err)
 	}
-	volume2.stagingMu.Lock()
-	volume2StagedBytes := volume2.stagedBytes + volume2.unuploadedPackBytes
-	volume2.stagingMu.Unlock()
+	volume2UnuploadedBytes := volume2.UnuploadedPackBytes()
 
 	stats := server.Stats()
-	if stats.LocalStagingBytes != volume2StagedBytes {
-		t.Fatalf("expected LocalStagingBytes = %d, got %d", volume2StagedBytes, stats.LocalStagingBytes)
+	if stats.LocalStagingBytes != volume2UnuploadedBytes {
+		t.Fatalf("expected LocalStagingBytes = %d, got %d", volume2UnuploadedBytes, stats.LocalStagingBytes)
 	}
 }

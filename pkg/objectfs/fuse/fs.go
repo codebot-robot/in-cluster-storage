@@ -104,18 +104,13 @@ type prefetchHandle struct {
 type ObjectFS struct {
 	client                 pb.ObjectFSControllerClient
 	volumeID               string
-	writeMode              pb.WriteMode
 	consistencyMode        pb.ConsistencyMode
 	cache                  *NodeCache
 	diskCache              *DiskBlobCache
 	server                 *fuse.Server
 	rpcTimeout             time.Duration
 	syncTimeout            time.Duration
-	syncOnClose            bool
 	backgroundSyncInterval time.Duration
-	syncTrigger            chan struct{}
-	closedInodesMu         sync.Mutex
-	closedInodes           map[uint64]struct{}
 	errMu                  sync.Mutex
 	lastLoggedErr          time.Time
 
@@ -182,15 +177,15 @@ func (fs *ObjectFS) lockInodeSync(inode uint64) func() {
 
 var _ fuse.RawFileSystem = (*ObjectFS)(nil)
 
-func NewObjectFS(client pb.ObjectFSControllerClient, volumeID string, writeMode pb.WriteMode, cache *NodeCache) *ObjectFS {
-	return NewObjectFSWithTimeouts(client, volumeID, writeMode, cache, DefaultRPCTimeout, DefaultSyncTimeout)
+func NewObjectFS(client pb.ObjectFSControllerClient, volumeID string, cache *NodeCache) *ObjectFS {
+	return NewObjectFSWithTimeouts(client, volumeID, cache, DefaultRPCTimeout, DefaultSyncTimeout)
 }
 
-func NewObjectFSWithTimeout(client pb.ObjectFSControllerClient, volumeID string, writeMode pb.WriteMode, cache *NodeCache, rpcTimeout time.Duration) *ObjectFS {
-	return NewObjectFSWithTimeouts(client, volumeID, writeMode, cache, rpcTimeout, DefaultSyncTimeout)
+func NewObjectFSWithTimeout(client pb.ObjectFSControllerClient, volumeID string, cache *NodeCache, rpcTimeout time.Duration) *ObjectFS {
+	return NewObjectFSWithTimeouts(client, volumeID, cache, rpcTimeout, DefaultSyncTimeout)
 }
 
-func NewObjectFSWithTimeouts(client pb.ObjectFSControllerClient, volumeID string, writeMode pb.WriteMode, cache *NodeCache, rpcTimeout, syncTimeout time.Duration) *ObjectFS {
+func NewObjectFSWithTimeouts(client pb.ObjectFSControllerClient, volumeID string, cache *NodeCache, rpcTimeout, syncTimeout time.Duration) *ObjectFS {
 	if cache == nil {
 		cache = NewNodeCache(128 * 1024 * 1024)
 	}
@@ -203,14 +198,10 @@ func NewObjectFSWithTimeouts(client pb.ObjectFSControllerClient, volumeID string
 	fs := &ObjectFS{
 		client:                 client,
 		volumeID:               volumeID,
-		writeMode:              writeMode,
 		cache:                  cache,
 		rpcTimeout:             rpcTimeout,
 		syncTimeout:            syncTimeout,
-		syncOnClose:            true,
 		backgroundSyncInterval: 30 * time.Second,
-		syncTrigger:            make(chan struct{}, 1),
-		closedInodes:           make(map[uint64]struct{}),
 		inodeSyncLocks:         make(map[uint64]*inodeSyncLock),
 		manifests:              make(map[uint64]*fileManifest),
 		activePrefetches:       make(map[uint64]*prefetchHandle),
@@ -401,10 +392,6 @@ func (fs *ObjectFS) prefetchChunks(ctx context.Context, manifest *fileManifest, 
 	wg.Wait()
 }
 
-func (fs *ObjectFS) SetSyncOnClose(enabled bool) {
-	fs.syncOnClose = enabled
-}
-
 func (fs *ObjectFS) SetBackgroundSyncInterval(d time.Duration) {
 	fs.backgroundSyncInterval = d
 }
@@ -425,12 +412,6 @@ func (fs *ObjectFS) StartBackgroundSync(ctx context.Context) {
 				syncCtx, cancel := context.WithTimeout(ctx, fs.syncTimeout)
 				if err := fs.FlushDirty(syncCtx); err != nil {
 					scoped.Log(syncCtx).Info("ObjectFS background flush failed", "err", err)
-				}
-				cancel()
-			case <-fs.syncTrigger:
-				syncCtx, cancel := context.WithTimeout(ctx, fs.syncTimeout)
-				if err := fs.flushClosedInodes(syncCtx); err != nil {
-					scoped.Log(syncCtx).Info("ObjectFS flush on close failed", "err", err)
 				}
 				cancel()
 			}
@@ -906,9 +887,6 @@ func (fs *ObjectFS) discardDeletedInode(inode uint64) {
 	fs.invalidateManifest(inode)
 	fs.removeInodeAttr(inode)
 	fs.clearUnlinkedInode(inode)
-	fs.closedInodesMu.Lock()
-	delete(fs.closedInodes, inode)
-	fs.closedInodesMu.Unlock()
 }
 
 func (fs *ObjectFS) pruneIfDeleted(ctx context.Context, inode uint64) {
@@ -2538,11 +2516,10 @@ func (fs *ObjectFS) flushInodeToControllerLocked(ctx context.Context, inode uint
 		}
 
 		writeRequest := &pb.WriteFileRequest{
-			VolumeId:  fs.volumeID,
-			Inode:     inode,
-			Offset:    chunkOffset,
-			Data:      data,
-			WriteMode: fs.writeMode,
+			VolumeId: fs.volumeID,
+			Inode:    inode,
+			Offset:   chunkOffset,
+			Data:     data,
 		}
 		resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.WriteFileResponse, error) {
 			return fs.client.WriteFile(ctx, writeRequest)
@@ -2652,35 +2629,6 @@ func (fs *ObjectFS) FlushDirty(ctx context.Context) error {
 	return nil
 }
 
-func (fs *ObjectFS) flushClosedInodes(ctx context.Context) error {
-	fs.closedInodesMu.Lock()
-	if len(fs.closedInodes) == 0 {
-		fs.closedInodesMu.Unlock()
-		return nil
-	}
-	inodes := make([]uint64, 0, len(fs.closedInodes))
-	for inode := range fs.closedInodes {
-		inodes = append(inodes, inode)
-	}
-	fs.closedInodes = make(map[uint64]struct{})
-	fs.closedInodesMu.Unlock()
-
-	for _, inode := range inodes {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		err := fs.flushInodeToController(ctx, inode)
-		if errors.Is(err, syscall.ENOENT) {
-			scoped.Log(ctx).V(2).Info("skipping deleted closed inode during flush", "inode", inode)
-			continue
-		}
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (fs *ObjectFS) Flush(cancel <-chan struct{}, input *fuse.FlushIn) fuse.Status {
 	ctx, cancelFunc := fs.makeSyncContext(cancel)
 	defer cancelFunc()
@@ -2724,11 +2672,11 @@ func (fs *ObjectFS) Fsync(cancel <-chan struct{}, input *fuse.FsyncIn) fuse.Stat
 	return fuse.OK
 }
 
-// FsyncDir enforces a whole-volume metadata durability barrier by issuing a
-// blocking Fsync RPC for the directory inode. On the controller, blocking Fsync
-// also syncs any staged file data before waiting for the volume's latest commit
-// to reach its durability level, so FsyncDir can be as slow as a file fsync and
-// therefore uses the fsync deadline.
+// FsyncDir enforces a whole-volume durability barrier by issuing a blocking
+// Fsync RPC for the directory inode. On the controller, blocking Fsync seals
+// any open local pack, waits for the volume's latest commit to reach WAL
+// durability, and on BLOB_DURABILITY_LOCAL waits for pending local pack
+// uploads, so FsyncDir uses the fsync deadline.
 //
 // FsyncDir intentionally does not advance NodeCache known positions on the
 // directory inode: the RPC does not refresh local dentries, so recording the
@@ -2785,16 +2733,6 @@ func (fs *ObjectFS) Release(cancel <-chan struct{}, input *fuse.ReleaseIn) {
 		scoped.Log(ctx).Info("Release returned error", "errno", resp.GetError(), "inode", input.NodeId, "fh", input.Fh)
 	} else if fs.isUnlinkedInode(input.NodeId) {
 		fs.pruneIfDeleted(ctx, input.NodeId)
-	}
-
-	if fs.syncOnClose && fs.cache != nil && fs.cache.IsInodeDirty(input.NodeId) {
-		fs.closedInodesMu.Lock()
-		fs.closedInodes[input.NodeId] = struct{}{}
-		fs.closedInodesMu.Unlock()
-		select {
-		case fs.syncTrigger <- struct{}{}:
-		default:
-		}
 	}
 }
 

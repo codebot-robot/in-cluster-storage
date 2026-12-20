@@ -136,8 +136,7 @@ func TestFlushMarksCleanAndAvoidsDoubleUploadAndFsync(t *testing.T) {
 	traceClient := &rpcTraceClient{ObjectFSControllerClient: baseClient}
 	const volumeID = "vol-flush-no-double-upload"
 	cache := NewNodeCache(8 * 1024 * 1024)
-	rawFS := NewObjectFS(traceClient, volumeID, pb.WriteMode_FSYNC, cache)
-	rawFS.SetSyncOnClose(true)
+	rawFS := NewObjectFS(traceClient, volumeID, cache)
 
 	payload := []byte("flushed-once-and-marked-clean")
 	inode, fh := createDirtyTestFile(t, rawFS, "once.txt", payload)
@@ -153,14 +152,11 @@ func TestFlushMarksCleanAndAvoidsDoubleUploadAndFsync(t *testing.T) {
 		t.Fatalf("expected inode %d to be clean immediately after Flush", inode)
 	}
 
-	// Subsequent Release and flushClosedInodes must not re-upload or send Fsync.
+	// Subsequent Release and a second Flush must not re-upload or send Fsync.
 	rawFS.Release(nil, &fuse.ReleaseIn{
 		InHeader: fuse.InHeader{NodeId: inode},
 		Fh:       fh,
 	})
-	if err := rawFS.flushClosedInodes(t.Context()); err != nil {
-		t.Fatalf("flushClosedInodes failed: %v", err)
-	}
 	// A second Flush on the now-clean inode must be a no-op.
 	if status := rawFS.Flush(nil, &fuse.FlushIn{
 		InHeader: fuse.InHeader{NodeId: inode},
@@ -188,7 +184,7 @@ func TestFlushInvalidatesManifestBeforeEvictionAndServesFreshRead(t *testing.T) 
 	traceClient := &rpcTraceClient{ObjectFSControllerClient: baseClient}
 	const volumeID = "vol-flush-manifest-inval"
 	cache := NewNodeCache(8 * 1024 * 1024)
-	rawFS := NewObjectFS(traceClient, volumeID, pb.WriteMode_FSYNC, cache)
+	rawFS := NewObjectFS(traceClient, volumeID, cache)
 	diskCache, err := NewDiskBlobCache(t.Context(), t.TempDir(), 16*1024*1024)
 	if err != nil {
 		t.Fatalf("NewDiskBlobCache failed: %v", err)
@@ -279,7 +275,7 @@ func TestSetAttrAndFallocateCleanVsDirtyFlushNoFsync(t *testing.T) {
 	traceClient := &rpcTraceClient{ObjectFSControllerClient: baseClient}
 	const volumeID = "vol-setattr-fallocate-flush"
 	cache := NewNodeCache(8 * 1024 * 1024)
-	rawFS := NewObjectFS(traceClient, volumeID, pb.WriteMode_FSYNC, cache)
+	rawFS := NewObjectFS(traceClient, volumeID, cache)
 
 	// Create a clean file with initial content.
 	inode, fh := createDirtyTestFile(t, rawFS, "ops.bin", bytes.Repeat([]byte("X"), 4096))
@@ -448,7 +444,7 @@ func TestMetadataOpsFlushDirtyInodeBeforeMutating(t *testing.T) {
 	traceClient := &rpcTraceClient{ObjectFSControllerClient: baseClient}
 	const volumeID = "vol-metadata-ops-flush"
 	cache := NewNodeCache(8 * 1024 * 1024)
-	rawFS := NewObjectFS(traceClient, volumeID, pb.WriteMode_FSYNC, cache)
+	rawFS := NewObjectFS(traceClient, volumeID, cache)
 
 	// 1. Rename flushes dirty source inode before controller Rename RPC.
 	renamePayload := []byte("dirty-before-rename")
@@ -556,7 +552,7 @@ func TestWriteDirtyOverflowFlushesWithoutFsync(t *testing.T) {
 	const volumeID = "vol-write-overflow-no-fsync"
 	// Small 128 KiB cache so writing two 96 KiB files overflows dirty budget.
 	cache := NewNodeCache(128 * 1024)
-	rawFS := NewObjectFS(traceClient, volumeID, pb.WriteMode_FSYNC, cache)
+	rawFS := NewObjectFS(traceClient, volumeID, cache)
 
 	dataA := bytes.Repeat([]byte("A"), 96*1024)
 	dataB := bytes.Repeat([]byte("B"), 96*1024)
@@ -590,7 +586,7 @@ func TestFsyncAndFsyncDirSendBlockingClientRequestFsync(t *testing.T) {
 	traceClient := &rpcTraceClient{ObjectFSControllerClient: baseClient}
 	const volumeID = "vol-fsync-durability"
 	cache := NewNodeCache(8 * 1024 * 1024)
-	rawFS := NewObjectFS(traceClient, volumeID, pb.WriteMode_FSYNC, cache)
+	rawFS := NewObjectFS(traceClient, volumeID, cache)
 
 	payload := []byte("fsync-durable-data")
 	inode, _ := createDirtyTestFile(t, rawFS, "durable.txt", payload)
@@ -633,7 +629,7 @@ func TestFsyncOnCleanInodeStillSendsBlockingFsync(t *testing.T) {
 	traceClient := &rpcTraceClient{ObjectFSControllerClient: baseClient}
 	const volumeID = "vol-fsync-clean"
 	cache := NewNodeCache(8 * 1024 * 1024)
-	rawFS := NewObjectFS(traceClient, volumeID, pb.WriteMode_FSYNC, cache)
+	rawFS := NewObjectFS(traceClient, volumeID, cache)
 
 	var createOut fuse.CreateOut
 	if status := rawFS.Create(nil, &fuse.CreateIn{

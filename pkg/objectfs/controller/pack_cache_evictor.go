@@ -94,7 +94,7 @@ func (s *Server) collectEvictablePackCandidates(ctx context.Context) []evictable
 			// Un-uploaded BLOB_DURABILITY_NONE packs stay in packLocalOnly and are
 			// never eligible; packs uploaded during CreateSnapshot transition to
 			// packUploaded and have an object-store backing copy.
-			if packInfo.state == packUploaded && packInfo.liveReferences <= 0 {
+			if packInfo.state == packUploaded {
 				var lastRead time.Time
 				if packInfo.pack != nil {
 					lastRead = packInfo.pack.LastRead()
@@ -127,7 +127,7 @@ func (s *Server) collectEvictablePackCandidates(ctx context.Context) []evictable
 }
 
 // evictCandidatePack acquires the candidate volume's stagingMu, verifies whether the total is still
-// over target and the pack remains uploaded without live references, and deletes the pack if so.
+// over target and the pack remains uploaded, and deletes the pack if so.
 // Returns whether the pack was evicted, the evicted byte count, and whether the target is reached (signaling the pass can stop).
 // Requires no locks held upon entry.
 func (s *Server) evictCandidatePack(ctx context.Context, candidate evictablePackCandidate) (evicted bool, evictedBytes int64, targetReached bool) {
@@ -144,7 +144,7 @@ func (s *Server) evictCandidatePack(ctx context.Context, candidate evictablePack
 	}
 
 	packInfo, exists := candidate.volume.packs[candidate.packID]
-	if !exists || packInfo.state != packUploaded || packInfo.liveReferences > 0 {
+	if !exists || packInfo.state != packUploaded {
 		return false, 0, false
 	}
 

@@ -89,7 +89,7 @@ func TestUntarPackCounts(t *testing.T) {
 		client := pb.NewObjectFSControllerClient(conn)
 		volID := fmt.Sprintf("vol-untar-bench-%d", time.Now().UnixNano())
 		cache := NewNodeCache(128 * 1024 * 1024)
-		rawFS := NewObjectFS(client, volID, pb.WriteMode_FSYNC, cache)
+		rawFS := NewObjectFS(client, volID, cache)
 		rawFS.StartBackgroundSync(ctx)
 
 		var bigWriteDone atomic.Bool
@@ -147,33 +147,20 @@ func TestUntarPackCounts(t *testing.T) {
 				t.Fatalf("Write %s failed: %v", fname, st)
 			}
 
+			if st := rawFS.Flush(nil, &gofuse.FlushIn{
+				InHeader: gofuse.InHeader{NodeId: fIno},
+				Fh:       fFh,
+			}); st != gofuse.OK {
+				t.Fatalf("Flush %s failed: %v", fname, st)
+			}
+
 			rawFS.Release(nil, &gofuse.ReleaseIn{
 				InHeader: gofuse.InHeader{NodeId: fIno},
 				Fh:       fFh,
 			})
 		}
 
-		// Wait for all closed inodes to be drained and flushed
-		deadline := time.Now().Add(10 * time.Second)
-		for time.Now().Before(deadline) {
-			rawFS.closedInodesMu.Lock()
-			closedLen := len(rawFS.closedInodes)
-			rawFS.closedInodesMu.Unlock()
-			dirtyEntries := len(rawFS.cache.GetDirtyEntries())
-			if concurrent256MBWrite {
-				// Big write may remain dirty in cache, but all 1000 small files should be clean
-				if closedLen == 0 && dirtyEntries <= 1 {
-					break
-				}
-			} else {
-				if closedLen == 0 && dirtyEntries == 0 {
-					break
-				}
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
-
-		// Allow final in-flight floor window to finish committing
+		// Allow any open local pack seal window to finish
 		time.Sleep(150 * time.Millisecond)
 
 		return backend.getPackCount()

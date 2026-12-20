@@ -104,7 +104,7 @@ func setupShutdownRetryVolume(t *testing.T, backend ObjectStorageBackend) (*Serv
 	}
 	inodeID := createResp.GetAttr().GetInode().GetIno()
 	payload := bytes.Repeat([]byte("data"), 2048)
-	if _, _, _, _, err := volume.WriteFileWithEpoch(ctx, inodeID, 0, payload, pb.WriteMode_LAZY); err != nil {
+	if _, _, _, err := volume.WriteFile(ctx, inodeID, 0, payload); err != nil {
 		t.Fatalf("WriteFileWithEpoch failed: %v", err)
 	}
 	return server, volume, inodeID, payload

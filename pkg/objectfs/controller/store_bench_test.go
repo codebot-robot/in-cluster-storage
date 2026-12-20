@@ -339,7 +339,7 @@ func Benchmark64KiBFsyncedWrite(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_, _, _, err := vol.WriteFile(ctx, fileAttr.GetInode().GetIno(), 0, data64KiB, pb.WriteMode_WRITE_MODE_UNSPECIFIED)
+		_, _, _, err := vol.WriteFile(ctx, fileAttr.GetInode().GetIno(), 0, data64KiB)
 		if err != nil {
 			b.Fatalf("WriteFile failed: %v", err)
 		}
@@ -688,7 +688,7 @@ func TestBenchmarkMetricsReport(t *testing.T) {
 
 		startWrite := time.Now()
 		for i := 0; i < opCount; i++ {
-			_, _, _, _ = vol.WriteFile(ctx, fAttr.GetInode().GetIno(), 0, data64K, 0)
+			_, _, _, _ = vol.WriteFile(ctx, fAttr.GetInode().GetIno(), 0, data64K)
 		}
 		writeDur := time.Since(startWrite)
 		_ = vol.FlushOverlay(ctx)
@@ -883,7 +883,7 @@ func TestBenchmarkMetricsReport(t *testing.T) {
 		fsyncTargetIno := createdInos[0]
 		startFsync := time.Now()
 		for i := 0; i < fsyncCount; i++ {
-			_, _, _, _ = vol.WriteFile(ctx, fsyncTargetIno, 0, data64K, 0)
+			_, _, _, _ = vol.WriteFile(ctx, fsyncTargetIno, 0, data64K)
 			_ = vol.Fsync(ctx, fsyncTargetIno)
 		}
 		fsyncDur := time.Since(startFsync)

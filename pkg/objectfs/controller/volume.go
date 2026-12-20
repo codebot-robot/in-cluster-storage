@@ -24,7 +24,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -76,24 +75,9 @@ var (
 )
 
 const (
-	spanVolumeSync           = "objectfs.volume.sync"
-	spanVolumeSyncSeal       = "objectfs.volume.sync.seal"
-	spanVolumeSyncUpload     = "objectfs.volume.sync.upload"
-	spanVolumeSyncAppend     = "objectfs.volume.sync.append"
-	spanVolumeSyncCommitWait = "objectfs.volume.sync.commit_wait"
-
 	spanVolumeOpenSnapshot     = "objectfs.volume.open.snapshot"
 	spanVolumeOpenReplay       = "objectfs.volume.open.replay"
 	spanVolumeOpenCleanOrphans = "objectfs.volume.open.clean_orphans"
-
-	attributeSyncTrigger = "objectfs.sync.trigger"
-	// attributeSyncBytes measures the bytes of the packs this sync made durable.
-	// With upload-at-seal, most packs in a sync's set were uploaded by the uploader
-	// before the sync ran, so this reflects total durable pack bytes rather than bytes
-	// transferred strictly during this sync invocation.
-	attributeSyncBytes   = "objectfs.sync.bytes"
-	attributeSyncRecords = "objectfs.sync.records"
-	attributeSyncPacks   = "objectfs.sync.packs"
 
 	attributeOpenSnapshotSource       = "objectfs.open.snapshot.source"
 	attributeOpenSnapshotPosition     = "objectfs.open.snapshot.position"
@@ -113,65 +97,9 @@ const (
 
 	// MaxXAttrValueLength is the maximum allowed byte length for an extended attribute value (Linux XATTR_SIZE_MAX)
 	MaxXAttrValueLength = 64 * 1024
-
-	// closeCoalesceWindow is the short fixed floor window used to coalesce CLOSE-triggered
-	// syncs. When multiple files are closed in rapid succession (e.g. untarring an archive or
-	// compiler emit), this window batches their pack uploads and metadata commits into a
-	// single packfile rather than creating one pack per closed file, avoiding write amplification
-	// while bounding cross-node visibility latency for quiet files.
-	closeCoalesceWindow = 75 * time.Millisecond
 )
 
-type syncResult struct {
-	pos uint64
-	err error
-}
-
-type syncWaiter struct {
-	seq     uint64
-	inodeID uint64
-	ch      chan syncResult
-}
-
-// syncOperation describes the currently running in-flight sync operation.
-type syncOperation struct {
-	trigger       pb.FsyncRequest_SyncTrigger
-	commitSeq     uint64
-	startTime     time.Time
-	syncingInodes map[uint64]struct{}
-}
-
-// stagedChunkReference references a chunk payload stored in an incremental v2 packfile.
-type stagedChunkReference struct {
-	PackID uint64
-	Entry  blob.BlobEntry
-	Length uint32
-}
-
-// stagedFile holds the unsynced staged chunk references, size, and mtime for one inode.
-// Guarded by Volume.stagingMu.
-type stagedFile struct {
-	chunks map[int]stagedChunkReference
-	size   int64
-	mtime  time.Time
-}
-
-func (f *stagedFile) chunkCount() int {
-	if f == nil {
-		return 0
-	}
-	return len(f.chunks)
-}
-
-func (f *stagedFile) chunk(index int) (stagedChunkReference, bool) {
-	if f == nil {
-		return stagedChunkReference{}, false
-	}
-	reference, ok := f.chunks[index]
-	return reference, ok
-}
-
-// packState represents the upload lifecycle of a staged packfile.
+// packState represents the upload lifecycle of a local packfile.
 type packState int
 
 const (
@@ -195,133 +123,23 @@ const (
 )
 
 type packInfo struct {
-	pack                 *blob.IncrementalPack
-	liveReferences       int
-	stagedReferenceBytes int64
-	openPayloadBytes     int64
-	unuploadedBytes      int64
-	state                packState
-	key                  string
-	openKey              string
-	openedAt             time.Time
-	lastAppendAt         time.Time
-	sealedAt             time.Time
-	directorySynced      bool
-	localDurable         bool
-	localPersisting      bool
-	requiresUpload       bool
-	retryWake            chan struct{}
-	uploadError          error
-	uploadFailures       uint64
-	uploadBackingOff     bool
-}
-
-// syncInfo records the outcome and completion time of a sync operation.
-type syncInfo struct {
-	// err is the error result of the sync, or nil on success.
-	err error
-	// finishedAt records when the sync operation completed.
-	finishedAt time.Time
-}
-
-// syncCoalesceState groups the state used to coalesce non-blocking sync requests
-// across a configurable time window, batching multiple writes and fsync calls into
-// a single durable pack upload and metadata commit to reduce I/O overhead.
-//
-// All fields are guarded by Volume.stagingMu.
-type syncCoalesceState struct {
-	// timer triggers a background coalesce sync when the coalesce window expires,
-	// or is nil if no timer is currently active.
-	timer *time.Timer
-
-	// lastRealSync records the result and timestamp of the most recently completed real sync
-	// that uploaded packs to the backend, or is nil if no real sync has completed yet.
-	// Empty syncs do not upload data and therefore do not update this field.
-	// Guarded by Volume.stagingMu.
-	lastRealSync *syncInfo
-
-	// waiters holds callers waiting for a staged sync sequence to commit,
-	// including both volume-wide non-blocking syncs and close-triggered syncs
-	// that are filtered and answered by inode ID.
-	waiters []*syncWaiter
-
-	// coalesceWindow is the duration to batch non-blocking sync requests before triggering
-	// an asynchronous sync operation. Because a failed sync re-arms the coalesce timer,
-	// coalesceWindow is also the volume's retry delay before retrying on its own.
-	coalesceWindow time.Duration
-}
-
-// armTimer arms the coalesce timer with trigger if it is not already armed.
-// Must be called with Volume.stagingMu held.
-func (c *syncCoalesceState) armTimer(trigger func()) {
-	if c.timer == nil {
-		c.timer = time.AfterFunc(c.coalesceWindow, trigger)
-	}
-}
-
-// stopTimer stops the coalesce timer if armed and clears the timer reference.
-// Must be called with Volume.stagingMu held.
-func (c *syncCoalesceState) stopTimer() {
-	if c.timer != nil {
-		c.timer.Stop()
-		c.timer = nil
-	}
-}
-
-// failedSyncBackoff returns the back-off duration applied after a failed sync.
-// It equals coalesceWindow on purpose: because a failed sync re-arms the coalesce
-// timer with coalesceWindow, the staging-ceiling path must not retry a failing
-// volume sooner than the volume's own coalesce timer would retry.
-func (c *syncCoalesceState) failedSyncBackoff() time.Duration {
-	return c.coalesceWindow
-}
-
-// isBackingOffAfterFailedSync reports whether the volume is in a back-off period following
-// a failed sync at time now. A volume backs off while its most recent real sync completed with an
-// error and now is before finishedAt plus the failed-sync back-off duration.
-// Must be called with Volume.stagingMu held.
-func (c *syncCoalesceState) isBackingOffAfterFailedSync(now time.Time) bool {
-	if c.lastRealSync == nil || c.lastRealSync.err == nil {
-		return false
-	}
-	return now.Before(c.lastRealSync.finishedAt.Add(c.failedSyncBackoff()))
-}
-
-// addWaiter records a waiter waiting for a sync sequence to commit.
-// Must be called with Volume.stagingMu held.
-func (c *syncCoalesceState) addWaiter(sequence uint64, inodeID uint64, channel chan syncResult) {
-	c.waiters = append(c.waiters, &syncWaiter{seq: sequence, inodeID: inodeID, ch: channel})
-}
-
-// answerWaiters completes all waiters whose sequence is at or before snapshotSeq
-// and matching inodeFilter (or all if inodeFilter is nil), and retains remaining waiters.
-// Must be called with Volume.stagingMu held.
-func (c *syncCoalesceState) answerWaiters(snapshotSeq uint64, err error, pos uint64, inodeFilter map[uint64]struct{}) {
-	var remainingWaiters []*syncWaiter
-	for _, waiter := range c.waiters {
-		shouldComplete := waiter.seq <= snapshotSeq
-		if shouldComplete && inodeFilter != nil {
-			_, shouldComplete = inodeFilter[waiter.inodeID]
-		}
-
-		if shouldComplete {
-			waiter.ch <- syncResult{pos: pos, err: err}
-			close(waiter.ch)
-		} else {
-			remainingWaiters = append(remainingWaiters, waiter)
-		}
-	}
-	c.waiters = remainingWaiters
-}
-
-// failWaiters completes all pending waiters with err and clears the waiter list.
-// Must be called with Volume.stagingMu held.
-func (c *syncCoalesceState) failWaiters(err error) {
-	for _, waiter := range c.waiters {
-		waiter.ch <- syncResult{err: err}
-		close(waiter.ch)
-	}
-	c.waiters = nil
+	pack             *blob.IncrementalPack
+	openPayloadBytes int64
+	unuploadedBytes  int64
+	state            packState
+	key              string
+	openKey          string
+	openedAt         time.Time
+	lastAppendAt     time.Time
+	sealedAt         time.Time
+	directorySynced  bool
+	localDurable     bool
+	localPersisting  bool
+	requiresUpload   bool
+	retryWake        chan struct{}
+	uploadError      error
+	uploadFailures   uint64
+	uploadBackingOff bool
 }
 
 // volumeSettings groups per-volume configuration options and policies.
@@ -342,15 +160,15 @@ type volumeSettings struct {
 // volumeLimits groups construction-time timeouts and byte bounds.
 // Immutable after construction; safe to read without holding Volume.mu.
 type volumeLimits struct {
-	// syncTimeout sets the timeout duration for coalesced background sync operations.
+	// syncTimeout sets the timeout duration for WAL flush operations.
 	// Defaults to 10 minutes.
 	syncTimeout time.Duration
 
-	// openBarrierTimeout sets the timeout duration for the open-side barrier on close-to-open volumes.
-	// Defaults to 30 seconds.
-	openBarrierTimeout time.Duration
+	// packSealWindow sets the delay before sealing an open local pack on BLOB_DURABILITY_LOCAL volumes.
+	// Defaults to 1 second.
+	packSealWindow time.Duration
 
-	// maxStagingBytes sets the maximum bytes of staged, not yet uploaded, data on this volume; defaults to 64 MiB.
+	// maxStagingBytes sets the maximum bytes of unuploaded local pack data on this volume; defaults to 64 MiB.
 	maxStagingBytes int64
 
 	// maxPackBytes sets the byte cap at which an open local pack seals eagerly; defaults to 64 MiB.
@@ -429,33 +247,16 @@ type Volume struct {
 
 	// Lock order: mu must be acquired before stagingMu. Nothing may acquire mu (for reading or writing) while holding stagingMu.
 	stagingMu           sync.Mutex
-	stagingEpoch        int64
-	stagingSeq          uint64
-	stagedFiles         map[uint64]*stagedFile
-	stagedBytes         int64
 	unuploadedPackBytes int64
-	lastSyncError       map[uint64]error
-	pending             pendingOperations
-
-	coalesce          syncCoalesceState
-	openPackSealTimer *time.Timer
-	closeTimer        *time.Timer
-	closeInodes       map[uint64]struct{}
-	// syncTriggerHook is an optional callback invoked when a coalesce sync is initiated (testing only).
-	syncTriggerHook func()
+	openPackSealTimer   *time.Timer
+	// flushUnuploadedHook is an optional callback invoked when unuploaded local packs are flushed under backpressure (testing only).
+	flushUnuploadedHook func()
 	// localUploadInitialBackoff overrides localUploadInitialBackoff for BLOB_DURABILITY_LOCAL
 	// retry backoff when > 0 (testing only).
 	localUploadInitialBackoff time.Duration
-	// currentSync tracks the single real sync operation currently in flight, or nil if idle.
-	// At most one real sync is in flight at a time. Every path that starts one waits for
-	// idle (waitForSyncIdleLocked) or skips if a sync is already running, all under stagingMu.
-	// Empty syncs (which find no staged chunks) never install themselves and may run alongside
-	// a real sync harmlessly; they only wait for durability and answer waiters. This is why
-	// there is one pointer and not a list of operations.
-	currentSync   *syncOperation
-	syncCond      *sync.Cond
-	stagingClosed bool
-	stopping      bool
+	syncCond                  *sync.Cond
+	stagingClosed             bool
+	stopping                  bool
 
 	// inodeWriteMu guards inodeWriteLocks for per-inode direct WriteFile serialization.
 	// Lock order: acquired outside Volume.mu and Volume.stagingMu.
@@ -519,16 +320,16 @@ func WithAcceptUnversioned(accept bool) VolumeOption {
 	}
 }
 
-// WithSyncCoalesceWindow sets the window duration for coalescing non-blocking sync requests.
+// WithSyncCoalesceWindow sets the seal window duration for open local packs on BLOB_DURABILITY_LOCAL volumes.
 func WithSyncCoalesceWindow(d time.Duration) VolumeOption {
 	return func(v *Volume) {
 		if d > 0 {
-			v.coalesce.coalesceWindow = d
+			v.limits.packSealWindow = d
 		}
 	}
 }
 
-// WithMaxStagingBytes sets the maximum byte bound for in-memory staged writes.
+// WithMaxStagingBytes sets the maximum byte bound for unuploaded local packs on this volume.
 func WithMaxStagingBytes(b int64) VolumeOption {
 	return func(v *Volume) {
 		if b > 0 {
@@ -555,20 +356,11 @@ func WithBlobStore(store *blob.Store) VolumeOption {
 	}
 }
 
-// WithSyncTimeout sets the timeout duration for coalesced background syncs on the controller.
+// WithSyncTimeout sets the timeout duration for WAL flush operations on the controller.
 func WithSyncTimeout(d time.Duration) VolumeOption {
 	return func(v *Volume) {
 		if d > 0 {
 			v.limits.syncTimeout = d
-		}
-	}
-}
-
-// WithOpenBarrierTimeout sets the timeout duration for the open-side barrier on close-to-open volumes.
-func WithOpenBarrierTimeout(d time.Duration) VolumeOption {
-	return func(v *Volume) {
-		if d > 0 {
-			v.limits.openBarrierTimeout = d
 		}
 	}
 }
@@ -862,10 +654,10 @@ func NewVolume(volumeID string, backend ObjectStorageBackend, broadcaster *Event
 			blobDurability:     pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE,
 		},
 		limits: volumeLimits{
-			syncTimeout:        10 * time.Minute,
-			openBarrierTimeout: 30 * time.Second,
-			maxStagingBytes:    64 * 1024 * 1024,
-			maxPackBytes:       defaultMaxLocalPackBytes,
+			syncTimeout:     10 * time.Minute,
+			packSealWindow:  1 * time.Second,
+			maxStagingBytes: 64 * 1024 * 1024,
+			maxPackBytes:    defaultMaxLocalPackBytes,
 		},
 		volumeID:        volumeID,
 		rootInodeID:     1,
@@ -880,12 +672,8 @@ func NewVolume(volumeID string, backend ObjectStorageBackend, broadcaster *Event
 		closedCh:        make(chan struct{}),
 		handles:         make(map[uint64]uint64),
 		openInodes:      make(map[uint64]int),
-		stagingEpoch:    time.Now().UnixNano(),
-		stagedFiles:     make(map[uint64]*stagedFile),
-		lastSyncError:   make(map[uint64]error),
 		packs:           make(map[uint64]*packInfo),
 		uploadSemaphore: make(chan struct{}, 2),
-		coalesce:        syncCoalesceState{coalesceWindow: 1 * time.Second},
 	}
 	uploadContext, cancelUpload := context.WithCancel(context.Background())
 	v.uploadContext = uploadContext
@@ -977,438 +765,38 @@ func (v *Volume) deletePackLocked(ctx context.Context, packID uint64) {
 	delete(v.packs, packID)
 }
 
-func (v *Volume) dropPackReferenceLocked(packID uint64, chunkLength int64) {
-	if info, ok := v.packs[packID]; ok {
-		info.liveReferences--
-		info.stagedReferenceBytes -= chunkLength
-		if info.stagedReferenceBytes < 0 {
-			info.stagedReferenceBytes = 0
-		}
-		v.reconcilePackUnuploadedBytesLocked(info)
-		if info.liveReferences <= 0 && info.state == packUploaded && v.server != nil {
-			v.server.evictor.wakeEvictor()
-		}
-	}
-}
-
-// finishRealSync completes an in-flight real sync operation.
-//
-// It acquires and releases v.stagingMu. Must be called WITHOUT v.stagingMu held.
-//
-// If v.currentSync matches operation, it clears v.currentSync (see Volume.currentSync
-// for the single-operation rule).
-//
-// On failure (err != nil, with pos = 0):
-// Staged chunk references remain in v.stagedFiles for retry, and err is recorded in
-// v.lastSyncError for each inode in snapshotFiles. Note that if the failure occurred
-// during the durability wait, packfiles have already been uploaded and metadata records
-// committed to the WAL stream and applied in memory; because chunk references remain
-// staged, a subsequent retry will append them again.
-//
-// On success (err == nil):
-// For each chunk in snapshotFiles whose reference in v.stagedFiles has
-// not been overwritten by a newer write, it drops the reference via dropStagedChunkLocked
-// (lowering v.stagedBytes and the packfile's live references). It clears any prior
-// v.lastSyncError for those inodes.
-//
-// Finally, it delegates to completeWaitersAndRearmLocked under v.stagingMu.
-//
-// Parameters:
-//   - operation: the syncOperation installed in v.currentSync when the sync began.
-//   - snapshotSeq: staging sequence number cutoff; waiters with waiter.seq <= snapshotSeq
-//     matching inodeFilter are completed.
-//   - err: the sync error (pack upload, metadata append, or commit wait), or nil on success.
-//   - snapshotFiles: the staged files that were snapshot and processed by this sync.
-//   - pos: the WAL commit sequence number achieved by the sync (0 on failure), reported to waiters.
-//   - inodeFilter: optional set of target inode IDs restricting waiter completion (nil matches all).
-func (v *Volume) finishRealSync(operation *syncOperation, snapshotSeq uint64, err error, snapshotFiles map[uint64]*stagedFile, pos uint64, inodeFilter map[uint64]struct{}) error {
-	v.stagingMu.Lock()
-	defer v.stagingMu.Unlock()
-
-	// Clear only the operation this sync installed; see Volume.currentSync for the single-operation rule.
-	if v.currentSync == operation {
-		v.currentSync = nil
-	}
-
-	if err != nil {
-		for sIno := range snapshotFiles {
-			v.lastSyncError[sIno] = err
-		}
-	} else {
-		for ino, file := range snapshotFiles {
-			for index, reference := range file.chunks {
-				if currentReference, ok := v.stagedFiles[ino].chunk(index); ok && currentReference == reference {
-					v.dropStagedChunkLocked(ino, index)
-				}
-			}
-			delete(v.lastSyncError, ino)
-		}
-	}
-
-	v.coalesce.lastRealSync = &syncInfo{
-		err:        err,
-		finishedAt: time.Now(),
-	}
-
-	v.completeWaitersAndRearmLocked(snapshotSeq, err, pos, inodeFilter)
-	if v.server != nil {
-		v.server.onStagedBytesReleased()
-	}
-	return err
-}
-
-// finishEmptySync completes an empty sync operation that did not upload or commit new chunks.
-//
-// It acquires and releases v.stagingMu. Must be called WITHOUT v.stagingMu held.
-//
-// Unlike finishRealSync, it does not touch v.currentSync because empty syncs do not install
-// a syncOperation. If a real sync started after this empty sync released v.stagingMu,
-// finishEmptySync leaves v.currentSync intact (see Volume.currentSync).
-//
-// On failure (err != nil, e.g. from sealActivePackLocked or waitForSequence, with pos = 0):
-// Unlike finishRealSync, it records nothing in v.lastSyncError.
-//
-// On success (err == nil):
-// It delegates to completeWaitersAndRearmLocked under v.stagingMu to deliver pos
-// and err to matching waiters.
-//
-// Parameters:
-//   - snapshotSeq: staging sequence number cutoff; waiters with waiter.seq <= snapshotSeq
-//     matching inodeFilter are completed.
-//   - err: the error encountered (e.g. from sealActivePackLocked or waitForSequence), or nil on success.
-//   - pos: the stream position (v.Position(), or 0 on failure) delivered to completed waiters.
-//   - inodeFilter: optional set of target inode IDs restricting waiter completion (nil matches all).
-func (v *Volume) finishEmptySync(snapshotSeq uint64, err error, pos uint64, inodeFilter map[uint64]struct{}) error {
-	v.stagingMu.Lock()
-	defer v.stagingMu.Unlock()
-
-	v.completeWaitersAndRearmLocked(snapshotSeq, err, pos, inodeFilter)
-	return err
-}
-
-// completeWaitersAndRearmLocked notifies matching coalesce waiters, re-arms staging timers,
-// and broadcasts v.syncCond.
-//
-// Preconditions:
-//   - Requires v.stagingMu to be held by the caller (indicated by the Locked suffix).
-//   - Does not acquire or release v.stagingMu.
-//
-// Waiters:
-// It scans v.coalesce.waiters and completes any waiter whose seq is <= snapshotSeq and whose
-// inodeID is in inodeFilter (or all waiters with seq <= snapshotSeq if inodeFilter is nil).
-// Completed waiters receive syncResult{pos: pos, err: err} on waiter.ch, which is then closed.
-// Uncompleted waiters remain in v.coalesce.waiters.
-//
-// Timers:
-// If the volume is accepting mutations (v.rejectMutationLocked() == nil, i.e. not stopping or closed):
-//   - v.coalesce.timer is armed (if not already armed) when remaining waiters or staged chunks exist.
-//   - v.closeTimer is armed (if not already armed) when pending closed inodes exist (v.closeInodes),
-//     independent of staged chunks or waiters.
-//
-// Condition broadcast:
-// Finally, it broadcasts v.syncCond to wake goroutines waiting on sync completion or idle
-// (specifically: waitForSyncIdleLocked, Stop, openBarrier, and concurrent pack uploads in uploadPacks).
-//
-// Parameters:
-//   - snapshotSeq: staging sequence number cutoff; only waiters with waiter.seq <= snapshotSeq
-//     are eligible for completion.
-//   - err: error result to deliver to completed waiters (nil on success).
-//   - pos: stream position (commit sequence number or current position, or 0 on failure) delivered to completed waiters.
-//   - inodeFilter: optional set of target inode IDs restricting waiter completion; if nil,
-//     all waiters with seq <= snapshotSeq are completed.
-func (v *Volume) completeWaitersAndRearmLocked(snapshotSeq uint64, err error, pos uint64, inodeFilter map[uint64]struct{}) {
-	v.coalesce.answerWaiters(snapshotSeq, err, pos, inodeFilter)
-
-	if v.rejectMutationLocked() == nil {
-		if len(v.coalesce.waiters) > 0 || len(v.stagedFiles) > 0 {
-			v.coalesce.armTimer(v.runCoalesceSyncAndLog)
-		}
-		if len(v.closeInodes) > 0 && v.closeTimer == nil {
-			v.closeTimer = time.AfterFunc(closeCoalesceWindow, v.triggerCloseSync)
-		}
-	}
-
-	v.syncCond.Broadcast()
-}
-
-// StagedBytes returns the total unuploaded staged write bytes for this volume.
+// flushUnuploadedPacks seals any non-empty open local pack on BLOB_DURABILITY_LOCAL
+// volumes and wakes any retrying background pack uploads.
 // Requires no locks held; acquires stagingMu.
-func (v *Volume) StagedBytes() int64 {
+func (v *Volume) flushUnuploadedPacks() {
 	v.stagingMu.Lock()
-	defer v.stagingMu.Unlock()
-	return v.stagedBytes
-}
-
-// drainableStagingBytes returns the bytes currently eligible to be sealed, synced,
-// or woken when controller-wide disk limits apply backpressure.
-// Requires no locks held; acquires stagingMu.
-func (v *Volume) drainableStagingBytes() int64 {
-	v.stagingMu.Lock()
-	defer v.stagingMu.Unlock()
-	return v.stagedBytes + v.unuploadedPackBytes
-}
-
-// stagingStatus returns the volume's staged bytes, unuploaded locally durable pack bytes
-// currently uploading in the background, unuploaded locally durable pack bytes waiting
-// in backoff or not yet started for retry, and whether an active sync is currently running.
-// Requires no locks held; acquires stagingMu.
-func (v *Volume) stagingStatus() (stagedBytes, inFlightUnuploadedBytes, retryableUnuploadedBytes int64, isSyncRunning bool) {
-	v.stagingMu.Lock()
-	defer v.stagingMu.Unlock()
 	if v.stagingClosed || v.rejectMutationLocked() != nil {
-		return 0, 0, 0, false
+		v.stagingMu.Unlock()
+		return
 	}
-	inFlightUnuploadedBytes, retryableUnuploadedBytes = v.unuploadedPackBytesBreakdownLocked()
-	return v.stagedBytes, inFlightUnuploadedBytes, retryableUnuploadedBytes, v.currentSync != nil
-}
-
-// unuploadedPackBytesBreakdownLocked partitions v.unuploadedPackBytes into bytes actively
-// sealing or uploading in the background (inFlight) and bytes waiting in retry backoff or
-// not yet started (including open local packs) that a drain pass can seal or wake (retryable).
-// Requires v.stagingMu held.
-func (v *Volume) unuploadedPackBytesBreakdownLocked() (inFlight, retryable int64) {
-	if v.unuploadedPackBytes <= 0 {
-		return 0, 0
-	}
-	for _, info := range v.packs {
-		if info == nil || info.unuploadedBytes <= 0 {
-			continue
-		}
-		if info.state == packUploading && !info.uploadBackingOff {
-			inFlight += info.unuploadedBytes
-		} else if info.state == packNotStarted || (info.state == packUploading && info.uploadBackingOff) {
-			retryable += info.unuploadedBytes
+	hook := v.flushUnuploadedHook
+	triggered := false
+	if v.activePack != nil && v.activePack.Count() > 0 {
+		if packID, ok := v.detachOpenLocalPackLocked(); ok {
+			v.startPackUploadLocked(packID, pb.BlobDurability_BLOB_DURABILITY_LOCAL)
+			triggered = true
 		}
 	}
-	return inFlight, retryable
-}
-
-// stagedSyncEligibleLocked reports whether the volume has staged chunks, has no sync running,
-// and is not rejecting mutations, returning the staged byte count and syncTriggerHook.
-// Requires stagingMu held.
-func (v *Volume) stagedSyncEligibleLocked() (eligible bool, stagedBytes int64, hook func()) {
-	if len(v.stagedFiles) == 0 || v.currentSync != nil || v.rejectMutationLocked() != nil {
-		return false, 0, nil
-	}
-	return true, v.stagedBytes, v.syncTriggerHook
-}
-
-// triggerSyncIfStaged initiates a coalesce sync in the background if the volume holds staged chunks,
-// no sync is in flight, and the volume is not backing off after a failed sync. On BLOB_DURABILITY_LOCAL
-// volumes with an open local pack, it detaches the open pack into startPackUploadLocked and wakes any
-// retrying uploads.
-// While backing off, it declines to start a new sync so a blocked writer at the ceiling does not retry
-// faster than the volume's own coalesce retry window.
-// If a syncTriggerHook is configured, it runs with no locks held, before the sync goroutine is started, and only
-// when a sync is actually initiated (not on early returns).
-// Requires no locks held; acquires stagingMu.
-func (v *Volume) triggerSyncIfStaged() {
-	v.stagingMu.Lock()
-	eligible, _, hook := v.stagedSyncEligibleLocked()
-	if eligible && v.coalesce.isBackingOffAfterFailedSync(time.Now()) {
-		eligible = false
-	}
-	sealOpenPack := false
-	if !eligible && v.rejectMutationLocked() == nil {
-		if v.openLocalPackBytesLocked() > 0 {
-			if packID, ok := v.detachOpenLocalPackLocked(); ok {
-				v.startPackUploadLocked(packID, pb.BlobDurability_BLOB_DURABILITY_LOCAL)
-				sealOpenPack = true
-				hook = v.syncTriggerHook
-			}
-		}
-		v.wakeLocalUploadsLocked()
+	if v.wakeLocalUploadsLocked() {
+		triggered = true
 	}
 	v.stagingMu.Unlock()
-
-	if sealOpenPack {
-		if hook != nil {
-			hook()
-		}
-		return
-	}
-	if !eligible {
-		return
-	}
-	if hook != nil {
+	if triggered && hook != nil {
 		hook()
-	}
-
-	go v.runCoalesceSyncAndLog()
-}
-
-// triggerDrainSync prepares the volume for a drain sync. If eligible and the volume has
-// drainable bytes (staged chunks or backing-off unuploaded local packs), it runs
-// syncTriggerHook if configured and returns the drainable byte count.
-// It leaves timers and closeInodes untouched; the sync goroutine manages them when started.
-// Requires no locks held; acquires stagingMu.
-func (v *Volume) triggerDrainSync() int64 {
-	v.stagingMu.Lock()
-	var drainableBytes int64
-	var hook func()
-	if !v.stagingClosed && v.currentSync == nil && v.rejectMutationLocked() == nil {
-		_, retryableUnuploadedBytes := v.unuploadedPackBytesBreakdownLocked()
-		if len(v.stagedFiles) > 0 {
-			drainableBytes += v.stagedBytes
-		}
-		drainableBytes += retryableUnuploadedBytes
-		if drainableBytes > 0 {
-			hook = v.syncTriggerHook
-		}
-	}
-	v.stagingMu.Unlock()
-
-	if drainableBytes <= 0 {
-		return 0
-	}
-	if hook != nil {
-		hook()
-	}
-	return drainableBytes
-}
-
-// runDrainSync executes a drain-triggered coalesce sync and, on BLOB_DURABILITY_LOCAL
-// volumes, waits for pending local pack uploads to finish or fail their upload attempt
-// (or cancel on ctx) before returning.
-// Requires no locks held.
-func (v *Volume) runDrainSync(ctx context.Context) error {
-	if v.BlobDurability() != pb.BlobDurability_BLOB_DURABILITY_LOCAL {
-		return v.runCoalesceSync()
-	}
-
-	v.stagingMu.Lock()
-	var initialFailures map[uint64]uint64
-	if len(v.packs) > 0 {
-		initialFailures = make(map[uint64]uint64, len(v.packs))
-		for packID, info := range v.packs {
-			if info != nil {
-				initialFailures[packID] = info.uploadFailures
-			}
-		}
-	}
-	v.stagingMu.Unlock()
-
-	if err := v.runCoalesceSync(); err != nil {
-		return err
-	}
-	v.stagingMu.Lock()
-	if v.stagingClosed {
-		v.stagingMu.Unlock()
-		return ErrVolumeStopping
-	}
-	pendingPackIDs := v.pendingLocalPackIDsLocked()
-	v.stagingMu.Unlock()
-	return v.waitForLocalPackUploads(ctx, pendingPackIDs, true, initialFailures)
-}
-
-// runCoalesceSyncAndLog executes a coalesce sync for staged chunks and logs a warning on failure.
-func (v *Volume) runCoalesceSyncAndLog() {
-	if err := v.runCoalesceSync(); err != nil {
-		klog.Warningf("ObjectFS volume %s coalesce sync failed: %v", v.volumeID, err)
-	}
-}
-
-// runCoalesceSync executes a single coalesce sync for staged chunks (or seals the open
-// local pack on BLOB_DURABILITY_LOCAL volumes) and returns any sync error.
-// Requires no locks held; acquires and releases stagingMu.
-func (v *Volume) runCoalesceSync() error {
-	v.stagingMu.Lock()
-	v.coalesce.stopTimer()
-	if v.rejectMutationLocked() != nil || v.currentSync != nil {
-		v.stagingMu.Unlock()
-		return nil
-	}
-	if len(v.stagedFiles) == 0 {
-		if v.openLocalPackBytesLocked() > 0 {
-			if packID, ok := v.detachOpenLocalPackLocked(); ok {
-				v.startPackUploadLocked(packID, pb.BlobDurability_BLOB_DURABILITY_LOCAL)
-			}
-		}
-		v.stagingMu.Unlock()
-		return nil
-	}
-	if v.closeTimer != nil {
-		v.closeTimer.Stop()
-		v.closeTimer = nil
-	}
-	v.closeInodes = nil
-
-	timeout := v.limits.syncTimeout
-	if timeout <= 0 {
-		timeout = 10 * time.Minute
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	requirePermanent := v.stream.ReplicationLevel() >= walclient.Permanent
-	_, err := v.executeSyncLocked(ctx, pb.FsyncRequest_SYNC_TRIGGER_PERIODIC, requirePermanent, nil)
-	return err
-}
-
-// syncInodesLocked executes a per-inode sync for targetInodes under stagingMu.
-// If any of targetInodes have staged chunks, it commits them; otherwise it
-// completes any waiters for targetInodes immediately.
-// Invariant: called with stagingMu held, always returns with stagingMu unlocked.
-func (v *Volume) syncInodesLocked(ctx context.Context, targetInodes map[uint64]struct{}, trigger pb.FsyncRequest_SyncTrigger) (uint64, error) {
-	hasStaged := false
-	for ino := range targetInodes {
-		if v.stagedFiles[ino].chunkCount() > 0 {
-			hasStaged = true
-			break
-		}
-	}
-	if !hasStaged {
-		snapSeq := v.stagingSeq
-		pos := v.Position()
-		v.stagingMu.Unlock()
-		if err := v.finishEmptySync(snapSeq, nil, pos, targetInodes); err != nil {
-			klog.Warningf("ObjectFS volume %s close finishEmptySync failed: %v", v.volumeID, err)
-			return pos, err
-		}
-		return pos, nil
-	}
-
-	requirePermanent := v.stream.ReplicationLevel() >= walclient.Permanent
-	return v.executeSyncLocked(ctx, trigger, requirePermanent, targetInodes)
-}
-
-func (v *Volume) waitForSyncIdleLocked() {
-	for v.currentSync != nil {
-		v.syncCond.Wait()
-	}
-}
-
-func (v *Volume) triggerCloseSync() {
-	v.stagingMu.Lock()
-	v.closeTimer = nil
-	if v.rejectMutationLocked() != nil {
-		v.stagingMu.Unlock()
-		return
-	}
-	v.waitForSyncIdleLocked()
-	if v.rejectMutationLocked() != nil || len(v.closeInodes) == 0 {
-		v.stagingMu.Unlock()
-		return
-	}
-	targetInodes := v.closeInodes
-	v.closeInodes = make(map[uint64]struct{})
-
-	timeout := v.limits.syncTimeout
-	if timeout <= 0 {
-		timeout = 10 * time.Minute
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	if _, err := v.syncInodesLocked(ctx, targetInodes, pb.FsyncRequest_SYNC_TRIGGER_CLOSE); err != nil {
-		klog.Warningf("ObjectFS volume %s close sync failed: %v", v.volumeID, err)
 	}
 }
 
 func (v *Volume) Fsync(ctx context.Context, inodeID uint64) error {
-	_, _, err := v.FsyncWithEpoch(ctx, inodeID, true, 0, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST)
+	_, err := v.fsync(ctx, inodeID, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST)
 	return err
 }
 
-func (v *Volume) FsyncWithEpoch(ctx context.Context, inodeID uint64, blocking bool, reqEpoch int64, trigger pb.FsyncRequest_SyncTrigger) (int64, uint64, error) {
+func (v *Volume) fsync(ctx context.Context, inodeID uint64, blocking bool, trigger pb.FsyncRequest_SyncTrigger) (uint64, error) {
 	v.mu.RLock()
 	if inodeID == 0 {
 		inodeID = v.rootInodeID
@@ -1418,187 +806,58 @@ func (v *Volume) FsyncWithEpoch(ctx context.Context, inodeID uint64, blocking bo
 	blobDurability := v.effective.blobDurability
 	v.mu.RUnlock()
 	if err != nil {
-		return 0, 0, err
+		return 0, err
 	}
 
 	v.stagingMu.Lock()
 	if err := v.rejectMutationLocked(); err != nil {
-		epoch := v.stagingEpoch
-		if isDirectWriteBlobDurability(blobDurability) {
-			epoch = 0
+		pos := v.Position()
+		v.stagingMu.Unlock()
+		return pos, err
+	}
+	if !blocking {
+		if blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL && v.activePack != nil && v.activePack.Count() > 0 {
+			v.armOpenPackSealTimerLocked()
 		}
 		pos := v.Position()
 		v.stagingMu.Unlock()
-		return epoch, pos, err
+		return pos, nil
 	}
-	if reqEpoch != 0 && reqEpoch != v.stagingEpoch {
-		epoch := v.stagingEpoch
-		v.stagingMu.Unlock()
-		return epoch, 0, syscall.ESTALE
-	}
-
-	if isDirectWriteBlobDurability(blobDurability) {
-		if !blocking {
-			if blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL && v.activePack != nil && v.activePack.Count() > 0 {
-				v.armOpenPackSealTimerLocked()
-			}
-			pos := v.Position()
-			v.stagingMu.Unlock()
-			return 0, pos, nil
-		}
-		if trigger == pb.FsyncRequest_SYNC_TRIGGER_BEFORE_OPERATION {
-			pos := v.Position()
-			v.stagingMu.Unlock()
-			return 0, pos, nil
-		}
-		v.stagingMu.Unlock()
-
-		if usesOpenLocalPack(blobDurability) {
-			if err := v.sealOpenLocalPack(ctx, blobDurability); err != nil {
-				return 0, 0, err
-			}
-		}
-
-		pos := v.Position()
-		if err := v.waitForSequence(ctx, pos); err != nil {
-			return 0, 0, err
-		}
-		if v.stream.ReplicationLevel() >= walclient.Permanent {
-			if err := v.stream.Flush(ctx); err != nil {
-				return 0, 0, err
-			}
-		}
-		if trigger == pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST && blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL {
-			v.stagingMu.Lock()
-			if v.stagingClosed {
-				v.stagingMu.Unlock()
-				return 0, 0, ErrVolumeStopping
-			}
-			pendingPackIDs := v.pendingLocalPackIDsLocked()
-			v.stagingMu.Unlock()
-			if err := v.waitForLocalPackUploads(ctx, pendingPackIDs, false, nil); err != nil {
-				return 0, 0, err
-			}
-		}
-		return 0, pos, nil
-	}
-
-	epoch := v.stagingEpoch
-
-	if blocking {
-		if prevErr, ok := v.lastSyncError[inodeID]; ok {
-			delete(v.lastSyncError, inodeID)
-			v.stagingMu.Unlock()
-			return epoch, 0, prevErr
-		}
-
-		v.coalesce.stopTimer()
-		if v.closeTimer != nil {
-			v.closeTimer.Stop()
-			v.closeTimer = nil
-		}
-		v.closeInodes = nil
-
-		v.waitForSyncIdleLocked()
-
-		waitForObjectStoreUploads := trigger == pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST && blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL
-		requirePermanent := v.stream.ReplicationLevel() >= walclient.Permanent
-		if len(v.stagedFiles) == 0 {
-			snapSeq := v.stagingSeq
-			pos := v.Position()
-			var pendingPackIDs []uint64
-			if waitForObjectStoreUploads {
-				pendingPackIDs = v.pendingLocalPackIDsLocked()
-			}
-			v.stagingMu.Unlock()
-			if err := v.waitForSequence(ctx, pos); err != nil {
-				return epoch, 0, v.finishEmptySync(snapSeq, err, 0, nil)
-			}
-			if requirePermanent {
-				if err := v.stream.Flush(ctx); err != nil {
-					return epoch, 0, v.finishEmptySync(snapSeq, err, 0, nil)
-				}
-			}
-			if err := v.finishEmptySync(snapSeq, nil, pos, nil); err != nil {
-				return epoch, 0, err
-			}
-			if waitForObjectStoreUploads {
-				if err := v.waitForLocalPackUploads(ctx, pendingPackIDs, false, nil); err != nil {
-					return epoch, 0, err
-				}
-			}
-			return epoch, pos, nil
-		}
-
-		pos, err := v.executeSyncLocked(ctx, trigger, requirePermanent, nil)
-		if err != nil {
-			return epoch, pos, err
-		}
-		if waitForObjectStoreUploads {
-			v.stagingMu.Lock()
-			pendingPackIDs := v.pendingLocalPackIDsLocked()
-			v.stagingMu.Unlock()
-			if err := v.waitForLocalPackUploads(ctx, pendingPackIDs, false, nil); err != nil {
-				return epoch, 0, err
-			}
-		}
-		return epoch, pos, nil
-	}
-
-	// Non-blocking sync request
-	if trigger == pb.FsyncRequest_SYNC_TRIGGER_CLOSE {
-		if v.stagedFiles[inodeID].chunkCount() == 0 {
-			pos := v.Position()
-			v.stagingMu.Unlock()
-			if err := v.waitForSequence(ctx, pos); err != nil {
-				return epoch, 0, err
-			}
-			return epoch, pos, nil
-		}
-
-		if v.closeInodes == nil {
-			v.closeInodes = make(map[uint64]struct{})
-		}
-		v.closeInodes[inodeID] = struct{}{}
-
-		waitSeq := v.stagingSeq
-		waitCh := make(chan syncResult, 1)
-		v.coalesce.addWaiter(waitSeq, inodeID, waitCh)
-
-		if v.closeTimer == nil {
-			v.closeTimer = time.AfterFunc(closeCoalesceWindow, v.triggerCloseSync)
-		}
-
-		v.stagingMu.Unlock()
-
-		select {
-		case res := <-waitCh:
-			return epoch, res.pos, res.err
-		case <-ctx.Done():
-			return epoch, 0, ctx.Err()
-		}
-	}
-
-	// Periodic or unspecified non-blocking sync request
-	if len(v.stagedFiles) == 0 {
+	if trigger == pb.FsyncRequest_SYNC_TRIGGER_BEFORE_OPERATION {
 		pos := v.Position()
 		v.stagingMu.Unlock()
-		return epoch, pos, nil
+		return pos, nil
 	}
-
-	waitSeq := v.stagingSeq
-	waitCh := make(chan syncResult, 1)
-	v.coalesce.addWaiter(waitSeq, inodeID, waitCh)
-	v.coalesce.armTimer(v.runCoalesceSyncAndLog)
-
 	v.stagingMu.Unlock()
 
-	select {
-	case res := <-waitCh:
-		return epoch, res.pos, res.err
-	case <-ctx.Done():
-		return epoch, 0, ctx.Err()
+	if usesOpenLocalPack(blobDurability) {
+		if err := v.sealOpenLocalPack(ctx, blobDurability); err != nil {
+			return 0, err
+		}
 	}
+
+	pos := v.Position()
+	if err := v.waitForSequence(ctx, pos); err != nil {
+		return 0, err
+	}
+	if v.stream.ReplicationLevel() >= walclient.Permanent {
+		if err := v.stream.Flush(ctx); err != nil {
+			return 0, err
+		}
+	}
+	if trigger == pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST && blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL {
+		v.stagingMu.Lock()
+		if v.stagingClosed {
+			v.stagingMu.Unlock()
+			return 0, ErrVolumeStopping
+		}
+		pendingPackIDs := v.pendingLocalPackIDsLocked()
+		v.stagingMu.Unlock()
+		if err := v.waitForLocalPackUploads(ctx, pendingPackIDs, false, nil); err != nil {
+			return 0, err
+		}
+	}
+	return pos, nil
 }
 
 func (v *Volume) now() time.Time {
@@ -2117,297 +1376,6 @@ func (v *Volume) acquireLocalPersist(ctx context.Context, packID uint64) (*blob.
 	}
 }
 
-func (v *Volume) sealActivePackLocked(ctx context.Context) error {
-	_, span := scoped.StartSpan(ctx, spanVolumeSyncSeal)
-	defer span.End()
-
-	if v.activePack != nil {
-		if err := v.activePack.Seal(ctx); err != nil {
-			return fmt.Errorf("failed to seal active pack: %w", err)
-		}
-		if info, ok := v.packs[v.activePackID]; ok {
-			info.sealedAt = v.now()
-		}
-		v.activePack = nil
-	}
-	return nil
-}
-
-func (v *Volume) waitForPackNotUploading(ctx context.Context, packID uint64) (*blob.IncrementalPack, packState, error) {
-	v.stagingMu.Lock()
-	defer v.stagingMu.Unlock()
-	for {
-		info, ok := v.packs[packID]
-		if !ok || info.state != packUploading {
-			if !ok {
-				return nil, packNotStarted, nil
-			}
-			return info.pack, info.state, nil
-		}
-		if ctx.Err() != nil || v.uploadContext.Err() != nil {
-			if err := ctx.Err(); err != nil {
-				return nil, packNotStarted, err
-			}
-			return nil, packNotStarted, v.uploadContext.Err()
-		}
-		v.syncCond.Wait()
-	}
-}
-
-func (v *Volume) persistPack(ctx context.Context, packID uint64, blobDurability pb.BlobDurability) error {
-	if blobDurability == pb.BlobDurability_BLOB_DURABILITY_NONE {
-		if err := v.registerLocalPackFile(ctx, packID); err != nil {
-			return fmt.Errorf("failed to register local pack %d: %w", packID, err)
-		}
-		return nil
-	}
-	packKey, err := v.uploadPackFile(ctx, packID, blobDurability)
-	if err != nil {
-		v.stagingMu.Lock()
-		if info, ok := v.packs[packID]; ok {
-			info.state = packFailed
-			if info.uploadError == nil {
-				info.uploadError = err
-			}
-		}
-		v.syncCond.Broadcast()
-		v.stagingMu.Unlock()
-		scoped.Log(ctx).Error(err, "sync upload failed for pack", "volume", v.volumeID, "pack", packKey, "packID", packID)
-		return fmt.Errorf("failed to upload sealed pack %s: %w", packKey, err)
-	}
-	return nil
-}
-
-func (v *Volume) uploadPacks(ctx context.Context, packIDsToUpload []uint64, blobDurability pb.BlobDurability) (int64, int64, error) {
-	uploadCtx, span := scoped.StartSpan(ctx, spanVolumeSyncUpload)
-	defer span.End()
-
-	var syncBytes int64
-	var syncPacks int64
-	if v.blobStore == nil {
-		doneState := packUploaded
-		if blobDurability == pb.BlobDurability_BLOB_DURABILITY_NONE {
-			doneState = packLocalOnly
-		}
-		v.stagingMu.Lock()
-		for _, packID := range packIDsToUpload {
-			if info, ok := v.packs[packID]; ok {
-				info.state = doneState
-				v.reconcilePackUnuploadedBytesLocked(info)
-				if info.pack != nil {
-					syncBytes += info.pack.ByteSize()
-					syncPacks++
-				}
-			}
-		}
-		v.stagingMu.Unlock()
-		return syncBytes, syncPacks, nil
-	}
-
-	if blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL {
-		for _, packID := range packIDsToUpload {
-			v.stagingMu.Lock()
-			info, ok := v.packs[packID]
-			alreadyPersistedAndUploading := ok && info != nil && info.localDurable && (info.state == packUploading || info.state == packUploaded)
-			v.stagingMu.Unlock()
-			if !ok || alreadyPersistedAndUploading {
-				continue
-			}
-
-			if err := v.persistLocalPack(uploadCtx, packID); err != nil {
-				return 0, 0, fmt.Errorf("failed to persist local pack %d: %w", packID, err)
-			}
-			v.stagingMu.Lock()
-			if currentInfo, exists := v.packs[packID]; exists && currentInfo != nil && currentInfo.pack != nil {
-				syncBytes += currentInfo.pack.ByteSize()
-				syncPacks++
-				if currentInfo.state != packUploaded && currentInfo.state != packUploading && currentInfo.state != packLocalOnly {
-					v.startPackUploadLocked(packID, blobDurability)
-				}
-			}
-			v.stagingMu.Unlock()
-		}
-		return syncBytes, syncPacks, nil
-	}
-
-	defer v.watchSyncCancel(uploadCtx)()
-
-	for _, packID := range packIDsToUpload {
-		pack, state, err := v.waitForPackNotUploading(uploadCtx, packID)
-		if err != nil {
-			return 0, 0, err
-		}
-		if pack == nil {
-			continue
-		}
-		if state != packUploaded && state != packLocalOnly {
-			if err := v.persistPack(uploadCtx, packID, blobDurability); err != nil {
-				return 0, 0, err
-			}
-		}
-		syncBytes += pack.ByteSize()
-		syncPacks++
-	}
-	return syncBytes, syncPacks, nil
-}
-
-func (v *Volume) appendSyncRecordsLocked(
-	ctx context.Context,
-	snapshotFiles map[uint64]*stagedFile,
-	packTimes map[uint64]int64,
-) (uint64, int64, []*pb.EntryAttr, error) {
-	appendCtx, span := scoped.StartSpan(ctx, spanVolumeSyncAppend)
-	defer span.End()
-
-	chunkShas := make(map[uint64]map[int]string, len(snapshotFiles))
-	for ino, file := range snapshotFiles {
-		chunkShas[ino] = make(map[int]string, len(file.chunks))
-		if file.size <= v.maxInlineLen && len(file.chunks) <= 1 {
-			continue
-		}
-		for index, reference := range file.chunks {
-			chunkShas[ino][index] = reference.Entry.SHA256Hex()
-		}
-	}
-
-	tx := v.beginTxLocked("syncVolume")
-	var modifiedAttrs []*pb.EntryAttr
-
-	// Read phase: load all inodes before buffering any mutations in tx.
-	// Skip inodes deleted (ENOENT) while pack uploads were in flight.
-	nodes := make(map[uint64]*CachedInode, len(snapshotFiles))
-	for ino := range snapshotFiles {
-		node, err := v.getOrLoadInodeLocked(appendCtx, tx, ino)
-		if errors.Is(err, syscall.ENOENT) {
-			scoped.Log(appendCtx).Info("skipping staged chunks for deleted inode during sync", "volume", v.volumeID, "inode", ino)
-			continue
-		}
-		if err != nil {
-			return 0, 0, nil, err
-		}
-		nodes[ino] = node
-	}
-	if len(nodes) == 0 {
-		return v.lastCommitSeq.Load(), 0, nil, nil
-	}
-
-	for ino, file := range snapshotFiles {
-		node := nodes[ino]
-		if node == nil {
-			continue
-		}
-		cs := int64(v.chunkSize)
-		if cs == 0 {
-			cs = 64 * 1024
-		}
-		if node.Row.GetChunkSize() > 0 {
-			cs = int64(node.Row.GetChunkSize())
-		}
-
-		newSize := file.size
-		if newSize < node.Row.GetSize() {
-			newSize = node.Row.GetSize()
-		}
-		mtime := file.mtime
-		if mtime.IsZero() {
-			mtime = time.Now()
-		}
-		// Never move ctime backwards if metadata was already updated more recently
-		// than the staged write's timestamp.
-		ctime := mtime
-		if existingCtime := node.Row.GetCtime(); existingCtime != nil && existingCtime.AsTime().After(ctime) {
-			ctime = existingCtime.AsTime()
-		}
-
-		if newSize <= v.maxInlineLen && len(file.chunks) <= 1 {
-			var inlineData []byte
-			if reference0, ok := file.chunks[0]; ok {
-				var err error
-				inlineData, err = v.readStagedChunkBytes(appendCtx, reference0)
-				if err != nil {
-					return 0, 0, nil, fmt.Errorf("failed reading inline staged chunk: %w", err)
-				}
-			}
-			node.InlineData = inlineData
-			node.Chunks = nil
-
-			if _, err := tx.Insert(appendCtx, &pb.FileChunk{
-				Ino:        proto.Uint64(ino),
-				Index:      proto.Uint32(0),
-				InlineData: append([]byte(nil), inlineData...),
-			}); err != nil {
-				return 0, 0, nil, fmt.Errorf("failed to log inline FileChunk: %w", err)
-			}
-
-			node.mutate(func(row *pb.Inode) {
-				row.ChunkSize = uint32(cs)
-				row.Mtime = timestamppb.New(mtime)
-				row.Ctime = timestamppb.New(ctime)
-				row.Size = newSize
-				row.ContentSha256 = fmt.Sprintf("%x", sha256.Sum256(inlineData))
-				row.Sha256 = ""
-				row.ManifestSha256 = ""
-			})
-		} else {
-			node.InlineData = nil
-			if node.Chunks == nil {
-				node.Chunks = make(map[uint32]CachedChunk)
-			}
-			for idx, reference := range file.chunks {
-				sha := chunkShas[ino][idx]
-				packTimeUnixNano := packTimes[reference.PackID]
-				node.Chunks[uint32(idx)] = CachedChunk{Sha256: sha, PackTimeUnixNano: packTimeUnixNano}
-				if _, err := tx.Insert(appendCtx, &pb.FileChunk{
-					Ino:              proto.Uint64(ino),
-					Index:            proto.Uint32(uint32(idx)),
-					Sha256:           sha,
-					PackTimeUnixNano: packTimeUnixNano,
-				}); err != nil {
-					return 0, 0, nil, fmt.Errorf("failed to log FileChunk: %w", err)
-				}
-			}
-
-			manifestHex, err := encodeChunkManifestSHA256(node.Chunks, cs, newSize)
-			if err != nil {
-				return 0, 0, nil, err
-			}
-
-			node.mutate(func(row *pb.Inode) {
-				row.ChunkSize = uint32(cs)
-				row.Mtime = timestamppb.New(mtime)
-				row.Ctime = timestamppb.New(ctime)
-				row.Size = newSize
-				row.ContentSha256 = ""
-				row.Sha256 = ""
-				if manifestHex != "" {
-					row.ManifestSha256 = manifestHex
-				}
-			})
-		}
-
-		if _, err := tx.Update(appendCtx, node.Row); err != nil {
-			return 0, 0, nil, fmt.Errorf("failed to log inode update: %w", err)
-		}
-	}
-
-	commitSeq, err := v.commitTxLocked(appendCtx, tx)
-	if err != nil {
-		return 0, 0, nil, fmt.Errorf("failed to commit sync transaction: %w", err)
-	}
-
-	for ino := range snapshotFiles {
-		node := nodes[ino]
-		if node == nil {
-			continue
-		}
-		attr := v.toEntryAttr(node.Row, "", node.RedirectURL)
-		modifiedAttrs = append(modifiedAttrs, attr)
-	}
-
-	recordsAppended := int64(len(tx.Changes()) + 1)
-	return commitSeq, recordsAppended, modifiedAttrs, nil
-}
-
 func encodeChunkManifestSHA256(chunks map[uint32]CachedChunk, chunkSize, fileSize int64) (string, error) {
 	numChunks := int((fileSize + chunkSize - 1) / chunkSize)
 	manifestChunks := make([][32]byte, numChunks)
@@ -2429,234 +1397,6 @@ func encodeChunkManifestSHA256(chunks map[uint32]CachedChunk, chunkSize, fileSiz
 		return "", fmt.Errorf("failed to encode manifest: %w", err)
 	}
 	return manifestBlob.SHA256Hex(), nil
-}
-
-func (v *Volume) waitForCommit(ctx context.Context, waitFn func(context.Context) error, requirePermanent bool) error {
-	commitWaitCtx, span := scoped.StartSpan(ctx, spanVolumeSyncCommitWait)
-	defer span.End()
-
-	if waitFn != nil {
-		if err := waitFn(commitWaitCtx); err != nil {
-			return err
-		}
-	}
-	if requirePermanent {
-		if err := v.stream.Flush(commitWaitCtx); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// executeSyncLocked executes a sync for the volume under stagingMu.
-//
-// What a sync achieves:
-// Staged chunk payloads reside in packfiles on local disk, while v.stagedFiles holds
-// in-memory references. A sync commits these staged writes to durable storage:
-//   - Pack upload: It seals the active packfile and uploads un-uploaded sealed packfiles
-//     to the blob store (or marks them uploaded if no blob store is configured).
-//   - Metadata stream records: Under v.mu, it writes pb.FileChunk rows and updated pb.Inode rows
-//     (with updated size and mtime/ctime) for the inodes that had staged chunks, committed via
-//     commitTxLocked to the WAL metadata stream at commitSeq. For an inline file (newSize <= maxInlineLen
-//     and len(chunks) <= 1), the chunk row carries the bytes (read from the staged pack, which is
-//     still uploaded) and the inode records ContentSha256 in place of ManifestSha256; otherwise,
-//     chunk rows carry hashes and the inode records ManifestSha256. Other metadata operations
-//     (e.g. CreateFile, SetAttr, Unlink) append their own records when they run; because the WAL
-//     stream is strictly ordered, both a real sync's commit wait and an empty sync's watermark wait
-//     cover all preceding metadata operations logged on this stream.
-//   - Durability wait: Outside v.mu (waitForCommit), it waits on the WAL stream up to commitSeq
-//     according to the volume's configured durability level as defined by the WAL client:
-//     walclient.Local (fsynced on this node), walclient.Witness (fsynced on the buffer service),
-//     or walclient.Permanent (flushed to permanent object storage). If requirePermanent is true,
-//     it additionally flushes the stream (v.stream.Flush) to ensure permanent replication.
-//   - Modification broadcast: After waitForCommit succeeds, it broadcasts WatchVolumeResponse
-//     modification events outside v.mu. (No broadcast occurs if the durability wait fails.)
-//
-// Staged data and waiters (snapshotSeq and inodeFilter):
-// At the start of the sync, snapshotSeq captures v.stagingSeq. If inodeFilter is non-nil, only
-// staged chunks for inodes in inodeFilter are snapshotted; if nil, all staged chunks are taken.
-// Waiters with waiter.seq <= snapshotSeq matching inodeFilter (all waiters when nil) are completed
-// when the sync finishes.
-//
-// Outcome and error handling:
-//   - Early failure: If the volume is closed or a sync is already in flight (v.currentSync != nil),
-//     it unlocks v.stagingMu and returns (0, err) immediately without touching waiters, v.currentSync,
-//     or v.syncCond.
-//   - Pack sealing failure: Unlocks v.stagingMu and delegates to finishEmptySync (pos = 0, nothing
-//     recorded in v.lastSyncError).
-//   - Empty-sync wait failure: If waitForSequence fails on an empty sync path, it delegates to
-//     finishEmptySync with the error and pos = 0.
-//   - Empty-sync flush failure: If v.stream.Flush fails on a permanent stream on an empty sync path,
-//     it delegates to finishEmptySync with the error and pos = 0.
-//   - Completion: On success or later failure (pack upload, metadata append, or durability wait),
-//     it delegates to finishRealSync. On a failed durability wait, packfiles are uploaded and
-//     metadata records already committed and applied in memory while chunk references remain staged
-//     in v.stagedFiles, so a subsequent retry will append them again. See finishRealSync and
-//     completeWaitersAndRearmLocked for details on chunk retirement, pack eviction, lastSyncError,
-//     waiter notification, timer re-arming, and syncCond broadcast.
-//
-// Empty syncs:
-// An empty sync runs when there are no staged chunks in the volume or none matching inodeFilter.
-// It does not upload packfiles, append metadata records, or install v.currentSync. An empty sync
-// waits for v.Position() to reach the volume's durability level and returns that error if the wait
-// fails; on a permanent stream it then calls Flush and returns any error through finishEmptySync;
-// requirePermanent is not consulted; the seal-failure path neither waits nor flushes.
-//
-// Concurrency rule:
-// executeSyncLocked refuses to start when a sync is in flight (v.currentSync != nil), and callers wait
-// for idle or skip. The only overlap between an empty sync and a real sync occurs if a real sync starts
-// after the empty sync has released v.stagingMu and before its finishEmptySync; finishEmptySync leaves
-// v.currentSync untouched (see Volume.currentSync).
-//
-// Preconditions:
-//   - Must be called with v.stagingMu held.
-//   - Must be called with no sync in flight (v.currentSync == nil).
-//
-// Invariant: ALWAYS returns with v.stagingMu UNLOCKED.
-func (v *Volume) executeSyncLocked(ctx context.Context, trigger pb.FsyncRequest_SyncTrigger, requirePermanent bool, inodeFilter map[uint64]struct{}) (uint64, error) {
-	if v.stagingClosed {
-		v.stagingMu.Unlock()
-		return 0, fmt.Errorf("volume closed")
-	}
-	if v.currentSync != nil {
-		v.stagingMu.Unlock()
-		return 0, fmt.Errorf("volume %s cannot start sync with trigger %v: sync with trigger %v is already in flight", v.volumeID, trigger, v.currentSync.trigger)
-	}
-	syncStartTime := time.Now()
-	syncCtx, syncSpan := scoped.StartSpan(
-		ctx,
-		spanVolumeSync,
-		scoped.VolumeID(v.volumeID),
-		attribute.String(attributeSyncTrigger, trigger.String()),
-	)
-	defer syncSpan.End()
-
-	if err := v.sealActivePackLocked(syncCtx); err != nil {
-		snapSeq := v.stagingSeq
-		v.stagingMu.Unlock()
-		return 0, v.finishEmptySync(snapSeq, err, 0, inodeFilter)
-	}
-
-	if len(v.stagedFiles) == 0 {
-		snapSeq := v.stagingSeq
-		pos := v.Position()
-		v.stagingMu.Unlock()
-		if err := v.waitForSequence(ctx, pos); err != nil {
-			return 0, v.finishEmptySync(snapSeq, err, 0, inodeFilter)
-		}
-		if v.stream.ReplicationLevel() == walclient.Permanent {
-			if err := v.stream.Flush(ctx); err != nil {
-				return 0, v.finishEmptySync(snapSeq, err, 0, inodeFilter)
-			}
-		}
-		return pos, v.finishEmptySync(snapSeq, nil, pos, inodeFilter)
-	}
-
-	snapshotSeq := v.stagingSeq
-	snapshotFiles := make(map[uint64]*stagedFile)
-	for ino, file := range v.stagedFiles {
-		if inodeFilter != nil {
-			if _, ok := inodeFilter[ino]; !ok {
-				continue
-			}
-		}
-		snapshotFiles[ino] = &stagedFile{
-			chunks: maps.Clone(file.chunks),
-			size:   file.size,
-			mtime:  file.mtime,
-		}
-	}
-
-	if len(snapshotFiles) == 0 {
-		snapSeq := v.stagingSeq
-		pos := v.Position()
-		v.stagingMu.Unlock()
-		if err := v.waitForSequence(ctx, pos); err != nil {
-			return 0, v.finishEmptySync(snapSeq, err, 0, inodeFilter)
-		}
-		if v.stream.ReplicationLevel() == walclient.Permanent {
-			if err := v.stream.Flush(ctx); err != nil {
-				return 0, v.finishEmptySync(snapSeq, err, 0, inodeFilter)
-			}
-		}
-		return pos, v.finishEmptySync(snapSeq, nil, pos, inodeFilter)
-	}
-
-	totalChunks := 0
-	for _, file := range snapshotFiles {
-		totalChunks += len(file.chunks)
-	}
-
-	syncingInodes := make(map[uint64]struct{}, len(snapshotFiles))
-	for ino := range snapshotFiles {
-		syncingInodes[ino] = struct{}{}
-	}
-	operation := &syncOperation{
-		trigger:       trigger,
-		startTime:     syncStartTime,
-		syncingInodes: syncingInodes,
-	}
-	v.currentSync = operation
-
-	var packIDsToUpload []uint64
-	packTimes := make(map[uint64]int64, len(v.packs))
-	for packID, info := range v.packs {
-		if info.state != packUploaded && info.state != packLocalOnly && !(info.localDurable && info.state == packUploading) {
-			packIDsToUpload = append(packIDsToUpload, packID)
-		}
-		if v.blobStore != nil && !info.sealedAt.IsZero() {
-			packTimes[packID] = info.sealedAt.UnixNano()
-		}
-	}
-	sort.Slice(packIDsToUpload, func(i, j int) bool {
-		return packIDsToUpload[i] < packIDsToUpload[j]
-	})
-	v.stagingMu.Unlock()
-
-	syncBytes, syncPacks, err := v.uploadPacks(syncCtx, packIDsToUpload, v.BlobDurability())
-	if err != nil {
-		return 0, v.finishRealSync(operation, snapshotSeq, err, snapshotFiles, 0, inodeFilter)
-	}
-
-	v.mu.Lock()
-	commitSeq, recordsAppended, modifiedAttrs, err := v.appendSyncRecordsLocked(syncCtx, snapshotFiles, packTimes)
-	if err != nil {
-		v.mu.Unlock()
-		return 0, v.finishRealSync(operation, snapshotSeq, err, snapshotFiles, 0, inodeFilter)
-	}
-
-	walDurability := v.effective.walDurability
-	waitFn := v.makeWaitFn(commitSeq, walDurability)
-	v.mu.Unlock()
-
-	v.stagingMu.Lock()
-	operation.commitSeq = commitSeq
-	v.stagingMu.Unlock()
-
-	if err := v.waitForCommit(syncCtx, waitFn, requirePermanent); err != nil {
-		return 0, v.finishRealSync(operation, snapshotSeq, err, snapshotFiles, 0, inodeFilter)
-	}
-
-	for _, attr := range modifiedAttrs {
-		v.broadcaster.Broadcast(v.volumeID, &pb.WatchVolumeResponse{
-			EventType:      pb.WatchEventType_EVENT_MODIFIED,
-			Attr:           attr,
-			Inode:          attr.GetInode().GetIno(),
-			StreamPosition: commitSeq,
-		})
-	}
-
-	syncDuration := time.Since(syncStartTime)
-	klog.Infof("ObjectFS volume %s sync completed in %v (%d records appended, %d chunks, %d inodes, commitSeq=%d)",
-		v.volumeID, syncDuration, recordsAppended, totalChunks, len(snapshotFiles), commitSeq)
-
-	syncSpan.SetAttributes(
-		attribute.Int64(attributeSyncBytes, syncBytes),
-		attribute.Int64(attributeSyncRecords, recordsAppended),
-		attribute.Int64(attributeSyncPacks, syncPacks),
-	)
-
-	return commitSeq, v.finishRealSync(operation, snapshotSeq, nil, snapshotFiles, commitSeq, inodeFilter)
 }
 
 type metadataStreamType struct {
@@ -2788,8 +1528,6 @@ func (v *Volume) ensureInodeChunksLoadedLocked(ctx context.Context, tx *sds.Tx, 
 
 // resolveChunkSourceLocked: called with v.mu held; never does backend I/O.
 // Returns in-memory bytes (inline/dirty/node.Data) OR a chunk reference to fetch, OR neither (hole).
-// Staged (unsynced) chunks in v.stagedFiles are deliberately not consulted:
-// uncommitted staged data is only visible to the writing client's local cache until fsync (#245 contract).
 func (v *Volume) resolveChunkSourceLocked(ctx context.Context, tx *sds.Tx, node *CachedInode, chunkIdx int) ([]byte, CachedChunk, error) {
 	if chunkIdx == 0 && len(node.InlineData) > 0 {
 		res := make([]byte, len(node.InlineData))
@@ -3193,20 +1931,20 @@ func (v *Volume) Stop(ctx context.Context) error {
 		return fmt.Errorf("volume %s stop: %w", v.volumeID, err)
 	}
 
-	sequence, err := v.drainStagedData(ctx)
-	if err != nil {
-		return err
+	v.stagingMu.Lock()
+	if v.stagingClosed {
+		v.stagingMu.Unlock()
+		return nil
 	}
+	v.stopping = true
+	v.stopOpenPackSealTimerLocked()
+	v.syncCond.Broadcast()
+	v.stagingMu.Unlock()
 
 	blobDurability := v.BlobDurability()
-	if isDirectWriteBlobDurability(blobDurability) {
-		if usesOpenLocalPack(blobDurability) {
-			if err := v.sealOpenLocalPack(ctx, blobDurability); err != nil && !errors.Is(err, ErrVolumeStopping) {
-				return fmt.Errorf("volume %s stop failed sealing open local pack: %w", v.volumeID, err)
-			}
-		}
-		if pos := v.Position(); pos > sequence {
-			sequence = pos
+	if usesOpenLocalPack(blobDurability) {
+		if err := v.sealOpenLocalPack(ctx, blobDurability); err != nil && !errors.Is(err, ErrVolumeStopping) {
+			return fmt.Errorf("volume %s stop failed sealing open local pack: %w", v.volumeID, err)
 		}
 	}
 
@@ -3230,10 +1968,11 @@ func (v *Volume) Stop(ctx context.Context) error {
 	//
 	// Wait for metadata durability with no volume lock held, allowing concurrent reads
 	// to proceed while waiting.
+	sequence := v.Position()
 	if err := v.waitForSequence(ctx, sequence); err != nil {
 		return fmt.Errorf("volume %s stop failed to wait for metadata durability: %w", v.volumeID, err)
 	}
-	if isDirectWriteBlobDurability(blobDurability) && v.stream.ReplicationLevel() >= walclient.Permanent {
+	if v.stream.ReplicationLevel() >= walclient.Permanent {
 		if err := v.stream.Flush(ctx); err != nil {
 			return fmt.Errorf("volume %s stop failed to flush WAL stream: %w", v.volumeID, err)
 		}
@@ -3241,137 +1980,29 @@ func (v *Volume) Stop(ctx context.Context) error {
 	return nil
 }
 
-// drainStagedData stops accepting new mutations, initiates a final sync of all
-// staged chunks if needed, and waits for in-flight sync to complete under ctx.
-// It returns the volume's newest commit sequence once staging is drained, or
-// sequence 0 if staging is already closed.
-// Takes stagingMu; reads the committed position atomically via Position().
-func (v *Volume) drainStagedData(ctx context.Context) (uint64, error) {
-	v.stagingMu.Lock()
-	if v.stagingClosed {
-		v.stagingMu.Unlock()
-		return 0, nil
-	}
-	v.stopping = true
-	v.stopOpenPackSealTimerLocked()
-	v.syncCond.Broadcast()
-	v.startFinalSyncLocked()
-
-	if v.currentSync == nil {
-		if err := v.finishStopLocked(); err != nil {
-			return 0, err
-		}
-		return v.Position(), nil
-	}
-
-	stopTimer := context.AfterFunc(ctx, func() {
-		v.stagingMu.Lock()
-		v.syncCond.Broadcast()
-		v.stagingMu.Unlock()
-	})
-	defer stopTimer()
-
-	for v.currentSync != nil && ctx.Err() == nil {
-		v.syncCond.Wait()
-	}
-
-	if v.currentSync != nil {
-		elapsed := time.Since(v.currentSync.startTime)
-		scoped.Log(ctx).Info("ObjectFS volume stop timed out waiting for sync in flight",
-			"volume", v.volumeID,
-			"trigger", v.currentSync.trigger,
-			"commitSequence", v.currentSync.commitSeq,
-			"elapsed", elapsed)
-		v.stagingMu.Unlock()
-		return 0, fmt.Errorf("volume %s stop timed out waiting for in-flight sync: %w", v.volumeID, ctx.Err())
-	}
-	if err := v.finishStopLocked(); err != nil {
-		return 0, err
-	}
-	return v.Position(), nil
-}
-
-func (v *Volume) startFinalSyncLocked() {
-	if len(v.stagedFiles) == 0 || v.currentSync != nil {
-		return
-	}
-	v.coalesce.stopTimer()
-	if v.closeTimer != nil {
-		v.closeTimer.Stop()
-		v.closeTimer = nil
-	}
-	requirePermanent := v.stream.ReplicationLevel() >= walclient.Permanent
-	syncStarted := make(chan struct{})
-	go func() {
-		v.stagingMu.Lock()
-		if v.stagingClosed || v.currentSync != nil || len(v.stagedFiles) == 0 {
-			close(syncStarted)
-			v.stagingMu.Unlock()
-			return
-		}
-		close(syncStarted)
-		if _, err := v.executeSyncLocked(v.uploadContext, pb.FsyncRequest_SYNC_TRIGGER_UNSPECIFIED, requirePermanent, nil); err != nil {
-			klog.Warningf("ObjectFS volume %s stop sync failed: %v", v.volumeID, err)
-		}
-	}()
-	v.stagingMu.Unlock()
-	<-syncStarted
-	v.stagingMu.Lock()
-}
-
-// finishStopLocked verifies that all staged chunks were drained and unlocks stagingMu.
-// Requires stagingMu held; releases stagingMu before returning.
-func (v *Volume) finishStopLocked() error {
-	defer v.stagingMu.Unlock()
-	if len(v.stagedFiles) > 0 {
-		var drainErrors []error
-		for _, err := range v.lastSyncError {
-			if err != nil {
-				drainErrors = append(drainErrors, err)
-			}
-		}
-		stagedCount := len(v.stagedFiles)
-		if len(drainErrors) > 0 {
-			return fmt.Errorf("volume %s stop failed to drain %d staged chunks: %w", v.volumeID, stagedCount, errors.Join(drainErrors...))
-		}
-		return fmt.Errorf("volume %s stop failed to drain %d staged chunks", v.volumeID, stagedCount)
-	}
-	return nil
-}
-
-func (v *Volume) closeStagingLocked() bool {
+func (v *Volume) closeStagingLocked() {
 	v.stagingMu.Lock()
 	defer v.stagingMu.Unlock()
 	v.stopping = true
 	v.stagingClosed = true
-	drained := v.currentSync == nil && len(v.stagedFiles) == 0
-	v.coalesce.stopTimer()
 	v.stopOpenPackSealTimerLocked()
-	if v.closeTimer != nil {
-		v.closeTimer.Stop()
-		v.closeTimer = nil
-	}
-	v.closeInodes = nil
-	v.coalesce.failWaiters(fmt.Errorf("volume closed"))
 	if v.cancelUpload != nil {
 		v.cancelUpload()
 	}
 	v.syncCond.Broadcast()
-	return drained
 }
 
 // Close closes the volume, local storage, and any underlying WAL streams.
 //
-// Close discards unsynced staged writes, removes unsealed/non-durable staging
-// packs (and deletes the staging directory for BLOB_DURABILITY_NONE volumes),
-// and preserves durable sealed pack files on disk for recovery on next open.
-// Writes that were staged but not yet acknowledged by an fsync are lost; Close
-// has crash semantics. A caller who wants them kept must call Stop(ctx) first
-// and check its error. Close does not call Stop itself so it can still complete
-// when the object store or stream server is unreachable, though closing an
-// established WAL stream may wait up to the client's 2 s release timeout
-// against a silent stream server. Any unapplied metadata view backlog is also
-// discarded without waiting for the applier to drain.
+// Close cancels background pack uploads, removes non-durable local packs (and
+// deletes the staging directory for BLOB_DURABILITY_NONE volumes), and preserves
+// durable sealed pack files on disk for recovery on next open. Close has crash
+// semantics; a caller that wants durability must call Stop(ctx) first and check
+// its error. Close does not call Stop itself so it can still complete when the
+// object store or stream server is unreachable, though closing an established
+// WAL stream may wait up to the client's 2 s release timeout against a silent
+// stream server. Any unapplied metadata view backlog is also discarded without
+// waiting for the applier to drain.
 func (v *Volume) Close() error {
 	v.mu.Lock()
 	if v.closed {
@@ -3390,14 +2021,10 @@ func (v *Volume) Close() error {
 	blobDurability := v.effective.blobDurability
 	v.mu.Unlock()
 
-	drained := v.closeStagingLocked()
+	v.closeStagingLocked()
 	v.uploadWaitGroup.Wait()
 
 	v.stagingMu.Lock()
-	// Close discards the staged state as a whole so the count and the staged files stay in step.
-	for inodeID := range v.stagedFiles {
-		v.dropStagedChunksLocked(inodeID)
-	}
 	if blobDurability == pb.BlobDurability_BLOB_DURABILITY_NONE {
 		if removeErr := v.removeStagingDirLocked(context.Background()); removeErr != nil {
 			scoped.Log(context.Background()).Error(removeErr, "failed removing staging directory", "volume", v.volumeID)
@@ -3420,9 +2047,7 @@ func (v *Volume) Close() error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
-	if drained {
-		v.assertStatsMatchLocked("at Close")
-	}
+	v.assertStatsMatchLocked("at Close")
 
 	if err := v.stream.Close(); err != nil && firstErr == nil {
 		firstErr = err
@@ -4066,50 +2691,28 @@ func (v *Volume) GetAttr(ctx context.Context, inodeID uint64) (*pb.EntryAttr, er
 func (v *Volume) SetAttr(ctx context.Context, inodeID uint64, mode *uint32, uid *uint32, gid *uint32, atime *time.Time, atimeNow bool, mtime *time.Time, mtimeNow bool, ctime *time.Time, ctimeNow bool) (*pb.EntryAttr, error) {
 	v.mu.RLock()
 	inodeID = v.normalizeInodeID(inodeID)
-	directWrite := isDirectWriteBlobDurability(v.effective.blobDurability)
 	v.mu.RUnlock()
 
 	modified := (mode != nil) || (uid != nil) || (gid != nil) || atimeNow || (atime != nil) || mtimeNow || (mtime != nil) || ctimeNow || (ctime != nil)
 
-	for {
-		var operation *pendingOperation
-		if modified && !directWrite {
-			var err error
-			// Drain staged or in-flight writes for this inode before committing
-			// attribute updates so a later sync cannot overwrite mtime or regress ctime.
-			operation, err = v.beginPendingInodeOperation(ctx, inodeID)
-			if err != nil {
-				return nil, err
-			}
-		}
-
-		attr, waitFn, err := v.setAttrAttempt(ctx, inodeID, mode, uid, gid, atime, atimeNow, mtime, mtimeNow, ctime, ctimeNow, modified)
-		if operation != nil {
-			v.stagingMu.Lock()
-			v.pending.completeLocked(operation)
-			v.stagingMu.Unlock()
-		}
-		if errors.Is(err, errPendingInodeData) {
-			continue
-		}
-		if err != nil {
+	attr, waitFn, err := v.setAttrAttempt(ctx, inodeID, mode, uid, gid, atime, atimeNow, mtime, mtimeNow, ctime, ctimeNow, modified)
+	if err != nil {
+		return nil, err
+	}
+	if waitFn != nil {
+		if err := waitFn(ctx); err != nil {
 			return nil, err
 		}
-		if waitFn != nil {
-			if err := waitFn(ctx); err != nil {
-				return nil, err
-			}
-		}
-		if v.broadcaster != nil {
-			v.broadcaster.Broadcast(v.volumeID, &pb.WatchVolumeResponse{
-				EventType:      pb.WatchEventType_EVENT_MODIFIED,
-				Attr:           attr,
-				Inode:          attr.GetInode().GetIno(),
-				StreamPosition: attr.GetStreamPosition(),
-			})
-		}
-		return attr, nil
 	}
+	if v.broadcaster != nil {
+		v.broadcaster.Broadcast(v.volumeID, &pb.WatchVolumeResponse{
+			EventType:      pb.WatchEventType_EVENT_MODIFIED,
+			Attr:           attr,
+			Inode:          attr.GetInode().GetIno(),
+			StreamPosition: attr.GetStreamPosition(),
+		})
+	}
+	return attr, nil
 }
 
 func (v *Volume) setAttrAttempt(ctx context.Context, inodeID uint64, mode *uint32, uid *uint32, gid *uint32, atime *time.Time, atimeNow bool, mtime *time.Time, mtimeNow bool, ctime *time.Time, ctimeNow bool, modified bool) (*pb.EntryAttr, func(context.Context) error, error) {
@@ -4135,7 +2738,7 @@ func (v *Volume) setAttrAttempt(ctx context.Context, inodeID uint64, mode *uint3
 		return attr, nil, err
 	}
 
-	if err := v.checkPendingClear(inodeID); err != nil {
+	if err := v.rejectMutation(); err != nil {
 		return nil, nil, err
 	}
 
@@ -4768,61 +3371,21 @@ func (v *Volume) Mkdir(ctx context.Context, request *pb.MkdirRequest) (*pb.Entry
 	return attr, nil
 }
 
-type pendingInodeDataError struct {
-	inodeID uint64
-}
-
-func (e pendingInodeDataError) Error() string {
-	return errPendingInodeData.Error()
-}
-
-func (e pendingInodeDataError) Unwrap() error {
-	return errPendingInodeData
-}
-
-func (v *Volume) completePendingInodeOperation(operation *pendingOperation) {
-	if operation == nil {
-		return
-	}
-	v.stagingMu.Lock()
-	v.pending.completeLocked(operation)
-	v.stagingMu.Unlock()
-}
-
 func (v *Volume) CreateFile(ctx context.Context, request *pb.CreateFileRequest) (*pb.EntryAttr, error) {
 	if len(request.GetName()) > MaxNameLength {
 		return nil, fmt.Errorf("file name %q exceeds maximum length: %w", request.GetName(), syscall.ENAMETOOLONG)
 	}
 
-	var operation *pendingOperation
-	defer func() {
-		v.completePendingInodeOperation(operation)
-	}()
-
-	for {
-		attr, waitFn, err := v.createFileAttempt(ctx, request)
-		var pendingError pendingInodeDataError
-		if errors.As(err, &pendingError) {
-			v.completePendingInodeOperation(operation)
-			operation = nil
-			operation, err = v.beginPendingInodeOperation(ctx, pendingError.inodeID)
-			if err != nil {
-				return nil, err
-			}
-			continue
-		}
-		v.completePendingInodeOperation(operation)
-		operation = nil
-		if err != nil {
+	attr, waitFn, err := v.createFileAttempt(ctx, request)
+	if err != nil {
+		return nil, err
+	}
+	if waitFn != nil {
+		if err := waitFn(ctx); err != nil {
 			return nil, err
 		}
-		if waitFn != nil {
-			if err := waitFn(ctx); err != nil {
-				return nil, err
-			}
-		}
-		return attr, nil
 	}
+	return attr, nil
 }
 
 func (v *Volume) createFileAttempt(ctx context.Context, request *pb.CreateFileRequest) (*pb.EntryAttr, func(context.Context) error, error) {
@@ -4931,10 +3494,7 @@ func (v *Volume) createFileAttempt(ctx context.Context, request *pb.CreateFileRe
 		if !truncate {
 			return v.toEntryAttr(childInode.Row, name, childInode.RedirectURL), nil, nil
 		}
-		if err := v.checkPendingClear(childInode.Row.GetIno()); err != nil {
-			if errors.Is(err, errPendingInodeData) {
-				return nil, nil, pendingInodeDataError{inodeID: childInode.Row.GetIno()}
-			}
+		if err := v.rejectMutation(); err != nil {
 			return nil, nil, err
 		}
 		if childInode.Data != nil {
@@ -5515,8 +4075,6 @@ func (v *Volume) ReadFile(ctx context.Context, inodeID uint64, offset, length in
 		}
 		plans := make([]chunkPlan, numChunks)
 
-		// Staged (unsynced) chunks in v.stagedFiles are deliberately not consulted by ReadFile:
-		// uncommitted staged data is only visible to the writing client's local cache until fsync (#245 contract).
 		for i := startChunk; i <= endChunk; i++ {
 			pIdx := i - startChunk
 			plans[pIdx].idx = i
@@ -5765,31 +4323,6 @@ func (v *Volume) packPathLocked(packID uint64) string {
 		return v.sealedPackPath(info.key)
 	}
 	return v.scratchPackPath(packID)
-}
-
-func (v *Volume) readStagedChunkStreamLocked(ctx context.Context, reference stagedChunkReference) (blob.ByteStream, error) {
-	info, ok := v.packs[reference.PackID]
-	if !ok || info.pack == nil {
-		return nil, fmt.Errorf("staged pack %d not found", reference.PackID)
-	}
-	return info.pack.ReadBlob(ctx, reference.Entry)
-}
-
-// readStagedChunkBytesLocked reads a single staged chunk's payload into memory for modification.
-// Staging memory overhead here is bounded by a single chunkSize buffer.
-func (v *Volume) readStagedChunkBytesLocked(ctx context.Context, reference stagedChunkReference) ([]byte, error) {
-	stream, err := v.readStagedChunkStreamLocked(ctx, reference)
-	if err != nil {
-		return nil, err
-	}
-	defer errutil.CloseAndLog(stream, "staged chunk stream")
-	return io.ReadAll(stream)
-}
-
-func (v *Volume) readStagedChunkBytes(ctx context.Context, reference stagedChunkReference) ([]byte, error) {
-	v.stagingMu.Lock()
-	defer v.stagingMu.Unlock()
-	return v.readStagedChunkBytesLocked(ctx, reference)
 }
 
 // closeStagingPacksLocked closes open pack file descriptors, cleans up blobStore
@@ -6083,7 +4616,6 @@ func (v *Volume) uploadPackFile(ctx context.Context, packID uint64, blobDurabili
 	}
 	v.registerSealedPackInBlobStoreLocked(info, prepared.packKey)
 	wasUploaded := info.state == packUploaded
-	hadUnuploadedBytes := info.unuploadedBytes > 0
 	info.state = packUploaded
 	info.uploadError = nil
 	info.uploadBackingOff = false
@@ -6093,10 +4625,6 @@ func (v *Volume) uploadPackFile(ctx context.Context, packID uint64, blobDurabili
 	}
 	v.syncCond.Broadcast()
 	v.stagingMu.Unlock()
-
-	if hadUnuploadedBytes && v.server != nil {
-		v.server.onStagedBytesReleased()
-	}
 
 	scoped.Log(ctx).Info("uploaded sealed pack", "volume", v.volumeID, "pack", prepared.packKey, "bytes", pack.ByteSize(), "entries", pack.Count(), "duration", uploadDuration)
 	return prepared.packKey, nil
@@ -6249,9 +4777,6 @@ func (v *Volume) runLocalPackUploadLoop(uploadContext context.Context, packID ui
 		v.stagingMu.Unlock()
 		if stopLoop {
 			return
-		}
-		if v.server != nil {
-			v.server.onStagedBytesReleased()
 		}
 
 		scoped.Log(uploadContext).Error(err, "background upload failed for local pack; retrying",
@@ -6501,77 +5026,10 @@ func (v *Volume) drainLocalPackUploads(ctx context.Context) error {
 	}
 }
 
-func (v *Volume) appendChunkLocked(ctx context.Context, data []byte) (stagedChunkReference, error) {
-	if v.activePack == nil {
-		v.nextPackID++
-		packID := v.nextPackID
-		packPath := v.scratchPackPath(packID)
-		pack, err := blob.NewIncrementalPack(ctx, packPath, blob.DefaultPackSlots)
-		if err != nil {
-			return stagedChunkReference{}, fmt.Errorf("failed creating incremental pack %s: %w", packPath, err)
-		}
-		v.activePack = pack
-		v.activePackID = packID
-		v.packs[packID] = &packInfo{
-			pack:  pack,
-			state: packNotStarted,
-		}
-	}
-
-	entry, err := v.activePack.Append(ctx, data)
-	if err != nil {
-		if errors.Is(err, blob.ErrPackSlotsFull) {
-			return stagedChunkReference{}, fmt.Errorf("active pack %d is full despite eager sealing: %w", v.activePackID, err)
-		}
-		return stagedChunkReference{}, err
-	}
-
-	ref := stagedChunkReference{
-		PackID: v.activePackID,
-		Entry:  entry,
-		Length: uint32(len(data)),
-	}
-
-	// Seal eagerly on the write that fills the pack so the active pack is never full
-	// and the next write opens a fresh pack without retry recursion.
-	if v.activePack.Count() >= int(blob.DefaultPackSlots) {
-		sealedPackID := v.activePackID
-		entryCount := v.activePack.Count()
-		if sealErr := v.activePack.Seal(ctx); sealErr != nil {
-			return stagedChunkReference{}, fmt.Errorf("failed sealing full pack: %w", sealErr)
-		}
-		if info, ok := v.packs[sealedPackID]; ok {
-			info.sealedAt = v.now()
-		}
-		v.slotSeals++
-		v.activePack = nil
-		klog.Infof("ObjectFS volume %s: sealed pack %d (%d entries) on slot cap", v.volumeID, sealedPackID, entryCount)
-		if v.effective.blobDurability != pb.BlobDurability_BLOB_DURABILITY_NONE {
-			v.startPackUploadLocked(sealedPackID, v.effective.blobDurability)
-		}
-	}
-
-	return ref, nil
-}
-
-func (v *Volume) addStagedBytesLocked(delta int64) {
-	v.stagedBytes += delta
-	if v.server != nil {
-		v.server.addStagedDiskBytes(delta)
-	}
-}
-
-func (v *Volume) subtractStagedBytesLocked(delta int64) {
-	v.stagedBytes -= delta
-	if v.server != nil {
-		v.server.diskLimits.subtract(delta)
-	}
-}
-
 func (v *Volume) addUnuploadedPackBytesLocked(delta int64) {
 	v.unuploadedPackBytes += delta
 	if v.server != nil {
-		v.server.addStagedDiskBytes(delta)
+		v.server.diskLimits.add(delta)
 	}
 }
 
@@ -6590,9 +5048,8 @@ func (v *Volume) UnuploadedPackBytes() int64 {
 	return v.unuploadedPackBytes
 }
 
-// reconcilePackUnuploadedBytesLocked keeps info.unuploadedBytes equal to the
-// portion of a locally durable, not-yet-uploaded pack's disk size that is not
-// already counted via live staged chunk references in v.stagedBytes.
+// reconcilePackUnuploadedBytesLocked keeps info.unuploadedBytes equal to a
+// locally durable or open BLOB_DURABILITY_LOCAL pack's not-yet-uploaded bytes.
 // Requires v.stagingMu held.
 func (v *Volume) reconcilePackUnuploadedBytesLocked(info *packInfo) {
 	if info == nil {
@@ -6601,7 +5058,7 @@ func (v *Volume) reconcilePackUnuploadedBytesLocked(info *packInfo) {
 	var desired int64
 	if !v.stagingClosed && info.state != packUploaded && info.state != packLocalOnly && info.pack != nil {
 		if info.localDurable {
-			desired = info.pack.ByteSize() - info.stagedReferenceBytes
+			desired = info.pack.ByteSize()
 		} else if info.requiresUpload {
 			desired = info.openPayloadBytes
 		}
@@ -6621,300 +5078,17 @@ func (v *Volume) reconcilePackUnuploadedBytesLocked(info *packInfo) {
 	}
 }
 
-func (v *Volume) setStagedChunkLocked(inodeID uint64, index int, reference stagedChunkReference) {
-	file, ok := v.stagedFiles[inodeID]
-	if !ok {
-		file = &stagedFile{
-			chunks: make(map[int]stagedChunkReference),
-		}
-		v.stagedFiles[inodeID] = file
-	} else if existing, ok := file.chunks[index]; ok {
-		v.dropPackReferenceLocked(existing.PackID, int64(existing.Length))
-		v.subtractStagedBytesLocked(int64(existing.Length))
-	}
-	file.chunks[index] = reference
-	v.addStagedBytesLocked(int64(reference.Length))
-	if info, ok := v.packs[reference.PackID]; ok {
-		info.liveReferences++
-		info.stagedReferenceBytes += int64(reference.Length)
-		v.reconcilePackUnuploadedBytesLocked(info)
-	}
-}
-
-func (v *Volume) dropStagedChunkLocked(inodeID uint64, index int) {
-	file, ok := v.stagedFiles[inodeID]
-	if !ok {
-		return
-	}
-	if existing, ok := file.chunks[index]; ok {
-		delete(file.chunks, index)
-		v.dropPackReferenceLocked(existing.PackID, int64(existing.Length))
-		v.subtractStagedBytesLocked(int64(existing.Length))
-		if len(file.chunks) == 0 {
-			delete(v.stagedFiles, inodeID)
-		}
-	}
-}
-
-// dropStagedChunksLocked removes all staged chunks for inodeID and updates byte
-// and pack-reference accounting. Requires v.stagingMu held.
-func (v *Volume) dropStagedChunksLocked(inodeID uint64) {
-	file, ok := v.stagedFiles[inodeID]
-	if !ok {
-		return
-	}
-	for _, reference := range file.chunks {
-		v.dropPackReferenceLocked(reference.PackID, int64(reference.Length))
-		v.subtractStagedBytesLocked(int64(reference.Length))
-	}
-	delete(v.stagedFiles, inodeID)
-}
-
-func (v *Volume) WriteFile(ctx context.Context, inodeID uint64, offset int64, data []byte, writeMode pb.WriteMode) (int64, int64, time.Time, error) {
-	bytesWritten, newSize, modifiedTime, _, err := v.WriteFileWithEpoch(ctx, inodeID, offset, data, writeMode)
+func (v *Volume) WriteFile(ctx context.Context, inodeID uint64, offset int64, data []byte) (int64, int64, time.Time, error) {
+	bytesWritten, newSize, modifiedTime, _, err := v.WriteFileWithPosition(ctx, inodeID, offset, data)
 	return bytesWritten, newSize, modifiedTime, err
 }
 
-func (v *Volume) WriteFileWithEpoch(ctx context.Context, inodeID uint64, offset int64, data []byte, writeMode pb.WriteMode) (int64, int64, time.Time, int64, error) {
-	bytesWritten, newSize, modTime, stagingEpoch, _, err := v.writeFileWithEpochAndPosition(ctx, inodeID, offset, data, writeMode)
-	return bytesWritten, newSize, modTime, stagingEpoch, err
-}
-
-func (v *Volume) writeFileWithEpochAndPosition(ctx context.Context, inodeID uint64, offset int64, data []byte, writeMode pb.WriteMode) (int64, int64, time.Time, int64, uint64, error) {
+func (v *Volume) WriteFileWithPosition(ctx context.Context, inodeID uint64, offset int64, data []byte) (int64, int64, time.Time, uint64, error) {
 	v.mu.RLock()
 	inodeID = v.normalizeInodeID(inodeID)
 	blobDurability := v.effective.blobDurability
-	if isDirectWriteBlobDurability(blobDurability) {
-		v.mu.RUnlock()
-		bytesWritten, newSize, modTime, commitSeq, err := v.writeFileDirect(ctx, inodeID, offset, data, blobDurability)
-		return bytesWritten, newSize, modTime, 0, commitSeq, err
-	}
-	inodeRow, err := v.getInodeRowLocked(ctx, nil, inodeID)
-	var chunkSize int64
-	if err == nil {
-		chunkSize = v.effectiveChunkSizeLocked(inodeRow)
-	}
 	v.mu.RUnlock()
-	if err != nil {
-		return 0, 0, time.Time{}, 0, 0, err
-	}
-	if inodeRow.GetIsDir() {
-		return 0, 0, time.Time{}, 0, 0, fmt.Errorf("cannot write to directory: %w", syscall.EISDIR)
-	}
-
-	dataLength := int64(len(data))
-
-	if err := v.rejectMutation(); err != nil {
-		return 0, 0, time.Time{}, 0, 0, err
-	}
-	if v.server != nil && dataLength > 0 {
-		startChunk := int(offset / chunkSize)
-		endChunk := int((offset + dataLength - 1) / chunkSize)
-		numChunks := int64(endChunk - startChunk + 1)
-		stagingBytesNeeded := numChunks * chunkSize
-		if err := v.server.diskLimits.wait(ctx, v.volumeID, stagingBytesNeeded, v.server.triggerStagedVolumesSync); err != nil {
-			return 0, 0, time.Time{}, 0, 0, err
-		}
-	}
-
-	var (
-		bytesWritten int64
-		newSize      int64
-		modifiedTime time.Time
-		stagingEpoch int64
-	)
-	for {
-		var waitOperation *pendingOperation
-		err = v.retryWithChunkBlobs(ctx, func(prefetchedBlobs map[string][]byte) ([]chunkBlobRequest, error) {
-			var missing []chunkBlobRequest
-			var attemptError error
-			bytesWritten, newSize, modifiedTime, stagingEpoch, missing, waitOperation, attemptError = v.writeFileAttempt(ctx, inodeID, offset, data, prefetchedBlobs)
-			return missing, attemptError
-		})
-		if err != nil || waitOperation == nil {
-			return bytesWritten, newSize, modifiedTime, stagingEpoch, 0, err
-		}
-		if err := waitOperation.wait(ctx); err != nil {
-			return 0, 0, time.Time{}, 0, 0, err
-		}
-	}
-}
-
-// writeFileAttempt performs one lock-protected attempt of WriteFileWithEpoch
-// under v.mu.RLock -> v.stagingMu.Lock using prefetchedBlobs, mutating nothing
-// and returning missing base-chunk blob requests if any required chunk digest
-// is not yet prefetched, or a pending operation tail to wait on if one arrived.
-func (v *Volume) writeFileAttempt(ctx context.Context, inodeID uint64, offset int64, data []byte, prefetchedBlobs map[string][]byte) (int64, int64, time.Time, int64, []chunkBlobRequest, *pendingOperation, error) {
-	v.mu.RLock()
-	defer v.mu.RUnlock()
-
-	inodeID = v.normalizeInodeID(inodeID)
-	inodeRow, err := v.getInodeRowLocked(ctx, nil, inodeID)
-	if err != nil {
-		return 0, 0, time.Time{}, 0, nil, nil, err
-	}
-	if inodeRow.GetIsDir() {
-		return 0, 0, time.Time{}, 0, nil, nil, fmt.Errorf("cannot write to directory: %w", syscall.EISDIR)
-	}
-
-	dataLength := int64(len(data))
-	chunkSize := v.effectiveChunkSizeLocked(inodeRow)
-
-	v.stagingMu.Lock()
-	defer v.stagingMu.Unlock()
-
-	if err := v.rejectMutationLocked(); err != nil {
-		return 0, 0, time.Time{}, 0, nil, nil, err
-	}
-	if tail := v.pending.tails[inodeID]; tail != nil {
-		return 0, 0, time.Time{}, 0, nil, tail, nil
-	}
-
-	staged := v.stagedFiles[inodeID]
-	currentSize := inodeRow.GetSize()
-	if staged != nil && staged.size > currentSize {
-		currentSize = staged.size
-	}
-	if dataLength == 0 {
-		modifiedTime := inodeRow.GetMtime().AsTime()
-		if staged != nil && !staged.mtime.IsZero() {
-			modifiedTime = staged.mtime
-		}
-		return 0, currentSize, modifiedTime, v.stagingEpoch, nil, nil, nil
-	}
-	if v.stagedBytes+v.unuploadedPackBytes+dataLength > v.limits.maxStagingBytes {
-		return 0, 0, time.Time{}, 0, nil, nil, syscall.ENOSPC
-	}
-
-	startChunk := int(offset / chunkSize)
-	endChunk := int((offset + dataLength - 1) / chunkSize)
-	calculatedSize := offset + dataLength
-	if calculatedSize < currentSize {
-		calculatedSize = currentSize
-	}
-
-	// Resolve all needed base chunks before mutating staging state. If any
-	// required chunk digest is not yet in prefetchedBlobs, return the missing
-	// requests without changing anything so retryWithChunkBlobs fetches them
-	// outside v.mu and v.stagingMu.
-	baseChunks := make(map[int][]byte)
-	var missing []chunkBlobRequest
-	for i := startChunk; i <= endChunk; i++ {
-		if _, ok := staged.chunk(i); ok {
-			continue
-		}
-		chunkStart := int64(i) * chunkSize
-		writeStart := offset - chunkStart
-		if writeStart < 0 {
-			writeStart = 0
-		}
-		writeEnd := offset + dataLength - chunkStart
-		if writeEnd > chunkSize {
-			writeEnd = chunkSize
-		}
-		expectedChunkLength := chunkSize
-		if int64(i+1)*chunkSize > calculatedSize {
-			expectedChunkLength = calculatedSize - int64(i)*chunkSize
-		}
-		if writeStart > 0 || writeEnd < expectedChunkLength {
-			baseData, request, err := v.readPrefetchedChunkRowLocked(ctx, nil, inodeRow, i, prefetchedBlobs)
-			if err != nil {
-				return 0, 0, time.Time{}, 0, nil, nil, err
-			}
-			if request.sha256 != "" {
-				missing = append(missing, request)
-				continue
-			}
-			if len(baseData) > 0 {
-				baseChunks[i] = baseData
-			}
-		}
-	}
-	if len(missing) > 0 {
-		return 0, 0, time.Time{}, 0, missing, nil, nil
-	}
-
-	// If there's inline data committed on the base inode and chunk 0 is not yet
-	// staged, ensure base inline data is transferred to staged chunk 0.
-	// Check FileChunk(ino, 0) directly rather than inferring inline status from
-	// file size: TruncateFile extending an inline file keeps the inline row at
-	// index 0 while raising Inode.Size above maxInlineLen.
-	if inodeRow.GetSize() > 0 {
-		if _, ok := v.stagedFiles[inodeID].chunk(0); !ok {
-			chunk0, found, err := v.getFileChunkLocked(ctx, nil, inodeRow.GetIno(), 0)
-			if err != nil {
-				return 0, 0, time.Time{}, 0, nil, nil, fmt.Errorf("read chunk: inode %d chunk 0: %w", inodeRow.GetIno(), err)
-			}
-			if found && len(chunk0.GetInlineData()) > 0 {
-				reference, err := v.appendChunkLocked(ctx, chunk0.GetInlineData())
-				if err != nil {
-					return 0, 0, time.Time{}, 0, nil, nil, err
-				}
-				v.setStagedChunkLocked(inodeID, 0, reference)
-			}
-		}
-	}
-
-	now := time.Now()
-	for i := startChunk; i <= endChunk; i++ {
-		chunkStart := int64(i) * chunkSize
-		chunkEnd := chunkStart + chunkSize
-		writeStart := offset - chunkStart
-		if writeStart < 0 {
-			writeStart = 0
-		}
-		writeEnd := offset + dataLength - chunkStart
-		if writeEnd > chunkSize {
-			writeEnd = chunkSize
-		}
-		dataStart := chunkStart - offset
-		if dataStart < 0 {
-			dataStart = 0
-		}
-		dataEnd := chunkEnd - offset
-		if dataEnd > dataLength {
-			dataEnd = dataLength
-		}
-
-		expectedChunkLength := chunkSize
-		if int64(i+1)*chunkSize > calculatedSize {
-			expectedChunkLength = calculatedSize - int64(i)*chunkSize
-		}
-
-		var chunkData []byte
-		if existing, ok := v.stagedFiles[inodeID].chunk(i); ok {
-			var err error
-			chunkData, err = v.readStagedChunkBytesLocked(ctx, existing)
-			if err != nil {
-				return 0, 0, time.Time{}, 0, nil, nil, fmt.Errorf("failed reading staged chunk %d: %w", i, err)
-			}
-		} else if baseData, ok := baseChunks[i]; ok && len(baseData) > 0 {
-			chunkData = baseData
-		}
-
-		if int64(len(chunkData)) < expectedChunkLength {
-			newBuffer := make([]byte, expectedChunkLength)
-			copy(newBuffer, chunkData)
-			chunkData = newBuffer
-		}
-		copy(chunkData[writeStart:writeEnd], data[dataStart:dataEnd])
-		reference, err := v.appendChunkLocked(ctx, chunkData)
-		if err != nil {
-			return 0, 0, time.Time{}, 0, nil, nil, err
-		}
-		v.setStagedChunkLocked(inodeID, i, reference)
-	}
-
-	file := v.stagedFiles[inodeID]
-	file.size = calculatedSize
-	file.mtime = now
-	v.stagingSeq++
-
-	if v.currentSync != nil {
-		v.coalesce.armTimer(v.runCoalesceSyncAndLog)
-	}
-
-	return dataLength, calculatedSize, now, v.stagingEpoch, nil, nil, nil
+	return v.writeFileDirect(ctx, inodeID, offset, data, blobDurability)
 }
 
 func (v *Volume) TruncateFile(ctx context.Context, inodeID uint64, size int64) (*pb.EntryAttr, error) {
@@ -6928,34 +5102,16 @@ func (v *Volume) GrowFile(ctx context.Context, inodeID uint64, size int64) (*pb.
 func (v *Volume) truncateFile(ctx context.Context, inodeID uint64, size int64, growOnly bool) (*pb.EntryAttr, error) {
 	v.mu.RLock()
 	inodeID = v.normalizeInodeID(inodeID)
-	directWrite := isDirectWriteBlobDurability(v.effective.blobDurability)
 	v.mu.RUnlock()
 
-	for {
-		var operation *pendingOperation
-		if !directWrite {
-			var err error
-			operation, err = v.beginPendingInodeOperation(ctx, inodeID)
-			if err != nil {
-				return nil, err
-			}
-		}
-		var attr *pb.EntryAttr
-		err := v.retryWithChunkBlobs(ctx, func(prefetchedBlobs map[string][]byte) ([]chunkBlobRequest, error) {
-			var missing []chunkBlobRequest
-			var attemptError error
-			attr, missing, attemptError = v.truncateFileAttempt(ctx, inodeID, size, growOnly, prefetchedBlobs)
-			return missing, attemptError
-		})
-		if operation != nil {
-			v.stagingMu.Lock()
-			v.pending.completeLocked(operation)
-			v.stagingMu.Unlock()
-		}
-		if !errors.Is(err, errPendingInodeData) {
-			return attr, err
-		}
-	}
+	var attr *pb.EntryAttr
+	err := v.retryWithChunkBlobs(ctx, func(prefetchedBlobs map[string][]byte) ([]chunkBlobRequest, error) {
+		var missing []chunkBlobRequest
+		var attemptError error
+		attr, missing, attemptError = v.truncateFileAttempt(ctx, inodeID, size, growOnly, prefetchedBlobs)
+		return missing, attemptError
+	})
+	return attr, err
 }
 
 func (v *Volume) effectiveChunkSizeLocked(row *pb.Inode) int64 {
@@ -6966,23 +5122,6 @@ func (v *Volume) effectiveChunkSizeLocked(row *pb.Inode) int64 {
 		return int64(v.chunkSize)
 	}
 	return 64 * 1024
-}
-
-var errPendingInodeData = errors.New("inode has pending data")
-
-// checkPendingClear verifies the volume is not stopping and, on OBJECT_STORE volumes,
-// that no staged or syncing writes exist for inodeID. Requires v.mu held.
-func (v *Volume) checkPendingClear(inodeID uint64) error {
-	directWrite := isDirectWriteBlobDurability(v.effective.blobDurability)
-	v.stagingMu.Lock()
-	defer v.stagingMu.Unlock()
-	if err := v.rejectMutationLocked(); err != nil {
-		return err
-	}
-	if !directWrite && v.hasPendingInodeDataLocked(inodeID) {
-		return errPendingInodeData
-	}
-	return nil
 }
 
 // truncateFileAttempt performs one lock-protected attempt of TruncateFile using
@@ -7016,9 +5155,7 @@ func (v *Volume) truncateFileAttempt(ctx context.Context, inodeID uint64, size i
 		}
 
 		if growOnly {
-			// Ensure staged writes are drained before checking the size so
-			// GrowFile observes concurrent writes and respects shutdown.
-			if err := v.checkPendingClear(inodeID); err != nil {
+			if err := v.rejectMutation(); err != nil {
 				return nil, nil, err
 			}
 			if size <= node.Row.GetSize() {
@@ -7041,7 +5178,7 @@ func (v *Volume) truncateFileAttempt(ctx context.Context, inodeID uint64, size i
 		chunkSize := v.effectiveChunkSizeLocked(node.Row)
 
 		if size == 0 {
-			if err := v.checkPendingClear(inodeID); err != nil {
+			if err := v.rejectMutation(); err != nil {
 				return nil, nil, err
 			}
 			node.IsDirty = true
@@ -7080,7 +5217,7 @@ func (v *Volume) truncateFileAttempt(ctx context.Context, inodeID uint64, size i
 				missing = []chunkBlobRequest{request}
 				return nil, nil, nil
 			}
-			if err := v.checkPendingClear(inodeID); err != nil {
+			if err := v.rejectMutation(); err != nil {
 				return nil, nil, err
 			}
 			node.IsDirty = true
@@ -7130,7 +5267,7 @@ func (v *Volume) truncateFileAttempt(ctx context.Context, inodeID uint64, size i
 					hasLastChunkData = true
 				}
 			}
-			if err := v.checkPendingClear(inodeID); err != nil {
+			if err := v.rejectMutation(); err != nil {
 				return nil, nil, err
 			}
 			if node.Chunks == nil {
@@ -7219,17 +5356,7 @@ func (v *Volume) PunchHole(ctx context.Context, inodeID uint64, offset, length i
 
 	v.mu.RLock()
 	inodeID = v.normalizeInodeID(inodeID)
-	directWrite := isDirectWriteBlobDurability(v.effective.blobDurability)
 	v.mu.RUnlock()
-
-	if !directWrite {
-		// Sync any staged state for this inode first so we operate on committed state only.
-		// Use SYNC_TRIGGER_BEFORE_OPERATION so non-fsync mutations stay local-only on
-		// BLOB_DURABILITY_LOCAL volumes without blocking on background object-store uploads.
-		if _, _, err := v.FsyncWithEpoch(ctx, inodeID, true, 0, pb.FsyncRequest_SYNC_TRIGGER_BEFORE_OPERATION); err != nil {
-			return nil, err
-		}
-	}
 
 	var attr *pb.EntryAttr
 	err := v.retryWithChunkBlobs(ctx, func(prefetchedBlobs map[string][]byte) ([]chunkBlobRequest, error) {
@@ -7241,29 +5368,9 @@ func (v *Volume) PunchHole(ctx context.Context, inodeID uint64, offset, length i
 	return attr, err
 }
 
-// hasStagedChunkInRange reports whether inodeID has any staged chunk in
-// [firstChunk, lastChunk]. Callers hold v.mu; acquires v.stagingMu.
-func (v *Volume) hasStagedChunkInRange(inodeID uint64, firstChunk, lastChunk int64) (bool, error) {
-	v.stagingMu.Lock()
-	defer v.stagingMu.Unlock()
-	if err := v.rejectMutationLocked(); err != nil {
-		return false, err
-	}
-	file := v.stagedFiles[inodeID]
-	if file == nil {
-		return false, nil
-	}
-	for index := range file.chunks {
-		if int64(index) >= firstChunk && int64(index) <= lastChunk {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
 // punchHoleAttempt performs one lock-protected attempt of PunchHole using
 // prefetchedBlobs, returning missing boundary blob requests when a digest is
-// not yet prefetched, or a resend status when staged chunks overlap the hole.
+// not yet prefetched.
 func (v *Volume) punchHoleAttempt(ctx context.Context, inodeID uint64, offset, length int64, keepSize bool, prefetchedBlobs map[string][]byte) (*pb.EntryAttr, []chunkBlobRequest, error) {
 	var missing []chunkBlobRequest
 	attr, waitFn, err := func() (*pb.EntryAttr, func(context.Context) error, error) {
@@ -7309,21 +5416,11 @@ func (v *Volume) punchHoleAttempt(ctx context.Context, inodeID uint64, offset, l
 			return attr, nil, nil
 		}
 
-		cs := v.effectiveChunkSizeLocked(node.Row)
-
-		if !isDirectWriteBlobDurability(v.effective.blobDurability) {
-			stagedFirst, stagedLast := punchStart/cs, (punchEnd-1)/cs
-			if len(node.InlineData) > 0 {
-				stagedFirst = 0
-			}
-			hasStaged, err := v.hasStagedChunkInRange(inodeID, stagedFirst, stagedLast)
-			if err != nil {
-				return nil, nil, err
-			}
-			if hasStaged {
-				return nil, nil, grpcutil.ResendStatus("staged writes arrived during punch hole", 20*time.Millisecond)
-			}
+		if err := v.rejectMutation(); err != nil {
+			return nil, nil, err
 		}
+
+		cs := v.effectiveChunkSizeLocked(node.Row)
 
 		if len(node.InlineData) > 0 {
 			node.IsDirty = true
@@ -7549,7 +5646,6 @@ func (v *Volume) Unlink(ctx context.Context, request *pb.UnlinkRequest) (uint64,
 		return 0, fmt.Errorf("file name %q exceeds maximum length: %w", name, syscall.ENAMETOOLONG)
 	}
 
-	var deletedInode uint64
 	waitFn, commitSeq, err := func() (func(context.Context) error, uint64, error) {
 		if err := v.rejectMutation(); err != nil {
 			return nil, 0, err
@@ -7646,9 +5742,6 @@ func (v *Volume) Unlink(ctx context.Context, request *pb.UnlinkRequest) (uint64,
 		if err != nil {
 			return nil, 0, fmt.Errorf("failed to commit transaction: %w", err)
 		}
-		if deletingChild {
-			deletedInode = childInodeID
-		}
 
 		waitFn := v.makeMetadataWaitFn(commitSeq)
 
@@ -7664,12 +5757,6 @@ func (v *Volume) Unlink(ctx context.Context, request *pb.UnlinkRequest) (uint64,
 	}()
 	if err != nil {
 		return 0, err
-	}
-	if deletedInode != 0 {
-		// Drop staged chunks under v.stagingMu after v.mu has been released.
-		v.stagingMu.Lock()
-		v.dropStagedChunksLocked(deletedInode)
-		v.stagingMu.Unlock()
 	}
 	if waitFn != nil {
 		if err := waitFn(ctx); err != nil {
@@ -7810,7 +5897,6 @@ func (v *Volume) Rename(ctx context.Context, request *pb.RenameRequest) (*pb.Ent
 		return nil, fmt.Errorf("name exceeds maximum length: %w", syscall.ENAMETOOLONG)
 	}
 
-	var deletedTargetInode uint64
 	attr, waitFn, err := func() (*pb.EntryAttr, func(context.Context) error, error) {
 		if err := v.rejectMutation(); err != nil {
 			return nil, nil, err
@@ -8014,7 +6100,6 @@ func (v *Volume) Rename(ctx context.Context, request *pb.RenameRequest) (*pb.Ent
 		}
 
 		var commitSeq uint64
-		var deletingTargetFile uint64
 		if _, err := tx.Delete(ctx, &pb.DirEntry{ParentIno: proto.Uint64(oldParentInodeID), Name: proto.String(oldName)}); err != nil {
 			return nil, nil, fmt.Errorf("failed to log old dir entry deletion: %w", err)
 		}
@@ -8042,7 +6127,6 @@ func (v *Volume) Rename(ctx context.Context, request *pb.RenameRequest) (*pb.Ent
 								return nil, nil, fmt.Errorf("failed to log chunk deletion for target inode %d: %w", targetInodeID, err)
 							}
 						}
-						deletingTargetFile = targetInodeID
 					}
 				} else {
 					if _, err := tx.Update(ctx, targetInode.Row); err != nil {
@@ -8080,7 +6164,6 @@ func (v *Volume) Rename(ctx context.Context, request *pb.RenameRequest) (*pb.Ent
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to commit rename transaction: %w", err)
 		}
-		deletedTargetInode = deletingTargetFile
 
 		waitFn := v.makeMetadataWaitFn(commitSeq)
 
@@ -8100,12 +6183,6 @@ func (v *Volume) Rename(ctx context.Context, request *pb.RenameRequest) (*pb.Ent
 	}()
 	if err != nil {
 		return nil, err
-	}
-	if deletedTargetInode != 0 {
-		// Drop staged chunks under v.stagingMu after v.mu has been released.
-		v.stagingMu.Lock()
-		v.dropStagedChunksLocked(deletedTargetInode)
-		v.stagingMu.Unlock()
 	}
 	if waitFn != nil {
 		if err := waitFn(ctx); err != nil {
@@ -8137,111 +6214,9 @@ func (v *Volume) hasOpenHandlesLocked(inodeID uint64) bool {
 	return v.openInodes != nil && v.openInodes[inodeID] > 0
 }
 
-func (v *Volume) drainPendingInode(ctx context.Context, inodeID uint64) (string, error) {
-	stopWake := context.AfterFunc(ctx, func() {
-		v.stagingMu.Lock()
-		v.syncCond.Broadcast()
-		v.stagingMu.Unlock()
-	})
-	defer stopWake()
-
-	var waitReason string
-	for {
-		if degraded := v.Degraded(); degraded != nil {
-			return waitReason, degraded
-		}
-
-		v.stagingMu.Lock()
-		if err := ctx.Err(); err != nil {
-			v.stagingMu.Unlock()
-			return waitReason, err
-		}
-		if !v.hasPendingInodeDataLocked(inodeID) {
-			v.stagingMu.Unlock()
-			return waitReason, nil
-		}
-		if err := v.rejectMutationLocked(); err != nil {
-			v.stagingMu.Unlock()
-			return waitReason, err
-		}
-		if v.currentSync != nil {
-			if _, inFlight := v.currentSync.syncingInodes[inodeID]; inFlight {
-				waitReason = "in_flight_inode_sync"
-			} else {
-				waitReason = "in_flight_volume_sync"
-			}
-			v.syncCond.Wait()
-			v.stagingMu.Unlock()
-			continue
-		}
-
-		trigger := pb.FsyncRequest_SYNC_TRIGGER_UNSPECIFIED
-		if v.closeInodes != nil {
-			if _, ok := v.closeInodes[inodeID]; ok {
-				trigger = pb.FsyncRequest_SYNC_TRIGGER_CLOSE
-			}
-			delete(v.closeInodes, inodeID)
-			if len(v.closeInodes) == 0 && v.closeTimer != nil {
-				v.closeTimer.Stop()
-				v.closeTimer = nil
-			}
-		}
-
-		waitReason = "staged_inode_sync"
-		_, err := v.syncInodesLocked(ctx, map[uint64]struct{}{inodeID: {}}, trigger)
-		return waitReason, err
-	}
-}
-
-func (v *Volume) openBarrier(ctx context.Context, inodeID uint64) error {
-	timeout := v.limits.openBarrierTimeout
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
-	barrierCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	start := time.Now()
-	waitReason, err := v.drainPendingInode(barrierCtx, inodeID)
-	if err == nil && waitReason == "" {
-		return nil
-	}
-	if v.Degraded() != nil {
-		return syscall.EIO
-	}
-	if err != nil && (waitReason == "staged_inode_sync" || barrierCtx.Err() == nil) {
-		klog.Warningf("ObjectFS volume %s inode %d open barrier sync failed after %v: %v", v.volumeID, inodeID, time.Since(start), err)
-		return syscall.EIO
-	}
-	if err != nil || (waitReason == "staged_inode_sync" && barrierCtx.Err() != nil) {
-		if waitReason == "" {
-			waitReason = "context_timeout"
-		}
-		klog.Warningf("ObjectFS volume %s inode %d open barrier timed out after %v waiting on %s", v.volumeID, inodeID, time.Since(start), waitReason)
-		return syscall.EIO
-	}
-	action := "waited on"
-	if waitReason == "staged_inode_sync" {
-		action = "executed"
-	}
-	klog.Infof("ObjectFS volume %s inode %d open barrier satisfied in %v (%s %s)", v.volumeID, inodeID, time.Since(start), action, waitReason)
-	return nil
-}
-
 func (v *Volume) Open(ctx context.Context, inodeID uint64, flags uint32) (uint64, *pb.EntryAttr, uint64, error) {
 	v.mu.RLock()
 	inodeID = v.normalizeInodeID(inodeID)
-	isCloseToOpen := v.effective.consistencyMode == pb.ConsistencyMode_CLOSE_TO_OPEN
-	directWrite := isDirectWriteBlobDurability(v.effective.blobDurability)
-	v.mu.RUnlock()
-
-	if isCloseToOpen && !directWrite {
-		if err := v.openBarrier(ctx, inodeID); err != nil {
-			return 0, nil, 0, err
-		}
-	}
-
-	v.mu.RLock()
 	node, err := v.getOrLoadInodeLocked(ctx, nil, inodeID)
 	if err != nil {
 		v.mu.RUnlock()
@@ -8262,7 +6237,6 @@ func (v *Volume) Open(ctx context.Context, inodeID uint64, flags uint32) (uint64
 // Release closes an open file handle and deletes the inode if it was an unlinked orphan.
 // Takes v.mu for mutations and commits; durability wait is performed outside v.mu.
 func (v *Volume) Release(ctx context.Context, inodeID uint64, fh uint64) error {
-	var deletedInode uint64
 	waitFn, err := func() (func(context.Context) error, error) {
 		v.mu.Lock()
 		defer v.mu.Unlock()
@@ -8318,19 +6292,12 @@ func (v *Volume) Release(ctx context.Context, inodeID uint64, fh uint64) error {
 			if err != nil {
 				return nil, fmt.Errorf("failed to commit orphan deletion transaction: %w", err)
 			}
-			deletedInode = inodeID
 			return v.makeMetadataWaitFn(commitSeq), nil
 		}
 		return nil, nil
 	}()
 	if err != nil {
 		return err
-	}
-	if deletedInode != 0 {
-		// Drop staged chunks under v.stagingMu after v.mu has been released.
-		v.stagingMu.Lock()
-		v.dropStagedChunksLocked(deletedInode)
-		v.stagingMu.Unlock()
 	}
 	if waitFn != nil {
 		// When the wait fails, the deletion has already been applied in memory
@@ -8409,33 +6376,17 @@ func (v *Volume) flushToBackendLocked(ctx context.Context) error {
 }
 
 func (v *Volume) FlushToBackend(ctx context.Context) error {
+	if err := v.rejectMutation(); err != nil {
+		return err
+	}
 	blobDurability := v.BlobDurability()
-	if isDirectWriteBlobDurability(blobDurability) {
-		if err := v.rejectMutation(); err != nil {
+	if usesOpenLocalPack(blobDurability) {
+		if err := v.sealOpenLocalPack(ctx, blobDurability); err != nil {
 			return err
 		}
-		if usesOpenLocalPack(blobDurability) {
-			if err := v.sealOpenLocalPack(ctx, blobDurability); err != nil {
-				return err
-			}
-		}
-		if err := v.waitForSequence(ctx, v.Position()); err != nil {
-			return err
-		}
-	} else {
-		v.stagingMu.Lock()
-		if err := v.rejectMutationLocked(); err != nil {
-			v.stagingMu.Unlock()
-			return err
-		}
-		v.waitForSyncIdleLocked()
-		if len(v.stagedFiles) > 0 {
-			if _, err := v.executeSyncLocked(ctx, pb.FsyncRequest_SYNC_TRIGGER_UNSPECIFIED, false, nil); err != nil {
-				return err
-			}
-		} else {
-			v.stagingMu.Unlock()
-		}
+	}
+	if err := v.waitForSequence(ctx, v.Position()); err != nil {
+		return err
 	}
 
 	v.snapshotMu.Lock()
@@ -9884,13 +7835,10 @@ func (v *Volume) RestoreSnapshot(ctx context.Context, snapshotName string) (*pb.
 // Takes stagingMu (temporarily), snapshotMu, and v.mu.
 func (v *Volume) writeRestoreRecord(ctx context.Context, snapshotName string) (*pb.SnapshotInfo, uint64, error) {
 	v.stagingMu.Lock()
-	v.waitForSyncIdleLocked()
 	if err := v.resetStagingDirLocked(ctx); err != nil {
 		v.stagingMu.Unlock()
 		return nil, 0, err
 	}
-	v.stagedFiles = make(map[uint64]*stagedFile)
-	v.subtractStagedBytesLocked(v.stagedBytes)
 	v.stagingMu.Unlock()
 
 	v.snapshotMu.Lock()
@@ -10010,13 +7958,10 @@ func (v *Volume) writeRestoreRecord(ctx context.Context, snapshotName string) (*
 // is loaded from the specified source snapshot, and publishes the new volume's first snapshot.
 func (v *Volume) InitFromSnapshot(ctx context.Context, sourceVolumeID, snapshotName, snapshotLocation string) error {
 	v.stagingMu.Lock()
-	v.waitForSyncIdleLocked()
 	if err := v.resetStagingDirLocked(ctx); err != nil {
 		v.stagingMu.Unlock()
 		return err
 	}
-	v.stagedFiles = make(map[uint64]*stagedFile)
-	v.subtractStagedBytesLocked(v.stagedBytes)
 	v.stagingMu.Unlock()
 
 	v.snapshotMu.Lock()

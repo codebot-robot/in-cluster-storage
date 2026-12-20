@@ -131,11 +131,10 @@ func TestDirectWrite_InlineAndPromotion(t *testing.T) {
 			mustWriteFileDirect(t, ctx, server, volumeID, inodeID, 256, bytes.Repeat([]byte("B"), 256))
 			volume.stagingMu.Lock()
 			packCount := len(volume.packs)
-			stagedCount := len(volume.stagedFiles)
 			volume.stagingMu.Unlock()
-			if packCount != 0 || stagedCount != 0 || volume.UnuploadedPackBytes() != 0 {
-				t.Fatalf("expected zero pack I/O for inline writes, got packs=%d staged=%d unuploaded=%d",
-					packCount, stagedCount, volume.UnuploadedPackBytes())
+			if packCount != 0 || volume.UnuploadedPackBytes() != 0 {
+				t.Fatalf("expected zero pack I/O for inline writes, got packs=%d unuploaded=%d",
+					packCount, volume.UnuploadedPackBytes())
 			}
 
 			wantInline := append(bytes.Repeat([]byte("A"), 256), bytes.Repeat([]byte("B"), 256)...)
@@ -189,7 +188,7 @@ func TestDirectWrite_BarrierHandlersAndExplicitFsync(t *testing.T) {
 			}()
 
 			volumeID := "vol-direct-barrier-" + durability
-			volume := createDirectWriteVolume(t, ctx, server, volumeID, map[string]string{
+			_ = createDirectWriteVolume(t, ctx, server, volumeID, map[string]string{
 				"blob-durability":     durability,
 				"metadata-durability": "barrier",
 				"consistency-mode":    "close-to-open",
@@ -244,9 +243,6 @@ func TestDirectWrite_BarrierHandlersAndExplicitFsync(t *testing.T) {
 			if stream.waitCount.Load() != waitsBefore || stream.flushCount.Load() != flushesBefore {
 				t.Fatalf("expected 0 WAL waits/flushes in BARRIER mode, got waits=%d flushes=%d",
 					stream.waitCount.Load()-waitsBefore, stream.flushCount.Load()-flushesBefore)
-			}
-			if volume.StagedBytes() != 0 {
-				t.Fatalf("StagedBytes = %d, want 0", volume.StagedBytes())
 			}
 
 			// Explicit blocking Fsync seals open pack, flushes WAL, and on LOCAL waits for object-store upload.
@@ -567,9 +563,6 @@ func TestDirectWrite_ObjectStore_InlineZeroPutsAndPromotion(t *testing.T) {
 	mustWriteFileDirect(t, ctx, server, volumeID, inodeID, 256, bytes.Repeat([]byte("B"), 256))
 	if count := backend.getPackCount(); count != 0 {
 		t.Fatalf("inline WriteFile on OBJECT_STORE uploaded %d packs, want 0", count)
-	}
-	if staged := volume.StagedBytes(); staged != 0 {
-		t.Fatalf("StagedBytes = %d, want 0", staged)
 	}
 
 	wantInline := append(bytes.Repeat([]byte("A"), 256), bytes.Repeat([]byte("B"), 256)...)

@@ -76,12 +76,6 @@ type directChunkWritePlan struct {
 	missing           []chunkBlobRequest
 }
 
-func isDirectWriteBlobDurability(durability pb.BlobDurability) bool {
-	return durability == pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE ||
-		durability == pb.BlobDurability_BLOB_DURABILITY_LOCAL ||
-		durability == pb.BlobDurability_BLOB_DURABILITY_NONE
-}
-
 func usesOpenLocalPack(durability pb.BlobDurability) bool {
 	return durability == pb.BlobDurability_BLOB_DURABILITY_LOCAL ||
 		durability == pb.BlobDurability_BLOB_DURABILITY_NONE
@@ -142,28 +136,14 @@ func (v *Volume) releaseInodeWriteLockRef(inodeID uint64, lock *inodeWriteLock) 
 	v.inodeWriteMu.Unlock()
 }
 
-// openLocalPackBytesLocked returns the unuploaded byte size of the volume's
-// current non-empty open local pack (0 if none or if not accounted for upload).
-// Requires v.stagingMu held.
-func (v *Volume) openLocalPackBytesLocked() int64 {
-	if v.activePack == nil || v.activePack.Count() == 0 {
-		return 0
-	}
-	info := v.packs[v.activePackID]
-	if info == nil || info.openKey == "" || info.unuploadedBytes <= 0 {
-		return 0
-	}
-	return info.unuploadedBytes
-}
-
 // armOpenPackSealTimerLocked schedules a background pack seal on BLOB_DURABILITY_LOCAL
-// volumes after syncCoalesceWindow if no timer is currently armed.
+// volumes after packSealWindow if no timer is currently armed.
 // Requires v.stagingMu held.
 func (v *Volume) armOpenPackSealTimerLocked() {
 	if v.openPackSealTimer != nil || v.stagingClosed || v.stopping {
 		return
 	}
-	window := v.coalesce.coalesceWindow
+	window := v.limits.packSealWindow
 	if window <= 0 {
 		window = time.Second
 	}
@@ -266,16 +246,20 @@ func (v *Volume) sealOpenLocalPack(ctx context.Context, blobDurability pb.BlobDu
 }
 
 // wakeLocalUploadsLocked nudges any retrying LOCAL pack upload loops out of backoff.
+// Returns true if at least one retrying pack upload was woken.
 // Requires v.stagingMu held.
-func (v *Volume) wakeLocalUploadsLocked() {
+func (v *Volume) wakeLocalUploadsLocked() bool {
+	woken := false
 	for _, info := range v.packs {
 		if info != nil && info.state == packUploading && info.retryWake != nil {
 			select {
 			case info.retryWake <- struct{}{}:
+				woken = true
 			default:
 			}
 		}
 	}
+	return woken
 }
 
 // ensureOpenLocalPackLocked creates and registers a new open local pack if none is active.
@@ -325,7 +309,7 @@ func (v *Volume) appendChunksToOpenLocalPack(ctx context.Context, payloads []dir
 		return nil, err
 	}
 	isLocalDurability := blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL
-	if isLocalDurability && v.limits.maxStagingBytes > 0 && v.stagedBytes+v.unuploadedPackBytes+writeDataBytes > v.limits.maxStagingBytes {
+	if isLocalDurability && v.limits.maxStagingBytes > 0 && v.unuploadedPackBytes+writeDataBytes > v.limits.maxStagingBytes {
 		return nil, syscall.ENOSPC
 	}
 
@@ -381,9 +365,9 @@ func (v *Volume) sealActivePackIfFullLocked(isLocalDurability bool) {
 	}
 }
 
-// writeFileDirect commits a WriteFile directly into controller metadata
-// without staging in v.stagedFiles. Chunked writes upload directly to object
-// storage on BLOB_DURABILITY_OBJECT_STORE volumes or append into the open local
+// writeFileDirect commits a WriteFile directly into controller metadata.
+// Chunked writes upload directly to object storage on
+// BLOB_DURABILITY_OBJECT_STORE volumes or append into the open local
 // IncrementalPack on BLOB_DURABILITY_LOCAL and BLOB_DURABILITY_NONE volumes.
 func (v *Volume) writeFileDirect(ctx context.Context, inodeID uint64, offset int64, data []byte, blobDurability pb.BlobDurability) (int64, int64, time.Time, uint64, error) {
 	if offset < 0 {
@@ -588,7 +572,7 @@ func (v *Volume) putChunksToObjectStore(ctx context.Context, payloads []directCh
 func (v *Volume) executeDirectChunkedWrite(ctx context.Context, inodeID uint64, offset int64, data []byte, blobDurability pb.BlobDurability, plan *directChunkWritePlan) (int64, time.Time, uint64, error) {
 	if blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL && v.server != nil {
 		stagingBytesNeeded := int64(plan.endChunk-plan.startChunk+1) * plan.chunkSize
-		if err := v.server.diskLimits.wait(ctx, v.volumeID, stagingBytesNeeded, v.server.triggerStagedVolumesSync); err != nil {
+		if err := v.server.diskLimits.wait(ctx, v.volumeID, stagingBytesNeeded, v.server.triggerUnuploadedPacksFlush); err != nil {
 			return 0, time.Time{}, 0, err
 		}
 	}

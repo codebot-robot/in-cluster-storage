@@ -44,7 +44,6 @@ import (
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
-	otelcodes "go.opentelemetry.io/otel/codes"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -212,41 +211,33 @@ type serverMetadataConfig struct {
 	viewOpts []view.Option
 }
 
-// serverDiskLimits groups configuration, accounting, and synchronization for controller-wide staging limits and local pack cache accounting.
+// serverDiskLimits groups configuration, accounting, and synchronization for controller-wide
+// unuploaded local pack limits and uploaded local pack cache accounting.
 //
-// Local disk usage is bounded by two mechanisms: staged data is bounded by
+// Local disk usage is bounded by two mechanisms: unuploaded local packs are bounded by
 // --max-staging-bytes per volume and --max-local-staging-bytes controller-wide;
 // uploaded packs are kept near the controller-wide soft target only.
 type serverDiskLimits struct {
 	// mu guards controller-wide disk accounting fields and coordinates spaceAvailable.
 	mu sync.Mutex
-	// stagedBytes tracks the controller-wide total of unuploaded staged write bytes across all volumes. Guarded by mu.
+	// stagedBytes tracks the controller-wide total of unuploaded local pack bytes across all volumes. Guarded by mu.
 	stagedBytes int64
-	// maxStagingBytes configures the controller-wide ceiling of unuploaded staged write bytes across all volumes (0 disables). Guarded by mu.
+	// maxStagingBytes configures the controller-wide ceiling of unuploaded local pack bytes across all volumes (0 disables). Guarded by mu.
 	maxStagingBytes int64
 	// packCacheBytes tracks the controller-wide total of uploaded pack bytes kept in the local cache across all volumes. Guarded by mu.
 	packCacheBytes int64
 	// packCacheTargetBytes configures the controller-wide target byte size for uploaded pack bytes kept in the local cache across all volumes (0 disables). Guarded by mu.
 	packCacheTargetBytes int64
-	// spaceAvailable coordinates writers waiting for unuploaded staged bytes to fall below maxStagingBytes.
+	// spaceAvailable coordinates writers waiting for unuploaded local pack bytes to fall below maxStagingBytes.
 	spaceAvailable *sync.Cond
 	// lastCeilingLog records the last time the ceiling log line was emitted for rate limiting. Guarded by mu.
 	lastCeilingLog time.Time
-}
-
-// stagingDrain coordinates background draining of staged writes across volumes.
-type stagingDrain struct {
-	// wake signals the drainLoop goroutine to evaluate staging marks. Requires no lock.
-	wake chan struct{}
-	// loopDone is closed when drainLoop exits. Requires no lock.
-	loopDone chan struct{}
 }
 
 const (
 	spanVolumeOpen           = "objectfs.volume.open"
 	spanVolumeOpenCatalogue  = "objectfs.volume.open.catalogue"
 	spanVolumeOpenStream     = "objectfs.volume.open.stream"
-	spanStagingDrainSync     = "objectfs.controller.staging_drain.sync"
 	spanPackCacheEvictorPass = "objectfs.controller.pack_cache_evictor.pass"
 	spanListVolumes          = "objectfs.controller.list_volumes"
 
@@ -265,17 +256,8 @@ const (
 
 var errPackCacheBytesUnderflow = errors.New("local pack cache bytes underflow")
 
-// wakeDrain sends a non-blocking signal to wake the drain loop.
-// Safe to call with any or no locks held.
-func (d *stagingDrain) wakeDrain() {
-	select {
-	case d.wake <- struct{}{}:
-	default:
-	}
-}
-
 const (
-	// DefaultMaxLocalStagingBytes sets the default controller-wide ceiling of unuploaded staged bytes (16 GiB).
+	// DefaultMaxLocalStagingBytes sets the default controller-wide ceiling of unuploaded local pack bytes (16 GiB).
 	DefaultMaxLocalStagingBytes int64 = 16 * 1024 * 1024 * 1024
 
 	// DefaultLocalPackCacheTargetBytes sets the default controller-wide target byte size for uploaded pack bytes kept in the local cache across all volumes (1 GiB).
@@ -284,21 +266,6 @@ const (
 	// DefaultCompactDeleteGracePeriod is the default minimum age of a covering
 	// pack before compaction deletes covered input packs from the backend.
 	DefaultCompactDeleteGracePeriod = 15 * time.Minute
-
-	// stagingHighWaterPercent is the percentage of maxStagingBytes at which background draining begins (75%).
-	stagingHighWaterPercent = 75
-
-	// stagingLowWaterPercent is the percentage of maxStagingBytes at or below which background draining stops (50%).
-	stagingLowWaterPercent = 50
-
-	// stagingDrainMinimumBytes is the minimum unuploaded staged bytes a volume must hold to be eligible
-	// for background drain syncing (1 MiB).
-	stagingDrainMinimumBytes int64 = 1024 * 1024
-
-	// stagingDrainMaxConcurrentSyncs is the maximum number of volume syncs started by the background drain
-	// that can run concurrently. Four is the maintainer's provisional estimate to stagger uploads without
-	// saturating the network and object store, not a measured number.
-	stagingDrainMaxConcurrentSyncs = 4
 )
 
 type Server struct {
@@ -318,14 +285,12 @@ type Server struct {
 	wal serverWAL
 	// metadata groups configuration options for volume metadata indexing, caching, and views.
 	metadata serverMetadataConfig
-	// syncCoalesceWindow sets the window duration for coalescing non-blocking sync requests across all volumes.
+	// syncCoalesceWindow sets the seal window duration for open local packs across all volumes.
 	syncCoalesceWindow time.Duration
-	// maxStagingBytes sets the maximum byte bound for in-memory staged writes across all volumes.
+	// maxStagingBytes sets the maximum byte bound for unuploaded local packs per volume.
 	maxStagingBytes int64
-	// syncTimeout sets the timeout duration for coalesced background sync operations.
+	// syncTimeout sets the timeout duration for WAL flush operations.
 	syncTimeout time.Duration
-	// openBarrierTimeout sets the timeout duration for the open-side barrier on close-to-open volumes.
-	openBarrierTimeout time.Duration
 	// compactDeleteGracePeriod sets the minimum age of a covering pack before compaction deletes covered input packs (0 deletes immediately).
 	compactDeleteGracePeriod time.Duration
 	// acceptUnversioned configures whether unversioned segments, streams, and snapshots are accepted.
@@ -333,16 +298,13 @@ type Server struct {
 	// defaultBlobDurability configures the default blob durability level for volumes whose catalogue info leaves it unspecified.
 	defaultBlobDurability pb.BlobDurability
 
-	// diskLimits groups configuration, accounting, and synchronization for controller-wide staging limits.
+	// diskLimits groups configuration, accounting, and synchronization for controller-wide unuploaded pack limits and pack cache accounting.
 	diskLimits serverDiskLimits
-
-	// drain coordinates background draining of staged writes across volumes.
-	drain stagingDrain
 
 	// evictor coordinates background eviction of uploaded packs in the local cache across volumes.
 	evictor packCacheEvictor
 
-	// background owns the server's background Runnables (drain, evictor, indexRefresh).
+	// background owns the server's background Runnables (evictor, indexRefresh).
 	background lifecycle.Group
 
 	flushTicker *time.Ticker
@@ -573,20 +535,11 @@ func WithServerLocalPackCacheTargetBytes(bytes int64) ServerOption {
 	}
 }
 
-// WithServerSyncTimeout sets the timeout duration for coalesced background sync operations.
+// WithServerSyncTimeout sets the timeout duration for WAL flush operations.
 func WithServerSyncTimeout(d time.Duration) ServerOption {
 	return func(s *Server) {
 		if d > 0 {
 			s.syncTimeout = d
-		}
-	}
-}
-
-// WithServerOpenBarrierTimeout sets the timeout duration for the open-side barrier on close-to-open volumes.
-func WithServerOpenBarrierTimeout(d time.Duration) ServerOption {
-	return func(s *Server) {
-		if d > 0 {
-			s.openBarrierTimeout = d
 		}
 	}
 }
@@ -645,8 +598,7 @@ func WithServerTempWALDir(dir string) ServerOption {
 	}
 }
 
-// NewServer creates a new Server. Callers must call Server.Start(ctx) to start background
-// loops (including the staging drain loop).
+// NewServer creates a new Server. Callers must call Server.Start(ctx) to start background loops.
 func NewServer(backend ObjectStorageBackend, opts ...ServerOption) (*Server, error) {
 	if backend == nil {
 		return nil, errors.New("server requires an object storage backend")
@@ -674,16 +626,11 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) (*Server, err
 			packCacheTargetBytes: DefaultLocalPackCacheTargetBytes,
 		},
 		restoring: make(map[string]bool),
-		drain: stagingDrain{
-			wake:     make(chan struct{}, 1),
-			loopDone: make(chan struct{}),
-		},
 		evictor: packCacheEvictor{
 			wake: make(chan struct{}, 1),
 		},
 	}
 	s.diskLimits.spaceAvailable = sync.NewCond(&s.diskLimits.mu)
-	s.background.Add("drain", lifecycle.RunnableFunc(s.drainLoop))
 	s.background.Add("evictor", lifecycle.RunnableFunc(s.evictorLoop))
 	s.background.Add("indexRefresh", lifecycle.RunnableFunc(s.refreshBlobIndexes))
 	for _, opt := range opts {
@@ -806,9 +753,6 @@ func (s *Server) createVolumeInstanceLocked(ctx context.Context, volumeID string
 	}
 	if s.syncTimeout > 0 {
 		volumeOptions = append(volumeOptions, WithSyncTimeout(s.syncTimeout))
-	}
-	if s.openBarrierTimeout > 0 {
-		volumeOptions = append(volumeOptions, WithOpenBarrierTimeout(s.openBarrierTimeout))
 	}
 	if s.acceptUnversioned {
 		volumeOptions = append(volumeOptions, WithAcceptUnversioned(true))
@@ -1480,7 +1424,7 @@ func (s *Server) ReadFile(ctx context.Context, req *pb.ReadFileRequest) (*pb.Rea
 func (s *Server) WriteFile(ctx context.Context, req *pb.WriteFileRequest) (*pb.WriteFileResponse, error) {
 	return withVolume(ctx, s, req.GetVolumeId(),
 		func(volume *Volume) (*pb.WriteFileResponse, error) {
-			bytesWritten, newSize, modTime, stagingEpoch, streamPos, err := volume.writeFileWithEpochAndPosition(ctx, req.GetInode(), req.GetOffset(), req.GetData(), req.GetWriteMode())
+			bytesWritten, newSize, modTime, streamPos, err := volume.WriteFileWithPosition(ctx, req.GetInode(), req.GetOffset(), req.GetData())
 			if err != nil {
 				if rpcErr := checkRPCErr(err); rpcErr != nil {
 					return nil, rpcErr
@@ -1494,7 +1438,6 @@ func (s *Server) WriteFile(ctx context.Context, req *pb.WriteFileRequest) (*pb.W
 				BytesWritten:   bytesWritten,
 				NewSize:        newSize,
 				ModTime:        timestamppb.New(modTime),
-				StagingEpoch:   stagingEpoch,
 				StreamPosition: streamPos,
 			}, nil
 		})
@@ -1581,14 +1524,14 @@ func (s *Server) Rename(ctx context.Context, req *pb.RenameRequest) (*pb.RenameR
 func (s *Server) Fsync(ctx context.Context, req *pb.FsyncRequest) (*pb.FsyncResponse, error) {
 	return withVolume(ctx, s, req.GetVolumeId(),
 		func(volume *Volume) (*pb.FsyncResponse, error) {
-			stagingEpoch, pos, err := volume.FsyncWithEpoch(ctx, req.GetInode(), req.GetBlocking(), req.GetStagingEpoch(), req.GetTrigger())
+			pos, err := volume.fsync(ctx, req.GetInode(), req.GetBlocking(), req.GetTrigger())
 			if err != nil {
 				if rpcErr := checkRPCErr(err); rpcErr != nil {
 					return nil, rpcErr
 				}
-				return &pb.FsyncResponse{Success: false, Error: volErrToSyscall(err), StagingEpoch: stagingEpoch, StreamPosition: pos}, nil
+				return &pb.FsyncResponse{Success: false, Error: volErrToSyscall(err), StreamPosition: pos}, nil
 			}
-			return &pb.FsyncResponse{Success: true, StagingEpoch: stagingEpoch, StreamPosition: pos}, nil
+			return &pb.FsyncResponse{Success: true, StreamPosition: pos}, nil
 		})
 }
 
@@ -2870,31 +2813,15 @@ func (s *Server) subLocalPackCacheBytes(ctx context.Context, delta int64) {
 	}
 }
 
-// addStagedDiskBytes adds delta to the controller-wide staged byte count and wakes
-// the background drain loop if the total is at or above the high-water mark.
-func (s *Server) addStagedDiskBytes(delta int64) {
-	if s.diskLimits.add(delta) {
-		s.drain.wakeDrain()
-	}
-}
-
-// onStagedBytesReleased notifies the server that a volume released staged bytes after a sync,
-// waking the drain loop to evaluate whether further draining is needed.
-func (s *Server) onStagedBytesReleased() {
-	s.drain.wakeDrain()
-}
-
-// add adds delta to the controller-wide total of unuploaded staged bytes
-// and returns whether the new total is at or above the high-water mark.
+// add adds delta to the controller-wide total of unuploaded local pack bytes.
 // Always called with the volume's stagingMu held. Lock order: Server.mu, then Volume.stagingMu, then serverDiskLimits.mu.
-func (l *serverDiskLimits) add(delta int64) bool {
+func (l *serverDiskLimits) add(delta int64) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	l.stagedBytes += delta
-	return l.maxStagingBytes > 0 && l.stagedBytes >= (l.maxStagingBytes*stagingHighWaterPercent/100)
+	l.mu.Unlock()
 }
 
-// subtract subtracts delta from the controller-wide total of unuploaded staged bytes
+// subtract subtracts delta from the controller-wide total of unuploaded local pack bytes
 // and signals waiters on spaceAvailable.
 // Always called with the volume's stagingMu held. Lock order: Server.mu, then Volume.stagingMu, then serverDiskLimits.mu.
 func (l *serverDiskLimits) subtract(delta int64) {
@@ -2913,7 +2840,7 @@ const (
 	stagingWaitIndefiniteTimeout = 30 * time.Second
 )
 
-// logCeilingReachedLocked emits a rate-limited log line when the staging ceiling wait times out.
+// logCeilingReachedLocked emits a rate-limited log line when the unuploaded-pack ceiling wait times out.
 // Requires l.mu held.
 func (l *serverDiskLimits) logCeilingReachedLocked(ctx context.Context, volumeID string) {
 	now := time.Now()
@@ -2926,21 +2853,16 @@ func (l *serverDiskLimits) logCeilingReachedLocked(ctx context.Context, volumeID
 	}
 }
 
-// wait enforces backpressure when total staged bytes would exceed maxStagingBytes.
+// wait enforces backpressure when total unuploaded local pack bytes would exceed maxStagingBytes.
 // If the write can never fit (neededBytes > maxStagingBytes), it returns ENOSPC immediately.
-// Otherwise, it initiates coalesce syncs and waits on spaceAvailable until total staged bytes
-// fall far enough, the write call's deadline is within stagingWaitDeadlineMargin (500ms),
+// Otherwise, it triggers pack upload flushes and waits on spaceAvailable until total unuploaded
+// bytes fall far enough, the write call's deadline is within stagingWaitDeadlineMargin (500ms),
 // or stagingWaitIndefiniteTimeout (30s) elapses for deadline-free contexts.
-//
-// The ceiling is a soft bound: concurrent writers that each pass capacity checks when space is available
-// can proceed simultaneously and add on top of each other, exceeding the ceiling by up to the sum of
-// in-flight touched chunk writes (or by up to one write's touched chunks, numChunks * chunkSize, for sequential writes).
-// Other paths that stage bytes (such as inline data migration or metadata operations) are not covered by this check.
 //
 // If ctx is cancelled, wait returns ctx.Err() without logging. If the wait expires, it logs a rate-limited
 // message and returns ENOSPC.
-// Requires no locks held; acquires l.mu and calls triggerSyncs with no locks held.
-func (l *serverDiskLimits) wait(ctx context.Context, volumeID string, neededBytes int64, triggerSyncs func()) error {
+// Requires no locks held; acquires l.mu and calls triggerFlush with no locks held.
+func (l *serverDiskLimits) wait(ctx context.Context, volumeID string, neededBytes int64, triggerFlush func()) error {
 	if neededBytes <= 0 {
 		return nil
 	}
@@ -2983,7 +2905,7 @@ func (l *serverDiskLimits) wait(ctx context.Context, volumeID string, neededByte
 
 	for l.maxStagingBytes > 0 && l.stagedBytes+neededBytes > l.maxStagingBytes && waitCtx.Err() == nil {
 		l.mu.Unlock()
-		triggerSyncs()
+		triggerFlush()
 		l.mu.Lock()
 		if l.maxStagingBytes > 0 && l.stagedBytes+neededBytes > l.maxStagingBytes && waitCtx.Err() == nil {
 			l.spaceAvailable.Wait()
@@ -3000,26 +2922,19 @@ func (l *serverDiskLimits) wait(ctx context.Context, volumeID string, neededByte
 	return nil
 }
 
-// volumeStagedBytes pairs a registered volume with its snapshot of unuploaded staged bytes
-// for sorting candidate volumes at the staging ceiling.
-type volumeStagedBytes struct {
-	// volume is the candidate Volume holding staged data.
-	volume *Volume
-	// stagedBytes is the number of unuploaded staged bytes measured on volume under stagingMu.
-	stagedBytes int64
+// volumeUnuploadedBytes pairs a registered volume with its snapshot of unuploaded local pack bytes
+// for sorting candidate volumes at the ceiling.
+type volumeUnuploadedBytes struct {
+	volume          *Volume
+	unuploadedBytes int64
 }
 
-// triggerStagedVolumesSync initiates coalesce syncs for all volumes holding staged bytes,
-// ordered descending by each volume's unuploaded staged byte count.
+// triggerUnuploadedPacksFlush seals open local packs and wakes retrying pack uploads
+// for all volumes holding unuploaded local pack bytes, ordered descending by unuploaded bytes.
 //
-// Lock hierarchy and order:
-// Requires no locks held upon entry.
-// It acquires s.mu for reading to take a snapshot slice of registered volumes and releases s.mu
-// before inspecting any volume. Each volume's stagingMu is then acquired individually via StagedBytes
-// to read its unuploaded staged byte count without holding s.mu across any volume lock to prevent
-// lock-order deadlocks. Volumes with staged bytes are sorted in descending order of staged bytes
-// and triggerSyncIfStaged (which acquires stagingMu) is called in that order.
-func (s *Server) triggerStagedVolumesSync() {
+// Lock order: acquires s.mu for reading to snapshot registered volumes, releases s.mu,
+// then acquires each volume's stagingMu individually.
+func (s *Server) triggerUnuploadedPacksFlush() {
 	s.mu.RLock()
 	volumes := make([]*Volume, 0, len(s.volumes))
 	for _, volume := range s.volumes {
@@ -3027,185 +2942,25 @@ func (s *Server) triggerStagedVolumesSync() {
 	}
 	s.mu.RUnlock()
 
-	stagedVolumes := make([]volumeStagedBytes, 0, len(volumes))
+	candidates := make([]volumeUnuploadedBytes, 0, len(volumes))
 	for _, volume := range volumes {
-		stagedBytes := volume.drainableStagingBytes()
-		if stagedBytes > 0 {
-			stagedVolumes = append(stagedVolumes, volumeStagedBytes{
-				volume:      volume,
-				stagedBytes: stagedBytes,
+		unuploadedBytes := volume.UnuploadedPackBytes()
+		if unuploadedBytes > 0 {
+			candidates = append(candidates, volumeUnuploadedBytes{
+				volume:          volume,
+				unuploadedBytes: unuploadedBytes,
 			})
 		}
 	}
 
-	sort.Slice(stagedVolumes, func(i, j int) bool {
-		if stagedVolumes[i].stagedBytes != stagedVolumes[j].stagedBytes {
-			return stagedVolumes[i].stagedBytes > stagedVolumes[j].stagedBytes
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].unuploadedBytes != candidates[j].unuploadedBytes {
+			return candidates[i].unuploadedBytes > candidates[j].unuploadedBytes
 		}
-		return stagedVolumes[i].volume.volumeID < stagedVolumes[j].volume.volumeID
+		return candidates[i].volume.volumeID < candidates[j].volume.volumeID
 	})
 
-	for _, entry := range stagedVolumes {
-		entry.volume.triggerSyncIfStaged()
-	}
-}
-
-// volumeDrainResult reports the outcome of an individual volume coalesce sync started by the drain loop.
-type volumeDrainResult struct {
-	// volumeID identifies the volume whose sync finished.
-	volumeID string
-	// err is the error result from the sync, or nil on success.
-	err error
-}
-
-// drainLoop runs a background loop responding to staging wake-up signals until ctx is cancelled.
-// Draining starts when unuploaded staged bytes cross the 75% high-water mark, and stops
-// once unuploaded staged bytes fall at or below the 50% low-water mark.
-// Requires no locks held upon entry.
-func (s *Server) drainLoop(ctx context.Context) error {
-	defer close(s.drain.loopDone)
-
-	draining := false
-	skippedThisEpisode := make(map[string]bool)
-	// activeDrainSyncs tracks unuploaded staged bytes for volumes currently syncing from a drain start.
-	// Only syncs the drain started count toward the limit; syncs started by a volume's own timer,
-	// an fsync, a close or a writer at the ceiling do not.
-	activeDrainSyncs := make(map[string]int64)
-	drainDone := make(chan volumeDrainResult, 16)
-
-	handleDrainResult := func(result volumeDrainResult) {
-		delete(activeDrainSyncs, result.volumeID)
-		if result.err != nil {
-			if draining {
-				skippedThisEpisode[result.volumeID] = true
-			}
-			scoped.Log(ctx).Error(result.err, "drain sync failed", "volume", result.volumeID)
-		}
-	}
-
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-s.drain.wake:
-		case result := <-drainDone:
-			handleDrainResult(result)
-		}
-
-		for drainingMore := true; drainingMore; {
-			select {
-			case result := <-drainDone:
-				handleDrainResult(result)
-			default:
-				drainingMore = false
-			}
-		}
-
-		s.diskLimits.mu.Lock()
-		maxStagingBytes := s.diskLimits.maxStagingBytes
-		stagedBytes := s.diskLimits.stagedBytes
-		s.diskLimits.mu.Unlock()
-
-		if maxStagingBytes <= 0 {
-			draining = false
-			clear(skippedThisEpisode)
-			continue
-		}
-
-		highWaterBytes := maxStagingBytes * stagingHighWaterPercent / 100
-		lowWaterBytes := maxStagingBytes * stagingLowWaterPercent / 100
-
-		if stagedBytes <= lowWaterBytes {
-			draining = false
-			clear(skippedThisEpisode)
-			continue
-		}
-
-		if stagedBytes >= highWaterBytes {
-			if !draining {
-				draining = true
-				clear(skippedThisEpisode)
-			}
-		}
-
-		if !draining {
-			continue
-		}
-
-		s.mu.RLock()
-		volumes := make([]*Volume, 0, len(s.volumes))
-		for _, registeredVolume := range s.volumes {
-			volumes = append(volumes, registeredVolume)
-		}
-		s.mu.RUnlock()
-
-		var totalInFlight int64
-		candidates := make([]volumeStagedBytes, 0, len(volumes))
-		for _, candidateVolume := range volumes {
-			candidateStagedBytes, inFlightUnuploadedBytes, retryableUnuploadedBytes, isSyncRunning := candidateVolume.stagingStatus()
-			activeBytes, isTrackedByDrain := activeDrainSyncs[candidateVolume.volumeID]
-			if isTrackedByDrain {
-				totalInFlight += min(activeBytes, candidateStagedBytes+retryableUnuploadedBytes) + inFlightUnuploadedBytes
-				continue
-			}
-			totalInFlight += inFlightUnuploadedBytes
-			if isSyncRunning {
-				totalInFlight += candidateStagedBytes
-				continue
-			}
-			drainableBytes := candidateStagedBytes + retryableUnuploadedBytes
-			if drainableBytes <= 0 || skippedThisEpisode[candidateVolume.volumeID] {
-				continue
-			}
-			if drainableBytes < stagingDrainMinimumBytes {
-				continue
-			}
-			candidates = append(candidates, volumeStagedBytes{
-				volume:      candidateVolume,
-				stagedBytes: drainableBytes,
-			})
-		}
-
-		sort.Slice(candidates, func(i, j int) bool {
-			if candidates[i].stagedBytes != candidates[j].stagedBytes {
-				return candidates[i].stagedBytes > candidates[j].stagedBytes
-			}
-			return candidates[i].volume.volumeID < candidates[j].volume.volumeID
-		})
-
-		for _, candidate := range candidates {
-			// Only syncs started by the drain count toward stagingDrainMaxConcurrentSyncs; syncs started
-			// by a volume's own timer, an fsync, a close or a writer at the ceiling do not.
-			if len(activeDrainSyncs) >= stagingDrainMaxConcurrentSyncs {
-				break
-			}
-			if stagedBytes-totalInFlight <= lowWaterBytes {
-				break
-			}
-			targetVolume := candidate.volume
-			targetVolumeID := targetVolume.volumeID
-			stagedBytesToDrain := targetVolume.triggerDrainSync()
-			if stagedBytesToDrain > 0 {
-				activeDrainSyncs[targetVolumeID] = stagedBytesToDrain
-				totalInFlight += stagedBytesToDrain
-				go s.runDrainVolumeSync(ctx, targetVolume, targetVolumeID, drainDone)
-			}
-		}
-	}
-}
-
-// runDrainVolumeSync executes a single drain-triggered volume sync under a span
-// and reports the outcome back to drainLoop.
-// Requires no locks held upon entry.
-func (s *Server) runDrainVolumeSync(ctx context.Context, volume *Volume, volumeID string, drainDone chan<- volumeDrainResult) {
-	ctx, span := scoped.StartSpan(ctx, spanStagingDrainSync, scoped.VolumeID(volumeID))
-	syncErr := volume.runDrainSync(ctx)
-	if syncErr != nil {
-		span.SetStatus(otelcodes.Error, syncErr.Error())
-	}
-	span.End()
-	select {
-	case drainDone <- volumeDrainResult{volumeID: volumeID, err: syncErr}:
-	case <-ctx.Done():
+	for _, entry := range candidates {
+		entry.volume.flushUnuploadedPacks()
 	}
 }

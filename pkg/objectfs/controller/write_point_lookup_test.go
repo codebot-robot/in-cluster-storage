@@ -49,7 +49,7 @@ func TestWriteFile_InlineFileExtendedByTruncate(t *testing.T) {
 	inodeID := attr.GetInode().GetIno()
 
 	initialData := bytes.Repeat([]byte("A"), 100)
-	if _, _, _, err := vol.WriteFile(ctx, inodeID, 0, initialData, pb.WriteMode_WRITE_MODE_UNSPECIFIED); err != nil {
+	if _, _, _, err := vol.WriteFile(ctx, inodeID, 0, initialData); err != nil {
 		t.Fatalf("initial WriteFile failed: %v", err)
 	}
 	if err := vol.Fsync(ctx, inodeID); err != nil {
@@ -76,7 +76,7 @@ func TestWriteFile_InlineFileExtendedByTruncate(t *testing.T) {
 
 	patchOffset := int64(chunkSize) + 500
 	patch := []byte("UPDATED")
-	if _, _, _, err := vol.WriteFile(ctx, inodeID, patchOffset, patch, pb.WriteMode_WRITE_MODE_UNSPECIFIED); err != nil {
+	if _, _, _, err := vol.WriteFile(ctx, inodeID, patchOffset, patch); err != nil {
 		t.Fatalf("WriteFile past chunk 0 failed: %v", err)
 	}
 	if err := vol.Fsync(ctx, inodeID); err != nil {

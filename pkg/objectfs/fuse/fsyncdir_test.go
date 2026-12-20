@@ -193,7 +193,7 @@ func TestFsyncDir_BarrierModeRenameSurvivesControllerCrash(t *testing.T) {
 
 		server1, closeServer1 := newDurabilityController(t, backend, bufferTest, gatedClient, pb.MetadataDurability_BARRIER)
 		client1, stopTransport1 := dialController(t, server1)
-		objectFS := NewObjectFS(client1, volumeID, pb.WriteMode_FSYNC, NewNodeCache(1024*1024))
+		objectFS := NewObjectFS(client1, volumeID, NewNodeCache(1024*1024))
 
 		var directoryOut fuse.EntryOut
 		if fuseStatus := objectFS.Mkdir(nil, &fuse.MkdirIn{InHeader: fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID}, Mode: 0755}, "dir", &directoryOut); fuseStatus != fuse.OK {
@@ -299,7 +299,7 @@ func TestFsyncDir_SendsRequestAndReturnsControllerStatus(t *testing.T) {
 
 	recordingClient := &recordingControllerClient{ObjectFSControllerClient: client}
 	const volumeID = "vol-fsyncdir-rpc"
-	objectFS := NewObjectFS(recordingClient, volumeID, pb.WriteMode_FSYNC, NewNodeCache(1024*1024))
+	objectFS := NewObjectFS(recordingClient, volumeID, NewNodeCache(1024*1024))
 
 	var directoryOut fuse.EntryOut
 	if fuseStatus := objectFS.Mkdir(nil, &fuse.MkdirIn{InHeader: fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID}, Mode: 0755}, "sub", &directoryOut); fuseStatus != fuse.OK {
@@ -327,7 +327,7 @@ func TestFsyncDir_PerOperationModeReturnsPromptly(t *testing.T) {
 
 	server, _ := newDurabilityController(t, backend, bufferTest, gatedClient, pb.MetadataDurability_OPERATION)
 	client, _ := dialController(t, server)
-	objectFS := NewObjectFS(client, "vol-fsyncdir-operation", pb.WriteMode_FSYNC, NewNodeCache(1024*1024))
+	objectFS := NewObjectFS(client, "vol-fsyncdir-operation", NewNodeCache(1024*1024))
 
 	var createOut fuse.CreateOut
 	if fuseStatus := objectFS.Create(nil, &fuse.CreateIn{InHeader: fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID}, Mode: 0644}, "before.txt", &createOut); fuseStatus != fuse.OK {

@@ -92,7 +92,6 @@ type Options struct {
 	MaxLocalStagingBytes      int64
 	LocalPackCacheTargetBytes int64
 	ControllerSyncTimeout     time.Duration
-	OpenBarrierTimeout        time.Duration
 	ShutdownTimeout           time.Duration
 	CompactDeleteGracePeriod  time.Duration
 	AcceptUnversionedSegments bool
@@ -116,7 +115,6 @@ func NewOptions() *Options {
 		MaxLocalStagingBytes:      16 * 1024 * 1024 * 1024,
 		LocalPackCacheTargetBytes: controller.DefaultLocalPackCacheTargetBytes,
 		ControllerSyncTimeout:     10 * time.Minute,
-		OpenBarrierTimeout:        30 * time.Second,
 		ShutdownTimeout:           20 * time.Second,
 		CompactDeleteGracePeriod:  controller.DefaultCompactDeleteGracePeriod,
 	}
@@ -175,8 +173,7 @@ func (o *Options) AddFlags(flagSet *flag.FlagSet) {
 	flagSet.Int64Var(&o.MaxStagingBytes, "max-staging-bytes", o.MaxStagingBytes, "Maximum byte size of unuploaded staged writes per volume before rejection")
 	flagSet.Int64Var(&o.MaxLocalStagingBytes, "max-local-staging-bytes", o.MaxLocalStagingBytes, "Maximum byte size of unuploaded staged writes across all volumes before backpressure (0 disables)")
 	flagSet.Int64Var(&o.LocalPackCacheTargetBytes, "local-pack-cache-target-bytes", o.LocalPackCacheTargetBytes, "Target byte size for local pack cache across all volumes before background eviction (default 1 GiB, 0 disables)")
-	flagSet.DurationVar(&o.ControllerSyncTimeout, "controller-sync-timeout", o.ControllerSyncTimeout, "Timeout for controller coalesced background sync operations")
-	flagSet.DurationVar(&o.OpenBarrierTimeout, "open-barrier-timeout", o.OpenBarrierTimeout, "Timeout for open-side barrier waiting on in-flight or staged syncs on close-to-open volumes")
+	flagSet.DurationVar(&o.ControllerSyncTimeout, "controller-sync-timeout", o.ControllerSyncTimeout, "Timeout for controller WAL flush operations")
 	flagSet.DurationVar(&o.ShutdownTimeout, "shutdown-timeout", o.ShutdownTimeout, "Timeout for each volume drain attempt during controller shutdown before logging and retrying")
 	flagSet.DurationVar(&o.CompactDeleteGracePeriod, "compact-delete-grace-period", o.CompactDeleteGracePeriod, "Minimum age of a covering pack before compaction deletes covered input packs (0 deletes immediately)")
 	flagSet.BoolVar(&o.AcceptUnversionedSegments, "accept-unversioned-segments", o.AcceptUnversionedSegments, "Accept unversioned WAL segments, streams and snapshots for one-time upgrade")
@@ -343,9 +340,6 @@ func startup(ctx context.Context, options Options) (started *startedController, 
 	serverOptions = append(serverOptions, controller.WithServerLocalPackCacheTargetBytes(options.LocalPackCacheTargetBytes))
 	if options.ControllerSyncTimeout > 0 {
 		serverOptions = append(serverOptions, controller.WithServerSyncTimeout(options.ControllerSyncTimeout))
-	}
-	if options.OpenBarrierTimeout > 0 {
-		serverOptions = append(serverOptions, controller.WithServerOpenBarrierTimeout(options.OpenBarrierTimeout))
 	}
 	serverOptions = append(serverOptions, controller.WithServerCompactDeleteGracePeriod(options.CompactDeleteGracePeriod))
 	if options.AcceptUnversionedSegments {

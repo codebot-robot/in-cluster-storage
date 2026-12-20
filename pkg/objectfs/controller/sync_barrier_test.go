@@ -164,218 +164,46 @@ func TestSyncBarrier_FsyncWaitsOnNewestCommitSequence(t *testing.T) {
 	}
 }
 
-func TestSyncBarrier_EmptyFilteredSyncWaitsOnNewestCommitSequence(t *testing.T) {
+func TestSyncBarrier_FsyncFlushFailureReturnsError(t *testing.T) {
 	ctx := t.Context()
-	stream := &recordingStream{}
+	expectedError := errors.New("stream flush failed")
+
+	stream := &recordingStream{level: walclient.Permanent}
 	server := NewTestServer(t, NewMemoryBackend(),
 		WithServerStreamFactory(func(volumeID string) (walclient.Stream, error) {
 			return stream, nil
 		}),
-		WithServerDurability(walclient.Witness),
+		WithServerDurability(walclient.Permanent),
 	)
-	defer func() {
+	t.Cleanup(func() {
 		if err := server.Close(); err != nil {
 			t.Errorf("server.Close failed: %v", err)
 		}
-	}()
+	})
 
-	volumeID := "test-sync-barrier-filtered"
+	volumeID := "test-sync-barrier-flush-fsync"
 	createResponse, err := server.CreateFile(ctx, &pb.CreateFileRequest{
 		VolumeId:    volumeID,
 		ParentInode: 1,
-		Name:        "staged.bin",
+		Name:        "file.txt",
 		Mode:        0644,
 	})
 	if err != nil || createResponse.GetError() != 0 {
 		t.Fatalf("CreateFile failed: %v (code %d)", err, createResponse.GetError())
 	}
-	stagedInodeID := createResponse.GetAttr().GetInode().GetIno()
-
-	// Stage chunk data on stagedInodeID so len(v.stagedFiles) > 0.
-	writeResponse, err := server.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId:  volumeID,
-		Inode:     stagedInodeID,
-		Offset:    0,
-		Data:      []byte("hello world"),
-		WriteMode: pb.WriteMode_LAZY,
-	})
-	if err != nil || writeResponse.GetError() != 0 {
-		t.Fatalf("WriteFile failed: %v (code %d)", err, writeResponse.GetError())
-	}
+	fileInodeID := createResponse.GetAttr().GetInode().GetIno()
 
 	volume, err := server.getOrCreateVolume(t.Context(), volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
 
-	expectedPosition := volume.Position()
-	if expectedPosition == 0 {
-		t.Fatal("expected volume position > 0")
+	stream.flushError.Store(&expectedError)
+
+	_, fsyncErr := volume.fsync(ctx, fileInodeID, true, pb.FsyncRequest_SYNC_TRIGGER_UNSPECIFIED)
+	if !errors.Is(fsyncErr, expectedError) {
+		t.Fatalf("expected fsync error %v, got: %v", expectedError, fsyncErr)
 	}
-
-	// Reset counters to isolate the filtered sync wait.
-	stream.waitCount.Store(0)
-	stream.lastWaitSequence.Store(0)
-
-	// Inode filter targets an inode with nothing staged, so len(v.stagedFiles) > 0
-	// but len(snapshotFiles) == 0, exercising executeSyncLocked's second early return.
-	volume.stagingMu.Lock()
-	volume.waitForSyncIdleLocked()
-	unfilteredInodeID := stagedInodeID + 1000
-	_, err = volume.executeSyncLocked(ctx, pb.FsyncRequest_SYNC_TRIGGER_CLOSE, false, map[uint64]struct{}{unfilteredInodeID: {}})
-	if err != nil {
-		t.Fatalf("executeSyncLocked failed: %v", err)
-	}
-
-	if waits := stream.waitCount.Load(); waits != 1 {
-		t.Fatalf("expected 1 durability wait from filtered sync barrier, got %d", waits)
-	}
-	if lastWait := stream.lastWaitSequence.Load(); lastWait != expectedPosition {
-		t.Fatalf("expected lastWaitSequence = %d, got %d", expectedPosition, lastWait)
-	}
-}
-
-func TestSyncBarrier_EmptySyncFlushFailureReturnsError(t *testing.T) {
-	ctx := t.Context()
-	expectedError := errors.New("stream flush failed")
-
-	newPermanentServer := func(t *testing.T, stream *recordingStream) *Server {
-		t.Helper()
-		server := NewTestServer(t, NewMemoryBackend(),
-			WithServerStreamFactory(func(volumeID string) (walclient.Stream, error) {
-				return stream, nil
-			}),
-			WithServerDurability(walclient.Permanent),
-		)
-		t.Cleanup(func() {
-			if err := server.Close(); err != nil {
-				t.Errorf("server.Close failed: %v", err)
-			}
-		})
-		return server
-	}
-
-	assertWaiterReceivedError := func(t *testing.T, waitChannel <-chan syncResult) {
-		t.Helper()
-		select {
-		case result := <-waitChannel:
-			if !errors.Is(result.err, expectedError) {
-				t.Fatalf("expected coalesce waiter error %v, got: %v", expectedError, result.err)
-			}
-		default:
-			t.Fatal("expected coalesce waiter to receive error")
-		}
-	}
-
-	t.Run("FsyncNothingStaged", func(t *testing.T) {
-		stream := &recordingStream{level: walclient.Permanent}
-		server := newPermanentServer(t, stream)
-
-		volumeID := "test-sync-barrier-flush-fsync"
-		createResponse, err := server.CreateFile(ctx, &pb.CreateFileRequest{
-			VolumeId:    volumeID,
-			ParentInode: 1,
-			Name:        "file.txt",
-			Mode:        0644,
-		})
-		if err != nil || createResponse.GetError() != 0 {
-			t.Fatalf("CreateFile failed: %v (code %d)", err, createResponse.GetError())
-		}
-		fileInodeID := createResponse.GetAttr().GetInode().GetIno()
-
-		volume, err := server.getOrCreateVolume(t.Context(), volumeID)
-		if err != nil {
-			t.Fatalf("getOrCreateVolume failed: %v", err)
-		}
-
-		stream.flushError.Store(&expectedError)
-
-		_, _, fsyncErr := volume.FsyncWithEpoch(ctx, fileInodeID, true, 0, pb.FsyncRequest_SYNC_TRIGGER_UNSPECIFIED)
-		if !errors.Is(fsyncErr, expectedError) {
-			t.Fatalf("expected FsyncWithEpoch error %v, got: %v", expectedError, fsyncErr)
-		}
-	})
-
-	t.Run("ExecuteSyncNothingStaged", func(t *testing.T) {
-		stream := &recordingStream{level: walclient.Permanent}
-		server := newPermanentServer(t, stream)
-
-		volumeID := "test-sync-barrier-flush-empty-volume"
-		createResponse, err := server.CreateFile(ctx, &pb.CreateFileRequest{
-			VolumeId:    volumeID,
-			ParentInode: 1,
-			Name:        "file.txt",
-			Mode:        0644,
-		})
-		if err != nil || createResponse.GetError() != 0 {
-			t.Fatalf("CreateFile failed: %v (code %d)", err, createResponse.GetError())
-		}
-		fileInodeID := createResponse.GetAttr().GetInode().GetIno()
-
-		volume, err := server.getOrCreateVolume(t.Context(), volumeID)
-		if err != nil {
-			t.Fatalf("getOrCreateVolume failed: %v", err)
-		}
-
-		volume.stagingMu.Lock()
-		waitChannel := make(chan syncResult, 1)
-		volume.coalesce.addWaiter(volume.stagingSeq, fileInodeID, waitChannel)
-		volume.waitForSyncIdleLocked()
-		stream.flushError.Store(&expectedError)
-
-		_, syncErr := volume.executeSyncLocked(ctx, pb.FsyncRequest_SYNC_TRIGGER_PERIODIC, true, nil)
-		if !errors.Is(syncErr, expectedError) {
-			t.Fatalf("expected executeSyncLocked error %v, got: %v", expectedError, syncErr)
-		}
-		assertWaiterReceivedError(t, waitChannel)
-	})
-
-	t.Run("ExecuteSyncFilteredNothingStaged", func(t *testing.T) {
-		stream := &recordingStream{level: walclient.Permanent}
-		server := newPermanentServer(t, stream)
-
-		volumeID := "test-sync-barrier-flush-empty-filter"
-		createResponse, err := server.CreateFile(ctx, &pb.CreateFileRequest{
-			VolumeId:    volumeID,
-			ParentInode: 1,
-			Name:        "staged.bin",
-			Mode:        0644,
-		})
-		if err != nil || createResponse.GetError() != 0 {
-			t.Fatalf("CreateFile failed: %v (code %d)", err, createResponse.GetError())
-		}
-		stagedInodeID := createResponse.GetAttr().GetInode().GetIno()
-
-		// Stage chunk data on stagedInodeID so len(v.stagedFiles) > 0.
-		writeResponse, err := server.WriteFile(ctx, &pb.WriteFileRequest{
-			VolumeId:  volumeID,
-			Inode:     stagedInodeID,
-			Offset:    0,
-			Data:      []byte("hello world"),
-			WriteMode: pb.WriteMode_LAZY,
-		})
-		if err != nil || writeResponse.GetError() != 0 {
-			t.Fatalf("WriteFile failed: %v (code %d)", err, writeResponse.GetError())
-		}
-
-		volume, err := server.getOrCreateVolume(t.Context(), volumeID)
-		if err != nil {
-			t.Fatalf("getOrCreateVolume failed: %v", err)
-		}
-
-		targetInodeID := stagedInodeID + 1000
-		volume.stagingMu.Lock()
-		waitChannel := make(chan syncResult, 1)
-		volume.coalesce.addWaiter(volume.stagingSeq, targetInodeID, waitChannel)
-		volume.waitForSyncIdleLocked()
-		stream.flushError.Store(&expectedError)
-
-		_, syncErr := volume.executeSyncLocked(ctx, pb.FsyncRequest_SYNC_TRIGGER_CLOSE, true, map[uint64]struct{}{targetInodeID: {}})
-		if !errors.Is(syncErr, expectedError) {
-			t.Fatalf("expected executeSyncLocked error %v, got: %v", expectedError, syncErr)
-		}
-		assertWaiterReceivedError(t, waitChannel)
-	})
 }
 
 // newBarrierTestVolume creates a test server and volume backed by stream at Witness durability.
