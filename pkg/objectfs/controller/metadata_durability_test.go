@@ -121,11 +121,11 @@ func runMetadataOperations(t *testing.T, ctx context.Context, server *Server, vo
 	}
 	assertWaits("TruncateFile", wantWaits)
 
-	// 10. PunchHole (pre-syncs staged state via Fsync barrier, which adds 1 wait)
+	// 10. PunchHole
 	if response, err := server.PunchHole(ctx, &pb.PunchHoleRequest{VolumeId: volume.volumeID, Inode: fileIno, Offset: 0, Length: 5}); err != nil || response.GetError() != 0 {
 		t.Fatalf("PunchHole: %v", err)
 	}
-	assertWaits("PunchHole", wantWaits+1)
+	assertWaits("PunchHole", wantWaits)
 
 	// 11. Rename
 	if response, err := server.Rename(ctx, &pb.RenameRequest{VolumeId: volume.volumeID, OldParentInode: 1, OldName: "link", NewParentInode: 1, NewName: "link2"}); err != nil || response.GetError() != 0 {

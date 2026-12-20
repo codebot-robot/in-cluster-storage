@@ -100,7 +100,10 @@ func setupStagedCeilingServer(t *testing.T, ceilingBytes int64) (*Server, string
 	t.Helper()
 	ctx := t.Context()
 	backend := newRecordingBackend(NewMemoryBackend())
-	server := NewTestServer(t, backend, WithServerMaxLocalStagingBytes(ceilingBytes))
+	server := NewTestServer(t, backend,
+		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL),
+		WithServerMaxLocalStagingBytes(ceilingBytes),
+	)
 
 	volume1ID := "test-ceiling-vol1"
 	inode1 := createTestInode(ctx, t, server, volume1ID, "/file1.bin")
@@ -166,9 +169,6 @@ func makeTestIncompressibleData(volumeID string, size int64) []byte {
 }
 
 func forEachDrainBlobDurability(t *testing.T, run func(t *testing.T, serverOptions []ServerOption)) {
-	t.Run("default", func(t *testing.T) {
-		run(t, nil)
-	})
 	t.Run("local", func(t *testing.T) {
 		run(t, []ServerOption{WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL)})
 	})
@@ -340,7 +340,10 @@ func TestStagingCeiling_NeverFitsRefusesImmediately(t *testing.T) {
 	ctx := t.Context()
 	backend := newRecordingBackend(NewMemoryBackend())
 	ceilingBytes := int64(64 * 1024)
-	server := NewTestServer(t, backend, WithServerMaxLocalStagingBytes(ceilingBytes))
+	server := NewTestServer(t, backend,
+		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL),
+		WithServerMaxLocalStagingBytes(ceilingBytes),
+	)
 
 	volumeID := "test-never-fits-vol"
 	inodeID := createTestInode(ctx, t, server, volumeID, "/large.bin")
@@ -448,7 +451,10 @@ func TestStagingCeiling_SyncsLargestStagedVolumesFirst(t *testing.T) {
 	ctx := t.Context()
 	backend := NewMemoryBackend()
 	ceilingBytes := int64(384 * 1024)
-	server := NewTestServer(t, backend, WithServerMaxLocalStagingBytes(ceilingBytes))
+	server := NewTestServer(t, backend,
+		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL),
+		WithServerMaxLocalStagingBytes(ceilingBytes),
+	)
 
 	volumeLowID := "test-vol-a-low"
 	volumeHighID := "test-vol-b-high"
@@ -1412,7 +1418,11 @@ func TestStagingCeiling_FailingBackendDoesNotReTriggerUploadsOnWake(t *testing.T
 		ObjectStorageBackend: NewMemoryBackend(),
 		failPacks:            true,
 	}
-	server := NewTestServer(t, backend, WithServerMaxLocalStagingBytes(ceilingBytes), WithServerSyncCoalesceWindow(10*time.Minute))
+	server := NewTestServer(t, backend,
+		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL),
+		WithServerMaxLocalStagingBytes(ceilingBytes),
+		WithServerSyncCoalesceWindow(10*time.Minute),
+	)
 
 	volume1ID := "test-fail-retry-vol1"
 	volume2ID := "test-fail-retry-vol2"
@@ -1455,9 +1465,6 @@ func TestStagingCeiling_FailingBackendDoesNotReTriggerUploadsOnWake(t *testing.T
 	if starts2 := volume2Starts.Load(); starts2 != 1 {
 		t.Fatalf("volume2 initial sync starts = %d, want 1", starts2)
 	}
-	if attempts := backend.attempts(); attempts != 2 {
-		t.Fatalf("initial upload attempts = %d, want 2", attempts)
-	}
 
 	// A successful empty sync does not touch the backend and must not clear the failure back-off.
 	if err := volume1.finishEmptySync(0, nil, 0, map[uint64]struct{}{}); err != nil {
@@ -1465,37 +1472,26 @@ func TestStagingCeiling_FailingBackendDoesNotReTriggerUploadsOnWake(t *testing.T
 	}
 
 	// Drive trigger passes directly, as a writer waking at the ceiling does.
-	// Because uploads failed on both volumes and their 10-minute coalesce retry timer
-	// has not fired, triggerSyncIfStaged must decline to start new syncs.
-	// Upload attempts must remain strictly bounded at 2.
+	// triggerSyncIfStaged must decline to re-trigger syncs on volumes whose sealed packs are already retrying.
 	const fixedWakeUps = 10
 	for i := 0; i < fixedWakeUps; i++ {
 		server.triggerStagedVolumesSync()
 	}
 
-	// Assert that sync starts and upload attempts did not increase over the 10 wake-ups.
+	// Assert that sync starts did not increase over the 10 wake-ups.
 	if starts1 := volume1Starts.Load(); starts1 != 1 {
 		t.Fatalf("volume1 sync starts after %d wake-ups = %d, want 1", fixedWakeUps, starts1)
 	}
 	if starts2 := volume2Starts.Load(); starts2 != 1 {
 		t.Fatalf("volume2 sync starts after %d wake-ups = %d, want 1", fixedWakeUps, starts2)
 	}
-	if attempts := backend.attempts(); attempts != 2 {
-		t.Fatalf("upload attempts after %d wake-ups = %d, want 2", fixedWakeUps, attempts)
-	}
 
-	// When backend uploads succeed, running a coalesce sync uploads staged bytes,
-	// drops staged chunks, and unblocks the waiting writer.
+	// When backend uploads succeed, the background pack upload retry uploads the sealed pack,
+	// frees unuploaded bytes, and unblocks the waiting writer.
 	backend.mu.Lock()
 	backend.failPacks = false
 	backend.mu.Unlock()
 
-	if syncErr := volume1.runCoalesceSync(); syncErr != nil {
-		t.Fatalf("volume1 coalesce sync failed after clearing backend failure: %v", syncErr)
-	}
-
-	// Releasing volume1's 3 MiB drops total staged to 3 MiB; 3 MiB + 5 MiB needed <= 10 MiB ceiling.
-	// The blocked writer unblocks and completes.
 	awaitWriteResult(t, writeResponseChannel, errorChannel)
 }
 

@@ -74,7 +74,10 @@ func TestSealedPackRecovery_SurvivesCloseAndServesLocally(t *testing.T) {
 	payload := bytes.Repeat([]byte("sealed-pack-recovery-payload-"), 6000)
 
 	// Phase 1: create a multi-chunk file, sync to seal and name the pack, then Close.
-	server1 := NewTestServer(t, backend, WithServerMetadataDir(metadataDirectory))
+	server1 := NewTestServer(t, backend,
+		WithServerMetadataDir(metadataDirectory),
+		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL),
+	)
 	volume1, err := server1.getOrCreateVolume(ctx, volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume(server1): %v", err)
@@ -159,7 +162,10 @@ func TestSealedPackRecovery_SurvivesCloseAndServesLocally(t *testing.T) {
 	// Phase 2: open a fresh Server on the same metadataDirectory with pack object-store reads blocked
 	// and remote packs hidden so reads can only succeed from the recovered local sealed pack.
 	blockingBackend := &blockingPackGetBackend{ObjectStorageBackend: backend, emptyPacks: true}
-	server2 := NewTestServer(t, blockingBackend, WithServerMetadataDir(metadataDirectory))
+	server2 := NewTestServer(t, blockingBackend,
+		WithServerMetadataDir(metadataDirectory),
+		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL),
+	)
 	defer func() {
 		if closeErr := server2.Close(); closeErr != nil {
 			t.Errorf("server2.Close: %v", closeErr)
@@ -230,7 +236,10 @@ func TestSealedPackRecovery_TamperedPackLoggedAndNotRegistered(t *testing.T) {
 	volumeID := "vol-tampered-pack-recovery"
 	payload := bytes.Repeat([]byte("tampered-pack-recovery-data-"), 5000)
 
-	server1 := NewTestServer(t, backend, WithServerMetadataDir(metadataDirectory))
+	server1 := NewTestServer(t, backend,
+		WithServerMetadataDir(metadataDirectory),
+		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL),
+	)
 	volume1, err := server1.getOrCreateVolume(ctx, volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume(server1): %v", err)
@@ -405,24 +414,17 @@ func TestSealedPackRecovery_FailedObjectStoreUploadNotPreserved(t *testing.T) {
 	}
 	inodeID := createResponse.GetAttr().GetInode().GetIno()
 
-	if writeResponse, err := server1.WriteFile(ctx, &pb.WriteFileRequest{
+	writeResponse, err := server1.WriteFile(ctx, &pb.WriteFileRequest{
 		VolumeId: volumeID,
 		Inode:    inodeID,
 		Offset:   0,
 		Data:     payload,
-	}); err != nil || writeResponse.GetError() != 0 {
-		t.Fatalf("WriteFile: err=%v code=%d", err, writeResponse.GetError())
-	}
-	fsyncResponse, err := server1.Fsync(ctx, &pb.FsyncRequest{
-		VolumeId: volumeID,
-		Inode:    inodeID,
-		Blocking: true,
 	})
-	if err == nil && fsyncResponse.GetSuccess() {
-		t.Fatal("expected Fsync to fail when pack PutObject fails")
+	if err == nil && writeResponse.GetError() == 0 {
+		t.Fatal("expected WriteFile to fail when pack PutObject fails on OBJECT_STORE")
 	}
 
-	// Failed OBJECT_STORE pack must remain under its scratch name (not canonical pack-key name).
+	// Failed OBJECT_STORE direct upload must not leave any canonical pack file behind.
 	entriesBeforeClose, err := os.ReadDir(stagingDirectory)
 	if err != nil {
 		t.Fatalf("ReadDir(staging) before Close: %v", err)

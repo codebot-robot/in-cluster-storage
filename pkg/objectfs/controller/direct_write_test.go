@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"path"
 	"sync"
 	"sync/atomic"
@@ -497,4 +498,321 @@ func TestDirectWrite_SealingTriggersAndCrashRecovery(t *testing.T) {
 			t.Fatalf("backend pack count after restart recovery = %d, want 1", count)
 		}
 	})
+}
+
+func TestDirectWrite_ObjectStore_InlineAndChunkedCommit(t *testing.T) {
+	ctx := t.Context()
+	backend := &toggleablePackPutBackend{ObjectStorageBackend: NewMemoryBackend()}
+	server := NewTestServer(t, backend)
+	defer closeTestServer(t, server)
+
+	const volumeID = "vol-direct-object-store-commit"
+	volume, err := server.getOrCreateVolume(ctx, volumeID)
+	if err != nil {
+		t.Fatalf("getOrCreateVolume failed: %v", err)
+	}
+	if volume.BlobDurability() != pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE {
+		t.Fatalf("BlobDurability = %v, want BLOB_DURABILITY_OBJECT_STORE", volume.BlobDurability())
+	}
+
+	eventCh := server.broadcaster.Subscribe(volumeID)
+	defer server.broadcaster.Unsubscribe(volumeID, eventCh)
+
+	inodeID := mustCreateFile(t, ctx, server, volumeID, "file.bin")
+
+	// 1. Inline writes (<= maxInlineLen) must commit directly with zero object-store PUTs.
+	backend.failPackPut.Store(true)
+	inline1 := []byte("hello")
+	resp1 := mustWriteFileDirect(t, ctx, server, volumeID, inodeID, 0, inline1)
+	if resp1.GetStagingEpoch() != 0 || resp1.GetStreamPosition() == 0 {
+		t.Fatalf("inline WriteFile stagingEpoch=%d streamPos=%d, want 0 and > 0", resp1.GetStagingEpoch(), resp1.GetStreamPosition())
+	}
+	inline2 := []byte("-world")
+	resp2 := mustWriteFileDirect(t, ctx, server, volumeID, inodeID, int64(len(inline1)), inline2)
+	if resp2.GetStreamPosition() <= resp1.GetStreamPosition() {
+		t.Fatalf("second inline streamPos=%d did not advance past %d", resp2.GetStreamPosition(), resp1.GetStreamPosition())
+	}
+	if count := countVolumePacksInBackend(t, ctx, backend, volumeID); count != 0 {
+		t.Fatalf("expected 0 object-store packs after inline writes, got %d", count)
+	}
+	assertReadFileMatches(t, ctx, server, volumeID, inodeID, append(inline1, inline2...))
+
+	// 2. Strict OBJECT_STORE invariant: failed chunked PutObject must not commit metadata.
+	chunkedPayload := makeIncompressiblePayload(96*1024, 17)
+	failedResp, failedErr := server.WriteFile(ctx, &pb.WriteFileRequest{
+		VolumeId: volumeID,
+		Inode:    inodeID,
+		Offset:   0,
+		Data:     chunkedPayload,
+	})
+	if failedErr == nil && failedResp.GetError() == 0 {
+		t.Fatal("expected chunked WriteFile to fail when object-store PutObject fails")
+	}
+	assertReadFileMatches(t, ctx, server, volumeID, inodeID, []byte("hello-world"))
+
+	// 3. Re-enable object-store PUTs: chunked WriteFile uploads blobs first, then commits metadata.
+	backend.failPackPut.Store(false)
+	resp3 := mustWriteFileDirect(t, ctx, server, volumeID, inodeID, 0, chunkedPayload)
+	if resp3.GetStagingEpoch() != 0 || resp3.GetStreamPosition() <= resp2.GetStreamPosition() {
+		t.Fatalf("chunked WriteFile stagingEpoch=%d streamPos=%d, want 0 and > %d",
+			resp3.GetStagingEpoch(), resp3.GetStreamPosition(), resp2.GetStreamPosition())
+	}
+	if count := countVolumePacksInBackend(t, ctx, backend, volumeID); count != 1 {
+		t.Fatalf("expected 1 object-store pack after chunked WriteFile, got %d", count)
+	}
+	if volume.StagedBytes() != 0 || volume.UnuploadedPackBytes() != 0 {
+		t.Fatalf("expected 0 staged/unuploaded bytes on OBJECT_STORE, got staged=%d unuploaded=%d",
+			volume.StagedBytes(), volume.UnuploadedPackBytes())
+	}
+	assertReadFileMatches(t, ctx, server, volumeID, inodeID, chunkedPayload)
+
+	// Verify EVENT_MODIFIED was broadcast for the committed WriteFile stream position.
+	sawModified := false
+	drainDeadline := time.After(2 * time.Second)
+	for !sawModified {
+		select {
+		case evt := <-eventCh:
+			if evt.GetEventType() == pb.WatchEventType_EVENT_MODIFIED && evt.GetInode() == inodeID && evt.GetStreamPosition() == resp3.GetStreamPosition() {
+				sawModified = true
+			}
+		case <-drainDeadline:
+			t.Fatalf("timed out waiting for EVENT_MODIFIED at streamPos=%d", resp3.GetStreamPosition())
+		}
+	}
+}
+
+func TestDirectWrite_ObjectStore_ConcurrencyAndIsolation(t *testing.T) {
+	t.Run("SameInodeSerializesPartialChunkRMWAndUpload", func(t *testing.T) {
+		ctx := t.Context()
+		server := NewTestServer(t, NewMemoryBackend())
+		defer closeTestServer(t, server)
+
+		const volumeID = "vol-object-store-rmw-serial"
+		inodeID := mustCreateFile(t, ctx, server, volumeID, "rmw.bin")
+
+		initial := bytes.Repeat([]byte{0xAA}, 64*1024)
+		mustWriteFileDirect(t, ctx, server, volumeID, inodeID, 0, initial)
+
+		const writers = 8
+		const stride = 512
+		var wg sync.WaitGroup
+		for i := range writers {
+			wg.Add(1)
+			go func(index int) {
+				defer wg.Done()
+				mustWriteFileDirect(t, ctx, server, volumeID, inodeID, int64(index*stride), bytes.Repeat([]byte{byte(index + 1)}, stride))
+			}(i)
+		}
+		wg.Wait()
+
+		want := append([]byte(nil), initial...)
+		for i := range writers {
+			copy(want[i*stride:(i+1)*stride], bytes.Repeat([]byte{byte(i + 1)}, stride))
+		}
+		assertReadFileMatches(t, ctx, server, volumeID, inodeID, want)
+	})
+
+	t.Run("UnrelatedInodesDoNotBlockOnObjectStorePut", func(t *testing.T) {
+		ctx := t.Context()
+		backend := newRecordingBackend(NewMemoryBackend())
+		server := NewTestServer(t, backend)
+		defer closeTestServer(t, server)
+
+		const volumeID = "vol-object-store-put-isolated"
+		inodeA := mustCreateFile(t, ctx, server, volumeID, "a.bin")
+		inodeB := mustCreateFile(t, ctx, server, volumeID, "b.bin")
+
+		// Gate only the first pack PutObject (inode A's upload).
+		gateEntered := make(chan struct{}, 1)
+		gateRelease := make(chan struct{})
+		backend.setGate(gateEntered, gateRelease)
+		release := sync.OnceFunc(func() { close(gateRelease) })
+		defer release()
+
+		payloadA := makeIncompressiblePayload(64*1024, 1)
+		writeADone := make(chan error, 1)
+		go func() {
+			resp, err := server.WriteFile(ctx, &pb.WriteFileRequest{
+				VolumeId: volumeID,
+				Inode:    inodeA,
+				Offset:   0,
+				Data:     payloadA,
+			})
+			if err == nil && resp.GetError() != 0 {
+				err = fmt.Errorf("WriteFile A errno=%d", resp.GetError())
+			}
+			writeADone <- err
+		}()
+
+		select {
+		case <-gateEntered:
+		case err := <-writeADone:
+			t.Fatalf("WriteFile A returned before PutObject gate: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for WriteFile A to enter PutObject gate")
+		}
+
+		// Clear the gate so subsequent uploads (inode B) are not held while inode A remains parked.
+		backend.setGate(nil, nil)
+
+		// Unrelated metadata ops and chunked WriteFile on inode B must complete immediately
+		// without waiting for inode A's network I/O (proves v.mu is not held across PutBlobs).
+		if mkResp, err := server.Mkdir(ctx, &pb.MkdirRequest{VolumeId: volumeID, ParentInode: 1, Name: "dir-during-put", Mode: 0755}); err != nil || mkResp.GetError() != 0 {
+			t.Fatalf("Mkdir during WriteFile A PutObject failed: err=%v code=%d", err, mkResp.GetError())
+		}
+		payloadB := makeIncompressiblePayload(64*1024, 2)
+		mustWriteFileDirect(t, ctx, server, volumeID, inodeB, 0, payloadB)
+		assertReadFileMatches(t, ctx, server, volumeID, inodeB, payloadB)
+
+		release()
+		if err := <-writeADone; err != nil {
+			t.Fatalf("WriteFile A failed: %v", err)
+		}
+		assertReadFileMatches(t, ctx, server, volumeID, inodeA, payloadA)
+	})
+}
+
+func TestDirectWrite_ObjectStore_ImmediateVisibilityAcrossAllRPCs(t *testing.T) {
+	ctx := t.Context()
+	backend := NewMemoryBackend()
+	server := NewTestServer(t, backend)
+	defer closeTestServer(t, server)
+
+	const volumeID = "vol-object-store-all-rpcs"
+	const chunkSize = 64 * 1024
+	payload := makeIncompressiblePayload(2*chunkSize, 42)
+
+	inodeID := mustCreateFile(t, ctx, server, volumeID, "main.bin")
+	writeResp := mustWriteFileDirect(t, ctx, server, volumeID, inodeID, 0, payload)
+	if writeResp.GetNewSize() != int64(len(payload)) || writeResp.GetStagingEpoch() != 0 || writeResp.GetStreamPosition() == 0 {
+		t.Fatalf("WriteFile response unexpected: %+v", writeResp)
+	}
+
+	// 1. GetAttr
+	attrResp, err := server.GetAttr(ctx, &pb.GetAttrRequest{VolumeId: volumeID, Inode: inodeID})
+	if err != nil || attrResp.GetError() != 0 || attrResp.GetAttr().GetInode().GetSize() != int64(len(payload)) {
+		t.Fatalf("GetAttr: err=%v code=%d size=%d want=%d", err, attrResp.GetError(), attrResp.GetAttr().GetInode().GetSize(), len(payload))
+	}
+
+	// 2. Lookup
+	lookupResp, err := server.Lookup(ctx, &pb.LookupRequest{VolumeId: volumeID, ParentInode: 1, Name: "main.bin"})
+	if err != nil || lookupResp.GetError() != 0 || lookupResp.GetAttr().GetInode().GetSize() != int64(len(payload)) {
+		t.Fatalf("Lookup: err=%v code=%d size=%d want=%d", err, lookupResp.GetError(), lookupResp.GetAttr().GetInode().GetSize(), len(payload))
+	}
+
+	// 3. ReadDir
+	readDirResp, err := server.ReadDir(ctx, &pb.ReadDirRequest{VolumeId: volumeID, Inode: 1})
+	if err != nil || readDirResp.GetError() != 0 {
+		t.Fatalf("ReadDir: err=%v code=%d", err, readDirResp.GetError())
+	}
+	foundInReadDir := false
+	for _, entry := range readDirResp.GetEntries() {
+		if entry.GetName() == "main.bin" && entry.GetInode().GetSize() == int64(len(payload)) {
+			foundInReadDir = true
+		}
+	}
+	if !foundInReadDir {
+		t.Fatal("ReadDir did not immediately observe committed WriteFile size")
+	}
+
+	// 4. ReadFile
+	assertReadFileMatches(t, ctx, server, volumeID, inodeID, payload)
+
+	// 5. GetManifest (+ verify blobs exist in object storage via cold blob store)
+	manifestResp, err := server.GetManifest(ctx, &pb.GetManifestRequest{VolumeId: volumeID, Inode: inodeID})
+	if err != nil || manifestResp.GetError() != 0 || len(manifestResp.GetChunkSha256()) != 2 || len(manifestResp.GetChunkPackTimeUnixNano()) != 2 {
+		t.Fatalf("GetManifest: err=%v code=%d chunks=%d packTimes=%d",
+			err, manifestResp.GetError(), len(manifestResp.GetChunkSha256()), len(manifestResp.GetChunkPackTimeUnixNano()))
+	}
+	coldStore := blob.NewStore(backend, 0)
+	for i, sha := range manifestResp.GetChunkSha256() {
+		packTime := manifestResp.GetChunkPackTimeUnixNano()[i]
+		if sha == "" || packTime == 0 {
+			t.Fatalf("GetManifest chunk %d missing sha256 or packTime: sha=%q packTime=%d", i, sha, packTime)
+		}
+		stream, getErr := coldStore.GetBlobByPackTime(ctx, volumeID, sha, packTime)
+		if getErr != nil {
+			t.Fatalf("cold GetBlobByPackTime chunk %d failed: %v", i, getErr)
+		}
+		gotChunk, readErr := io.ReadAll(stream)
+		_ = stream.Close()
+		if readErr != nil || !bytes.Equal(gotChunk, payload[i*chunkSize:(i+1)*chunkSize]) {
+			t.Fatalf("cold object-store chunk %d mismatch: err=%v len=%d", i, readErr, len(gotChunk))
+		}
+	}
+
+	// 6. Open
+	openResp, err := server.Open(ctx, &pb.OpenRequest{VolumeId: volumeID, Inode: inodeID})
+	if err != nil || openResp.GetError() != 0 || openResp.GetAttr().GetInode().GetSize() != int64(len(payload)) {
+		t.Fatalf("Open: err=%v code=%d size=%d", err, openResp.GetError(), openResp.GetAttr().GetInode().GetSize())
+	}
+
+	// 7. SetAttr
+	newMode := uint32(0600)
+	setAttrResp, err := server.SetAttr(ctx, &pb.SetAttrRequest{VolumeId: volumeID, Inode: inodeID, Mode: &newMode})
+	if err != nil || setAttrResp.GetError() != 0 || setAttrResp.GetAttr().GetInode().GetSize() != int64(len(payload)) {
+		t.Fatalf("SetAttr: err=%v code=%d size=%d", err, setAttrResp.GetError(), setAttrResp.GetAttr().GetInode().GetSize())
+	}
+
+	// 8. SetXAttr & 9. RemoveXAttr
+	if resp, err := server.SetXAttr(ctx, &pb.SetXAttrRequest{VolumeId: volumeID, Inode: inodeID, Name: "user.k", Value: []byte("v")}); err != nil || resp.GetError() != 0 {
+		t.Fatalf("SetXAttr: err=%v code=%d", err, resp.GetError())
+	}
+	if resp, err := server.RemoveXAttr(ctx, &pb.RemoveXAttrRequest{VolumeId: volumeID, Inode: inodeID, Name: "user.k"}); err != nil || resp.GetError() != 0 {
+		t.Fatalf("RemoveXAttr: err=%v code=%d", err, resp.GetError())
+	}
+	assertReadFileMatches(t, ctx, server, volumeID, inodeID, payload)
+
+	// 10. Link
+	if resp, err := server.Link(ctx, &pb.LinkRequest{VolumeId: volumeID, OldInode: inodeID, NewParentInode: 1, NewName: "linked.bin"}); err != nil || resp.GetError() != 0 || resp.GetAttr().GetInode().GetSize() != int64(len(payload)) {
+		t.Fatalf("Link: err=%v code=%d size=%d", err, resp.GetError(), resp.GetAttr().GetInode().GetSize())
+	}
+
+	// 11. Rename
+	if resp, err := server.Rename(ctx, &pb.RenameRequest{VolumeId: volumeID, OldParentInode: 1, OldName: "main.bin", NewParentInode: 1, NewName: "renamed.bin"}); err != nil || resp.GetError() != 0 {
+		t.Fatalf("Rename: err=%v code=%d", err, resp.GetError())
+	}
+	renamedLookup, err := server.Lookup(ctx, &pb.LookupRequest{VolumeId: volumeID, ParentInode: 1, Name: "renamed.bin"})
+	if err != nil || renamedLookup.GetError() != 0 || renamedLookup.GetAttr().GetInode().GetSize() != int64(len(payload)) {
+		t.Fatalf("Lookup(renamed.bin): err=%v code=%d size=%d", err, renamedLookup.GetError(), renamedLookup.GetAttr().GetInode().GetSize())
+	}
+
+	// 12. PunchHole
+	if resp, err := server.PunchHole(ctx, &pb.PunchHoleRequest{VolumeId: volumeID, Inode: inodeID, Offset: 1024, Length: 4096}); err != nil || resp.GetError() != 0 {
+		t.Fatalf("PunchHole: err=%v code=%d", err, resp.GetError())
+	}
+	expected := append([]byte(nil), payload...)
+	clear(expected[1024 : 1024+4096])
+	assertReadFileMatches(t, ctx, server, volumeID, inodeID, expected)
+
+	// 13. GrowFile (TruncateFile with GrowOnly: true)
+	if resp, err := server.TruncateFile(ctx, &pb.TruncateFileRequest{VolumeId: volumeID, Inode: inodeID, Size: 100, GrowOnly: true}); err != nil || resp.GetError() != 0 || resp.GetAttr().GetInode().GetSize() != int64(len(payload)) {
+		t.Fatalf("GrowFile(smaller): err=%v code=%d size=%d want=%d", err, resp.GetError(), resp.GetAttr().GetInode().GetSize(), len(payload))
+	}
+	grownSize := int64(len(payload) + 8192)
+	if resp, err := server.TruncateFile(ctx, &pb.TruncateFileRequest{VolumeId: volumeID, Inode: inodeID, Size: grownSize, GrowOnly: true}); err != nil || resp.GetError() != 0 || resp.GetAttr().GetInode().GetSize() != grownSize {
+		t.Fatalf("GrowFile(larger): err=%v code=%d size=%d", err, resp.GetError(), resp.GetAttr().GetInode().GetSize())
+	}
+	expected = append(expected, make([]byte, 8192)...)
+	assertReadFileMatches(t, ctx, server, volumeID, inodeID, expected)
+
+	// 14. TruncateFile (shrink)
+	shrunkSize := int64(chunkSize + 512)
+	if resp, err := server.TruncateFile(ctx, &pb.TruncateFileRequest{VolumeId: volumeID, Inode: inodeID, Size: shrunkSize}); err != nil || resp.GetError() != 0 || resp.GetAttr().GetInode().GetSize() != shrunkSize {
+		t.Fatalf("TruncateFile(shrink): err=%v code=%d size=%d", err, resp.GetError(), resp.GetAttr().GetInode().GetSize())
+	}
+	assertReadFileMatches(t, ctx, server, volumeID, inodeID, expected[:shrunkSize])
+
+	// 15. CreateFile (existing file with Truncate: true)
+	createTruncResp, err := server.CreateFile(ctx, &pb.CreateFileRequest{
+		VolumeId:    volumeID,
+		ParentInode: 1,
+		Name:        "renamed.bin",
+		Mode:        0644,
+		Truncate:    true,
+	})
+	if err != nil || createTruncResp.GetError() != 0 || createTruncResp.GetAttr().GetInode().GetSize() != 0 {
+		t.Fatalf("CreateFile(Truncate): err=%v code=%d size=%d", err, createTruncResp.GetError(), createTruncResp.GetAttr().GetInode().GetSize())
+	}
+	assertReadFileMatches(t, ctx, server, volumeID, inodeID, nil)
 }

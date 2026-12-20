@@ -1452,8 +1452,10 @@ func (v *Volume) FsyncWithEpoch(ctx context.Context, inodeID uint64, blocking bo
 		}
 		v.stagingMu.Unlock()
 
-		if err := v.sealOpenLocalPack(ctx, blobDurability); err != nil {
-			return 0, 0, err
+		if isLocalPackBlobDurability(blobDurability) {
+			if err := v.sealOpenLocalPack(ctx, blobDurability); err != nil {
+				return 0, 0, err
+			}
 		}
 
 		pos := v.Position()
@@ -1467,6 +1469,10 @@ func (v *Volume) FsyncWithEpoch(ctx context.Context, inodeID uint64, blocking bo
 		}
 		if trigger == pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST && blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL {
 			v.stagingMu.Lock()
+			if v.stagingClosed {
+				v.stagingMu.Unlock()
+				return 0, 0, ErrVolumeStopping
+			}
 			pendingPackIDs := v.pendingLocalPackIDsLocked()
 			v.stagingMu.Unlock()
 			if err := v.waitForLocalPackUploads(ctx, pendingPackIDs, false, nil); err != nil {
@@ -3154,10 +3160,12 @@ func (v *Volume) Stop(ctx context.Context) error {
 	}
 
 	blobDurability := v.BlobDurability()
-	if isDirectWriteBlobDurability(blobDurability) {
+	if isLocalPackBlobDurability(blobDurability) {
 		if err := v.sealOpenLocalPack(ctx, blobDurability); err != nil && !errors.Is(err, ErrVolumeStopping) {
 			return fmt.Errorf("volume %s stop failed sealing open local pack: %w", v.volumeID, err)
 		}
+	}
+	if isDirectWriteBlobDurability(blobDurability) {
 		if pos := v.Position(); pos > sequence {
 			sequence = pos
 		}
@@ -8282,8 +8290,10 @@ func (v *Volume) FlushToBackend(ctx context.Context) error {
 		if err := v.rejectMutation(); err != nil {
 			return err
 		}
-		if err := v.sealOpenLocalPack(ctx, blobDurability); err != nil {
-			return err
+		if isLocalPackBlobDurability(blobDurability) {
+			if err := v.sealOpenLocalPack(ctx, blobDurability); err != nil {
+				return err
+			}
 		}
 		if err := v.waitForSequence(ctx, v.Position()); err != nil {
 			return err

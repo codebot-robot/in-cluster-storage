@@ -77,6 +77,12 @@ type directChunkWritePlan struct {
 }
 
 func isDirectWriteBlobDurability(durability pb.BlobDurability) bool {
+	return durability == pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE ||
+		durability == pb.BlobDurability_BLOB_DURABILITY_LOCAL ||
+		durability == pb.BlobDurability_BLOB_DURABILITY_NONE
+}
+
+func isLocalPackBlobDurability(durability pb.BlobDurability) bool {
 	return durability == pb.BlobDurability_BLOB_DURABILITY_LOCAL ||
 		durability == pb.BlobDurability_BLOB_DURABILITY_NONE
 }
@@ -539,6 +545,38 @@ func buildDirectChunkPayloads(offset int64, data []byte, plan *directChunkWriteP
 	return payloads
 }
 
+// uploadDirectChunksToObjectStore uploads chunk payloads directly to object storage
+// before metadata rows reference them. Requires neither v.mu nor v.stagingMu held.
+func (v *Volume) uploadDirectChunksToObjectStore(ctx context.Context, payloads []directChunkPayload) ([]directWrittenChunk, error) {
+	if err := v.rejectMutation(); err != nil {
+		return nil, err
+	}
+	blobs := make(map[string]blob.ByteStream, len(payloads))
+	written := make([]directWrittenChunk, 0, len(payloads))
+	for _, payload := range payloads {
+		digest := fmt.Sprintf("%x", sha256.Sum256(payload.data))
+		if _, exists := blobs[digest]; !exists {
+			blobs[digest] = blob.NewByteStreamFromBytes(payload.data)
+		}
+		written = append(written, directWrittenChunk{
+			index:  payload.index,
+			sha256: digest,
+		})
+	}
+	var packTimeUnixNano int64
+	if v.blobStore != nil && len(blobs) > 0 {
+		packTime := v.now()
+		if err := v.blobStore.PutBlobs(ctx, v.volumeID, packTime, blobs); err != nil {
+			return nil, fmt.Errorf("failed to upload blobs: %w", err)
+		}
+		packTimeUnixNano = packTime.UnixNano()
+	}
+	for i := range written {
+		written[i].packTimeUnixNano = packTimeUnixNano
+	}
+	return written, nil
+}
+
 func (v *Volume) executeDirectChunkedWrite(ctx context.Context, inodeID uint64, offset int64, data []byte, blobDurability pb.BlobDurability, plan *directChunkWritePlan) (int64, time.Time, uint64, error) {
 	if blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL && v.server != nil {
 		stagingBytesNeeded := int64(plan.endChunk-plan.startChunk+1) * plan.chunkSize
@@ -547,7 +585,15 @@ func (v *Volume) executeDirectChunkedWrite(ctx context.Context, inodeID uint64, 
 		}
 	}
 	payloads := buildDirectChunkPayloads(offset, data, plan)
-	writtenChunks, err := v.appendChunksToOpenLocalPack(ctx, payloads, int64(len(data)), blobDurability)
+	var (
+		writtenChunks []directWrittenChunk
+		err           error
+	)
+	if blobDurability == pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE {
+		writtenChunks, err = v.uploadDirectChunksToObjectStore(ctx, payloads)
+	} else {
+		writtenChunks, err = v.appendChunksToOpenLocalPack(ctx, payloads, int64(len(data)), blobDurability)
+	}
 	if err != nil {
 		return 0, time.Time{}, 0, err
 	}

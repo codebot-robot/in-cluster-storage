@@ -3561,11 +3561,18 @@ func TestStreamsDurabilityConcurrencyAllMutations(t *testing.T) {
 		}
 	})
 
-	// 2. WriteFile + Fsync
-	_, wErr := testWriteFile(ctx, server, volumeID, "/test_file.txt", 7, []byte("-appended"), pb.WriteMode_FSYNC)
-	if wErr != nil {
-		t.Errorf("WriteFile failed: %v", wErr)
-	}
+	// 2. WriteFile (commits directly to WAL) and Fsync
+	runMutationTest("WriteFile", func() {
+		_, wErr := testWriteFile(ctx, server, volumeID, "/test_file.txt", 7, []byte("-appended"), pb.WriteMode_FSYNC)
+		if wErr != nil {
+			t.Errorf("WriteFile failed: %v", wErr)
+		}
+	}, func() {
+		resp, err := testReadFile(ctx, server, volumeID, "/test_file.txt", 0, 1024)
+		if err != nil || string(resp.Data) != "initial-appended" {
+			t.Errorf("ReadFile during WriteFile durability wait failed: %v, data=%q", err, string(resp.Data))
+		}
+	})
 	fIno, _ := resolvePath(ctx, server, volumeID, "/test_file.txt")
 	runMutationTest("Fsync", func() {
 		_, err := server.Fsync(ctx, &pb.FsyncRequest{VolumeId: volumeID, Inode: fIno, Blocking: true})
@@ -6697,7 +6704,7 @@ func TestControllerWALStreamDegraded(t *testing.T) {
 			expectedErr: int32(syscall.EIO),
 		},
 		{
-			// Buffered write is accepted into staging memory (POSIX contract); durability fails at subsequent Fsync.
+			// Direct WriteFile commits to the WAL stream immediately and returns EIO when degraded.
 			name: "WriteFile",
 			call: func() int32 {
 				resp, rErr := server.WriteFile(ctx, &pb.WriteFileRequest{
@@ -6711,7 +6718,7 @@ func TestControllerWALStreamDegraded(t *testing.T) {
 				}
 				return resp.GetError()
 			},
-			expectedErr: 0,
+			expectedErr: int32(syscall.EIO),
 		},
 		{
 			// Fsync following WriteFile flushes staged data to the degraded stream and returns EIO.
@@ -7583,7 +7590,7 @@ func TestControllerRestartDivergenceRecovery(t *testing.T) {
 		t.Fatalf("expected CreateFile to return EIO on degraded volume, got err=%v, resp=%v", err, createResp2)
 	}
 
-	// WriteFile stages into memory, but Fsync fails with EIO
+	// WriteFile and Fsync both fail with EIO on a degraded volume
 	ino := lookupResp.GetAttr().GetInode().GetIno()
 	writeResp2, err := server2.WriteFile(ctx, &pb.WriteFileRequest{
 		VolumeId: volumeID,
@@ -7591,8 +7598,8 @@ func TestControllerRestartDivergenceRecovery(t *testing.T) {
 		Offset:   0,
 		Data:     []byte("staged data"),
 	})
-	if err != nil || writeResp2.GetError() != 0 {
-		t.Fatalf("expected WriteFile staging to succeed, got err=%v, resp=%v", err, writeResp2)
+	if err != nil || writeResp2.GetError() != int32(syscall.EIO) {
+		t.Fatalf("expected WriteFile to fail with EIO on degraded volume, got err=%v, resp=%v", err, writeResp2)
 	}
 	fsyncResp2, err := server2.Fsync(ctx, &pb.FsyncRequest{
 		VolumeId: volumeID,

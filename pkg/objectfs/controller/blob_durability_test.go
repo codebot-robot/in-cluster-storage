@@ -274,6 +274,15 @@ func TestBlobDurabilityNone_MultiChunkWriteFsyncReadAndEvictor(t *testing.T) {
 	if got := server.Stats().LocalPackCacheBytes; got != 0 {
 		t.Fatalf("LocalPackCacheBytes after NONE sync = %d, want 0", got)
 	}
+	if _, err := csiController.CreateVolume(ctx, &csi.CreateVolumeRequest{
+		Name: durableVolumeID,
+		VolumeCapabilities: []*csi.VolumeCapability{
+			{AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER}},
+		},
+		Parameters: map[string]string{"blob-durability": "local"},
+	}); err != nil {
+		t.Fatalf("CreateVolume(durable) failed: %v", err)
+	}
 	durableVolume, err := server.getOrCreateVolume(ctx, durableVolumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume durable failed: %v", err)

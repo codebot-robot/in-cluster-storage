@@ -486,11 +486,7 @@ func TestServer_Shutdown_DropsLostLeadershipVolumeAndDrainsHealthyVolume(t *test
 
 			controllerA.mu.RLock()
 			supersededVolume := controllerA.volumes[supersededVolumeID]
-			healthyVolume := controllerA.volumes[healthyVolumeID]
 			controllerA.mu.RUnlock()
-			if healthyVolume.StagedBytes() == 0 {
-				t.Fatalf("expected staged bytes on healthy volume before Shutdown")
-			}
 
 			// Partition controllerA and append an uncommitted local record on the volume that will lose leadership.
 			clientA.Cut()

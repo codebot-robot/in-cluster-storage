@@ -352,11 +352,11 @@ func TestLocalWriteBufferingAndSync(t *testing.T) {
 		t.Fatalf("Expected controller to have 0 bytes before sync, got: %q", string(ctrlResp.GetData()))
 	}
 
-	// Flush to staging: controller view does not change until Fsync
+	// Flush sends WriteFile to the controller, which commits directly without requiring Fsync.
 	if status := rawFS.Flush(nil, &fuse.FlushIn{InHeader: fuse.InHeader{NodeId: fileID}}); status != fuse.OK {
 		t.Fatalf("Flush failed: %v", status)
 	}
-	ctrlRespStaged, err := client.ReadFile(ctx, &pb.ReadFileRequest{
+	ctrlRespFlushed, err := client.ReadFile(ctx, &pb.ReadFileRequest{
 		VolumeId: "vol-buffering",
 		Inode:    fileID,
 		Offset:   0,
@@ -365,8 +365,8 @@ func TestLocalWriteBufferingAndSync(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Controller read after flush failed: %v", err)
 	}
-	if len(ctrlRespStaged.GetData()) != 0 {
-		t.Fatalf("Expected controller to still have 0 bytes after flush before fsync, got: %q", string(ctrlRespStaged.GetData()))
+	if string(ctrlRespFlushed.GetData()) != string(localData) {
+		t.Fatalf("Expected controller to have %q immediately after flush, got %q", string(localData), string(ctrlRespFlushed.GetData()))
 	}
 
 	// Now call Fsync on the FUSE layer
@@ -3996,7 +3996,6 @@ func TestPushDirtyChunksToStaging_DrainAndRetryOnInitialENOSPC(t *testing.T) {
 		gatePackPut   bool
 		serverOptions []controller.ServerOption
 	}{
-		{name: "default"},
 		{
 			name:          "local",
 			gatePackPut:   true,
@@ -4814,7 +4813,7 @@ func TestDirtyReadSurvivesControllerRestartWhileSyncInFlight(t *testing.T) {
 	fileID := createOut.EntryOut.NodeId
 	fileContent := []byte("node1-final-content")
 
-	// 3. Write data to final.txt locally
+	// 3. Write data to final.txt locally (not yet pushed to controller 1)
 	n, status := rawFS.Write(nil, &fuse.WriteIn{
 		InHeader: fuse.InHeader{NodeId: fileID},
 		Offset:   0,
@@ -4823,21 +4822,12 @@ func TestDirtyReadSurvivesControllerRestartWhileSyncInFlight(t *testing.T) {
 		t.Fatalf("Write failed: status=%v, n=%d", status, n)
 	}
 
-	// 4. Client pushes to staging (simulating Flush on close)
-	epoch, runs, gens, err := rawFS.pushDirtyChunksToStaging(ctx, fileID)
-	if err != nil {
-		t.Fatalf("pushDirtyChunksToStaging failed: %v", err)
-	}
-	if epoch == 0 || len(runs) == 0 || len(gens) == 0 {
-		t.Fatalf("Expected non-empty staging push")
-	}
-
-	// 5. Controller 1 crashes/stops while sync is in flight (Fsync was never completed/acked)
+	// 4. Controller 1 crashes/stops before the client flushes dirty chunks
 	grpcServer1.Stop()
 	_ = ctrl1.Close()
 	_ = lis1.Close()
 
-	// 6. Controller 2 starts on the same backend & wal-buffer (uncommitted staged chunks lost)
+	// 5. Controller 2 starts on the same backend & wal-buffer (unflushed dirty chunks not yet on controller)
 	clientDir2 := t.TempDir()
 	lis2 := bufconn.Listen(1024 * 1024)
 	grpcServer2 := grpc.NewServer()
@@ -4856,7 +4846,7 @@ func TestDirtyReadSurvivesControllerRestartWhileSyncInFlight(t *testing.T) {
 	currentLis = lis2
 	lisMu.Unlock()
 
-	// Verify that Controller 2 itself only knows size 0 (un-synced chunks lost on controller crash)
+	// Verify that Controller 2 itself only knows size 0 (unflushed dirty chunks not yet pushed)
 	attrResp, err := ctrl2.GetAttr(ctx, &pb.GetAttrRequest{
 		VolumeId: volumeID,
 		Inode:    fileID,
@@ -4865,7 +4855,7 @@ func TestDirtyReadSurvivesControllerRestartWhileSyncInFlight(t *testing.T) {
 		t.Fatalf("Controller 2 GetAttr failed: %v", err)
 	}
 	if attrResp.GetAttr().GetInode().GetSize() != 0 {
-		t.Fatalf("Expected Controller 2 to have size 0 for un-synced file, got %d", attrResp.GetAttr().GetInode().GetSize())
+		t.Fatalf("Expected Controller 2 to have size 0 for unflushed file, got %d", attrResp.GetAttr().GetInode().GetSize())
 	}
 
 	// 7. Client reconnects / watcher runs InvalidateAllClean

@@ -142,28 +142,24 @@ func TestFUSEFsyncTracing(t *testing.T) {
 	fsyncMethod := strings.TrimPrefix(pb.ObjectFSController_Fsync_FullMethodName, "/")
 	var clientSpans []tracetest.SpanStub
 	var serverSpans []tracetest.SpanStub
-	var syncSpans []tracetest.SpanStub
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		clientSpans = nil
 		serverSpans = nil
-		syncSpans = nil
 		for _, span := range exporter.GetSpans() {
 			switch {
 			case span.Name == fsyncMethod && span.SpanKind == trace.SpanKindClient:
 				clientSpans = append(clientSpans, span)
 			case span.Name == fsyncMethod && span.SpanKind == trace.SpanKindServer:
 				serverSpans = append(serverSpans, span)
-			case span.Name == "objectfs.volume.sync":
-				syncSpans = append(syncSpans, span)
 			}
 		}
-		if len(clientSpans) == 2 && len(serverSpans) == 2 && len(syncSpans) == 1 {
+		if len(clientSpans) == 2 && len(serverSpans) == 2 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for fsync spans: client=%d server=%d sync=%d",
-				len(clientSpans), len(serverSpans), len(syncSpans))
+			t.Fatalf("timed out waiting for fsync spans: client=%d server=%d",
+				len(clientSpans), len(serverSpans))
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -223,14 +219,6 @@ func TestFUSEFsyncTracing(t *testing.T) {
 	if succeededServer.Status.Code != otelcodes.Unset {
 		t.Fatalf("succeeded server span status = %v (%q), want Unset",
 			succeededServer.Status.Code, succeededServer.Status.Description)
-	}
-
-	syncSpan := syncSpans[0]
-	if syncSpan.SpanContext.TraceID() != succeededClient.SpanContext.TraceID() ||
-		syncSpan.Parent.SpanID() != succeededServer.SpanContext.SpanID() {
-		t.Fatalf("objectfs.volume.sync parent = (%s, %s), want server span (%s, %s)",
-			syncSpan.SpanContext.TraceID(), syncSpan.Parent.SpanID(),
-			succeededClient.SpanContext.TraceID(), succeededServer.SpanContext.SpanID())
 	}
 
 	var collectedMetrics metricdata.ResourceMetrics

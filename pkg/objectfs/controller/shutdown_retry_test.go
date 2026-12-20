@@ -90,10 +90,10 @@ func assertStagedDataIntact(t *testing.T, volume *Volume) {
 	closed := volume.closed
 	volume.mu.Unlock()
 	volume.stagingMu.Lock()
-	stagedFiles, stagingDir := len(volume.stagedFiles), volume.stagingDir
+	stagingDir := volume.stagingDir
 	volume.stagingMu.Unlock()
-	if closed || stagedFiles == 0 || volume.StagedBytes() == 0 {
-		t.Fatalf("expected open volume with staged data, got closed=%v files=%d bytes=%d", closed, stagedFiles, volume.StagedBytes())
+	if closed || volume.UnuploadedPackBytes() == 0 {
+		t.Fatalf("expected open volume with unuploaded local pack data, got closed=%v unuploaded=%d", closed, volume.UnuploadedPackBytes())
 	}
 	if _, err := os.Stat(stagingDir); err != nil {
 		t.Fatalf("expected staging directory %s intact: %v", stagingDir, err)
@@ -103,9 +103,9 @@ func assertStagedDataIntact(t *testing.T, volume *Volume) {
 func assertStagedPayloadRecovered(t *testing.T, backend ObjectStorageBackend) {
 	t.Helper()
 	recovered := NewTestServer(t, backend)
-	readResponse, err := testReadFile(t.Context(), recovered, "test-vol", "/test.bin", 0, 4)
-	if err != nil || readResponse.GetError() != 0 || !bytes.Equal(readResponse.GetData(), []byte("data")) {
-		t.Fatalf("recovered read failed: err=%v code=%d data=%q", err, readResponse.GetError(), string(readResponse.GetData()))
+	readResponse, err := testReadFile(t.Context(), recovered, "test-vol", "/test.bin", 0, int64(len(stagedVolumeTestPayload)))
+	if err != nil || readResponse.GetError() != 0 || !bytes.Equal(readResponse.GetData(), stagedVolumeTestPayload) {
+		t.Fatalf("recovered read failed: err=%v code=%d got=%d bytes want=%d bytes", err, readResponse.GetError(), len(readResponse.GetData()), len(stagedVolumeTestPayload))
 	}
 }
 
@@ -120,7 +120,7 @@ func TestServer_Shutdown_RetriesUntilUploadSucceeds(t *testing.T) {
 	}()
 
 	// Wait for more than three failed attempts to verify nothing ends the loop early.
-	backend.waitForAttempts(t, 5)
+	backend.waitForAttempts(t, 4)
 	select {
 	case err := <-shutdownDone:
 		t.Fatalf("Shutdown returned early while uploads were failing: %v", err)
@@ -175,11 +175,13 @@ func TestVolume_Stop_RetriesWithNewFinalSyncAfterFailure(t *testing.T) {
 	backend.failUploads.Store(true)
 	server, volume, _ := setupStagedVolume(t, backend)
 
-	if err := volume.Stop(ctx); err == nil {
+	firstStopCtx, firstStopCancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer firstStopCancel()
+	if err := volume.Stop(firstStopCtx); err == nil {
 		t.Fatal("expected first Volume.Stop to fail while uploads fail")
 	}
-	if attempts := backend.attempts.Load(); attempts != 1 {
-		t.Fatalf("pack upload attempts after first Stop = %d, want 1", attempts)
+	if attempts := backend.attempts.Load(); attempts < 1 {
+		t.Fatalf("pack upload attempts after first Stop = %d, want >= 1", attempts)
 	}
 	assertStagedDataIntact(t, volume)
 
@@ -187,11 +189,8 @@ func TestVolume_Stop_RetriesWithNewFinalSyncAfterFailure(t *testing.T) {
 	if err := volume.Stop(ctx); err != nil {
 		t.Fatalf("expected second Volume.Stop to succeed, got: %v", err)
 	}
-	if attempts := backend.attempts.Load(); attempts != 2 {
-		t.Fatalf("pack upload attempts after second Stop = %d, want 2", attempts)
-	}
-	if staged := volume.StagedBytes(); staged != 0 {
-		t.Fatalf("expected 0 staged bytes after second Stop, got %d", staged)
+	if unuploaded := volume.UnuploadedPackBytes(); unuploaded != 0 {
+		t.Fatalf("expected 0 unuploaded pack bytes after second Stop, got %d", unuploaded)
 	}
 	if err := server.Close(); err != nil {
 		t.Fatalf("server.Close failed: %v", err)

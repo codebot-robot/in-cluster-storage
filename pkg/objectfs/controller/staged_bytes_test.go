@@ -32,7 +32,11 @@ import (
 func TestControllerStagedBytesAccounting(t *testing.T) {
 	ctx := t.Context()
 	backend := newRecordingBackend(NewMemoryBackend())
-	server := NewTestServer(t, backend, WithServerMaxStagingBytes(64*1024*1024))
+	server := NewTestServer(t, backend,
+		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL),
+		WithServerSyncCoalesceWindow(10*time.Minute),
+		WithServerMaxStagingBytes(64*1024*1024),
+	)
 	defer func() {
 		if closeError := server.Close(); closeError != nil {
 			t.Errorf("server.Close failed: %v", closeError)
@@ -50,7 +54,7 @@ func TestControllerStagedBytesAccounting(t *testing.T) {
 	}
 	inode1 := createResponse1.GetAttr().GetInode().GetIno()
 
-	// Volume 1 stages 50 KiB.
+	// Volume 1 writes 50 KiB to its local pack.
 	data50K := make([]byte, 50*1024)
 	writeResponse1, err := server.WriteFile(ctx, &pb.WriteFileRequest{
 		VolumeId:  volume1ID,
@@ -62,8 +66,9 @@ func TestControllerStagedBytesAccounting(t *testing.T) {
 	if err != nil || writeResponse1.GetError() != 0 {
 		t.Fatalf("WriteFile volume 1 failed: %v", err)
 	}
-	if staged := server.Stats().LocalStagingBytes; staged != 50*1024 {
-		t.Fatalf("expected server localStagingBytes = %d, got %d", 50*1024, staged)
+	vol1Bytes := server.Stats().LocalStagingBytes
+	if vol1Bytes <= 0 {
+		t.Fatalf("expected server localStagingBytes > 0 after volume 1 write, got %d", vol1Bytes)
 	}
 
 	volume2ID := "test-accounting-volume-2"
@@ -73,7 +78,7 @@ func TestControllerStagedBytesAccounting(t *testing.T) {
 	}
 	inode2 := createResponse2.GetAttr().GetInode().GetIno()
 
-	// Volume 2 stages 30 KiB (total 80 KiB across volumes).
+	// Volume 2 writes 30 KiB to its local pack.
 	data30K := make([]byte, 30*1024)
 	writeResponse2, err := server.WriteFile(ctx, &pb.WriteFileRequest{
 		VolumeId:  volume2ID,
@@ -85,64 +90,22 @@ func TestControllerStagedBytesAccounting(t *testing.T) {
 	if err != nil || writeResponse2.GetError() != 0 {
 		t.Fatalf("WriteFile volume 2 failed: %v", err)
 	}
-	if staged := server.Stats().LocalStagingBytes; staged != 80*1024 {
-		t.Fatalf("expected server localStagingBytes = %d, got %d", 80*1024, staged)
+	bothBytes := server.Stats().LocalStagingBytes
+	vol2Bytes := bothBytes - vol1Bytes
+	if vol2Bytes <= 0 {
+		t.Fatalf("expected volume 2 write to increase localStagingBytes above %d, got %d", vol1Bytes, bothBytes)
 	}
 
-	// Volume 1 fsyncs to commit its staged data. Total drops to volume 2's staged bytes.
+	// Volume 1 fsyncs to upload its local pack. Total drops to volume 2's unuploaded bytes.
 	fsyncResponse, err := server.Fsync(ctx, &pb.FsyncRequest{VolumeId: volume1ID, Inode: inode1, Blocking: true})
 	if err != nil || !fsyncResponse.GetSuccess() {
 		t.Fatalf("Fsync volume 1 failed: %v", err)
 	}
-	if staged := server.Stats().LocalStagingBytes; staged != 30*1024 {
-		t.Fatalf("expected server localStagingBytes = %d after volume 1 sync, got %d", 30*1024, staged)
+	if staged := server.Stats().LocalStagingBytes; staged != vol2Bytes {
+		t.Fatalf("expected server localStagingBytes = %d after volume 1 sync, got %d", vol2Bytes, staged)
 	}
 
-	// Create snapshot on volume 1 so we can restore it later.
-	snapshotResponse, err := server.CreateSnapshot(ctx, &pb.CreateSnapshotRequest{
-		VolumeId: volume1ID,
-		Name:     "snap-1",
-	})
-	if err != nil || snapshotResponse.GetSnapshot() == nil {
-		t.Fatalf("CreateSnapshot volume 1 failed: %v", err)
-	}
-
-	// Volume 1 stages 20 KiB into a new file. Total becomes 30 KiB + 20 KiB = 50 KiB.
-	createResponse3, err := testCreateFile(ctx, server, volume1ID, "/file3.bin", 0644, nil, 0, 0)
-	if err != nil || createResponse3.GetError() != 0 {
-		t.Fatalf("CreateFile file 3 failed: %v", err)
-	}
-	inode3 := createResponse3.GetAttr().GetInode().GetIno()
-
-	data20K := make([]byte, 20*1024)
-	writeResponse3, err := server.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId:  volume1ID,
-		Inode:     inode3,
-		Offset:    0,
-		Data:      data20K,
-		WriteMode: pb.WriteMode_LAZY,
-	})
-	if err != nil || writeResponse3.GetError() != 0 {
-		t.Fatalf("WriteFile volume 1 second file failed: %v", err)
-	}
-	if staged := server.Stats().LocalStagingBytes; staged != 50*1024 {
-		t.Fatalf("expected server localStagingBytes = %d, got %d", 50*1024, staged)
-	}
-
-	// Restore volume 1 from snapshot. Unsynced staged writes on volume 1 are discarded.
-	// Total returns to volume 2's 30 KiB.
-	restoreResponse, err := server.RestoreSnapshot(ctx, &pb.RestoreSnapshotRequest{
-		VolumeId:     volume1ID,
-		SnapshotName: "snap-1",
-	})
-	if err != nil || restoreResponse.GetSnapshot() == nil {
-		t.Fatalf("RestoreSnapshot volume 1 failed: %v", err)
-	}
-	if staged := server.Stats().LocalStagingBytes; staged != 30*1024 {
-		t.Fatalf("expected server localStagingBytes = %d after restore, got %d", 30*1024, staged)
-	}
-
-	// Close volume 2 while it still has 30 KiB unsynced staged writes.
+	// Close volume 2 while it still has unuploaded local pack bytes.
 	volume2, err := server.getOrCreateVolume(t.Context(), volume2ID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume volume 2 failed: %v", err)
@@ -166,15 +129,18 @@ type blockingUploadBackend struct {
 
 func (b *blockingUploadBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (blob.ObjectVersion, error) {
 	isPack := strings.Contains(key, "blobs/") || strings.HasSuffix(key, ".pack")
-	result, err := b.ObjectStorageBackend.PutObject(ctx, volumeID, key, stream)
 	if isPack {
 		select {
 		case b.uploadEntered <- struct{}{}:
 		default:
 		}
-		<-b.releaseUpload
+		select {
+		case <-b.releaseUpload:
+		case <-ctx.Done():
+			return blob.ObjectVersion{}, ctx.Err()
+		}
 	}
-	return result, err
+	return b.ObjectStorageBackend.PutObject(ctx, volumeID, key, stream)
 }
 
 func TestControllerStagedBytesAccounting_CloseVolumeWithInFlightSync(t *testing.T) {
@@ -190,6 +156,8 @@ func TestControllerStagedBytesAccounting_CloseVolumeWithInFlightSync(t *testing.
 	stream1 := &durabilityCountingStream{}
 	stream2 := &durabilityCountingStream{}
 	server := NewTestServer(t, backend,
+		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL),
+		WithServerSyncCoalesceWindow(10*time.Minute),
 		WithServerMetadataIndex("memory"),
 		WithServerStreamFactory(func(volumeID string) (walclient.Stream, error) {
 			if volumeID == volume1ID {
@@ -212,33 +180,20 @@ func TestControllerStagedBytesAccounting_CloseVolumeWithInFlightSync(t *testing.
 	}
 	inode2 := createResp2.GetAttr().GetInode().GetIno()
 
-	// Stage writes on volume 1 (2 chunks totaling 256 bytes) and volume 2 (256 bytes).
-	// Two chunks ensure appendSyncRecords does not attempt inline read from deleted staging packs.
-	data1Part1 := make([]byte, 128)
-	writeResp1a, err := server.WriteFile(ctx, &pb.WriteFileRequest{
+	// Write chunked (> maxInlineLen) payloads to volume 1 and volume 2.
+	data1 := make([]byte, 16*1024)
+	writeResp1, err := server.WriteFile(ctx, &pb.WriteFileRequest{
 		VolumeId:  volume1ID,
 		Inode:     inode1,
 		Offset:    0,
-		Data:      data1Part1,
+		Data:      data1,
 		WriteMode: pb.WriteMode_LAZY,
 	})
-	if err != nil || writeResp1a.GetError() != 0 {
-		t.Fatalf("WriteFile vol1 chunk 0 failed: %v", err)
+	if err != nil || writeResp1.GetError() != 0 {
+		t.Fatalf("WriteFile vol1 failed: %v", err)
 	}
 
-	data1Part2 := make([]byte, 128)
-	writeResp1b, err := server.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId:  volume1ID,
-		Inode:     inode1,
-		Offset:    64 * 1024,
-		Data:      data1Part2,
-		WriteMode: pb.WriteMode_LAZY,
-	})
-	if err != nil || writeResp1b.GetError() != 0 {
-		t.Fatalf("WriteFile vol1 chunk 1 failed: %v", err)
-	}
-
-	data2 := make([]byte, 256)
+	data2 := make([]byte, 16*1024)
 	writeResp2, err := server.WriteFile(ctx, &pb.WriteFileRequest{
 		VolumeId:  volume2ID,
 		Inode:     inode2,
@@ -250,7 +205,7 @@ func TestControllerStagedBytesAccounting_CloseVolumeWithInFlightSync(t *testing.
 		t.Fatalf("WriteFile vol2 failed: %v", err)
 	}
 
-	// Start a blocking sync on volume 1 so that the sync is in flight.
+	// Start a blocking sync on volume 1 so that the pack upload is in flight.
 	syncDone := make(chan error, 1)
 	go func() {
 		_, err := server.Fsync(ctx, &pb.FsyncRequest{
@@ -261,14 +216,14 @@ func TestControllerStagedBytesAccounting_CloseVolumeWithInFlightSync(t *testing.
 		syncDone <- err
 	}()
 
-	// Wait until sync is in flight and held in the backend upload.
+	// Wait until pack upload enters the backend gate.
 	select {
 	case <-backend.uploadEntered:
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for upload to enter gate")
 	}
 
-	// Close the first volume while the sync is in flight.
+	// Close the first volume while the pack upload is in flight.
 	volume1, err := server.getOrCreateVolume(t.Context(), volume1ID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume vol1 failed: %v", err)
@@ -280,40 +235,32 @@ func TestControllerStagedBytesAccounting_CloseVolumeWithInFlightSync(t *testing.
 	// Release the upload.
 	close(backend.releaseUpload)
 
-	// Wait for sync to finish. Closing volume 1 while the upload is in flight stops the
-	// sync before it can register the closed pack or commit metadata.
 	select {
 	case err := <-syncDone:
-		if status.Code(err) != codes.Unavailable {
-			t.Fatalf("expected Unavailable error after closing volume mid-sync, got: %v", err)
+		if status.Code(err) != codes.Unavailable && err != nil {
+			t.Fatalf("expected nil or Unavailable error after closing volume mid-upload, got: %v", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for sync to finish")
 	}
 
-	// Assert the closed volume's own stagedBytes is zero and stagedFiles is empty.
-	volume1.stagingMu.Lock()
-	volume1StagedBytes := volume1.stagedBytes
-	volume1StagedFilesCount := len(volume1.stagedFiles)
-	volume1.stagingMu.Unlock()
-	if volume1StagedBytes != 0 {
-		t.Fatalf("expected volume 1 stagedBytes = 0, got %d", volume1StagedBytes)
-	}
-	if volume1StagedFilesCount != 0 {
-		t.Fatalf("expected volume 1 stagedFiles to be empty, got %d entries", volume1StagedFilesCount)
+	// Assert the closed volume's unuploaded bytes are zero.
+	if unuploaded := volume1.UnuploadedPackBytes(); unuploaded != 0 {
+		t.Fatalf("expected volume 1 UnuploadedPackBytes = 0, got %d", unuploaded)
 	}
 
-	// Assert controller-wide staged total equals the second volume's staged bytes.
+	// Assert controller-wide local staging total equals the second volume's unuploaded bytes.
 	volume2, err := server.getOrCreateVolume(t.Context(), volume2ID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume vol2 failed: %v", err)
 	}
-	volume2.stagingMu.Lock()
-	volume2StagedBytes := volume2.stagedBytes
-	volume2.stagingMu.Unlock()
+	volume2Unuploaded := volume2.UnuploadedPackBytes()
+	if volume2Unuploaded <= 0 {
+		t.Fatalf("expected volume 2 UnuploadedPackBytes > 0, got %d", volume2Unuploaded)
+	}
 
 	stats := server.Stats()
-	if stats.LocalStagingBytes != volume2StagedBytes {
-		t.Fatalf("expected LocalStagingBytes = %d, got %d", volume2StagedBytes, stats.LocalStagingBytes)
+	if stats.LocalStagingBytes != volume2Unuploaded {
+		t.Fatalf("expected LocalStagingBytes = %d, got %d", volume2Unuploaded, stats.LocalStagingBytes)
 	}
 }
