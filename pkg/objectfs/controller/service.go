@@ -838,6 +838,36 @@ func (s *Server) openVolumeLocked(ctx context.Context, volumeID string) (volume 
 	return volume, nil
 }
 
+// dropLostLeadershipVolumeLocked tears down a volume for which this controller
+// is no longer the leader and isolates its local WAL segments before reload.
+// It uses Close rather than Stop because a controller that has lost leadership
+// must not attempt to flush or commit into a stream it no longer owns. It
+// removes volumeID from s.volumes only after MoveSegmentsAside succeeds;
+// because Close is idempotent and stateClosed preserves LostLeadership, a
+// move-aside failure leaves the closed entry in s.volumes so the next lookup
+// retries dropLostLeadershipVolumeLocked instead of reopening over local
+// segments from the superseded leader epoch.
+func (s *Server) dropLostLeadershipVolumeLocked(ctx context.Context, volumeID string, volume *Volume, lostLeadershipError *walclient.FencedError) error {
+	log := scoped.Log(ctx)
+	log.Info("dropping volume after lost leadership for reload",
+		"volume", volumeID,
+		"writerEpoch", lostLeadershipError.WriterEpoch,
+		"acceptedEpoch", lostLeadershipError.AcceptedEpoch,
+	)
+	if err := volume.Close(); err != nil {
+		log.Error(err, "failed to close volume after lost leadership", "volume", volumeID)
+	}
+	if s.wal.dir != "" {
+		movedPath, err := walclient.MoveSegmentsAside(s.wal.dir, volume.StreamID())
+		if err != nil {
+			return fmt.Errorf("failed to move superseded WAL segments aside for volume %s: %w", volumeID, err)
+		}
+		log.Info("moved superseded volume WAL segments aside", "volume", volumeID, "path", movedPath)
+	}
+	delete(s.volumes, volumeID)
+	return nil
+}
+
 func (s *Server) getOrCreateVolume(ctx context.Context, volumeID string) (*Volume, error) {
 	if !isValidVolumeID(volumeID) {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid volume ID %q (must match [A-Za-z0-9._-] and not be '.' or '..')", volumeID)
@@ -847,6 +877,14 @@ func (s *Server) getOrCreateVolume(ctx context.Context, volumeID string) (*Volum
 	defer s.mu.Unlock()
 
 	volume, ok := s.volumes[volumeID]
+	if ok {
+		if lostLeadershipError := volume.LostLeadership(); lostLeadershipError != nil {
+			if err := s.dropLostLeadershipVolumeLocked(ctx, volumeID, volume, lostLeadershipError); err != nil {
+				return nil, err
+			}
+			ok = false
+		}
+	}
 	if !ok {
 		var err error
 		volume, err = s.openVolumeLocked(ctx, volumeID)
@@ -2067,7 +2105,10 @@ func (s *Server) findVolume(ctx context.Context, volumeID string) (*Volume, erro
 	volume, exists := s.volumes[volumeID]
 	s.mu.RUnlock()
 	if exists {
-		return volume, nil
+		if volume.LostLeadership() == nil {
+			return volume, nil
+		}
+		return s.getOrCreateVolume(ctx, volumeID)
 	}
 	found := false
 	for _, err := range s.backend.ListObjects(ctx, "", fmt.Sprintf("volumes/%s/", volumeID)) {

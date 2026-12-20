@@ -2836,6 +2836,17 @@ func (v *Volume) Degraded() *walclient.DegradedError {
 	return stream.Degraded()
 }
 
+// LostLeadership returns the FencedError if this controller is no longer the leader for this volume's WAL stream, or nil otherwise.
+func (v *Volume) LostLeadership() *walclient.FencedError {
+	v.mu.RLock()
+	stream := v.stream
+	v.mu.RUnlock()
+	if stream == nil {
+		return nil
+	}
+	return stream.LostLeadership()
+}
+
 // ResetStream updates the volume's underlying WAL stream after repair or reconfiguration.
 func (v *Volume) ResetStream(stream walclient.Stream) error {
 	v.mu.Lock()

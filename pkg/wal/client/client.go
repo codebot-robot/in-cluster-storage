@@ -163,6 +163,8 @@ type Stream interface {
 	Tail(ctx context.Context, fromSeq uint64) (iter.Seq2[uint64, []byte], error)
 	// Degraded returns any fatal, unrecoverable stream error encountered by the stream.
 	Degraded() *DegradedError
+	// LostLeadership returns the FencedError if this stream handle has lost leadership to a newer writer epoch, or nil otherwise.
+	LostLeadership() *FencedError
 	Close() error
 }
 
@@ -279,22 +281,25 @@ type syncWaiter struct {
 type streamState interface {
 	UnusableError() error
 	DegradedError() *DegradedError
+	LostLeadershipError() *FencedError
 }
 
 // stateConnecting means no HelloAck has been received, so the buffer cannot
 // have granted this handle the writer lock.
 type stateConnecting struct{}
 
-func (stateConnecting) UnusableError() error          { return nil }
-func (stateConnecting) DegradedError() *DegradedError { return nil }
+func (stateConnecting) UnusableError() error              { return nil }
+func (stateConnecting) DegradedError() *DegradedError     { return nil }
+func (stateConnecting) LostLeadershipError() *FencedError { return nil }
 
 // stateVerifying means a HelloAck has been received (or degraded truncation
 // just succeeded) and the local records are not yet reconciled with the buffer.
 // Append blocks.
 type stateVerifying struct{}
 
-func (stateVerifying) UnusableError() error          { return nil }
-func (stateVerifying) DegradedError() *DegradedError { return nil }
+func (stateVerifying) UnusableError() error              { return nil }
+func (stateVerifying) DegradedError() *DegradedError     { return nil }
+func (stateVerifying) LostLeadershipError() *FencedError { return nil }
 
 // stateReady means the local records agree with the buffer and the server has
 // granted this handle writer epoch. It persists across reconnects.
@@ -302,8 +307,9 @@ type stateReady struct {
 	epoch uint64
 }
 
-func (stateReady) UnusableError() error          { return nil }
-func (stateReady) DegradedError() *DegradedError { return nil }
+func (stateReady) UnusableError() error              { return nil }
+func (stateReady) DegradedError() *DegradedError     { return nil }
+func (stateReady) LostLeadershipError() *FencedError { return nil }
 
 // stateDegraded means the local truncate failed and every call fails with err
 // until the background truncate retry succeeds.
@@ -312,8 +318,9 @@ type stateDegraded struct {
 	truncateSeq uint64
 }
 
-func (s stateDegraded) UnusableError() error          { return s.err }
-func (s stateDegraded) DegradedError() *DegradedError { return s.err }
+func (s stateDegraded) UnusableError() error            { return s.err }
+func (s stateDegraded) DegradedError() *DegradedError   { return s.err }
+func (stateDegraded) LostLeadershipError() *FencedError { return nil }
 
 // stateRefused is terminal until Close: the stream server refused this handle
 // with a non-retryable error, every call fails with err, and the replication
@@ -324,15 +331,25 @@ type stateRefused struct {
 
 func (s stateRefused) UnusableError() error        { return s.err }
 func (stateRefused) DegradedError() *DegradedError { return nil }
-
-// stateClosed is terminal: Close has been called. degraded carries the prior
-// degraded error, if any, so Degraded() still reports it after Close.
-type stateClosed struct {
-	degraded *DegradedError
+func (s stateRefused) LostLeadershipError() *FencedError {
+	var lostLeadershipError *FencedError
+	if errors.As(s.err, &lostLeadershipError) {
+		return lostLeadershipError
+	}
+	return nil
 }
 
-func (stateClosed) UnusableError() error            { return ErrClosed }
-func (s stateClosed) DegradedError() *DegradedError { return s.degraded }
+// stateClosed is terminal: Close has been called. degraded and lostLeadership
+// carry the prior error, if any, so Degraded() and LostLeadership() still
+// report them after Close.
+type stateClosed struct {
+	degraded       *DegradedError
+	lostLeadership *FencedError
+}
+
+func (stateClosed) UnusableError() error                { return ErrClosed }
+func (s stateClosed) DegradedError() *DegradedError     { return s.degraded }
+func (s stateClosed) LostLeadershipError() *FencedError { return s.lostLeadership }
 
 type streamImpl struct {
 	dir      string
@@ -844,6 +861,13 @@ func (s *streamImpl) Degraded() *DegradedError {
 	return s.state.DegradedError()
 }
 
+// LostLeadership returns the FencedError if this stream handle has lost leadership to a newer writer epoch, or nil otherwise.
+func (s *streamImpl) LostLeadership() *FencedError {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.state.LostLeadershipError()
+}
+
 // setStateLocked moves the stream to next, wakes Append callers blocked on the
 // state, and returns the previous state. stateClosed is terminal: once closed
 // the state never changes. stateRefused only transitions to stateClosed.
@@ -984,7 +1008,10 @@ func (s *streamImpl) setDegradedLocked(ctx context.Context, cause error, truncat
 // so the server releases the writer lock, then stopping background tasks and closing local store.
 func (s *streamImpl) Close() error {
 	s.mu.Lock()
-	previous := s.setStateLocked(stateClosed{degraded: s.state.DegradedError()})
+	previous := s.setStateLocked(stateClosed{
+		degraded:       s.state.DegradedError(),
+		lostLeadership: s.state.LostLeadershipError(),
+	})
 	if _, closed := previous.(stateClosed); closed {
 		s.mu.Unlock()
 		return nil
