@@ -235,24 +235,33 @@ func (p *IncrementalPack) seal(ctx context.Context, recordSlotsFull bool) error 
 		packSlotsFullMu.Unlock()
 		scoped.Log(ctx).V(2).Info("packfile sealed with all slots full", "slots", p.slots, "totalFullPacks", count)
 	}
-	sort.Slice(p.entries, func(i, j int) bool {
-		return bytes.Compare(p.entries[i].SHA256[:], p.entries[j].SHA256[:]) < 0
-	})
-	tableBuf := make([]byte, len(p.entries)*PackV2SlotSize)
-	for i, e := range p.entries {
-		copy(tableBuf[i*PackV2SlotSize:], buildSlot(e))
-	}
-	if _, err := p.file.WriteAt(tableBuf, PackV2HeaderSize); err != nil {
-		return err
-	}
-	hdr := make([]byte, 8)
-	binary.BigEndian.PutUint32(hdr[0:4], uint32(len(p.entries)))
-	binary.BigEndian.PutUint32(hdr[4:8], PackFlagSealed)
-	if _, err := p.file.WriteAt(hdr, 12); err != nil {
+	if err := writeSealedTableAndHeader(p.file, p.slots, p.entries, false); err != nil {
 		return err
 	}
 	p.sealed = true
 	return nil
+}
+
+func writeSealedTableAndHeader(file *os.File, slots uint32, entries []BlobEntry, clearUnusedSlots bool) error {
+	sort.Slice(entries, func(i, j int) bool {
+		return bytes.Compare(entries[i].SHA256[:], entries[j].SHA256[:]) < 0
+	})
+	tableSlots := len(entries)
+	if clearUnusedSlots {
+		tableSlots = int(slots)
+	}
+	tableBuffer := make([]byte, tableSlots*PackV2SlotSize)
+	for i, entry := range entries {
+		copy(tableBuffer[i*PackV2SlotSize:], buildSlot(entry))
+	}
+	if _, err := file.WriteAt(tableBuffer, PackV2HeaderSize); err != nil {
+		return err
+	}
+	var sealedHeader [8]byte
+	binary.BigEndian.PutUint32(sealedHeader[0:4], uint32(len(entries)))
+	binary.BigEndian.PutUint32(sealedHeader[4:8], PackFlagSealed)
+	_, err := file.WriteAt(sealedHeader[:], 12)
+	return err
 }
 
 func (p *IncrementalPack) Entries() []BlobEntry {
@@ -285,6 +294,58 @@ func (p *IncrementalPack) LastRead() time.Time {
 	return time.Unix(0, nanoseconds)
 }
 
+type packV2Header struct {
+	raw      []byte
+	slots    uint32
+	used     uint32
+	flags    uint32
+	tableEnd int64
+	fileSize int64
+}
+
+func readAndValidatePackV2Header(file *os.File, packPath string) (packV2Header, error) {
+	fileInfo, err := file.Stat()
+	if err != nil {
+		return packV2Header{}, fmt.Errorf("failed to stat pack %s: %w", packPath, err)
+	}
+	fileSize := fileInfo.Size()
+	if fileSize < PackV2HeaderSize {
+		return packV2Header{}, fmt.Errorf("pack %s is truncated: size %d < header size %d", packPath, fileSize, PackV2HeaderSize)
+	}
+	headerBytes := make([]byte, PackV2HeaderSize)
+	if _, err := io.ReadFull(file, headerBytes); err != nil {
+		return packV2Header{}, fmt.Errorf("failed to read pack header %s: %w", packPath, err)
+	}
+	baseHeader, err := ParseFileHeader(headerBytes[:FileHeaderSize])
+	if err != nil {
+		return packV2Header{}, fmt.Errorf("invalid pack header %s: %w", packPath, err)
+	}
+	if baseHeader.FileType != FileTypePack || baseHeader.Version != VersionV2 {
+		return packV2Header{}, fmt.Errorf("pack %s has unsupported type %d version %d", packPath, baseHeader.FileType, baseHeader.Version)
+	}
+	slots := binary.BigEndian.Uint32(headerBytes[8:12])
+	used := binary.BigEndian.Uint32(headerBytes[12:16])
+	flags := binary.BigEndian.Uint32(headerBytes[16:20])
+	if slots == 0 {
+		return packV2Header{}, fmt.Errorf("invalid pack %s: slots must be positive", packPath)
+	}
+	if flags&PackFlagSealed != 0 && used > slots {
+		return packV2Header{}, fmt.Errorf("invalid sealed pack %s: used %d exceeds slots %d", packPath, used, slots)
+	}
+	tableEnd := int64(PackV2HeaderSize) + int64(slots)*int64(PackV2SlotSize)
+	if tableEnd > fileSize {
+		return packV2Header{}, fmt.Errorf("pack %s slot table end %d exceeds file size %d", packPath, tableEnd, fileSize)
+	}
+	return packV2Header{
+		raw:      headerBytes,
+		slots:    slots,
+		used:     used,
+		flags:    flags,
+		tableEnd: tableEnd,
+		fileSize: fileSize,
+	}, nil
+}
+
 // OpenSealedIncrementalPack opens an existing sealed v2 packfile read-only and
 // verifies its v2 sealed header, slot table bounds, entry bounds, and full-file
 // SHA-256 digest against expectedSHA256.
@@ -303,61 +364,34 @@ func OpenSealedIncrementalPack(packPath, expectedSHA256 string) (*IncrementalPac
 		}
 	}()
 
-	fileInfo, err := file.Stat()
+	header, err := readAndValidatePackV2Header(file, packPath)
 	if err != nil {
-		return nil, fmt.Errorf("failed to stat sealed pack %s: %w", packPath, err)
+		return nil, err
 	}
-	fileSize := fileInfo.Size()
-	if fileSize < PackV2HeaderSize {
-		return nil, fmt.Errorf("sealed pack %s is truncated: size %d < header size %d", packPath, fileSize, PackV2HeaderSize)
-	}
-
-	headerBytes := make([]byte, PackV2HeaderSize)
-	if _, err := io.ReadFull(file, headerBytes); err != nil {
-		return nil, fmt.Errorf("failed to read sealed pack header %s: %w", packPath, err)
-	}
-	baseHeader, err := ParseFileHeader(headerBytes[:FileHeaderSize])
-	if err != nil {
-		return nil, fmt.Errorf("invalid sealed pack header %s: %w", packPath, err)
-	}
-	if baseHeader.FileType != FileTypePack || baseHeader.Version != VersionV2 {
-		return nil, fmt.Errorf("sealed pack %s has unsupported type %d version %d", packPath, baseHeader.FileType, baseHeader.Version)
-	}
-	slots := binary.BigEndian.Uint32(headerBytes[8:12])
-	used := binary.BigEndian.Uint32(headerBytes[12:16])
-	flags := binary.BigEndian.Uint32(headerBytes[16:20])
-	if flags&PackFlagSealed == 0 {
-		return nil, fmt.Errorf("pack %s is not sealed (flags=%#x)", packPath, flags)
-	}
-	if used > slots {
-		return nil, fmt.Errorf("invalid sealed pack %s: used %d exceeds slots %d", packPath, used, slots)
-	}
-	tableEnd := int64(PackV2HeaderSize) + int64(slots)*int64(PackV2SlotSize)
-	if tableEnd > fileSize {
-		return nil, fmt.Errorf("sealed pack %s slot table end %d exceeds file size %d", packPath, tableEnd, fileSize)
+	if header.flags&PackFlagSealed == 0 {
+		return nil, fmt.Errorf("pack %s is not sealed (flags=%#x)", packPath, header.flags)
 	}
 
 	hasher := sha256.New()
-	if _, err := hasher.Write(headerBytes); err != nil {
+	if _, err := hasher.Write(header.raw); err != nil {
 		return nil, fmt.Errorf("failed to hash sealed pack header %s: %w", packPath, err)
 	}
-	packFile, err := DecodePackTable(io.MultiReader(bytes.NewReader(headerBytes), io.TeeReader(file, hasher)))
+	packFile, err := DecodePackTable(io.MultiReader(bytes.NewReader(header.raw), io.TeeReader(file, hasher)))
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode sealed pack table %s: %w", packPath, err)
 	}
 	for _, entry := range packFile.Entries {
 		entryStart := int64(entry.DataOffset)
 		entryEnd := entryStart + int64(entry.StoredLength)
-		if entryStart < tableEnd+int64(BlobItemHeaderSize) || entryEnd > fileSize {
+		if entryStart < header.tableEnd+int64(BlobItemHeaderSize) || entryEnd > header.fileSize {
 			return nil, fmt.Errorf("sealed pack %s entry %s out of bounds [%d,%d) for data range [%d,%d)",
-				packPath, entry.SHA256Hex(), entryStart, entryEnd, tableEnd+int64(BlobItemHeaderSize), fileSize)
+				packPath, entry.SHA256Hex(), entryStart, entryEnd, header.tableEnd+int64(BlobItemHeaderSize), header.fileSize)
 		}
 	}
 	if _, err := io.Copy(hasher, file); err != nil {
 		return nil, fmt.Errorf("failed to hash sealed pack %s: %w", packPath, err)
 	}
-	actualSHA256 := hex.EncodeToString(hasher.Sum(nil))
-	if actualSHA256 != expectedSHA256 {
+	if actualSHA256 := hex.EncodeToString(hasher.Sum(nil)); actualSHA256 != expectedSHA256 {
 		return nil, fmt.Errorf("sealed pack %s SHA-256 mismatch: got %s, want %s", packPath, actualSHA256, expectedSHA256)
 	}
 
@@ -365,9 +399,146 @@ func OpenSealedIncrementalPack(packPath, expectedSHA256 string) (*IncrementalPac
 	return &IncrementalPack{
 		file:    file,
 		slots:   packFile.Slots,
-		offset:  fileSize,
+		offset:  header.fileSize,
 		sealed:  true,
 		entries: packFile.Entries,
+	}, nil
+}
+
+func isAllZero(data []byte) bool {
+	for _, value := range data {
+		if value != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func parseSlot(slotBytes []byte) BlobEntry {
+	var entry BlobEntry
+	copy(entry.SHA256[:], slotBytes[0:32])
+	entry.DataOffset = binary.BigEndian.Uint32(slotBytes[32:36])
+	entry.StoredLength = binary.BigEndian.Uint32(slotBytes[36:40])
+	entry.FinalLength = binary.BigEndian.Uint32(slotBytes[40:44])
+	entry.Encoding = binary.BigEndian.Uint32(slotBytes[44:48])
+	return entry
+}
+
+func verifyPackEntry(ctx context.Context, file *os.File, entry BlobEntry, tableEnd, fileSize int64) error {
+	entryStart := int64(entry.DataOffset)
+	itemHeaderStart := entryStart - int64(BlobItemHeaderSize)
+	entryEnd := entryStart + int64(entry.StoredLength)
+	if itemHeaderStart < tableEnd || entryEnd > fileSize || entryEnd > math.MaxUint32 {
+		return fmt.Errorf("entry %s out of bounds [%d,%d) for data range [%d,%d)",
+			entry.SHA256Hex(), itemHeaderStart, entryEnd, tableEnd, fileSize)
+	}
+	var itemHeader [BlobItemHeaderSize]byte
+	if _, err := file.ReadAt(itemHeader[:], itemHeaderStart); err != nil {
+		return fmt.Errorf("read item header for %s: %w", entry.SHA256Hex(), err)
+	}
+	if binary.BigEndian.Uint32(itemHeader[0:4]) != entry.Encoding || binary.BigEndian.Uint32(itemHeader[4:8]) != entry.FinalLength {
+		return fmt.Errorf("item header mismatch for %s", entry.SHA256Hex())
+	}
+	stream, err := decodePayloadToByteStream(ctx, io.NewSectionReader(file, entryStart, int64(entry.StoredLength)), entry.Encoding, int64(entry.FinalLength))
+	if err != nil {
+		return fmt.Errorf("decode payload for %s: %w", entry.SHA256Hex(), err)
+	}
+	actualSHA, hashErr := computeStreamSHA256(stream)
+	closeErr := stream.Close()
+	if err := errors.Join(hashErr, closeErr); err != nil {
+		return fmt.Errorf("verify payload for %s: %w", entry.SHA256Hex(), err)
+	}
+	if actualSHA != entry.SHA256 {
+		return fmt.Errorf("checksum mismatch for %s: got %x", entry.SHA256Hex(), actualSHA)
+	}
+	return nil
+}
+
+func scanRecoverablePackEntries(ctx context.Context, file *os.File, packPath string, header packV2Header, tableBytes []byte) ([]BlobEntry, int64, error) {
+	isSealed := header.flags&PackFlagSealed != 0
+	limit := int(header.slots)
+	if isSealed {
+		limit = int(header.used)
+	}
+	entries := make([]BlobEntry, 0, min(limit, 16))
+	seen := make(map[[32]byte]struct{}, min(limit, 16))
+	validEnd := header.tableEnd
+
+	for i := 0; i < limit; i++ {
+		slotBytes := tableBytes[i*PackV2SlotSize : (i+1)*PackV2SlotSize]
+		if !isSealed && isAllZero(slotBytes) {
+			break
+		}
+		entry := parseSlot(slotBytes)
+		var entryErr error
+		if !isSealed && int64(entry.DataOffset)-int64(BlobItemHeaderSize) != validEnd {
+			entryErr = fmt.Errorf("misaligned slot offset %d (expected %d)", entry.DataOffset, validEnd)
+		} else if _, duplicate := seen[entry.SHA256]; duplicate {
+			entryErr = fmt.Errorf("duplicate entry %s", entry.SHA256Hex())
+		} else {
+			entryErr = verifyPackEntry(ctx, file, entry, header.tableEnd, header.fileSize)
+		}
+		if entryErr != nil {
+			if isSealed {
+				return nil, 0, fmt.Errorf("corrupt sealed pack %s slot %d: %w", packPath, i, entryErr)
+			}
+			scoped.Log(ctx).Info("stopping unsealed pack recovery at incomplete entry", "path", packPath, "slot", i, "err", entryErr)
+			break
+		}
+		seen[entry.SHA256] = struct{}{}
+		entries = append(entries, entry)
+		if entryEnd := int64(entry.DataOffset) + int64(entry.StoredLength); entryEnd > validEnd {
+			validEnd = entryEnd
+		}
+	}
+	return entries, validEnd, nil
+}
+
+// RecoverUnsealedIncrementalPack opens an existing v2 packfile read-write,
+// validates its header and recovers all complete entries written before a crash
+// (ignoring and truncating any torn tail), and seals the packfile on disk
+// without syncing. It returns (nil, nil) when the header is valid and 0
+// complete entries exist.
+func RecoverUnsealedIncrementalPack(ctx context.Context, packPath string) (*IncrementalPack, error) {
+	file, err := os.OpenFile(packPath, os.O_RDWR, 0)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open unsealed pack %s: %w", packPath, err)
+	}
+	keepOpen := false
+	defer func() {
+		if !keepOpen {
+			errutil.CloseAndLog(file, "unsealed incremental pack")
+		}
+	}()
+
+	header, err := readAndValidatePackV2Header(file, packPath)
+	if err != nil {
+		return nil, err
+	}
+	tableBytes := make([]byte, int(header.slots)*PackV2SlotSize)
+	if _, err := io.ReadFull(file, tableBytes); err != nil {
+		return nil, fmt.Errorf("failed to read unsealed pack slot table %s: %w", packPath, err)
+	}
+	entries, validEnd, err := scanRecoverablePackEntries(ctx, file, packPath, header, tableBytes)
+	if err != nil || len(entries) == 0 {
+		return nil, err
+	}
+	if header.fileSize > validEnd {
+		if err := file.Truncate(validEnd); err != nil {
+			return nil, fmt.Errorf("failed to truncate torn tail on pack %s to %d: %w", packPath, validEnd, err)
+		}
+	}
+	if err := writeSealedTableAndHeader(file, header.slots, entries, true); err != nil {
+		return nil, fmt.Errorf("failed to seal recovered pack %s: %w", packPath, err)
+	}
+
+	keepOpen = true
+	return &IncrementalPack{
+		file:    file,
+		slots:   header.slots,
+		offset:  validEnd,
+		sealed:  true,
+		entries: entries,
 	}, nil
 }
 

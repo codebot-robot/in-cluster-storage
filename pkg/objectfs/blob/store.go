@@ -141,6 +141,7 @@ func (systemClock) Now() time.Time {
 // indexedPack stores the decoded version and entry table for an indexed packfile.
 type indexedPack struct {
 	version uint8
+	open    bool
 	entries []BlobEntry
 }
 
@@ -275,6 +276,94 @@ func (s *Store) RegisterLocalPack(packKey string, entries []BlobEntry, localPack
 	s.mu.Unlock()
 }
 
+// RegisterOpenLocalPack registers a live open local IncrementalPack under
+// packKey so blobs appended to it can be served immediately via GetBlob and
+// GetBlobByPackTime before the pack is sealed. Any entries already present in
+// localPack are indexed immediately; subsequent appends are indexed via
+// RegisterOpenPackEntry.
+func (s *Store) RegisterOpenLocalPack(packKey string, localPack *IncrementalPack) {
+	if packKey == "" || localPack == nil {
+		return
+	}
+	entries := localPack.Entries()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	localPack.RecordRead(s.now())
+	s.localPacks[packKey] = localPack
+	s.packIndexes[packKey] = indexedPack{version: VersionV2, open: true, entries: entries}
+	for _, entry := range entries {
+		s.shaToLocation[entry.SHA256Hex()] = BlobLocation{
+			IsStandalone: false,
+			PackKey:      packKey,
+			PackVersion:  VersionV2,
+			Entry:        entry,
+		}
+	}
+}
+
+// RegisterOpenPackEntry indexes a newly appended entry on a previously
+// registered open local pack so reads resolve directly to localPack.
+func (s *Store) RegisterOpenPackEntry(packKey string, entry BlobEntry) {
+	if packKey == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	indexed, ok := s.packIndexes[packKey]
+	if !ok || !indexed.open {
+		return
+	}
+	if _, hasLocal := s.localPacks[packKey]; !hasLocal {
+		return
+	}
+	shaHex := entry.SHA256Hex()
+	existing, hasExisting := s.shaToLocation[shaHex]
+	if !hasExisting || existing.IsStandalone || existing.PackKey != packKey || existing.Entry != entry {
+		indexed.entries = append(indexed.entries, entry)
+		s.packIndexes[packKey] = indexed
+	}
+	s.shaToLocation[shaHex] = BlobLocation{
+		IsStandalone: false,
+		PackKey:      packKey,
+		PackVersion:  VersionV2,
+		Entry:        entry,
+	}
+}
+
+// PromoteOpenLocalPack atomically re-keys a live open local pack from
+// openPackKey to its final deterministic sealedPackKey. It removes openPackKey
+// from localPacks, packIndexes, and volumePacks, indexes entries under
+// sealedPackKey (recording its [first, last] range in volumePacks), retains
+// localPack under sealedPackKey if non-nil, and restores or removes any
+// shaToLocation entries from openPackKey that are absent from entries.
+func (s *Store) PromoteOpenLocalPack(openPackKey, sealedPackKey string, entries []BlobEntry, localPack *IncrementalPack) {
+	if sealedPackKey == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var removed indexedPack
+	var hadOpen bool
+	if openPackKey != "" && openPackKey != sealedPackKey {
+		removed, hadOpen = s.packIndexes[openPackKey]
+		delete(s.localPacks, openPackKey)
+		delete(s.packIndexes, openPackKey)
+		s.removePackRangeLocked(openPackKey)
+	}
+
+	s.indexPackLocked(sealedPackKey, VersionV2, entries)
+	s.recordPackRangeLocked(sealedPackKey)
+	if localPack != nil {
+		localPack.RecordRead(s.now())
+		s.localPacks[sealedPackKey] = localPack
+	}
+
+	if hadOpen {
+		s.restoreOrphanedLocationsLocked(openPackKey, removed.entries)
+	}
+}
+
 // UnregisterLocalPack removes local pack retention for the given key.
 func (s *Store) UnregisterLocalPack(key string) {
 	s.mu.Lock()
@@ -297,11 +386,14 @@ func (s *Store) RemoveLocalOnlyPack(packKey string) {
 	if !existed {
 		return
 	}
+	s.restoreOrphanedLocationsLocked(packKey, removed.entries)
+}
 
+func (s *Store) restoreOrphanedLocationsLocked(removedPackKey string, removedEntries []BlobEntry) {
 	orphaned := make(map[[32]byte]string)
-	for _, entry := range removed.entries {
+	for _, entry := range removedEntries {
 		shaHex := entry.SHA256Hex()
-		if location, ok := s.shaToLocation[shaHex]; ok && !location.IsStandalone && location.PackKey == packKey {
+		if location, ok := s.shaToLocation[shaHex]; ok && !location.IsStandalone && location.PackKey == removedPackKey {
 			delete(s.shaToLocation, shaHex)
 			orphaned[entry.SHA256] = shaHex
 		}
@@ -880,6 +972,9 @@ func (s *Store) listVolumePacks(ctx context.Context, volumeID string) error {
 		s.volumePacks[volumeID] = ranges
 	}
 	for packKey := range s.localPacks {
+		if s.packIndexes[packKey].open {
+			continue
+		}
 		if parsedVolume, _, ok := parsePackKey(packKey); ok && parsedVolume == volumeID {
 			s.recordPackRangeLocked(packKey)
 		}

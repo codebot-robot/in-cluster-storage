@@ -200,6 +200,8 @@ type packInfo struct {
 	unuploadedBytes      int64
 	state                packState
 	key                  string
+	openKey              string
+	openedAt             time.Time
 	sealedAt             time.Time
 	directorySynced      bool
 	localDurable         bool
@@ -915,6 +917,10 @@ func (v *Volume) deletePackLocked(ctx context.Context, packID uint64) {
 			}
 		}
 	}
+	if info.openKey != "" && v.blobStore != nil {
+		v.blobStore.RemoveLocalOnlyPack(info.openKey)
+		info.openKey = ""
+	}
 	if info.key != "" && v.blobStore != nil {
 		if survivingDuplicate != nil {
 			if survivingDuplicate.pack != nil {
@@ -1597,11 +1603,13 @@ func (v *Volume) prepareSealedPack(packID uint64, blobDurability pb.BlobDurabili
 	info, ok := v.packs[packID]
 	closeContext := v.uploadContext
 	var pack *blob.IncrementalPack
+	var openedAt time.Time
 	var sealedAt time.Time
 	var existingKey string
 	var directorySynced bool
 	if ok && info != nil {
 		pack = info.pack
+		openedAt = info.openedAt
 		sealedAt = info.sealedAt
 		existingKey = info.key
 		directorySynced = info.directorySynced
@@ -1639,13 +1647,25 @@ func (v *Volume) prepareSealedPack(packID uint64, blobDurability pb.BlobDurabili
 	if sealedAt.UnixNano() < 0 {
 		return preparedSealedPack{}, fmt.Errorf("pack %d seal time %v must not precede the Unix epoch", packID, sealedAt)
 	}
+	if !openedAt.IsZero() && openedAt.UnixNano() < 0 {
+		return preparedSealedPack{}, fmt.Errorf("pack %d open time %v must not precede the Unix epoch", packID, openedAt)
+	}
+	firstTime, lastTime := sealedAt, sealedAt
+	if !openedAt.IsZero() {
+		if openedAt.Before(firstTime) {
+			firstTime = openedAt
+		}
+		if openedAt.After(lastTime) {
+			lastTime = openedAt
+		}
+	}
 
 	scratchPath := v.scratchPackPath(packID)
 	file, packHash, err := openAndHashPackFile(scratchPath)
 	if err != nil {
 		return preparedSealedPack{}, err
 	}
-	packKey := blob.PackKey(v.volumeID, sealedAt, sealedAt, packHash)
+	packKey := blob.PackKey(v.volumeID, firstTime, lastTime, packHash)
 
 	if renameBeforeUpload {
 		if syncToDisk {
@@ -1724,6 +1744,21 @@ func (v *Volume) watchSyncCancel(ctx context.Context) func() {
 	}
 }
 
+// registerSealedPackInBlobStoreLocked registers a sealed pack in v.blobStore,
+// atomically promoting info.openKey when the pack was previously registered
+// while open. Requires v.stagingMu held.
+func (v *Volume) registerSealedPackInBlobStoreLocked(info *packInfo, sealedPackKey string) {
+	if v.blobStore == nil || info == nil || info.pack == nil {
+		return
+	}
+	if info.openKey != "" {
+		v.blobStore.PromoteOpenLocalPack(info.openKey, sealedPackKey, info.pack.Entries(), info.pack)
+		info.openKey = ""
+		return
+	}
+	v.blobStore.RegisterLocalPack(sealedPackKey, info.pack.Entries(), info.pack)
+}
+
 func (v *Volume) registerLocalPackFile(ctx context.Context, packID uint64) error {
 	prepared, err := v.prepareSealedPack(packID, pb.BlobDurability_BLOB_DURABILITY_NONE)
 	if err != nil {
@@ -1741,9 +1776,7 @@ func (v *Volume) registerLocalPackFile(ctx context.Context, packID uint64) error
 		v.stagingMu.Unlock()
 		return fmt.Errorf("pack %d not found", packID)
 	}
-	if v.blobStore != nil {
-		v.blobStore.RegisterLocalPack(prepared.packKey, info.pack.Entries(), info.pack)
-	}
+	v.registerSealedPackInBlobStoreLocked(info, prepared.packKey)
 	info.state = packLocalOnly
 	info.key = prepared.packKey
 	info.uploadError = nil
@@ -1795,9 +1828,7 @@ func (v *Volume) persistLocalPack(ctx context.Context, packID uint64) error {
 		v.stagingMu.Unlock()
 		return nil
 	}
-	if v.blobStore != nil {
-		v.blobStore.RegisterLocalPack(prepared.packKey, info.pack.Entries(), info.pack)
-	}
+	v.registerSealedPackInBlobStoreLocked(info, prepared.packKey)
 	info.key = prepared.packKey
 	info.directorySynced = true
 	info.localDurable = true
@@ -5450,6 +5481,10 @@ func (v *Volume) closeStagingPacksLocked(ctx context.Context, blobDurability pb.
 		if info.state == packUploaded && info.pack != nil && v.server != nil {
 			v.server.subLocalPackCacheBytes(ctx, info.pack.ByteSize())
 		}
+		if info.openKey != "" && v.blobStore != nil {
+			v.blobStore.RemoveLocalOnlyPack(info.openKey)
+			info.openKey = ""
+		}
 		if info.key != "" && v.blobStore != nil {
 			if uploadedKeys[info.key] {
 				v.blobStore.UnregisterLocalPack(info.key)
@@ -5471,12 +5506,107 @@ func (v *Volume) closeStagingPacksLocked(ctx context.Context, blobDurability pb.
 	v.packs = make(map[uint64]*packInfo)
 }
 
+func isScratchPackFileName(fileName string) bool {
+	return strings.HasPrefix(fileName, "pack-") && strings.HasSuffix(fileName, ".pack")
+}
+
+func (v *Volume) removeStagingFileAndLog(ctx context.Context, path, message string) {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		scoped.Log(ctx).Error(err, message, "volume", v.volumeID, "path", path)
+	}
+}
+
+// recoverUnsealedLocalPack seals a non-empty unsealed scratch pack on disk,
+// fsyncs it, hashes it, renames it to its deterministic "<first>-<last>-<hash>.pack"
+// name, and fsyncs the staging directory. Empty or header-corrupt scratch files
+// are removed and return (nil, "", time.Time{}, false, nil).
+func (v *Volume) recoverUnsealedLocalPack(ctx context.Context, entryPath string) (*blob.IncrementalPack, string, time.Time, bool, error) {
+	pack, recoverErr := blob.RecoverUnsealedIncrementalPack(ctx, entryPath)
+	if recoverErr != nil {
+		scoped.Log(ctx).Error(recoverErr, "removing unreadable or corrupt unsealed local pack on volume open", "volume", v.volumeID, "path", entryPath)
+		v.removeStagingFileAndLog(ctx, entryPath, "failed removing corrupt unsealed local pack")
+		return nil, "", time.Time{}, false, nil
+	}
+	if pack == nil {
+		v.removeStagingFileAndLog(ctx, entryPath, "failed removing empty unsealed local pack")
+		return nil, "", time.Time{}, false, nil
+	}
+	keepOpen := false
+	defer func() {
+		if !keepOpen {
+			errutil.CloseAndLog(pack, "recovered unsealed local pack")
+		}
+	}()
+
+	recoveredAt := v.now()
+	if recoveredAt.UnixNano() < 0 {
+		return nil, "", time.Time{}, false, fmt.Errorf("recovery time %v must not precede the Unix epoch", recoveredAt)
+	}
+	if err := pack.Sync(); err != nil {
+		return nil, "", time.Time{}, false, fmt.Errorf("failed syncing recovered unsealed pack %s: %w", entryPath, err)
+	}
+	hashFile, packHash, err := openAndHashPackFile(entryPath)
+	if err != nil {
+		return nil, "", time.Time{}, false, err
+	}
+	errutil.CloseAndLog(hashFile, "recovered pack file")
+
+	packKey := blob.PackKey(v.volumeID, recoveredAt, recoveredAt, packHash)
+	sealedPath := v.sealedPackPath(packKey)
+	if err := os.Rename(entryPath, sealedPath); err != nil {
+		return nil, "", time.Time{}, false, fmt.Errorf("failed renaming recovered unsealed pack %s to %s: %w", entryPath, sealedPath, err)
+	}
+	if err := syncDirectory(v.stagingDir); err != nil {
+		return nil, "", time.Time{}, false, fmt.Errorf("failed syncing staging directory %s after unsealed pack recovery: %w", v.stagingDir, err)
+	}
+	keepOpen = true
+	return pack, packKey, recoveredAt, true, nil
+}
+
+// registerRecoveredPackLocked indexes a recovered local pack under v.packs and
+// v.blobStore, accounting for staging budgets or cache bytes. Returns the packID
+// and true when the pack should be enqueued for LOCAL background upload.
+// Requires v.stagingMu held.
+func (v *Volume) registerRecoveredPackLocked(ctx context.Context, pack *blob.IncrementalPack, packKey string, sealedAt time.Time, isLocalDurability bool, recoveredKeys map[string]struct{}, logMessage string) (uint64, bool) {
+	if _, duplicate := recoveredKeys[packKey]; duplicate {
+		errutil.CloseAndLog(pack, "duplicate recovered local pack")
+		return 0, false
+	}
+	recoveredKeys[packKey] = struct{}{}
+	v.nextPackID++
+	packID := v.nextPackID
+	state := packUploaded
+	if isLocalDurability {
+		state = packNotStarted
+	}
+	info := &packInfo{
+		pack:            pack,
+		state:           state,
+		key:             packKey,
+		sealedAt:        sealedAt,
+		directorySynced: true,
+		localDurable:    isLocalDurability,
+	}
+	v.packs[packID] = info
+	if v.blobStore != nil {
+		v.blobStore.RegisterLocalPack(packKey, pack.Entries(), pack)
+	}
+	if isLocalDurability {
+		v.reconcilePackUnuploadedBytesLocked(info)
+	} else if v.server != nil {
+		v.server.addLocalPackCacheBytes(pack.ByteSize())
+	}
+	scoped.Log(ctx).Info(logMessage, "volume", v.volumeID, "pack", packKey, "bytes", pack.ByteSize(), "entries", pack.Count())
+	return packID, isLocalDurability
+}
+
 // recoverStagingDirLocked prepares v.stagingDir on volume open: ephemeral NONE
-// volumes start with an empty directory, while non-ephemeral volumes remove any
-// unsealed scratch/temp files and verify and register sealed "<first>-<last>-<hash>.pack"
-// files for immediate local reads. On BLOB_DURABILITY_LOCAL volumes, recovered
-// packs are also counted against unuploaded staging budgets and re-queued for
-// idempotent background upload. Requires v.stagingMu held.
+// volumes start with an empty directory; OBJECT_STORE volumes remove unsealed
+// scratch/temp files and recover sealed "<first>-<last>-<hash>.pack" files for
+// cached local reads; LOCAL volumes additionally recover non-empty unsealed
+// "pack-*.pack" files (sealing, fsyncing, renaming, registering, and queuing
+// them for background upload) while deleting empty/temp files.
+// Requires v.stagingMu held.
 func (v *Volume) recoverStagingDirLocked(ctx context.Context) error {
 	if v.effective.blobDurability == pb.BlobDurability_BLOB_DURABILITY_NONE {
 		return v.resetStagingDirLocked(ctx)
@@ -5488,6 +5618,8 @@ func (v *Volume) recoverStagingDirLocked(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed reading staging directory %s: %w", v.stagingDir, err)
 	}
+	isLocalDurability := v.effective.blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL
+	recoveredKeys := make(map[string]struct{})
 	var recoveredLocalPackIDs []uint64
 	for _, entry := range entries {
 		name := entry.Name()
@@ -5500,9 +5632,19 @@ func (v *Volume) recoverStagingDirLocked(ctx context.Context) error {
 		}
 		first, last, expectedHash, ok := blob.ParsePackFileName(name)
 		if !ok || name != blob.PackFileName(time.Unix(0, first), time.Unix(0, last), expectedHash) {
-			if removeErr := os.Remove(entryPath); removeErr != nil && !os.IsNotExist(removeErr) {
-				scoped.Log(ctx).Error(removeErr, "failed removing unsealed staging file", "volume", v.volumeID, "path", entryPath)
+			if isLocalDurability && isScratchPackFileName(name) {
+				pack, packKey, recoveredAt, recovered, recoverErr := v.recoverUnsealedLocalPack(ctx, entryPath)
+				if recoverErr != nil {
+					return recoverErr
+				}
+				if recovered {
+					if packID, enqueue := v.registerRecoveredPackLocked(ctx, pack, packKey, recoveredAt, isLocalDurability, recoveredKeys, "recovered unsealed local pack"); enqueue {
+						recoveredLocalPackIDs = append(recoveredLocalPackIDs, packID)
+					}
+				}
+				continue
 			}
+			v.removeStagingFileAndLog(ctx, entryPath, "failed removing unsealed staging file")
 			continue
 		}
 		pack, openErr := blob.OpenSealedIncrementalPack(entryPath, expectedHash)
@@ -5511,32 +5653,9 @@ func (v *Volume) recoverStagingDirLocked(ctx context.Context) error {
 			continue
 		}
 		packKey := blob.PackKey(v.volumeID, time.Unix(0, first), time.Unix(0, last), expectedHash)
-		v.nextPackID++
-		packID := v.nextPackID
-		isLocalDurability := v.effective.blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL
-		state := packUploaded
-		if isLocalDurability {
-			state = packNotStarted
-		}
-		info := &packInfo{
-			pack:            pack,
-			state:           state,
-			key:             packKey,
-			sealedAt:        time.Unix(0, last),
-			directorySynced: true,
-			localDurable:    isLocalDurability,
-		}
-		v.packs[packID] = info
-		if v.blobStore != nil {
-			v.blobStore.RegisterLocalPack(packKey, pack.Entries(), pack)
-		}
-		if isLocalDurability {
-			v.reconcilePackUnuploadedBytesLocked(info)
+		if packID, enqueue := v.registerRecoveredPackLocked(ctx, pack, packKey, time.Unix(0, last), isLocalDurability, recoveredKeys, "recovered sealed local pack"); enqueue {
 			recoveredLocalPackIDs = append(recoveredLocalPackIDs, packID)
-		} else if v.server != nil {
-			v.server.addLocalPackCacheBytes(pack.ByteSize())
 		}
-		scoped.Log(ctx).Info("recovered sealed local pack", "volume", v.volumeID, "pack", packKey, "bytes", pack.ByteSize(), "entries", pack.Count())
 	}
 	for _, packID := range recoveredLocalPackIDs {
 		v.startPackUploadLocked(packID, pb.BlobDurability_BLOB_DURABILITY_LOCAL)
@@ -5622,7 +5741,7 @@ func (v *Volume) uploadPackFile(ctx context.Context, packID uint64, blobDurabili
 		}
 		info.key = prepared.packKey
 	}
-	v.blobStore.RegisterLocalPack(prepared.packKey, pack.Entries(), pack)
+	v.registerSealedPackInBlobStoreLocked(info, prepared.packKey)
 	wasUploaded := info.state == packUploaded
 	hadUnuploadedBytes := info.unuploadedBytes > 0
 	info.state = packUploaded

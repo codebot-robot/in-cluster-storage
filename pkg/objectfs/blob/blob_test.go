@@ -2216,3 +2216,200 @@ func TestStore_RemoveLocalOnlyPack(t *testing.T) {
 		t.Fatalf("GetBlob(shared) read=%v close=%v data=%q, want %q", readErr, closeErr, got, sharedPayload)
 	}
 }
+
+func TestStore_OpenLocalPackConcurrentAppendReadAndPromote(t *testing.T) {
+	ctx := t.Context()
+	const volumeID, openKey, totalEntries = "vol-open-local", "local/vol-open-local/pack-1.pack", 48
+	openedAt := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	sealedAt := openedAt.Add(totalEntries * time.Second)
+
+	packPath := filepath.Join(t.TempDir(), "pack-1.pack")
+	pack, err := NewIncrementalPack(ctx, packPath, totalEntries)
+	if err != nil {
+		t.Fatalf("NewIncrementalPack: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := pack.Close(); closeErr != nil {
+			t.Errorf("pack.Close: %v", closeErr)
+		}
+	})
+
+	backend := &packCallCountingBackend{ObjectStorageBackend: newTestMemoryBackend()}
+	store := NewStore(backend, DefaultLargeBlobThreshold)
+	store.RegisterOpenLocalPack(openKey, pack)
+
+	type item struct {
+		shaHex    string
+		payload   []byte
+		writeTime int64
+	}
+	var writtenMu sync.RWMutex
+	written := make([]item, 0, totalEntries)
+	readAndCheck := func(target *Store, entry item, useHint bool) error {
+		var (
+			stream ByteStream
+			getErr error
+		)
+		if useHint {
+			stream, getErr = target.GetBlobByPackTime(ctx, volumeID, entry.shaHex, entry.writeTime)
+		} else {
+			stream, getErr = target.GetBlob(ctx, entry.shaHex)
+		}
+		if getErr != nil {
+			return getErr
+		}
+		got, ioErr := io.ReadAll(stream)
+		if closeErr := stream.Close(); ioErr != nil || closeErr != nil || !bytes.Equal(got, entry.payload) {
+			return fmt.Errorf("payload mismatch (io=%v close=%v)", ioErr, closeErr)
+		}
+		return nil
+	}
+
+	stopReaders := make(chan struct{})
+	readerErrors := make(chan error, 8)
+	var readers sync.WaitGroup
+	for readerID := range 4 {
+		readers.Add(1)
+		go func(id int) {
+			defer readers.Done()
+			for {
+				select {
+				case <-stopReaders:
+					return
+				default:
+				}
+				writtenMu.RLock()
+				count := len(written)
+				var current item
+				if count > 0 {
+					current = written[(count-1+id)%count]
+				}
+				writtenMu.RUnlock()
+				if count == 0 {
+					continue
+				}
+				if err := readAndCheck(store, current, false); err != nil {
+					readerErrors <- fmt.Errorf("GetBlob: %w", err)
+					return
+				}
+				if err := readAndCheck(store, current, true); err != nil {
+					readerErrors <- fmt.Errorf("GetBlobByPackTime: %w", err)
+					return
+				}
+			}
+		}(readerID)
+	}
+	stopAndJoin := func() {
+		select {
+		case <-stopReaders:
+		default:
+			close(stopReaders)
+		}
+		readers.Wait()
+	}
+	defer stopAndJoin()
+
+	for i := range totalEntries {
+		payload := []byte(fmt.Sprintf("open-entry-%03d-%s", i, bytes.Repeat([]byte("x"), (i%8)*64)))
+		entry, appendErr := pack.Append(ctx, payload)
+		if appendErr != nil {
+			t.Fatalf("Append(%d): %v", i, appendErr)
+		}
+		store.RegisterOpenPackEntry(openKey, entry)
+		if i%10 == 0 {
+			store.RegisterOpenPackEntry(openKey, entry) // duplicate registration is idempotent
+		}
+		writtenMu.Lock()
+		written = append(written, item{shaHex: entry.SHA256Hex(), payload: payload, writeTime: openedAt.Add(time.Duration(i) * time.Second).UnixNano()})
+		writtenMu.Unlock()
+	}
+
+	if err := pack.Seal(ctx); err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	packBytes, err := os.ReadFile(packPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	sealedKey := PackKey(volumeID, openedAt, sealedAt, fmt.Sprintf("%x", sha256.Sum256(packBytes)))
+	store.PromoteOpenLocalPack(openKey, sealedKey, pack.Entries(), pack)
+	time.Sleep(15 * time.Millisecond)
+	stopAndJoin()
+	close(readerErrors)
+	for readerErr := range readerErrors {
+		t.Fatalf("concurrent reader failed: %v", readerErr)
+	}
+
+	store.mu.RLock()
+	_, openInLocal := store.localPacks[openKey]
+	_, openInIndex := store.packIndexes[openKey]
+	sealedLocal := store.localPacks[sealedKey]
+	ranges := append([]packRange(nil), store.volumePacks[volumeID]...)
+	store.mu.RUnlock()
+	if openInLocal || openInIndex || sealedLocal != pack {
+		t.Fatalf("post-promote state: openInLocal=%v openInIndex=%v sealedLocalMatch=%v", openInLocal, openInIndex, sealedLocal == pack)
+	}
+	if len(ranges) != 1 || ranges[0] != (packRange{first: openedAt.UnixNano(), last: sealedAt.UnixNano(), key: sealedKey}) {
+		t.Fatalf("volumePacks[%s] = %+v", volumeID, ranges)
+	}
+	if backend.getCalls.Load() != 0 || backend.putCalls.Load() != 0 {
+		t.Fatalf("unexpected backend calls: get=%d put=%d", backend.getCalls.Load(), backend.putCalls.Load())
+	}
+
+	if err := store.UploadPackFile(ctx, sealedKey, NewByteStreamFromBytes(packBytes)); err != nil {
+		t.Fatalf("UploadPackFile: %v", err)
+	}
+	store.UnregisterLocalPack(sealedKey)
+	coldStore := NewStore(backend, DefaultLargeBlobThreshold)
+	for _, index := range []int{0, totalEntries / 2, totalEntries - 1} {
+		if err := readAndCheck(coldStore, written[index], true); err != nil {
+			t.Fatalf("coldStore.GetBlobByPackTime(%d): %v", index, err)
+		}
+	}
+}
+
+func TestStore_OpenLocalPackRemoveLocalOnlyRestoresShared(t *testing.T) {
+	ctx := t.Context()
+	store := NewStore(newTestMemoryBackend(), DefaultLargeBlobThreshold)
+	shared, openOnly := []byte("shared-payload"), []byte("open-only-payload")
+	if err := store.PutBlobs(ctx, "vol-open-remove", time.Date(2026, 12, 20, 11, 0, 0, 0, time.UTC), map[string]ByteStream{
+		fmt.Sprintf("%x", sha256.Sum256(shared)): NewByteStreamFromBytes(shared),
+	}); err != nil {
+		t.Fatalf("PutBlobs: %v", err)
+	}
+
+	openPack, err := NewIncrementalPack(ctx, filepath.Join(t.TempDir(), "open.pack"), 4)
+	if err != nil {
+		t.Fatalf("NewIncrementalPack: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := openPack.Close(); closeErr != nil {
+			t.Errorf("openPack.Close: %v", closeErr)
+		}
+	})
+	const openKey = "local/vol-open-remove/pack-1.pack"
+	store.RegisterOpenLocalPack(openKey, openPack)
+	sharedEntry, err := openPack.Append(ctx, shared)
+	if err != nil {
+		t.Fatalf("Append(shared): %v", err)
+	}
+	openOnlyEntry, err := openPack.Append(ctx, openOnly)
+	if err != nil {
+		t.Fatalf("Append(openOnly): %v", err)
+	}
+	store.RegisterOpenPackEntry(openKey, sharedEntry)
+	store.RegisterOpenPackEntry(openKey, openOnlyEntry)
+	store.RemoveLocalOnlyPack(openKey)
+
+	if _, err := store.GetBlob(ctx, openOnlyEntry.SHA256Hex()); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetBlob(openOnly) = %v, want ErrNotFound", err)
+	}
+	stream, err := store.GetBlob(ctx, sharedEntry.SHA256Hex())
+	if err != nil {
+		t.Fatalf("GetBlob(shared): %v", err)
+	}
+	got, readErr := io.ReadAll(stream)
+	if closeErr := stream.Close(); readErr != nil || closeErr != nil || !bytes.Equal(got, shared) {
+		t.Fatalf("GetBlob(shared) mismatch: read=%v close=%v got=%q", readErr, closeErr, got)
+	}
+}
