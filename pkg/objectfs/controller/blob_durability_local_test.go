@@ -853,9 +853,9 @@ func TestBlobDurabilityLocal_FlushToBackendWaitsForUploads(t *testing.T) {
 	assertReadFileMatches(t, ctx, server2, volumeID, inodeID, payload)
 }
 
-func TestBlobDurabilityNone_CreateSnapshotRejected(t *testing.T) {
+func TestBlobDurabilityNone_FlushAllSkipsSnapshotAndUpload(t *testing.T) {
 	ctx := t.Context()
-	const volumeID = "vol-none-no-snapshot"
+	const volumeID = "vol-none-no-flush-snapshot"
 
 	backend := NewMemoryBackend()
 	server := NewTestServer(t, backend)
@@ -877,21 +877,14 @@ func TestBlobDurabilityNone_CreateSnapshotRejected(t *testing.T) {
 	payload := makeIncompressiblePayload(128*1024, 500)
 	createWriteAndFsyncFile(t, ctx, server, volumeID, "/ephemeral.bin", payload)
 
-	if _, err := server.CreateSnapshot(ctx, &pb.CreateSnapshotRequest{
-		VolumeId: volumeID,
-		Name:     "snap-none",
-	}); status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("Server.CreateSnapshot on NONE volume code = %v, want FailedPrecondition (err=%v)", status.Code(err), err)
-	}
-
-	if _, err := volume.CreateSnapshot(ctx, "snap-none"); !errors.Is(err, ErrSnapshotUnsupported) || !errors.Is(err, syscall.ENOTSUP) {
-		t.Fatalf("Volume.CreateSnapshot on NONE volume err = %v, want wrapping ErrSnapshotUnsupported and ENOTSUP", err)
-	}
-
-	// FlushAll / FlushToBackend must succeed on NONE volumes without publishing
-	// snapshots referencing local-only packs.
+	// FlushAll / FlushToBackend must succeed on NONE volumes without uploading
+	// local packs or publishing periodic snapshots.
 	if err := server.FlushAll(ctx); err != nil {
 		t.Fatalf("FlushAll on NONE volume failed: %v", err)
+	}
+
+	if packCount := countVolumePacksInBackend(t, ctx, backend, volumeID); packCount != 0 {
+		t.Fatalf("backend pack count after FlushAll on NONE volume = %d, want 0", packCount)
 	}
 
 	pointers, err := volume.ListSnapshots(ctx)

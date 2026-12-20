@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
@@ -425,4 +426,257 @@ func TestBlobDurabilityNone_DeleteVolumePreservesSharedDurableBlob(t *testing.T)
 	if status.Code(err) != codes.NotFound {
 		t.Fatalf("GetBlob(unique) code = %v, want NotFound (err=%v)", status.Code(err), err)
 	}
+}
+
+func TestBlobDurabilityNone_CreateSnapshotUploadsAndRestores(t *testing.T) {
+	ctx := t.Context()
+	const volumeID = "vol-none-snapshot"
+	const cloneVolumeID = "vol-none-snapshot-clone"
+
+	backend := NewMemoryBackend()
+	server1 := NewTestServer(t, backend, WithServerMetadataDir(t.TempDir()))
+	csiController := NewCSIController(server1)
+	if _, err := csiController.CreateVolume(ctx, &csi.CreateVolumeRequest{
+		Name: volumeID,
+		VolumeCapabilities: []*csi.VolumeCapability{
+			{AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER}},
+		},
+		Parameters: map[string]string{"blob-durability": "none"},
+	}); err != nil {
+		t.Fatalf("CreateVolume(none) failed: %v", err)
+	}
+	volume1, err := server1.getOrCreateVolume(ctx, volumeID)
+	if err != nil {
+		t.Fatalf("getOrCreateVolume failed: %v", err)
+	}
+	// Lower maxPackBytes so multi-chunk writes trigger eager async sealing
+	// (sealNonePackAsyncLocked) alongside an open local pack.
+	volume1.stagingMu.Lock()
+	volume1.limits.maxPackBytes = 128 * 1024
+	volume1.stagingMu.Unlock()
+
+	inlinePayload := []byte("inline snapshot data")
+	if createResp, err := testCreateFile(ctx, server1, volumeID, "/inline.txt", 0644, inlinePayload, 0, 0); err != nil || createResp.GetError() != 0 {
+		t.Fatalf("CreateFile(/inline.txt) failed: err=%v code=%d", err, createResp.GetError())
+	}
+
+	putBlobsPayload := makeIncompressiblePayload(96*1024, 610)
+	if createResp, err := testCreateFile(ctx, server1, volumeID, "/putblobs.bin", 0644, putBlobsPayload, 0, 0); err != nil || createResp.GetError() != 0 {
+		t.Fatalf("CreateFile(/putblobs.bin) failed: err=%v code=%d", err, createResp.GetError())
+	}
+
+	// Write enough incompressible chunks without calling Fsync so both an eagerly
+	// sealed pack (async) and an open local pack hold live data before CreateSnapshot.
+	openPackPayload := makeIncompressiblePayload(256*1024, 620)
+	openFileResp, err := testCreateFile(ctx, server1, volumeID, "/openpack.bin", 0644, nil, 0, 0)
+	if err != nil || openFileResp.GetError() != 0 {
+		t.Fatalf("CreateFile(/openpack.bin) failed: err=%v code=%d", err, openFileResp.GetError())
+	}
+	openFileInode := openFileResp.GetAttr().GetInode().GetIno()
+	if writeResp, err := server1.WriteFile(ctx, &pb.WriteFileRequest{
+		VolumeId: volumeID,
+		Inode:    openFileInode,
+		Offset:   0,
+		Data:     openPackPayload,
+	}); err != nil || writeResp.GetError() != 0 {
+		t.Fatalf("WriteFile(/openpack.bin) failed: err=%v code=%d", err, writeResp.GetError())
+	}
+
+	// Normal writes must not upload any packs to object storage before CreateSnapshot.
+	if packCount := countVolumePacksInBackend(t, ctx, backend, volumeID); packCount != 0 {
+		t.Fatalf("backend pack count before CreateSnapshot = %d, want 0", packCount)
+	}
+
+	snapResp, err := server1.CreateSnapshot(ctx, &pb.CreateSnapshotRequest{
+		VolumeId: volumeID,
+		Name:     "snap-1",
+	})
+	if err != nil {
+		t.Fatalf("CreateSnapshot(snap-1) failed: %v", err)
+	}
+	if snapResp.GetSnapshotName() != "snap-1" {
+		t.Fatalf("CreateSnapshot name = %q, want %q", snapResp.GetSnapshotName(), "snap-1")
+	}
+
+	uploadedPacksAfterSnap1 := countVolumePacksInBackend(t, ctx, backend, volumeID)
+	if uploadedPacksAfterSnap1 < 2 {
+		t.Fatalf("backend pack count after CreateSnapshot = %d, want >= 2", uploadedPacksAfterSnap1)
+	}
+	if server1.Stats().LocalPackCacheBytes <= 0 {
+		t.Fatal("expected uploaded snapshot packs to be tracked in LocalPackCacheBytes")
+	}
+
+	// A second snapshot with no new writes must not re-upload already-uploaded packs.
+	if _, err := server1.CreateSnapshot(ctx, &pb.CreateSnapshotRequest{
+		VolumeId: volumeID,
+		Name:     "snap-2",
+	}); err != nil {
+		t.Fatalf("CreateSnapshot(snap-2) failed: %v", err)
+	}
+	if packCount := countVolumePacksInBackend(t, ctx, backend, volumeID); packCount != uploadedPacksAfterSnap1 {
+		t.Fatalf("backend pack count after second snapshot without writes = %d, want %d", packCount, uploadedPacksAfterSnap1)
+	}
+
+	// Post-snapshot writes remain local-only even across Fsync and FlushAll.
+	postSnapPayload := makeIncompressiblePayload(96*1024, 630)
+	postSnapInode := createWriteAndFsyncFile(t, ctx, server1, volumeID, "/after-snap.bin", postSnapPayload)
+	if err := server1.FlushAll(ctx); err != nil {
+		t.Fatalf("FlushAll after snapshot failed: %v", err)
+	}
+	if packCount := countVolumePacksInBackend(t, ctx, backend, volumeID); packCount != uploadedPacksAfterSnap1 {
+		t.Fatalf("backend pack count after post-snapshot Fsync+FlushAll = %d, want %d", packCount, uploadedPacksAfterSnap1)
+	}
+
+	// Pack cache eviction may evict uploaded snapshot packs (backed by object
+	// storage) while keeping un-uploaded post-snapshot packLocalOnly packs intact.
+	setLocalPackCacheTargetBytesForTest(server1, 1)
+	server1.runPackCacheEvictionPass(ctx)
+	if got := server1.Stats().LocalPackCacheBytes; got != 0 {
+		t.Fatalf("LocalPackCacheBytes after eviction pass = %d, want 0", got)
+	}
+	assertReadFileMatches(t, ctx, server1, volumeID, openFileInode, openPackPayload)
+	assertReadFileMatches(t, ctx, server1, volumeID, postSnapInode, postSnapPayload)
+
+	// Overwrite /openpack.bin and verify RestoreSnapshot restores snap-1 bytes from object storage.
+	overwrittenPayload := makeIncompressiblePayload(64*1024, 640)
+	if writeResp, err := server1.WriteFile(ctx, &pb.WriteFileRequest{
+		VolumeId: volumeID,
+		Inode:    openFileInode,
+		Offset:   0,
+		Data:     overwrittenPayload,
+	}); err != nil || writeResp.GetError() != 0 {
+		t.Fatalf("overwrite WriteFile(/openpack.bin) failed: err=%v code=%d", err, writeResp.GetError())
+	}
+	if _, err := server1.RestoreSnapshot(ctx, &pb.RestoreSnapshotRequest{
+		VolumeId:     volumeID,
+		SnapshotName: "snap-1",
+	}); err != nil {
+		t.Fatalf("RestoreSnapshot(snap-1) failed: %v", err)
+	}
+	assertReadFileMatches(t, ctx, server1, volumeID, openFileInode, openPackPayload)
+
+	if err := server1.Close(); err != nil {
+		t.Fatalf("server1.Close failed: %v", err)
+	}
+
+	// Open a fresh controller with an empty local metadata directory so all
+	// metadata and blobs must come from object storage.
+	server2 := NewTestServer(t, backend, WithServerMetadataDir(t.TempDir()))
+	if err := server2.CreateVolumeFromSnapshot(ctx, cloneVolumeID, volumeID, "snap-1"); err != nil {
+		t.Fatalf("CreateVolumeFromSnapshot failed: %v", err)
+	}
+
+	verifyFile := func(targetVolume, filePath string, want []byte) {
+		t.Helper()
+		readResp, err := testReadFile(ctx, server2, targetVolume, filePath, 0, int64(len(want))+1024)
+		if err != nil || readResp.GetError() != 0 {
+			t.Fatalf("ReadFile(%s, %s) failed: err=%v code=%d", targetVolume, filePath, err, readResp.GetError())
+		}
+		if !bytes.Equal(readResp.GetData(), want) {
+			t.Fatalf("ReadFile(%s, %s) mismatch: got %d bytes, want %d bytes", targetVolume, filePath, len(readResp.GetData()), len(want))
+		}
+	}
+
+	verifyFile(cloneVolumeID, "/inline.txt", inlinePayload)
+	verifyFile(cloneVolumeID, "/putblobs.bin", putBlobsPayload)
+	verifyFile(cloneVolumeID, "/openpack.bin", openPackPayload)
+
+	verifyFile(volumeID, "/inline.txt", inlinePayload)
+	verifyFile(volumeID, "/putblobs.bin", putBlobsPayload)
+	verifyFile(volumeID, "/openpack.bin", openPackPayload)
+}
+
+func TestBlobDurabilityNone_CreateSnapshotUploadCancelAndRetry(t *testing.T) {
+	ctx := t.Context()
+	const volumeID = "vol-none-snapshot-retry"
+
+	backend := newBlockingPackPutBackend()
+	defer backend.unblockPackPuts()
+	server1 := NewTestServer(t, backend, WithServerMetadataDir(t.TempDir()))
+	csiController := NewCSIController(server1)
+	if _, err := csiController.CreateVolume(ctx, &csi.CreateVolumeRequest{
+		Name: volumeID,
+		VolumeCapabilities: []*csi.VolumeCapability{
+			{AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER}},
+		},
+		Parameters: map[string]string{"blob-durability": "none"},
+	}); err != nil {
+		t.Fatalf("CreateVolume(none) failed: %v", err)
+	}
+	volume1, err := server1.getOrCreateVolume(ctx, volumeID)
+	if err != nil {
+		t.Fatalf("getOrCreateVolume failed: %v", err)
+	}
+
+	payload := makeIncompressiblePayload(128*1024, 650)
+	createResp, err := testCreateFile(ctx, server1, volumeID, "/retry.bin", 0644, nil, 0, 0)
+	if err != nil || createResp.GetError() != 0 {
+		t.Fatalf("CreateFile failed: err=%v code=%d", err, createResp.GetError())
+	}
+	inodeID := createResp.GetAttr().GetInode().GetIno()
+	if writeResp, err := server1.WriteFile(ctx, &pb.WriteFileRequest{
+		VolumeId: volumeID,
+		Inode:    inodeID,
+		Offset:   0,
+		Data:     payload,
+	}); err != nil || writeResp.GetError() != 0 {
+		t.Fatalf("WriteFile failed: err=%v code=%d", err, writeResp.GetError())
+	}
+
+	backend.blockPackPuts()
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancelDone := make(chan error, 1)
+	go func() {
+		_, snapErr := volume1.CreateSnapshot(cancelCtx, "snap-retry")
+		cancelDone <- snapErr
+	}()
+
+	backend.waitForPackPutEntered(t)
+	snapshotPrefix := "streams/" + volume1.StreamID().String() + "/snapshots/"
+	for entry, listErr := range backend.ListObjects(ctx, "", snapshotPrefix) {
+		if listErr != nil {
+			t.Fatalf("ListObjects(%q) failed: %v", snapshotPrefix, listErr)
+		}
+		t.Fatalf("snapshot object %q published before pack upload completed", entry.Key)
+	}
+
+	cancel()
+	select {
+	case snapErr := <-cancelDone:
+		if !errors.Is(snapErr, context.Canceled) {
+			t.Fatalf("cancelled CreateSnapshot err = %v, want wrapping context.Canceled", snapErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for cancelled CreateSnapshot to return")
+	}
+
+	if got := server1.Stats().LocalPackCacheBytes; got != 0 {
+		t.Fatalf("LocalPackCacheBytes after failed CreateSnapshot = %d, want 0", got)
+	}
+	pointers, err := volume1.ListSnapshots(ctx)
+	if err != nil {
+		t.Fatalf("ListSnapshots failed: %v", err)
+	}
+	if len(pointers) != 0 {
+		t.Fatalf("ListSnapshots count after cancelled CreateSnapshot = %d, want 0", len(pointers))
+	}
+	// The file must remain readable locally after the cancelled snapshot attempt.
+	assertReadFileMatches(t, ctx, server1, volumeID, inodeID, payload)
+
+	// Unblock uploads and retry CreateSnapshot with the same name.
+	backend.unblockPackPuts()
+	if snapName, err := volume1.CreateSnapshot(ctx, "snap-retry"); err != nil {
+		t.Fatalf("retry CreateSnapshot(snap-retry) failed: %v", err)
+	} else if snapName != "snap-retry" {
+		t.Fatalf("retry CreateSnapshot name = %q, want %q", snapName, "snap-retry")
+	}
+	if packCount := countVolumePacksInBackend(t, ctx, backend, volumeID); packCount != 1 {
+		t.Fatalf("backend pack count after retry CreateSnapshot = %d, want 1", packCount)
+	}
+	if err := server1.Close(); err != nil {
+		t.Fatalf("server1.Close failed: %v", err)
+	}
+
+	server2 := NewTestServer(t, backend, WithServerMetadataDir(t.TempDir()))
+	assertReadFileMatches(t, ctx, server2, volumeID, inodeID, payload)
 }

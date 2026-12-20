@@ -89,7 +89,7 @@ An explicit durability barrier (`fsync(2)` / `fdatasync(2)` issuing a blocking `
 Per-volume policy (`BlobDurability` in `proto/objectfs.proto`, StorageClass parameter `blob-durability`) controlling where file data blobs must be stored before metadata rows may reference them:
 - **`object-store`** *(default, `BLOB_DURABILITY_OBJECT_STORE`)*: blobs and packfiles must be uploaded to cloud object storage before metadata rows reference them.
 - **`local`** (`BLOB_DURABILITY_LOCAL`): sealed packfiles are fsynced to the controller's local disk first so non-fsync syncs (such as close or periodic sync) return quickly while uploading to object storage in the background; explicit client `Fsync`, snapshot publication (`CreateSnapshot` / `FlushToBackend`), and graceful `Volume.Stop` wait for pending local pack uploads to finish in object storage.
-- **`none`** (`BLOB_DURABILITY_NONE`): blobs stay on the controller's local disk only and are never uploaded to object storage (for ephemeral/scratch workloads; `CreateSnapshot` is rejected as unsupported).
+- **`none`** (`BLOB_DURABILITY_NONE`): blobs stay on the controller's local disk during normal writes and `Fsync`, and periodic snapshot publishing (`FlushToBackend`) is skipped; explicit `CreateSnapshot` seals any open local pack and uploads pending local packs to object storage so the published snapshot is self-contained.
 
 ### Metadata durability
 Per-volume policy (`MetadataDurability` in `proto/objectfs.proto`, StorageClass parameter `metadata-durability`) controlling whether individual mutating metadata RPCs wait for WAL durability:
