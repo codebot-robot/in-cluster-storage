@@ -295,7 +295,7 @@ func TestReplayOperations(t *testing.T) {
 	}
 
 	// Replay
-	if _, err := ReplayOperations(ctx, client, volumeID, ops); err != nil {
+	if _, err := ReplayOperations(ctx, client, volumeID, ops, 0); err != nil {
 		t.Fatalf("ReplayOperations failed: %v", err)
 	}
 
@@ -1537,7 +1537,7 @@ func TestUnpublishExclusiveLocal_ReplayFailurePreservesHoldUntilRetrySucceeds(t 
 	defer renewCancel()
 
 	// Start background renew ticker
-	driver.startExclusiveLocalSync(syncCtx, &syncWg, renewCtx, &renewWg, client, volumeID, volumeDir, mountID, 0)
+	driver.startExclusiveLocalSync(syncCtx, &syncWg, renewCtx, &renewWg, client, volumeID, volumeDir, mountID, 0, 0)
 
 	mountInfo := &activeMount{
 		volumeID:    volumeID,
@@ -1887,6 +1887,7 @@ func TestMountMetadata_SaveLoadAndLegacyFallback(t *testing.T) {
 			VolumeID:           "vol-json",
 			TargetPath:         "/var/lib/kubelet/pods/p1/mount",
 			CheckpointInterval: 15 * time.Second,
+			HoldGeneration:     42,
 		}
 		if err := saveMountMetadata(ctx, volumeDirectory, want); err != nil {
 			t.Fatalf("saveMountMetadata failed: %v", err)
@@ -1941,6 +1942,7 @@ func TestMountMetadata_SaveLoadAndLegacyFallback(t *testing.T) {
 			VolumeID:           "vol-legacy",
 			TargetPath:         "/var/lib/kubelet/pods/p2/mount",
 			CheckpointInterval: 30 * time.Second,
+			HoldGeneration:     0,
 		}
 		if got != want {
 			t.Fatalf("loaded legacy metadata = %+v, want %+v", got, want)
@@ -2088,6 +2090,21 @@ func TestReadoptExclusiveLocalMounts_MountJSONAndLegacy(t *testing.T) {
 			if holdResponse.GetHold() == nil || holdResponse.GetHold().GetNodeId() != driver.nodeID {
 				t.Fatalf("expected active hold for node %q, got %v", driver.nodeID, holdResponse.GetHold())
 			}
+			wantGeneration := holdResponse.GetHold().GetGeneration()
+			if wantGeneration == 0 {
+				t.Fatalf("expected non-zero hold generation from controller, got 0")
+			}
+			persistedMetadata, found, err := loadMountMetadata(ctx, volumeDirectory)
+			if err != nil || !found || persistedMetadata.HoldGeneration != wantGeneration {
+				t.Fatalf("persisted mount.json after re-adoption = (%+v, found=%v, err=%v), want HoldGeneration=%d",
+					persistedMetadata, found, err, wantGeneration)
+			}
+			driver.mu.Lock()
+			adoptedGeneration := driver.mounts[targetPath].holdGeneration
+			driver.mu.Unlock()
+			if adoptedGeneration != wantGeneration {
+				t.Fatalf("activeMount.holdGeneration = %d, want %d", adoptedGeneration, wantGeneration)
+			}
 
 			// Verify periodic checkpoint loop was restarted with the persisted checkpoint interval.
 			deadline := time.Now().Add(5 * time.Second)
@@ -2126,7 +2143,7 @@ func TestCommitUpper_IncrementalAndLeftoverRecovery(t *testing.T) {
 	}
 
 	// First commit creates nested/ and nested/first.txt and persists checkpoint.json.
-	if _, err := commitUpper(ctx, driver.client, volumeID, volumeDirectory); err != nil {
+	if _, err := commitUpper(ctx, driver.client, volumeID, volumeDirectory, 0); err != nil {
 		t.Fatalf("first commitUpper failed: %v", err)
 	}
 
@@ -2197,4 +2214,123 @@ func TestCommitUpper_IncrementalAndLeftoverRecovery(t *testing.T) {
 			t.Fatalf("ReadFile %s = %q, want %q", wantFile.name, readResponse.GetData(), wantFile.content)
 		}
 	}
+}
+
+type holdGenerationRecorder struct {
+	mu                 sync.Mutex
+	acquiredGeneration uint64
+	sent               map[string][]uint64
+}
+
+func startHoldGenerationRecorder(t *testing.T) (pb.ObjectFSControllerClient, *holdGenerationRecorder) {
+	t.Helper()
+	recorder := &holdGenerationRecorder{sent: make(map[string][]uint64)}
+	client, _ := startRetryFaultController(t, grpc.WithUnaryInterceptor(func(
+		callCtx context.Context, method string, request, reply any,
+		connection *grpc.ClientConn, invoker grpc.UnaryInvoker, options ...grpc.CallOption,
+	) error {
+		err := invoker(callCtx, method, request, reply, connection, options...)
+		recorder.mu.Lock()
+		defer recorder.mu.Unlock()
+		if acquireResponse, ok := reply.(*pb.AcquireExclusiveResponse); ok && err == nil {
+			recorder.acquiredGeneration = acquireResponse.GetHold().GetGeneration()
+		}
+		if withGeneration, ok := request.(interface{ GetHoldGeneration() uint64 }); ok {
+			name := method[strings.LastIndex(method, "/")+1:]
+			recorder.sent[name] = append(recorder.sent[name], withGeneration.GetHoldGeneration())
+		}
+		return err
+	}))
+	return client, recorder
+}
+
+func (r *holdGenerationRecorder) assertAll(t *testing.T, wantGeneration uint64, methods ...string) {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, method := range methods {
+		generations := r.sent[method]
+		if len(generations) == 0 {
+			t.Errorf("expected RPC %s to be called", method)
+			continue
+		}
+		for _, generation := range generations {
+			if generation != wantGeneration {
+				t.Errorf("RPC %s sent hold_generation=%d, want %d", method, generation, wantGeneration)
+			}
+		}
+	}
+}
+
+func TestExclusiveLocal_HoldGenerationRecordedAndSent(t *testing.T) {
+	ctx := t.Context()
+	client, recorder := startHoldGenerationRecorder(t)
+
+	const volumeID = "hold-generation-vol"
+	cacheDirectory := t.TempDir()
+	targetPath := filepath.Join(t.TempDir(), "target")
+	driver := &objectFSDriver{
+		nodeID:   "node-1",
+		cacheDir: cacheDirectory,
+		client:   client,
+		mounts:   make(map[string]*activeMount),
+	}
+	t.Cleanup(func() {
+		if closeErr := driver.Close(); closeErr != nil {
+			t.Errorf("driver.Close: %v", closeErr)
+		}
+	})
+
+	_, publishErr := driver.NodePublishVolume(ctx, newExclusiveLocalPublishRequest(volumeID, targetPath))
+	if publishErr != nil && !strings.Contains(publishErr.Error(), "operation not permitted") && !strings.Contains(publishErr.Error(), "permission denied") {
+		t.Fatalf("NodePublishVolume failed unexpectedly: %v", publishErr)
+	}
+
+	recorder.mu.Lock()
+	wantGeneration := recorder.acquiredGeneration
+	recorder.mu.Unlock()
+	if wantGeneration == 0 {
+		t.Fatal("expected AcquireExclusive to return non-zero generation")
+	}
+
+	volumeDirectory := filepath.Join(cacheDirectory, volumeID)
+	metadata, found, err := loadMountMetadata(ctx, volumeDirectory)
+	if err != nil || !found || metadata.HoldGeneration != wantGeneration {
+		t.Fatalf("mount.json after publish = (%+v, found=%v, err=%v), want HoldGeneration=%d",
+			metadata, found, err, wantGeneration)
+	}
+	if err := os.WriteFile(filepath.Join(volumeDirectory, "upper", "data.txt"), []byte("payload"), 0644); err != nil {
+		t.Fatalf("WriteFile upper data.txt: %v", err)
+	}
+
+	if publishErr != nil {
+		if removeErr := os.Remove(targetPath); removeErr != nil && !os.IsNotExist(removeErr) {
+			t.Fatalf("remove unmounted targetPath: %v", removeErr)
+		}
+		recorder.assertAll(t, wantGeneration, "ReleaseExclusive")
+		recorder.mu.Lock()
+		recorder.sent = make(map[string][]uint64)
+		recorder.mu.Unlock()
+		reacquireResponse, reacquireErr := client.AcquireExclusive(ctx, &pb.AcquireExclusiveRequest{
+			VolumeId: volumeID,
+			NodeId:   driver.nodeID,
+			MountId:  targetPath,
+		})
+		if reacquireErr != nil {
+			t.Fatalf("re-acquire exclusive hold: %v", reacquireErr)
+		}
+		wantGeneration = reacquireResponse.GetHold().GetGeneration()
+		metadata.HoldGeneration = wantGeneration
+		if err := saveMountMetadata(ctx, volumeDirectory, metadata); err != nil {
+			t.Fatalf("saveMountMetadata: %v", err)
+		}
+	}
+
+	if _, err := driver.NodeUnpublishVolume(ctx, &csi.NodeUnpublishVolumeRequest{
+		VolumeId:   volumeID,
+		TargetPath: targetPath,
+	}); err != nil {
+		t.Fatalf("NodeUnpublishVolume failed: %v", err)
+	}
+	recorder.assertAll(t, wantGeneration, "RenewExclusive", "CreateFile", "Fsync", "ReleaseExclusive")
 }

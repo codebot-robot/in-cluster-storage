@@ -197,16 +197,17 @@ func parseEndpoint(endpoint string) (string, string, error) {
 }
 
 type activeMount struct {
-	server      *gofuse.Server
-	rawFS       *objectfuse.ObjectFS
-	cancelFunc  context.CancelFunc
-	syncWg      *sync.WaitGroup
-	renewCancel context.CancelFunc
-	renewWg     *sync.WaitGroup
-	volumeID    string
-	mode        string
-	volumeDir   string
-	mountID     string
+	server         *gofuse.Server
+	rawFS          *objectfuse.ObjectFS
+	cancelFunc     context.CancelFunc
+	syncWg         *sync.WaitGroup
+	renewCancel    context.CancelFunc
+	renewWg        *sync.WaitGroup
+	volumeID       string
+	mode           string
+	volumeDir      string
+	mountID        string
+	holdGeneration uint64
 
 	// consistencyMode and writeMode record the published modes for tests verifying re-attach.
 	consistencyMode pb.ConsistencyMode

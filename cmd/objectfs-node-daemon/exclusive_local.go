@@ -57,6 +57,7 @@ type mountMetadata struct {
 	VolumeID           string
 	TargetPath         string
 	CheckpointInterval time.Duration
+	HoldGeneration     uint64
 }
 
 type mountMetadataRecord struct {
@@ -64,6 +65,7 @@ type mountMetadataRecord struct {
 	VolumeID           string `json:"volume_id,omitempty"`
 	TargetPath         string `json:"target_path,omitempty"`
 	CheckpointInterval string `json:"checkpoint_interval,omitempty"`
+	HoldGeneration     uint64 `json:"hold_generation,omitempty"`
 }
 
 func saveMountMetadata(ctx context.Context, volumeDirectory string, metadata mountMetadata) error {
@@ -72,6 +74,7 @@ func saveMountMetadata(ctx context.Context, volumeDirectory string, metadata mou
 		VolumeID:           metadata.VolumeID,
 		TargetPath:         metadata.TargetPath,
 		CheckpointInterval: metadata.CheckpointInterval.String(),
+		HoldGeneration:     metadata.HoldGeneration,
 	}
 	data, err := json.MarshalIndent(record, "", "  ")
 	if err != nil {
@@ -117,6 +120,7 @@ func loadMountMetadata(ctx context.Context, volumeDirectory string) (mountMetada
 			VolumeID:           strings.TrimSpace(record.VolumeID),
 			TargetPath:         strings.TrimSpace(record.TargetPath),
 			CheckpointInterval: parseCheckpointInterval(ctx, strings.TrimSpace(record.CheckpointInterval)),
+			HoldGeneration:     record.HoldGeneration,
 		}, true, nil
 	}
 	if !os.IsNotExist(err) {
@@ -301,8 +305,10 @@ func (d *objectFSDriver) publishExclusiveLocal(ctx context.Context, req *csi.Nod
 		}
 		return nil, fmt.Errorf("failed to acquire exclusive hold for volume %s: %w", volumeID, err)
 	}
+	holdGeneration := acqResp.GetHold().GetGeneration()
 	log.Info("acquired exclusive hold",
-		"node", d.nodeID, "mount", mountID, "leaseExpiry", acqResp.GetHold().GetLeaseExpiry().AsTime().Format(time.RFC3339))
+		"node", d.nodeID, "mount", mountID, "generation", holdGeneration,
+		"leaseExpiry", acqResp.GetHold().GetLeaseExpiry().AsTime().Format(time.RFC3339))
 
 	var publishSuccess bool
 	defer func() {
@@ -310,9 +316,10 @@ func (d *objectFSDriver) publishExclusiveLocal(ctx context.Context, req *csi.Nod
 			relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer relCancel()
 			releaseRequest := &pb.ReleaseExclusiveRequest{
-				VolumeId: volumeID,
-				NodeId:   d.nodeID,
-				MountId:  mountID,
+				VolumeId:       volumeID,
+				NodeId:         d.nodeID,
+				MountId:        mountID,
+				HoldGeneration: holdGeneration,
 			}
 			if _, relErr := grpcutil.Retry(relCtx, func(ctx context.Context) (*pb.ReleaseExclusiveResponse, error) {
 				return client.ReleaseExclusive(ctx, releaseRequest)
@@ -327,7 +334,7 @@ func (d *objectFSDriver) publishExclusiveLocal(ctx context.Context, req *csi.Nod
 		return nil, fmt.Errorf("failed to inspect upper directory at %s: %w", upperPath, err)
 	} else if hasLeftover {
 		log.Info("found non-empty upper directory from previous uncommitted session, replaying checkpoint first", "path", upperPath)
-		if _, commitErr := commitUpper(ctx, client, volumeID, volumeDir); commitErr != nil {
+		if _, commitErr := commitUpper(ctx, client, volumeID, volumeDir, holdGeneration); commitErr != nil {
 			// On failure, leave upper intact and fail publish naming upperPath
 			return nil, fmt.Errorf("failed to recover and commit leftover upper layer from previous session at %s: %w", upperPath, commitErr)
 		}
@@ -363,6 +370,7 @@ func (d *objectFSDriver) publishExclusiveLocal(ctx context.Context, req *csi.Nod
 		VolumeID:           volumeID,
 		TargetPath:         targetPath,
 		CheckpointInterval: checkpointInterval,
+		HoldGeneration:     holdGeneration,
 	}); err != nil {
 		return nil, fmt.Errorf("failed to write mount metadata: %w", err)
 	}
@@ -389,7 +397,7 @@ func (d *objectFSDriver) publishExclusiveLocal(ctx context.Context, req *csi.Nod
 		}
 	}
 
-	d.registerExclusiveLocalMount(client, volumeID, targetPath, volumeDir, mountID, checkpointInterval)
+	d.registerExclusiveLocalMount(client, volumeID, targetPath, volumeDir, mountID, checkpointInterval, holdGeneration)
 	publishSuccess = true
 
 	log.Info("successfully mounted ObjectFS exclusive-local volume", "target", targetPath)
@@ -400,13 +408,14 @@ func (d *objectFSDriver) registerExclusiveLocalMount(
 	client pb.ObjectFSControllerClient,
 	volumeID, targetPath, volumeDir, mountID string,
 	checkpointInterval time.Duration,
+	holdGeneration uint64,
 ) {
 	var syncWg sync.WaitGroup
 	mountLogger := scoped.Log(context.Background()).WithValues("volume", volumeID, "target", targetPath)
 	watchCtx, cancel := context.WithCancel(scoped.WithLog(context.Background(), mountLogger))
 	var renewWg sync.WaitGroup
 	renewCtx, renewCancel := context.WithCancel(scoped.WithLog(context.Background(), mountLogger))
-	d.startExclusiveLocalSync(watchCtx, &syncWg, renewCtx, &renewWg, client, volumeID, volumeDir, mountID, checkpointInterval)
+	d.startExclusiveLocalSync(watchCtx, &syncWg, renewCtx, &renewWg, client, volumeID, volumeDir, mountID, checkpointInterval, holdGeneration)
 
 	d.mu.Lock()
 	if old, ok := d.mounts[targetPath]; ok {
@@ -429,14 +438,15 @@ func (d *objectFSDriver) registerExclusiveLocalMount(
 		}
 	}
 	d.mounts[targetPath] = &activeMount{
-		volumeID:    volumeID,
-		mode:        volumemode.String(pb.VolumeMode_EXCLUSIVE_LOCAL),
-		volumeDir:   volumeDir,
-		mountID:     mountID,
-		cancelFunc:  cancel,
-		syncWg:      &syncWg,
-		renewCancel: renewCancel,
-		renewWg:     &renewWg,
+		volumeID:       volumeID,
+		mode:           volumemode.String(pb.VolumeMode_EXCLUSIVE_LOCAL),
+		volumeDir:      volumeDir,
+		mountID:        mountID,
+		holdGeneration: holdGeneration,
+		cancelFunc:     cancel,
+		syncWg:         &syncWg,
+		renewCancel:    renewCancel,
+		renewWg:        &renewWg,
 	}
 	d.mu.Unlock()
 }
@@ -538,11 +548,27 @@ func (d *objectFSDriver) readoptExclusiveLocalMounts(ctx context.Context) (err e
 			mountLogger.Info("failed to re-acquire exclusive hold at startup; adopting mount so renewal loop can re-establish hold", "err", acquireErr)
 		}
 
+		holdGeneration := metadata.HoldGeneration
+		if acquireErr == nil {
+			acquiredGeneration := acquireResponse.GetHold().GetGeneration()
+			if holdGeneration == 0 && acquiredGeneration != 0 {
+				holdGeneration = acquiredGeneration
+				metadata.HoldGeneration = holdGeneration
+				if metadata.VolumeID == "" {
+					metadata.VolumeID = volumeID
+				}
+				if saveErr := saveMountMetadata(mountCtx, volumeDir, metadata); saveErr != nil {
+					mountLogger.Error(saveErr, "failed to persist re-adopted hold generation in mount metadata", "generation", holdGeneration)
+				}
+			}
+		}
+
 		checkpointInterval := metadata.CheckpointInterval
-		d.registerExclusiveLocalMount(client, volumeID, targetPath, volumeDir, targetPath, checkpointInterval)
+		d.registerExclusiveLocalMount(client, volumeID, targetPath, volumeDir, targetPath, checkpointInterval, holdGeneration)
 		if acquireErr == nil {
 			mountLogger.Info("re-adopted exclusive-local mount",
 				"checkpointInterval", checkpointInterval,
+				"generation", holdGeneration,
 				"leaseExpiry", acquireResponse.GetHold().GetLeaseExpiry().AsTime().Format(time.RFC3339))
 		}
 	}
@@ -555,6 +581,7 @@ func (d *objectFSDriver) startExclusiveLocalSync(
 	client pb.ObjectFSControllerClient,
 	volumeID, volumeDir, mountID string,
 	interval time.Duration,
+	holdGeneration uint64,
 ) {
 	if mountID == "" {
 		mountID = filepath.Join(volumeDir, "mount")
@@ -564,7 +591,7 @@ func (d *objectFSDriver) startExclusiveLocalSync(
 	doCheckpoint := func(checkpointCtx context.Context) (uint64, error) {
 		checkpointMu.Lock()
 		defer checkpointMu.Unlock()
-		return commitUpper(checkpointCtx, client, volumeID, volumeDir)
+		return commitUpper(checkpointCtx, client, volumeID, volumeDir, holdGeneration)
 	}
 
 	// 1. Periodic interval checkpoint
@@ -680,9 +707,10 @@ func (d *objectFSDriver) startExclusiveLocalSync(
 				case <-ticker.C:
 					ctxTimeout, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 					renewRequest := &pb.RenewExclusiveRequest{
-						VolumeId: volumeID,
-						NodeId:   d.nodeID,
-						MountId:  mountID,
+						VolumeId:       volumeID,
+						NodeId:         d.nodeID,
+						MountId:        mountID,
+						HoldGeneration: holdGeneration,
 					}
 					resp, err := grpcutil.Retry(ctxTimeout, func(ctx context.Context) (*pb.RenewExclusiveResponse, error) {
 						return client.RenewExclusive(ctx, renewRequest)
@@ -712,8 +740,20 @@ func (d *objectFSDriver) unpublishExclusiveLocal(ctx context.Context, req *csi.N
 	log.Info("unpublishing ObjectFS exclusive-local volume", "target", targetPath)
 
 	mountID := targetPath
-	if mountInfo != nil && mountInfo.mountID != "" {
-		mountID = mountInfo.mountID
+	var holdGeneration uint64
+	if mountInfo != nil {
+		if mountInfo.mountID != "" {
+			mountID = mountInfo.mountID
+		}
+		holdGeneration = mountInfo.holdGeneration
+	}
+	if holdGeneration == 0 {
+		metadata, found, metadataErr := loadMountMetadata(ctx, volumeDir)
+		if metadataErr != nil {
+			log.Info("failed to load mount metadata during unpublish", "path", volumeDir, "err", metadataErr)
+		} else if found {
+			holdGeneration = metadata.HoldGeneration
+		}
 	}
 
 	client, err := d.getClient(ctx)
@@ -729,9 +769,10 @@ func (d *objectFSDriver) unpublishExclusiveLocal(ctx context.Context, req *csi.N
 	// Synchronously renew the hold at the top of unpublish so the lease is immediately fresh.
 	renewCtx, renewCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	renewRequest := &pb.RenewExclusiveRequest{
-		VolumeId: volumeID,
-		NodeId:   d.nodeID,
-		MountId:  mountID,
+		VolumeId:       volumeID,
+		NodeId:         d.nodeID,
+		MountId:        mountID,
+		HoldGeneration: holdGeneration,
 	}
 	if resp, renewErr := grpcutil.Retry(renewCtx, func(ctx context.Context) (*pb.RenewExclusiveResponse, error) {
 		return client.RenewExclusive(ctx, renewRequest)
@@ -766,7 +807,7 @@ func (d *objectFSDriver) unpublishExclusiveLocal(ctx context.Context, req *csi.N
 	}
 
 	// 4. Commit final unmount checkpoint from upper layer to controller
-	if _, err := commitUpper(ctx, client, volumeID, volumeDir); err != nil {
+	if _, err := commitUpper(ctx, client, volumeID, volumeDir, holdGeneration); err != nil {
 		log.Error(err, "failed to commit final checkpoint, leaving upper layer intact")
 		return nil, fmt.Errorf("final checkpoint commit failed: %w", err)
 	}
@@ -780,9 +821,10 @@ func (d *objectFSDriver) unpublishExclusiveLocal(ctx context.Context, req *csi.N
 	relCtx, relCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer relCancel()
 	releaseRequest := &pb.ReleaseExclusiveRequest{
-		VolumeId: volumeID,
-		NodeId:   d.nodeID,
-		MountId:  mountID,
+		VolumeId:       volumeID,
+		NodeId:         d.nodeID,
+		MountId:        mountID,
+		HoldGeneration: holdGeneration,
 	}
 	if _, relErr := grpcutil.Retry(relCtx, func(ctx context.Context) (*pb.ReleaseExclusiveResponse, error) {
 		return client.ReleaseExclusive(ctx, releaseRequest)
