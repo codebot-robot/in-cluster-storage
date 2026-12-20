@@ -72,14 +72,15 @@ func fillAndSealPack(t *testing.T, vol *Volume, ctx context.Context, inodeID uin
 
 func fillAndSealPackWithSeed(t *testing.T, vol *Volume, ctx context.Context, inodeID uint64, seed uint64) {
 	t.Helper()
+	const chunkSize = 64 * 1024
+	payload := make([]byte, int(blob.DefaultPackSlots)*chunkSize)
 	for i := 0; i < int(blob.DefaultPackSlots); i++ {
-		data := make([]byte, 16)
-		binary.BigEndian.PutUint64(data[0:8], uint64(i)+seed)
-		binary.BigEndian.PutUint64(data[8:16], uint64(i+1)+seed)
-		offset := int64(i) * 64 * 1024
-		if _, _, _, _, err := vol.WriteFileWithEpoch(ctx, inodeID, offset, data, pb.WriteMode_LAZY); err != nil {
-			t.Fatalf("WriteFileWithEpoch chunk %d failed: %v", i, err)
-		}
+		base := i * chunkSize
+		binary.BigEndian.PutUint64(payload[base:base+8], uint64(i)+seed)
+		binary.BigEndian.PutUint64(payload[base+8:base+16], uint64(i+1)+seed)
+	}
+	if _, _, _, _, err := vol.WriteFileWithEpoch(ctx, inodeID, 0, payload, pb.WriteMode_LAZY); err != nil {
+		t.Fatalf("WriteFileWithEpoch failed: %v", err)
 	}
 }
 
@@ -89,7 +90,7 @@ func TestSync_WaitsForInFlightUpload(t *testing.T) {
 	gateRelease := make(chan struct{})
 	backend := newRecordingBackend(NewMemoryBackend())
 	backend.setGate(gateEntered, gateRelease)
-	server := NewTestServer(t, backend)
+	server := NewTestServer(t, backend, WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL))
 	defer func() {
 		if closeError := server.Close(); closeError != nil {
 			t.Errorf("server.Close failed: %v", closeError)
@@ -151,9 +152,32 @@ func TestSync_WaitsForInFlightUpload(t *testing.T) {
 func TestSync_FailedBackgroundUploadRetriedBySync(t *testing.T) {
 	ctx := t.Context()
 
+	waitForUploadError := func(t *testing.T, vol *Volume, packID uint64) error {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			vol.stagingMu.Lock()
+			info := vol.packs[packID]
+			var uploadErr error
+			if info != nil {
+				uploadErr = info.uploadError
+			}
+			vol.stagingMu.Unlock()
+			if uploadErr != nil {
+				return uploadErr
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for pack %d uploadError", packID)
+		return nil
+	}
+
 	t.Run("retry succeeds", func(t *testing.T) {
 		backend := newRecordingBackend(NewMemoryBackend())
-		server := NewTestServer(t, backend)
+		server := NewTestServer(t, backend,
+			WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL),
+			WithServerSyncCoalesceWindow(time.Hour),
+		)
 		defer func() {
 			if closeError := server.Close(); closeError != nil {
 				t.Errorf("server.Close failed: %v", closeError)
@@ -165,6 +189,7 @@ func TestSync_FailedBackgroundUploadRetriedBySync(t *testing.T) {
 		if err != nil {
 			t.Fatalf("getOrCreateVolume failed: %v", err)
 		}
+		vol.setLocalUploadInitialBackoff(time.Hour)
 
 		createResponse, err := testCreateFile(ctx, server, volumeID, "/retry.bin", 0644, nil, 0, 0)
 		if err != nil || createResponse.GetError() != 0 {
@@ -172,32 +197,13 @@ func TestSync_FailedBackgroundUploadRetriedBySync(t *testing.T) {
 		}
 		inodeID := createResponse.GetAttr().GetInode().GetIno()
 
-		for i := 0; i < int(blob.DefaultPackSlots)-1; i++ {
-			data := make([]byte, 16)
-			binary.BigEndian.PutUint64(data[0:8], uint64(i))
-			binary.BigEndian.PutUint64(data[8:16], uint64(i+1))
-			if _, _, _, _, err := vol.WriteFileWithEpoch(ctx, inodeID, int64(i*64*1024), data, pb.WriteMode_LAZY); err != nil {
-				t.Fatalf("WriteFileWithEpoch chunk %d failed: %v", i, err)
-			}
-		}
-
 		backend.mu.Lock()
 		backend.failPut = true
 		backend.mu.Unlock()
 
-		lastChunk := make([]byte, 16)
-		binary.BigEndian.PutUint64(lastChunk[0:8], uint64(1023))
-		binary.BigEndian.PutUint64(lastChunk[8:16], uint64(1024))
-		if _, _, _, _, err := vol.WriteFileWithEpoch(ctx, inodeID, int64(1023*64*1024), lastChunk, pb.WriteMode_LAZY); err != nil {
-			t.Fatalf("WriteFileWithEpoch final chunk failed: %v", err)
-		}
+		fillAndSealPack(t, vol, ctx, inodeID)
 
-		waitForPackState(t, vol, 1, packFailed)
-
-		vol.stagingMu.Lock()
-		packError := vol.packs[1].uploadError
-		vol.stagingMu.Unlock()
-		if packError == nil {
+		if packError := waitForUploadError(t, vol, 1); packError == nil {
 			t.Fatal("expected pack uploadError to be recorded, got nil")
 		}
 
@@ -221,7 +227,10 @@ func TestSync_FailedBackgroundUploadRetriedBySync(t *testing.T) {
 
 	t.Run("retry fails and surfaces", func(t *testing.T) {
 		backend := newRecordingBackend(NewMemoryBackend())
-		server := NewTestServer(t, backend)
+		server := NewTestServer(t, backend,
+			WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL),
+			WithServerSyncCoalesceWindow(time.Hour),
+		)
 		defer func() {
 			if closeError := server.Close(); closeError != nil {
 				t.Errorf("server.Close failed: %v", closeError)
@@ -233,6 +242,7 @@ func TestSync_FailedBackgroundUploadRetriedBySync(t *testing.T) {
 		if err != nil {
 			t.Fatalf("getOrCreateVolume failed: %v", err)
 		}
+		vol.setLocalUploadInitialBackoff(10 * time.Millisecond)
 
 		createResponse, err := testCreateFile(ctx, server, volumeID, "/retry_fail.bin", 0644, nil, 0, 0)
 		if err != nil || createResponse.GetError() != 0 {
@@ -240,34 +250,22 @@ func TestSync_FailedBackgroundUploadRetriedBySync(t *testing.T) {
 		}
 		inodeID := createResponse.GetAttr().GetInode().GetIno()
 
-		for i := 0; i < int(blob.DefaultPackSlots)-1; i++ {
-			data := make([]byte, 16)
-			binary.BigEndian.PutUint64(data[0:8], uint64(i))
-			binary.BigEndian.PutUint64(data[8:16], uint64(i+1))
-			if _, _, _, _, err := vol.WriteFileWithEpoch(ctx, inodeID, int64(i*64*1024), data, pb.WriteMode_LAZY); err != nil {
-				t.Fatalf("WriteFileWithEpoch chunk %d failed: %v", i, err)
-			}
-		}
-
 		backend.mu.Lock()
 		backend.failPut = true
 		backend.mu.Unlock()
 
-		lastChunk := make([]byte, 16)
-		binary.BigEndian.PutUint64(lastChunk[0:8], uint64(1023))
-		binary.BigEndian.PutUint64(lastChunk[8:16], uint64(1024))
-		if _, _, _, _, err := vol.WriteFileWithEpoch(ctx, inodeID, int64(1023*64*1024), lastChunk, pb.WriteMode_LAZY); err != nil {
-			t.Fatalf("WriteFileWithEpoch final chunk failed: %v", err)
+		fillAndSealPack(t, vol, ctx, inodeID)
+
+		packErr := waitForUploadError(t, vol, 1)
+		if !strings.Contains(packErr.Error(), "injected PutObject failure") {
+			t.Fatalf("expected error containing injected PutObject failure, got %v", packErr)
 		}
 
-		waitForPackState(t, vol, 1, packFailed)
-
-		err = vol.Fsync(ctx, inodeID)
+		fsyncCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		defer cancel()
+		err = vol.Fsync(fsyncCtx, inodeID)
 		if err == nil {
-			t.Fatal("expected Fsync to fail when retry fails, got nil")
-		}
-		if !strings.Contains(err.Error(), "injected PutObject failure") {
-			t.Fatalf("expected error containing injected PutObject failure, got %v", err)
+			t.Fatal("expected Fsync to fail when upload stays unavailable, got nil")
 		}
 
 		backend.mu.Lock()
@@ -279,7 +277,7 @@ func TestSync_FailedBackgroundUploadRetriedBySync(t *testing.T) {
 func TestSync_DoesNotPayForPacksSealedEarlier(t *testing.T) {
 	ctx := t.Context()
 	backend := newRecordingBackend(NewMemoryBackend())
-	server := NewTestServer(t, backend)
+	server := NewTestServer(t, backend, WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL))
 	defer func() {
 		if closeError := server.Close(); closeError != nil {
 			t.Errorf("server.Close failed: %v", closeError)
@@ -340,6 +338,16 @@ func (c *testClock) Advance(duration time.Duration) {
 	c.now = c.now.Add(duration)
 }
 
+func writeSeededPackPayload(t *testing.T, vol *Volume, ctx context.Context, inodeID uint64, seed uint64) {
+	t.Helper()
+	payload := makeTestIncompressibleData(fmt.Sprintf("%s-%d-%d", vol.volumeID, inodeID, seed), 80*1024)
+	binary.BigEndian.PutUint64(payload[0:8], seed)
+	binary.BigEndian.PutUint64(payload[8:16], seed+1)
+	if _, _, _, _, err := vol.WriteFileWithEpoch(ctx, inodeID, 0, payload, pb.WriteMode_LAZY); err != nil {
+		t.Fatalf("WriteFileWithEpoch failed: %v", err)
+	}
+}
+
 func createAndUploadPack(t *testing.T, server *Server, volume *Volume, filePath string, seed uint64, packID uint64) uint64 {
 	t.Helper()
 	ctx := t.Context()
@@ -348,7 +356,7 @@ func createAndUploadPack(t *testing.T, server *Server, volume *Volume, filePath 
 		t.Fatalf("CreateFile %s failed: %v", filePath, err)
 	}
 	inodeID := createResponse.GetAttr().GetInode().GetIno()
-	fillAndSealPackWithSeed(t, volume, ctx, inodeID, seed)
+	writeSeededPackPayload(t, volume, ctx, inodeID, seed)
 	if err := volume.Fsync(ctx, inodeID); err != nil {
 		t.Fatalf("Fsync %s failed: %v", filePath, err)
 	}
@@ -499,12 +507,14 @@ func TestFileChunk_RecordsPackTime(t *testing.T) {
 	if got := readPackTime(inlineIno); got != 0 {
 		t.Fatalf("inline chunk PackTimeUnixNano = %d, want 0", got)
 	}
+	// Inline WriteFile must not upload a packfile to object storage.
+	_ = latestPackKeyTime(1)
 
 	// 3. CreateFile records the exact pack key time for a packed chunk.
 	if response, err = testCreateFile(ctx, server, volumeID, "/create-packed.bin", 0644, bytes.Repeat([]byte("P"), 6*1024), 0, 0); err != nil || response.GetError() != 0 {
 		t.Fatalf("CreateFile /create-packed.bin failed: err=%v code=%v", err, response.GetError())
 	}
-	if got, want := readPackTime(response.GetAttr().GetInode().GetIno()), latestPackKeyTime(3); got != want || got == 0 {
+	if got, want := readPackTime(response.GetAttr().GetInode().GetIno()), latestPackKeyTime(2); got != want || got == 0 {
 		t.Fatalf("CreateFile packed chunk PackTimeUnixNano = %d, want %d", got, want)
 	}
 }

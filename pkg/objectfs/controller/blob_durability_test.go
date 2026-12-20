@@ -177,6 +177,15 @@ func TestBlobDurabilityNone_MultiChunkWriteFsyncReadAndEvictor(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("CreateVolume none failed: %v", err)
 	}
+	if _, err := csiController.CreateVolume(ctx, &csi.CreateVolumeRequest{
+		Name: durableVolumeID,
+		VolumeCapabilities: []*csi.VolumeCapability{
+			{AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER}},
+		},
+		Parameters: map[string]string{"blob-durability": "local"},
+	}); err != nil {
+		t.Fatalf("CreateVolume durable local failed: %v", err)
+	}
 
 	// Write a 3-chunk file (192 KiB > default 64 KiB chunk size) and fsync.
 	const chunkSize = 64 * 1024

@@ -81,9 +81,10 @@ func startLeadershipTestController(
 	walClient walpb.WalBufferClient,
 	walDirectory string,
 	clientID string,
+	extraOpts ...ServerOption,
 ) *Server {
 	t.Helper()
-	server, err := NewServer(backend,
+	opts := []ServerOption{
 		WithServerWAL(walDirectory, bufferTest.Target, walclient.Witness),
 		WithServerWALClient(walClient),
 		WithServerWALDialOptions(bufferTest.DialOpts...),
@@ -97,7 +98,9 @@ func startLeadershipTestController(
 				walclient.WithClientID(clientID),
 			)
 		}),
-	)
+	}
+	opts = append(opts, extraOpts...)
+	server, err := NewServer(backend, opts...)
 	if err != nil {
 		t.Fatalf("NewServer(%s) failed: %v", clientID, err)
 	}
@@ -463,12 +466,14 @@ func TestServer_Shutdown_DropsLostLeadershipVolumeAndDrainsHealthyVolume(t *test
 
 			walDirectoryA := t.TempDir()
 			clientA := &partitionableWalBufferClient{WalBufferClient: bufferTest.Client}
-			controllerA := startLeadershipTestController(t, backend, bufferTest, clientA, walDirectoryA, "controller-a")
+			controllerA := startLeadershipTestController(t, backend, bufferTest, clientA, walDirectoryA, "controller-a",
+				WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL),
+			)
 			createCommittedFile(t, controllerA, supersededVolumeID, "/initial.txt", []byte("initial"))
 			createCommittedFile(t, controllerA, healthyVolumeID, "/initial.txt", []byte("initial"))
 
-			// Stage an un-fsynced write on the healthy volume so Shutdown must drain it via Volume.Stop.
-			stagedPayload := []byte("staged-on-healthy-volume-drained-by-shutdown")
+			// Write a chunked file on the healthy LOCAL volume so Shutdown must seal and upload its local pack via Volume.Stop.
+			stagedPayload := bytes.Repeat([]byte("staged-on-healthy-volume-drained-by-shutdown"), 256)
 			createdStaged, err := testCreateFile(ctx, controllerA, healthyVolumeID, "/staged.txt", 0644, nil, 0, 0)
 			if err != nil || createdStaged.GetError() != 0 {
 				t.Fatalf("controllerA CreateFile(/staged.txt) failed: err=%v code=%d", err, createdStaged.GetError())
@@ -486,10 +491,9 @@ func TestServer_Shutdown_DropsLostLeadershipVolumeAndDrainsHealthyVolume(t *test
 
 			controllerA.mu.RLock()
 			supersededVolume := controllerA.volumes[supersededVolumeID]
-			healthyVolume := controllerA.volumes[healthyVolumeID]
 			controllerA.mu.RUnlock()
-			if healthyVolume.StagedBytes() == 0 {
-				t.Fatalf("expected staged bytes on healthy volume before Shutdown")
+			if controllerA.Stats().LocalStagingBytes == 0 {
+				t.Fatalf("expected pending local pack bytes on healthy volume before Shutdown")
 			}
 
 			// Partition controllerA and append an uncommitted local record on the volume that will lose leadership.

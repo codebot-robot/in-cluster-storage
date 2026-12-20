@@ -113,15 +113,15 @@ func TestStagedChunks_UnlinkLastLinkNoOpenHandleDropsData(t *testing.T) {
 	server, volume := newStagedDropVolume(t, NewMemoryBackend())
 	inodeID := createClosedFile(t, server, volume, "/last.bin")
 	stageWrite(t, volume, inodeID, []byte("last-data"))
-	if volume.StagedBytes() == 0 {
-		t.Fatal("expected non-zero staged bytes before unlink")
+	if staged := volume.StagedBytes(); staged != 0 {
+		t.Fatalf("expected 0 staged bytes after direct write, got %d", staged)
 	}
 
 	if _, err := volume.Unlink(ctx, &pb.UnlinkRequest{ParentInode: 1, Name: "last.bin"}); err != nil {
 		t.Fatalf("Unlink failed: %v", err)
 	}
-	if staged := volume.StagedBytes(); staged != 0 {
-		t.Fatalf("StagedBytes = %d, want 0", staged)
+	if _, err := volume.GetAttr(ctx, inodeID); !errors.Is(err, syscall.ENOENT) {
+		t.Fatalf("GetAttr after Unlink = %v, want ENOENT", err)
 	}
 	if err := volume.Fsync(ctx, 1); err != nil {
 		t.Fatalf("whole-volume Fsync failed: %v", err)
@@ -132,19 +132,21 @@ func TestStagedChunks_ReleaseDeletedOrphanDropsData(t *testing.T) {
 	ctx := t.Context()
 	server, volume := newStagedDropVolume(t, NewMemoryBackend())
 	inodeID, fileHandle := createFileHandle(t, server, "/orphan.bin")
-	stageWrite(t, volume, inodeID, []byte("orphan-data"))
+	payload := []byte("orphan-data")
+	stageWrite(t, volume, inodeID, payload)
 
 	if _, err := volume.Unlink(ctx, &pb.UnlinkRequest{ParentInode: 1, Name: "orphan.bin"}); err != nil {
 		t.Fatalf("Unlink failed: %v", err)
 	}
-	if volume.StagedBytes() == 0 {
-		t.Fatal("expected staged bytes preserved on open unlinked orphan")
+	data, _, _, err := volume.ReadFile(ctx, inodeID, 0, int64(len(payload)))
+	if err != nil || !bytes.Equal(data, payload) {
+		t.Fatalf("ReadFile open unlinked orphan = (%q, %v), want %q", string(data), err, string(payload))
 	}
 	if err := volume.Release(ctx, inodeID, fileHandle); err != nil {
 		t.Fatalf("Release failed: %v", err)
 	}
-	if staged := volume.StagedBytes(); staged != 0 {
-		t.Fatalf("StagedBytes = %d, want 0", staged)
+	if _, err := volume.GetAttr(ctx, inodeID); !errors.Is(err, syscall.ENOENT) {
+		t.Fatalf("GetAttr after Release = %v, want ENOENT", err)
 	}
 	if err := volume.Fsync(ctx, 1); err != nil {
 		t.Fatalf("whole-volume Fsync failed: %v", err)
@@ -156,16 +158,13 @@ func TestStagedChunks_RenameOverStagedTargetDropsData(t *testing.T) {
 	server, volume := newStagedDropVolume(t, NewMemoryBackend())
 	targetInodeID := createClosedFile(t, server, volume, "/target.bin")
 	stageWrite(t, volume, targetInodeID, []byte("old-target"))
-	if volume.StagedBytes() == 0 {
-		t.Fatal("expected non-zero staged bytes on target before rename")
-	}
 
 	createClosedFile(t, server, volume, "/src.bin")
 	if _, err := volume.Rename(ctx, &pb.RenameRequest{OldParentInode: 1, OldName: "src.bin", NewParentInode: 1, NewName: "target.bin"}); err != nil {
 		t.Fatalf("Rename failed: %v", err)
 	}
-	if staged := volume.StagedBytes(); staged != 0 {
-		t.Fatalf("StagedBytes = %d, want 0", staged)
+	if _, err := volume.GetAttr(ctx, targetInodeID); !errors.Is(err, syscall.ENOENT) {
+		t.Fatalf("GetAttr overwritten target = %v, want ENOENT", err)
 	}
 	if err := volume.Fsync(ctx, 1); err != nil {
 		t.Fatalf("whole-volume Fsync failed: %v", err)
@@ -179,17 +178,17 @@ func TestStagedChunks_SyncSkipsInodeDeletedDuringUpload(t *testing.T) {
 
 	victimInodeID := createClosedFile(t, server, volume, "/victim.bin")
 	survivorInodeID := createClosedFile(t, server, volume, "/survivor.bin")
-	stageWrite(t, volume, victimInodeID, []byte("victim"))
+	victimPayload := bytes.Repeat([]byte("victim-chunk-"), 1024)
 	survivorPayload := []byte("survivor")
-	stageWrite(t, volume, survivorInodeID, survivorPayload)
 
 	gateEntered := make(chan struct{}, 1)
 	gateRelease := make(chan struct{})
 	backend.setGate(gateEntered, gateRelease)
 
-	syncDone := make(chan error, 1)
+	writeDone := make(chan error, 1)
 	go func() {
-		syncDone <- volume.Fsync(ctx, survivorInodeID)
+		_, _, _, _, err := volume.WriteFileWithEpoch(ctx, victimInodeID, 0, victimPayload, pb.WriteMode_LAZY)
+		writeDone <- err
 	}()
 
 	select {
@@ -201,13 +200,14 @@ func TestStagedChunks_SyncSkipsInodeDeletedDuringUpload(t *testing.T) {
 	if _, err := volume.Unlink(ctx, &pb.UnlinkRequest{ParentInode: 1, Name: "victim.bin"}); err != nil {
 		t.Fatalf("Unlink victim failed: %v", err)
 	}
+	stageWrite(t, volume, survivorInodeID, survivorPayload)
 	close(gateRelease)
 
-	if err := waitSyncDone(t, syncDone); err != nil {
-		t.Fatalf("Fsync failed when another staged inode was deleted during upload: %v", err)
+	if err := waitSyncDone(t, writeDone); !errors.Is(err, syscall.ENOENT) {
+		t.Fatalf("WriteFile on unlinked victim = %v, want ENOENT", err)
 	}
-	if staged := volume.StagedBytes(); staged != 0 {
-		t.Fatalf("StagedBytes = %d, want 0", staged)
+	if _, err := volume.GetAttr(ctx, victimInodeID); !errors.Is(err, syscall.ENOENT) {
+		t.Fatalf("victim inode was resurrected: GetAttr err = %v, want ENOENT", err)
 	}
 	data, _, _, err := volume.ReadFile(ctx, survivorInodeID, 0, int64(len(survivorPayload)))
 	if err != nil || !bytes.Equal(data, survivorPayload) {
@@ -225,10 +225,6 @@ func TestRelease_RepeatedUnknownHandleIsNoOp(t *testing.T) {
 	}
 	initialPayload := bytes.Repeat([]byte("a"), 8192)
 	stageWrite(t, volume, inodeID, initialPayload)
-	stagedBefore := volume.StagedBytes()
-	if stagedBefore == 0 {
-		t.Fatal("expected non-zero staged bytes before unlink")
-	}
 
 	if _, err := volume.Unlink(ctx, &pb.UnlinkRequest{ParentInode: 1, Name: "repeated-release.bin"}); err != nil {
 		t.Fatalf("Unlink failed: %v", err)
@@ -240,9 +236,6 @@ func TestRelease_RepeatedUnknownHandleIsNoOp(t *testing.T) {
 		t.Fatalf("repeated Release(handle 1) failed: %v", err)
 	}
 
-	if staged := volume.StagedBytes(); staged != stagedBefore {
-		t.Fatalf("StagedBytes after repeated Release = %d, want %d", staged, stagedBefore)
-	}
 	appendedPayload := []byte("more-data")
 	if _, _, _, err := volume.WriteFile(ctx, inodeID, int64(len(initialPayload)), appendedPayload, pb.WriteMode_FSYNC); err != nil {
 		t.Fatalf("WriteFile after repeated Release failed: %v", err)
@@ -285,19 +278,12 @@ func TestRelease_PreRestartHandleDoesNotCloseReusedHandle(t *testing.T) {
 
 	payload := []byte("still-open")
 	stageWrite(t, volume, newInode, payload)
-	stagedBefore := volume.StagedBytes()
-	if stagedBefore == 0 {
-		t.Fatal("expected non-zero staged bytes before unlink")
-	}
 	if _, err := volume.Unlink(ctx, &pb.UnlinkRequest{ParentInode: 1, Name: "after-restart.bin"}); err != nil {
 		t.Fatalf("Unlink failed: %v", err)
 	}
 
 	if err := volume.Release(ctx, oldInode, oldHandle); err != nil {
 		t.Fatalf("stale Release failed: %v", err)
-	}
-	if staged := volume.StagedBytes(); staged != stagedBefore {
-		t.Fatalf("StagedBytes after stale Release = %d, want %d", staged, stagedBefore)
 	}
 	if err := volume.Fsync(ctx, newInode); err != nil {
 		t.Fatalf("Fsync after stale Release failed: %v", err)

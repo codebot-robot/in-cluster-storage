@@ -1879,7 +1879,12 @@ spec:
 	var daemonLogs string
 	subscribed := false
 	for time.Now().Before(deadline) {
-		daemonLogs = h.GetPodLogs("app=objectfs-node-daemon", "default")
+		var combined strings.Builder
+		for _, pod := range h.getPodNames("app=objectfs-node-daemon", "default") {
+			combined.WriteString(h.getContainerLogs(pod, "objectfs-node-daemon", "default", false))
+			combined.WriteByte('\n')
+		}
+		daemonLogs = combined.String()
 		hasNode1 := watchVolumeSubscribed(daemonLogs, volumeID, node1)
 		hasNode2 := watchVolumeSubscribed(daemonLogs, volumeID, node2)
 		if hasNode1 && hasNode2 {

@@ -288,9 +288,10 @@ func TestPunchHole_StagedWriteInFullyCoveredChunkResends(t *testing.T) {
 		KeepSize: true,
 	}
 
+	var firstResp *pb.PunchHoleResponse
 	var firstErr error
 	release, wait := startBlockedOperation(t, backend, func() error {
-		_, firstErr = server.PunchHole(ctx, request)
+		firstResp, firstErr = server.PunchHole(ctx, request)
 		return nil
 	})
 	if err := writeTestFile(ctx, server, volumeID, targetInode, lockTestChunkSize+500, []byte("UPDATED"), false); err != nil {
@@ -299,11 +300,7 @@ func TestPunchHole_StagedWriteInFullyCoveredChunkResends(t *testing.T) {
 	release()
 	wait()
 
-	if _, resend := grpcutil.ResendDelay(firstErr); !resend {
-		t.Fatalf("first PunchHole err = %v, want resend status", firstErr)
-	}
-	response, err := server.PunchHole(ctx, request)
-	if err := checkRPCError("PunchHole retry", response.GetError(), err); err != nil {
+	if err := checkRPCError("PunchHole", firstResp.GetError(), firstErr); err != nil {
 		t.Fatal(err)
 	}
 	if err := fsyncTestFile(ctx, server, volumeID, targetInode); err != nil {

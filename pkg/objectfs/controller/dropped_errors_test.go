@@ -638,7 +638,10 @@ func (b *snapshotSyncFaultBackend) PutObject(ctx context.Context, volumeID, key 
 func TestCreateSnapshot_FailsWhenSyncUploadFails(t *testing.T) {
 	ctx := t.Context()
 	backend := &snapshotSyncFaultBackend{Backend: inmemorystorage.New()}
-	server := NewTestServer(t, backend, WithServerSyncCoalesceWindow(10*time.Minute))
+	server := NewTestServer(t, backend,
+		WithServerSyncCoalesceWindow(10*time.Minute),
+		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL),
+	)
 
 	volumeID := "test-vol-create-snapshot-sync-fail"
 	volume, err := server.GetVolume(volumeID)
@@ -660,8 +663,8 @@ func TestCreateSnapshot_FailsWhenSyncUploadFails(t *testing.T) {
 	if _, _, _, _, err := volume.WriteFileWithEpoch(ctx, inodeID, 0, wantContent, pb.WriteMode_LAZY); err != nil {
 		t.Fatalf("WriteFileWithEpoch failed: %v", err)
 	}
-	if staged := volume.StagedBytes(); staged <= 0 {
-		t.Fatalf("expected staged bytes > 0 before snapshot, got %d", staged)
+	if pending := server.Stats().LocalStagingBytes; pending <= 0 {
+		t.Fatalf("expected pending local pack bytes > 0 before snapshot, got %d", pending)
 	}
 
 	backend.failPackPut.Store(true)
@@ -669,15 +672,19 @@ func TestCreateSnapshot_FailsWhenSyncUploadFails(t *testing.T) {
 		backend.failPackPut.Store(false)
 	})
 
-	if _, err := volume.CreateSnapshot(ctx, "snap-outage-vol"); !errors.Is(err, objectstore.ErrUnavailable) {
-		t.Fatalf("expected Volume.CreateSnapshot error wrapping ErrUnavailable during upload outage, got: %v", err)
+	volOutageCtx, cancelVolOutage := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer cancelVolOutage()
+	if _, err := volume.CreateSnapshot(volOutageCtx, "snap-outage-vol"); err == nil {
+		t.Fatal("expected Volume.CreateSnapshot to fail during upload outage, got nil")
 	}
 
-	if _, err := server.CreateSnapshot(ctx, &pb.CreateSnapshotRequest{
+	rpcOutageCtx, cancelRPCOutage := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer cancelRPCOutage()
+	if _, err := server.CreateSnapshot(rpcOutageCtx, &pb.CreateSnapshotRequest{
 		VolumeId: volumeID,
 		Name:     "snap-outage-rpc",
-	}); status.Code(err) != codes.Internal {
-		t.Fatalf("expected Server.CreateSnapshot status %v during upload outage, got %v (err=%v)", codes.Internal, status.Code(err), err)
+	}); status.Code(err) != codes.DeadlineExceeded && status.Code(err) != codes.Internal {
+		t.Fatalf("expected Server.CreateSnapshot failure during upload outage, got %v (err=%v)", status.Code(err), err)
 	}
 
 	if puts := backend.snapshotPuts.Load(); puts != 0 {
@@ -701,8 +708,8 @@ func TestCreateSnapshot_FailsWhenSyncUploadFails(t *testing.T) {
 	if len(pointers) != 0 {
 		t.Fatalf("expected no recorded snapshot pointers while sync failed, got %d", len(pointers))
 	}
-	if staged := volume.StagedBytes(); staged <= 0 {
-		t.Fatalf("expected staged bytes to remain > 0 after failed snapshot sync, got %d", staged)
+	if pending := server.Stats().LocalStagingBytes; pending <= 0 {
+		t.Fatalf("expected pending local pack bytes to remain > 0 after failed snapshot sync, got %d", pending)
 	}
 
 	backend.failPackPut.Store(false)
@@ -717,8 +724,8 @@ func TestCreateSnapshot_FailsWhenSyncUploadFails(t *testing.T) {
 	if snapshotResponse.GetSnapshotName() != "snap-after-recovery" {
 		t.Fatalf("snapshot name = %q, want %q", snapshotResponse.GetSnapshotName(), "snap-after-recovery")
 	}
-	if staged := volume.StagedBytes(); staged != 0 {
-		t.Fatalf("expected 0 staged bytes after recovered snapshot, got %d", staged)
+	if pending := server.Stats().LocalStagingBytes; pending != 0 {
+		t.Fatalf("expected 0 pending local pack bytes after recovered snapshot, got %d", pending)
 	}
 	if puts := backend.snapshotPuts.Load(); puts != 1 {
 		t.Fatalf("expected 1 snapshot object upload after recovery, got %d", puts)

@@ -77,6 +77,12 @@ type directChunkWritePlan struct {
 }
 
 func isDirectWriteBlobDurability(durability pb.BlobDurability) bool {
+	return durability == pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE ||
+		durability == pb.BlobDurability_BLOB_DURABILITY_LOCAL ||
+		durability == pb.BlobDurability_BLOB_DURABILITY_NONE
+}
+
+func usesOpenLocalPack(durability pb.BlobDurability) bool {
 	return durability == pb.BlobDurability_BLOB_DURABILITY_LOCAL ||
 		durability == pb.BlobDurability_BLOB_DURABILITY_NONE
 }
@@ -375,9 +381,10 @@ func (v *Volume) sealActivePackIfFullLocked(isLocalDurability bool) {
 	}
 }
 
-// writeFileDirect commits a WriteFile directly into controller metadata (and
-// into the open local IncrementalPack for chunked files) on BLOB_DURABILITY_LOCAL
-// and BLOB_DURABILITY_NONE volumes without staging in v.stagedFiles.
+// writeFileDirect commits a WriteFile directly into controller metadata
+// without staging in v.stagedFiles. Chunked writes upload directly to object
+// storage on BLOB_DURABILITY_OBJECT_STORE volumes or append into the open local
+// IncrementalPack on BLOB_DURABILITY_LOCAL and BLOB_DURABILITY_NONE volumes.
 func (v *Volume) writeFileDirect(ctx context.Context, inodeID uint64, offset int64, data []byte, blobDurability pb.BlobDurability) (int64, int64, time.Time, uint64, error) {
 	if offset < 0 {
 		return 0, 0, time.Time{}, 0, fmt.Errorf("invalid offset %d: %w", offset, syscall.EINVAL)
@@ -393,6 +400,9 @@ func (v *Volume) writeFileDirect(ctx context.Context, inodeID uint64, offset int
 	for attempt := 0; ; attempt++ {
 		if err := v.rejectMutation(); err != nil {
 			return 0, 0, time.Time{}, 0, err
+		}
+		if degradedError := v.Degraded(); degradedError != nil {
+			return 0, 0, time.Time{}, 0, degradedError
 		}
 		currentSize, modTime, isInline, plan, err := v.inspectDirectWrite(ctx, inodeID, offset, dataLength, prefetchedBlobs)
 		if err != nil {
@@ -539,6 +549,42 @@ func buildDirectChunkPayloads(offset int64, data []byte, plan *directChunkWriteP
 	return payloads
 }
 
+// putChunksToObjectStore uploads chunk payloads directly to object storage
+// via v.blobStore.PutBlobs without holding v.mu or v.stagingMu.
+func (v *Volume) putChunksToObjectStore(ctx context.Context, payloads []directChunkPayload) ([]directWrittenChunk, error) {
+	if err := v.rejectMutation(); err != nil {
+		return nil, err
+	}
+	blobs := make(map[string]blob.ByteStream, len(payloads))
+	chunkHashes := make([]string, len(payloads))
+	for i, payload := range payloads {
+		hashHex := fmt.Sprintf("%x", sha256.Sum256(payload.data))
+		chunkHashes[i] = hashHex
+		if _, exists := blobs[hashHex]; !exists {
+			blobs[hashHex] = blob.NewByteStreamFromBytes(payload.data)
+		}
+	}
+
+	var packTimeUnixNano int64
+	if v.blobStore != nil && len(blobs) > 0 {
+		packTime := v.now()
+		if err := v.blobStore.PutBlobs(ctx, v.volumeID, packTime, blobs); err != nil {
+			return nil, fmt.Errorf("failed to upload chunks: %w", err)
+		}
+		packTimeUnixNano = packTime.UnixNano()
+	}
+
+	written := make([]directWrittenChunk, len(payloads))
+	for i, payload := range payloads {
+		written[i] = directWrittenChunk{
+			index:            payload.index,
+			sha256:           chunkHashes[i],
+			packTimeUnixNano: packTimeUnixNano,
+		}
+	}
+	return written, nil
+}
+
 func (v *Volume) executeDirectChunkedWrite(ctx context.Context, inodeID uint64, offset int64, data []byte, blobDurability pb.BlobDurability, plan *directChunkWritePlan) (int64, time.Time, uint64, error) {
 	if blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL && v.server != nil {
 		stagingBytesNeeded := int64(plan.endChunk-plan.startChunk+1) * plan.chunkSize
@@ -547,7 +593,15 @@ func (v *Volume) executeDirectChunkedWrite(ctx context.Context, inodeID uint64, 
 		}
 	}
 	payloads := buildDirectChunkPayloads(offset, data, plan)
-	writtenChunks, err := v.appendChunksToOpenLocalPack(ctx, payloads, int64(len(data)), blobDurability)
+	var (
+		writtenChunks []directWrittenChunk
+		err           error
+	)
+	if blobDurability == pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE {
+		writtenChunks, err = v.putChunksToObjectStore(ctx, payloads)
+	} else {
+		writtenChunks, err = v.appendChunksToOpenLocalPack(ctx, payloads, int64(len(data)), blobDurability)
+	}
 	if err != nil {
 		return 0, time.Time{}, 0, err
 	}

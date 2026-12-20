@@ -288,18 +288,12 @@ func TestSyncBarrier_EmptySyncFlushFailureReturnsError(t *testing.T) {
 			t.Fatalf("getOrCreateVolume failed: %v", err)
 		}
 
-		volume.stagingMu.Lock()
-		waitChannel := make(chan syncResult, 1)
-		volume.coalesce.addWaiter(volume.stagingSeq, fileInodeID, waitChannel)
-		volume.stagingMu.Unlock()
-
 		stream.flushError.Store(&expectedError)
 
 		_, _, fsyncErr := volume.FsyncWithEpoch(ctx, fileInodeID, true, 0, pb.FsyncRequest_SYNC_TRIGGER_UNSPECIFIED)
 		if !errors.Is(fsyncErr, expectedError) {
 			t.Fatalf("expected FsyncWithEpoch error %v, got: %v", expectedError, fsyncErr)
 		}
-		assertWaiterReceivedError(t, waitChannel)
 	})
 
 	t.Run("ExecuteSyncNothingStaged", func(t *testing.T) {

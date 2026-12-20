@@ -24,8 +24,15 @@ import (
 	"testing"
 	"time"
 
+	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"go.opentelemetry.io/otel/attribute"
 )
+
+func newLocalPackCacheTestServer(t testing.TB, backend ObjectStorageBackend, opts ...ServerOption) *Server {
+	t.Helper()
+	allOpts := append([]ServerOption{WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL)}, opts...)
+	return NewTestServer(t, backend, allOpts...)
+}
 
 // setLocalPackCacheTargetBytesForTest sets packCacheTargetBytes under diskLimits.mu without exposing a production setter.
 func setLocalPackCacheTargetBytesForTest(server *Server, targetBytes int64) {
@@ -38,7 +45,7 @@ func setLocalPackCacheTargetBytesForTest(server *Server, targetBytes int64) {
 // the globally least recently read evictable pack is evicted first.
 func TestPackCacheEviction_TwoVolumes_LeastRecentlyReadFirst(t *testing.T) {
 	clock := &testClock{now: time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)}
-	server := NewTestServer(t, newRecordingBackend(NewMemoryBackend()), WithServerClock(clock))
+	server := newLocalPackCacheTestServer(t, newRecordingBackend(NewMemoryBackend()), WithServerClock(clock))
 
 	volume1, err := server.getOrCreateVolume(t.Context(), "test-evict-two-vol-1")
 	if err != nil {
@@ -101,7 +108,7 @@ func TestPackCacheEviction_TwoVolumes_LeastRecentlyReadFirst(t *testing.T) {
 // lastRead timestamps, the pack with the lower pack ID is evicted first.
 func TestPackCacheEviction_LowerPackIDBreaksTies(t *testing.T) {
 	clock := &testClock{now: time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)}
-	server := NewTestServer(t, newRecordingBackend(NewMemoryBackend()), WithServerClock(clock))
+	server := newLocalPackCacheTestServer(t, newRecordingBackend(NewMemoryBackend()), WithServerClock(clock))
 
 	volume, err := server.getOrCreateVolume(t.Context(), "test-evict-pack-id-tie")
 	if err != nil {
@@ -141,7 +148,7 @@ func TestPackCacheEviction_LowerPackIDBreaksTies(t *testing.T) {
 // is at or below the target, leaving remaining evictable packs untouched.
 func TestPackCacheEviction_StopsAtTargetAndLeavesRest(t *testing.T) {
 	clock := &testClock{now: time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)}
-	server := NewTestServer(t, newRecordingBackend(NewMemoryBackend()), WithServerClock(clock))
+	server := newLocalPackCacheTestServer(t, newRecordingBackend(NewMemoryBackend()), WithServerClock(clock))
 
 	volume, err := server.getOrCreateVolume(t.Context(), "test-evict-stop-at-target")
 	if err != nil {
@@ -188,7 +195,7 @@ func TestPackCacheEviction_StopsAtTargetAndLeavesRest(t *testing.T) {
 // or packs that are not yet uploaded are never evicted even when cache is above target.
 func TestPackCacheEviction_LiveReferencesAndNotUploadedNeverEvicted(t *testing.T) {
 	clock := &testClock{now: time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)}
-	server := NewTestServer(t, newRecordingBackend(NewMemoryBackend()), WithServerClock(clock))
+	server := newLocalPackCacheTestServer(t, newRecordingBackend(NewMemoryBackend()), WithServerClock(clock))
 
 	volume, err := server.getOrCreateVolume(t.Context(), "test-evict-live-ref")
 	if err != nil {
@@ -220,22 +227,18 @@ func TestPackCacheEviction_LiveReferencesAndNotUploadedNeverEvicted(t *testing.T
 
 	// Release live reference and verify that unreferenced uploaded pack 1 can be evicted,
 	// while a second pack in packUploading state is never evicted.
+	setLocalPackCacheTargetBytesForTest(server, 0)
 	volume.stagingMu.Lock()
 	volume.packs[1].liveReferences = 0
 	volume.stagingMu.Unlock()
 
-	ctx := t.Context()
-	createResponse, err := testCreateFile(ctx, server, volume.volumeID, "/file2.bin", 0644, nil, 0, 0)
-	if err != nil || createResponse.GetError() != 0 {
-		t.Fatalf("CreateFile failed: %v", err)
-	}
-	inodeID2 := createResponse.GetAttr().GetInode().GetIno()
-	fillAndSealPackWithSeed(t, volume, ctx, inodeID2, 1000000)
+	_ = createAndUploadPack(t, server, volume, "/file2.bin", 1000000, 2)
 
 	volume.stagingMu.Lock()
 	volume.packs[2].state = packUploading
 	volume.stagingMu.Unlock()
 
+	setLocalPackCacheTargetBytesForTest(server, 1)
 	server.runPackCacheEvictionPass(t.Context())
 
 	volume.stagingMu.Lock()
@@ -255,7 +258,7 @@ func TestPackCacheEviction_LiveReferencesAndNotUploadedNeverEvicted(t *testing.T
 func TestPackCacheEviction_TargetZeroEvictsNothing(t *testing.T) {
 	spans := watchSpans(t)
 	clock := &testClock{now: time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)}
-	server := NewTestServer(t, newRecordingBackend(NewMemoryBackend()), WithServerClock(clock))
+	server := newLocalPackCacheTestServer(t, newRecordingBackend(NewMemoryBackend()), WithServerClock(clock))
 
 	volume, err := server.getOrCreateVolume(t.Context(), "test-evict-target-zero")
 	if err != nil {
@@ -291,7 +294,7 @@ func TestPackCacheEviction_TargetZeroEvictsNothing(t *testing.T) {
 // return without deadlock even while another goroutine continuously keeps an evictor wake signal pending.
 func TestPackCacheEviction_CloseAndShutdownDoNotDeadlockWithPendingWake(t *testing.T) {
 	t.Run("Close", func(t *testing.T) {
-		server := NewTestServer(t, NewMemoryBackend())
+		server := newLocalPackCacheTestServer(t, NewMemoryBackend())
 		volume, err := server.getOrCreateVolume(t.Context(), "test-deadlock-close-vol")
 		if err != nil {
 			t.Fatalf("getOrCreateVolume failed: %v", err)
@@ -338,7 +341,7 @@ func TestPackCacheEviction_CloseAndShutdownDoNotDeadlockWithPendingWake(t *testi
 	})
 
 	t.Run("Shutdown", func(t *testing.T) {
-		server := NewTestServer(t, NewMemoryBackend())
+		server := newLocalPackCacheTestServer(t, NewMemoryBackend())
 		volume, err := server.getOrCreateVolume(t.Context(), "test-deadlock-shutdown-vol")
 		if err != nil {
 			t.Fatalf("getOrCreateVolume failed: %v", err)
@@ -389,7 +392,7 @@ func TestPackCacheEviction_CloseAndShutdownDoNotDeadlockWithPendingWake(t *testi
 // with a target set, a real write and fsync wakes the evictor when the pack's live references
 // drop to zero, bringing the total pack cache bytes at or under the target.
 func TestPackCacheEviction_RealWriteFsync_EndsAtOrUnderTarget(t *testing.T) {
-	server := NewTestServer(t, newRecordingBackend(NewMemoryBackend()), WithServerLocalPackCacheTargetBytes(1))
+	server := newLocalPackCacheTestServer(t, newRecordingBackend(NewMemoryBackend()), WithServerLocalPackCacheTargetBytes(1))
 
 	volume, err := server.getOrCreateVolume(t.Context(), "test-evict-real-write-vol")
 	if err != nil {
@@ -403,7 +406,7 @@ func TestPackCacheEviction_RealWriteFsync_EndsAtOrUnderTarget(t *testing.T) {
 	}
 	inodeID := createResponse.GetAttr().GetInode().GetIno()
 
-	fillAndSealPack(t, volume, ctx, inodeID)
+	writeSeededPackPayload(t, volume, ctx, inodeID, 0)
 	if err := volume.Fsync(ctx, inodeID); err != nil {
 		t.Fatalf("Fsync failed: %v", err)
 	}
@@ -445,7 +448,7 @@ func TestPackCacheEviction_TwoVolumes_RealWriteFsync(t *testing.T) {
 	// Each pack with DefaultPackSlots is ~82 KiB. Setting a target of 180 KiB (~2.2 packs' worth).
 	targetBytes := int64(180 * 1024)
 	spans := watchSpans(t)
-	server := NewTestServer(t, NewMemoryBackend(), WithServerLocalPackCacheTargetBytes(targetBytes))
+	server := newLocalPackCacheTestServer(t, NewMemoryBackend(), WithServerLocalPackCacheTargetBytes(targetBytes))
 
 	volume1, err := server.getOrCreateVolume(t.Context(), "test-evict-real-two-vol-1")
 	if err != nil {
@@ -465,7 +468,7 @@ func TestPackCacheEviction_TwoVolumes_RealWriteFsync(t *testing.T) {
 		t.Fatalf("CreateFile volume 1 file 1 failed: %v", err)
 	}
 	inodeID1 := createResponse1.GetAttr().GetInode().GetIno()
-	fillAndSealPackWithSeed(t, volume1, ctx, inodeID1, 0)
+	writeSeededPackPayload(t, volume1, ctx, inodeID1, 0)
 	if err := volume1.Fsync(ctx, inodeID1); err != nil {
 		t.Fatalf("Fsync volume 1 file 1 failed: %v", err)
 	}
@@ -475,7 +478,7 @@ func TestPackCacheEviction_TwoVolumes_RealWriteFsync(t *testing.T) {
 		t.Fatalf("CreateFile volume 2 file 2 failed: %v", err)
 	}
 	inodeID2 := createResponse2.GetAttr().GetInode().GetIno()
-	fillAndSealPackWithSeed(t, volume2, ctx, inodeID2, 1000000)
+	writeSeededPackPayload(t, volume2, ctx, inodeID2, 1000000)
 	if err := volume2.Fsync(ctx, inodeID2); err != nil {
 		t.Fatalf("Fsync volume 2 file 2 failed: %v", err)
 	}
@@ -485,7 +488,7 @@ func TestPackCacheEviction_TwoVolumes_RealWriteFsync(t *testing.T) {
 		t.Fatalf("CreateFile volume 1 file 3 failed: %v", err)
 	}
 	inodeID3 := createResponse3.GetAttr().GetInode().GetIno()
-	fillAndSealPackWithSeed(t, volume1, ctx, inodeID3, 2000000)
+	writeSeededPackPayload(t, volume1, ctx, inodeID3, 2000000)
 	if err := volume1.Fsync(ctx, inodeID3); err != nil {
 		t.Fatalf("Fsync volume 1 file 3 failed: %v", err)
 	}
@@ -495,7 +498,7 @@ func TestPackCacheEviction_TwoVolumes_RealWriteFsync(t *testing.T) {
 		t.Fatalf("CreateFile volume 2 file 4 failed: %v", err)
 	}
 	inodeID4 := createResponse4.GetAttr().GetInode().GetIno()
-	fillAndSealPackWithSeed(t, volume2, ctx, inodeID4, 3000000)
+	writeSeededPackPayload(t, volume2, ctx, inodeID4, 3000000)
 	if err := volume2.Fsync(ctx, inodeID4); err != nil {
 		t.Fatalf("Fsync volume 2 file 4 failed: %v", err)
 	}
@@ -559,7 +562,7 @@ func TestPackCacheEviction_TwoVolumes_RealWriteFsync(t *testing.T) {
 func TestPackCacheEviction_RecheckBeforeDelete_PackGainsLiveReferenceOrDeleted(t *testing.T) {
 	t.Run("GainsLiveReference", func(t *testing.T) {
 		clock := &testClock{now: time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)}
-		server := NewTestServer(t, newRecordingBackend(NewMemoryBackend()), WithServerClock(clock))
+		server := newLocalPackCacheTestServer(t, newRecordingBackend(NewMemoryBackend()), WithServerClock(clock))
 
 		volume, err := server.getOrCreateVolume(t.Context(), "test-evict-recheck-ref")
 		if err != nil {
@@ -606,7 +609,7 @@ func TestPackCacheEviction_RecheckBeforeDelete_PackGainsLiveReferenceOrDeleted(t
 
 	t.Run("AlreadyDeleted", func(t *testing.T) {
 		clock := &testClock{now: time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)}
-		server := NewTestServer(t, newRecordingBackend(NewMemoryBackend()), WithServerClock(clock))
+		server := newLocalPackCacheTestServer(t, newRecordingBackend(NewMemoryBackend()), WithServerClock(clock))
 
 		volume, err := server.getOrCreateVolume(t.Context(), "test-evict-recheck-del")
 		if err != nil {
@@ -648,7 +651,7 @@ func TestPackCacheEviction_RecheckBeforeDelete_PackGainsLiveReferenceOrDeleted(t
 // staged pack but not two packs on disk, three packs written and uploaded one after another
 // are all retained on local disk (failing if per-volume inline eviction is present).
 func TestPackCacheEviction_NoInlineEviction_AllPacksRetainedWhenTargetZero(t *testing.T) {
-	server := NewTestServer(t, newRecordingBackend(NewMemoryBackend()),
+	server := newLocalPackCacheTestServer(t, newRecordingBackend(NewMemoryBackend()),
 		WithServerLocalPackCacheTargetBytes(0),
 	)
 	defer func() {
