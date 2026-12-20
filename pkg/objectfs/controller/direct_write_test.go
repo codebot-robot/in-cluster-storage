@@ -388,7 +388,7 @@ func TestDirectWrite_SealingTriggersAndCrashRecovery(t *testing.T) {
 	t.Run("TimerConsolidatesSmallFileBurst", func(t *testing.T) {
 		ctx := t.Context()
 		backend := NewMemoryBackend()
-		server := NewTestServer(t, backend, WithServerSyncCoalesceWindow(300*time.Millisecond))
+		server := NewTestServer(t, backend, WithServerSyncCoalesceWindow(10*time.Minute))
 		defer closeTestServer(t, server)
 
 		volumeID := "vol-direct-burst"
@@ -405,9 +405,24 @@ func TestDirectWrite_SealingTriggersAndCrashRecovery(t *testing.T) {
 			}
 		}
 
+		// All 100 files must consolidate into a single open pack with the seal timer armed.
+		volume.stagingMu.Lock()
+		activeEntries := 0
+		if volume.activePack != nil {
+			activeEntries = volume.activePack.Count()
+		}
+		timerArmed := volume.openPackSealTimer != nil
+		if timerArmed {
+			volume.openPackSealTimer.Reset(10 * time.Millisecond)
+		}
+		volume.stagingMu.Unlock()
+		if activeEntries != 100 || !timerArmed {
+			t.Fatalf("expected 100 entries in single open pack with armed timer, got entries=%d timerArmed=%v", activeEntries, timerArmed)
+		}
+
 		waitForLocalUploadsComplete(t, volume)
-		if count := countVolumePacksInBackend(t, ctx, backend, volumeID); count < 1 || count > 3 {
-			t.Fatalf("100 small files produced %d packs, want consolidated 1..3", count)
+		if count := countVolumePacksInBackend(t, ctx, backend, volumeID); count != 1 {
+			t.Fatalf("100 small files produced %d packs, want 1", count)
 		}
 	})
 
