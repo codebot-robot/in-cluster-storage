@@ -199,6 +199,7 @@ func parseEndpoint(endpoint string) (string, string, error) {
 
 type activeMount struct {
 	server      *gofuse.Server
+	rawFS       *objectfuse.ObjectFS
 	cancelFunc  context.CancelFunc
 	syncWg      *sync.WaitGroup
 	renewCancel context.CancelFunc
@@ -475,6 +476,7 @@ func (d *objectFSDriver) serveFUSE(ctx context.Context, targetPath, volumeID str
 	}
 	d.mounts[targetPath] = &activeMount{
 		server:          server,
+		rawFS:           rawFS,
 		cancelFunc:      cancel,
 		volumeID:        volumeID,
 		mode:            volumemode.String(pb.VolumeMode_FUSE),
@@ -782,29 +784,13 @@ func (d *objectFSDriver) NodeUnpublishVolume(ctx context.Context, req *csi.NodeU
 	}
 
 	if ok && mountInfo != nil {
-		client, err := d.getClient(ctx)
-		if err != nil {
-			log.Info("failed to get ObjectFS client to fsync volume", "err", err)
-			return nil, fmt.Errorf("failed to get ObjectFS client to fsync volume: %w", err)
-		}
-		if client != nil {
-			fsyncCtx, cancel := context.WithTimeout(ctx, d.syncTimeout)
-			request := &pb.FsyncRequest{
-				VolumeId: mountInfo.volumeID,
-				Inode:    1,
-				Trigger:  pb.FsyncRequest_SYNC_TRIGGER_BEFORE_OPERATION,
-			}
-			resp, err := grpcutil.Retry(fsyncCtx, func(ctx context.Context) (*pb.FsyncResponse, error) {
-				return client.Fsync(ctx, request)
-			})
+		if mountInfo.rawFS != nil {
+			flushCtx, cancel := context.WithTimeout(ctx, d.syncTimeout)
+			err := mountInfo.rawFS.FlushDirty(flushCtx)
 			cancel()
 			if err != nil {
-				log.Info("failed to fsync ObjectFS volume during unpublish", "err", err)
-				return nil, fmt.Errorf("failed to fsync ObjectFS volume %s: %w", mountInfo.volumeID, err)
-			}
-			if resp.GetError() != 0 {
-				log.Info("fsync ObjectFS volume returned error code during unpublish", "errorCode", resp.GetError())
-				return nil, fmt.Errorf("fsync ObjectFS volume %s returned error: %d", mountInfo.volumeID, resp.GetError())
+				log.Info("failed to flush ObjectFS volume during unpublish", "err", err)
+				return nil, fmt.Errorf("failed to flush ObjectFS volume %s: %w", mountInfo.volumeID, err)
 			}
 		}
 		if mountInfo.cancelFunc != nil {
