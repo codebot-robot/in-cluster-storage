@@ -159,7 +159,7 @@ func TestDeletedDirtyInodes_DiscardAndSync(t *testing.T) {
 	}
 
 	// 4. Remotely deleted dirty inode (still dirty locally) must be skipped on ENOENT
-	// across syncClosedInodes, syncVolumeNonBlocking, and syncVolumeBlocking without wedging survivors.
+	// across syncClosedInodes and FlushToController without wedging survivors.
 	rawFS.SetSyncOnClose(true)
 	remoteVictimInode, remoteVictimHandle := createDirtyTestFile(t, rawFS, "remote.txt", []byte("remote-gone"))
 	survivorPayload := []byte("survivor-ok")
@@ -179,14 +179,11 @@ func TestDeletedDirtyInodes_DiscardAndSync(t *testing.T) {
 	if err := rawFS.syncClosedInodes(t.Context()); err != nil {
 		t.Fatalf("syncClosedInodes failed: %v", err)
 	}
-	if err := rawFS.syncVolumeNonBlocking(t.Context(), pb.FsyncRequest_SYNC_TRIGGER_PERIODIC); err != nil {
-		t.Fatalf("syncVolumeNonBlocking failed: %v", err)
-	}
-	if err := rawFS.syncVolumeBlocking(t.Context(), pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST); err != nil {
-		t.Fatalf("syncVolumeBlocking failed: %v", err)
+	if err := rawFS.FlushToController(t.Context()); err != nil {
+		t.Fatalf("FlushToController failed: %v", err)
 	}
 	if cache.GetDirtyBytes() != 0 {
-		t.Fatalf("GetDirtyBytes after syncs = %d, want 0", cache.GetDirtyBytes())
+		t.Fatalf("GetDirtyBytes after flushes = %d, want 0", cache.GetDirtyBytes())
 	}
 	if got := readControllerFile(t, client, volumeID, sourceInode, int64(len(sourcePayload))); !bytes.Equal(got, sourcePayload) {
 		t.Fatalf("controller ReadFile(dst) = %q, want %q", got, sourcePayload)
@@ -294,95 +291,5 @@ func TestStartWatcher_ReconnectClearsInodeAttrs(t *testing.T) {
 	}
 	if rawFS.isXattrCountZero(42) {
 		t.Fatal("expected StartWatcher reconnect to clear fs.inodeAttrs")
-	}
-}
-
-type epochShiftClient struct {
-	pb.ObjectFSControllerClient
-	mu           sync.Mutex
-	injectedDrop bool
-}
-
-func (c *epochShiftClient) WriteFile(ctx context.Context, in *pb.WriteFileRequest, opts ...grpc.CallOption) (*pb.WriteFileResponse, error) {
-	c.mu.Lock()
-	if !c.injectedDrop {
-		// Drop the first inode's staged write and report epoch 1, simulating a
-		// controller restart to epoch 2 before the second inode is pushed.
-		c.injectedDrop = true
-		c.mu.Unlock()
-		return &pb.WriteFileResponse{
-			BytesWritten: int64(len(in.GetData())),
-			NewSize:      in.GetOffset() + int64(len(in.GetData())),
-			StagingEpoch: 1,
-		}, nil
-	}
-	c.mu.Unlock()
-
-	response, err := c.ObjectFSControllerClient.WriteFile(ctx, in, opts...)
-	if err != nil || response.GetError() != 0 {
-		return response, err
-	}
-	response.StagingEpoch = 2
-	return response, nil
-}
-
-func (c *epochShiftClient) Fsync(ctx context.Context, in *pb.FsyncRequest, opts ...grpc.CallOption) (*pb.FsyncResponse, error) {
-	if in.GetStagingEpoch() != 0 && in.GetStagingEpoch() != 2 {
-		return &pb.FsyncResponse{Error: int32(syscall.ESTALE), StagingEpoch: 2}, nil
-	}
-	forwarded := proto.CloneOf(in)
-	forwarded.StagingEpoch = 0
-	response, err := c.ObjectFSControllerClient.Fsync(ctx, forwarded, opts...)
-	if err != nil || response.GetError() != 0 {
-		return response, err
-	}
-	response.StagingEpoch = 2
-	return response, nil
-}
-
-func TestSyncVolume_StagingEpochChangeMidPassRetries(t *testing.T) {
-	for _, blocking := range []bool{true, false} {
-		name := "nonblocking"
-		if blocking {
-			name = "blocking"
-		}
-		t.Run(name, func(t *testing.T) {
-			baseClient, cleanup := createTestClient(t)
-			defer cleanup()
-
-			volumeID := "vol-epoch-shift-" + name
-			cache := NewNodeCache(16 * 1024 * 1024)
-			rawFS := NewObjectFS(&epochShiftClient{ObjectFSControllerClient: baseClient}, volumeID, pb.WriteMode_FSYNC, cache)
-			rawFS.SetSyncOnClose(false)
-
-			payloadA := []byte("inode-A-must-not-be-lost")
-			payloadB := []byte("inode-B-new-epoch")
-			inodeA, handleA := createDirtyTestFile(t, rawFS, "a.txt", payloadA)
-			inodeB, handleB := createDirtyTestFile(t, rawFS, "b.txt", payloadB)
-			rawFS.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: inodeA}, Fh: handleA})
-			rawFS.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: inodeB}, Fh: handleB})
-
-			var err error
-			if blocking {
-				err = rawFS.syncVolumeBlocking(t.Context(), pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST)
-			} else {
-				err = rawFS.syncVolumeNonBlocking(t.Context(), pb.FsyncRequest_SYNC_TRIGGER_PERIODIC)
-			}
-			if err != nil {
-				t.Fatalf("syncVolume(%s) failed: %v", name, err)
-			}
-			if !blocking {
-				if synced, syncErr := baseClient.Fsync(t.Context(), &pb.FsyncRequest{VolumeId: volumeID, Inode: 1, Blocking: true}); syncErr != nil || synced.GetError() != 0 {
-					t.Fatalf("controller Fsync failed: err=%v errno=%d", syncErr, synced.GetError())
-				}
-			}
-
-			if got := readControllerFile(t, baseClient, volumeID, inodeA, int64(len(payloadA))); !bytes.Equal(got, payloadA) {
-				t.Fatalf("ReadFile(a.txt) = %q, want %q", got, payloadA)
-			}
-			if got := readControllerFile(t, baseClient, volumeID, inodeB, int64(len(payloadB))); !bytes.Equal(got, payloadB) {
-				t.Fatalf("ReadFile(b.txt) = %q, want %q", got, payloadB)
-			}
-		})
 	}
 }

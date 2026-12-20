@@ -2350,22 +2350,20 @@ func TestFUSETruncateReportsNewSizeOnFstatAndGetAttr(t *testing.T) {
 		t.Fatalf("Expected cache entry to be clean after Truncate succeeded")
 	}
 
-	// 4. Simulate a stale chunk read returned from before truncate while entry is locally dirty
-	// (e.g. cache.Truncate ran, leaving entry dirty until controller sync completes).
+	// 4. Simulate a stale chunk read returned from before truncate.
 	genBefore := cache.GetGeneration(fileID)
-	truncGen := cache.Truncate(fileID, int64(truncSize), time.Now())
+	cache.Truncate(fileID, int64(truncSize), time.Now())
 	cache.PutChunk(fileID, 3, DefaultChunkSize, int64(origSize), []byte("stale-chunk-data"), time.Now(), genBefore)
 
-	// Verify PutChunk did not resurrect the stale chunk or inflate size on a dirty entry
+	// Verify PutChunk did not resurrect the stale chunk or inflate size.
 	if _, ok := cache.GetChunk(fileID, 3); ok {
-		t.Fatalf("PutChunk should not have cached chunk beyond truncated size on dirty entry")
+		t.Fatalf("PutChunk should not have cached chunk beyond truncated size after truncate")
 	}
 	if entry, ok := cache.Get(fileID); ok && entry.Size != int64(truncSize) {
-		t.Fatalf("Cache entry size inflated to %d on dirty entry, expected %d", entry.Size, truncSize)
+		t.Fatalf("Cache entry size inflated to %d after truncate, expected %d", entry.Size, truncSize)
 	}
 
-	// 5. For a clean entry, PutChunk trusts the remote totalSize if the file grew on another node
-	cache.MarkSizeClean(fileID, truncGen)
+	// 5. For a clean entry, PutChunk with a fresh generation trusts the remote totalSize if the file grew on another node.
 	cleanGen := cache.GetGeneration(fileID)
 	cache.PutChunk(fileID, 3, DefaultChunkSize, int64(origSize), []byte("remote-chunk-data"), time.Now(), cleanGen)
 	if entry, ok := cache.Get(fileID); !ok || entry.Size != int64(origSize) {
@@ -2432,7 +2430,7 @@ func TestFUSEConcurrentOperationsRace(t *testing.T) {
 	fileID := createOut.EntryOut.NodeId
 
 	// Note: writers and truncaters synchronize via modelMu to maintain a deterministic
-	// ground-truth oracle; background flushers (syncAndFsync) and readers race
+	// ground-truth oracle; background flushers (flushInodeToController) and readers race
 	// concurrently against those mutations without holding modelMu.
 	var modelMu sync.Mutex
 	model := make([]byte, 0)
@@ -2450,7 +2448,7 @@ func TestFUSEConcurrentOperationsRace(t *testing.T) {
 				return
 			default:
 				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-				_ = rawFS.syncAndFsync(ctx, fileID, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST)
+				_ = rawFS.flushInodeToController(ctx, fileID)
 				cancel()
 				runtime.Gosched()
 			}
@@ -2562,8 +2560,8 @@ func TestFUSEConcurrentOperationsRace(t *testing.T) {
 	// Final flush to ensure all acknowledged writes are flushed
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	if err := rawFS.syncAndFsync(ctx, fileID, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST); err != nil {
-		t.Fatalf("Final syncAndFsync failed: %v", err)
+	if err := rawFS.flushInodeToController(ctx, fileID); err != nil {
+		t.Fatalf("Final flushInodeToController failed: %v", err)
 	}
 
 	modelMu.Lock()
@@ -3067,8 +3065,8 @@ func TestSyncFileToServiceCoalescesContiguousChunks(t *testing.T) {
 	cache.WriteAt(fileID, 0, data, 0, ChunkBase{}, time.Now())
 
 	ctx := t.Context()
-	if err := fs.syncAndFsync(ctx, fileID, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST); err != nil {
-		t.Fatalf("syncAndFsync failed: %v", err)
+	if err := fs.flushInodeToController(ctx, fileID); err != nil {
+		t.Fatalf("flushInodeToController failed: %v", err)
 	}
 
 	rec.mu.Lock()
@@ -3089,7 +3087,7 @@ func TestSyncFileToServiceCoalescesContiguousChunks(t *testing.T) {
 	}
 
 	if _, isDirty := cache.GetDirty(fileID); isDirty {
-		t.Errorf("Expected cache to be clean after sync")
+		t.Errorf("Expected cache to be clean after flush")
 	}
 }
 
@@ -3120,8 +3118,8 @@ func TestSyncFileToServiceNonContiguousRuns(t *testing.T) {
 	cache.WriteAt(fileID, 7*cs, d78, 5*cs, ChunkBase{}, time.Now())
 
 	ctx := t.Context()
-	if err := fs.syncAndFsync(ctx, fileID, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST); err != nil {
-		t.Fatalf("syncAndFsync failed: %v", err)
+	if err := fs.flushInodeToController(ctx, fileID); err != nil {
+		t.Fatalf("flushInodeToController failed: %v", err)
 	}
 
 	rec.mu.Lock()
@@ -3146,7 +3144,7 @@ func TestSyncFileToServiceNonContiguousRuns(t *testing.T) {
 	}
 
 	if _, isDirty := cache.GetDirty(fileID); isDirty {
-		t.Errorf("Expected cache to be clean after sync")
+		t.Errorf("Expected cache to be clean after flush")
 	}
 }
 
@@ -3176,8 +3174,8 @@ func TestSyncFileToServiceSplitsAt32ChunksAnd2MiB(t *testing.T) {
 	cache.WriteAt(fileID, 0, data, 0, ChunkBase{}, time.Now())
 
 	ctx := t.Context()
-	if err := fs.syncAndFsync(ctx, fileID, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST); err != nil {
-		t.Fatalf("syncAndFsync failed: %v", err)
+	if err := fs.flushInodeToController(ctx, fileID); err != nil {
+		t.Fatalf("flushInodeToController failed: %v", err)
 	}
 
 	rec.mu.Lock()
@@ -3197,7 +3195,7 @@ func TestSyncFileToServiceSplitsAt32ChunksAnd2MiB(t *testing.T) {
 	}
 
 	if _, isDirty := cache.GetDirty(fileID); isDirty {
-		t.Errorf("Expected cache to be clean after sync")
+		t.Errorf("Expected cache to be clean after flush")
 	}
 }
 
@@ -3225,8 +3223,8 @@ func TestSyncFileToServicePartialChunkBoundary(t *testing.T) {
 	cache.WriteAt(fileID, cs, make([]byte, cs), 100, ChunkBase{}, time.Now())
 
 	ctx := t.Context()
-	if err := fs.syncAndFsync(ctx, fileID, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST); err != nil {
-		t.Fatalf("syncAndFsync failed: %v", err)
+	if err := fs.flushInodeToController(ctx, fileID); err != nil {
+		t.Fatalf("flushInodeToController failed: %v", err)
 	}
 
 	rec.mu.Lock()
@@ -3269,9 +3267,9 @@ func TestSyncFileToServiceRPCFailureLeavesChunksDirty(t *testing.T) {
 	cache.WriteAt(fileID, 0, make([]byte, 2*cs), 0, ChunkBase{}, time.Now())
 
 	ctx := t.Context()
-	err := fs.syncAndFsync(ctx, fileID, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST)
+	err := fs.flushInodeToController(ctx, fileID)
 	if err == nil {
-		t.Fatalf("Expected syncAndFsync to fail when WriteFile fails, got nil")
+		t.Fatalf("Expected flushInodeToController to fail when WriteFile fails, got nil")
 	}
 
 	// Verify both chunk 0 and chunk 1 remain dirty
@@ -3317,7 +3315,7 @@ func TestSyncFileToServiceConcurrentWritePreservesDirtyGeneration(t *testing.T) 
 
 	cache.WriteAt(fileID, 0, append(c0v1, c1v1...), 0, ChunkBase{}, time.Now())
 
-	// When WriteFile is invoked by syncAndFsync, race a new write to chunk 1
+	// When WriteFile is invoked by flushInodeToController, race a new write to chunk 1
 	writeHook = func() {
 		// Mutate chunk 1 to version 2
 		cache.WriteAt(fileID, cs, c1v2, 2*cs, ChunkBase{}, time.Now())
@@ -3325,8 +3323,8 @@ func TestSyncFileToServiceConcurrentWritePreservesDirtyGeneration(t *testing.T) 
 	}
 
 	ctx := t.Context()
-	if err := fs.syncAndFsync(ctx, fileID, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST); err != nil {
-		t.Fatalf("syncAndFsync failed: %v", err)
+	if err := fs.flushInodeToController(ctx, fileID); err != nil {
+		t.Fatalf("flushInodeToController failed: %v", err)
 	}
 
 	// Chunk 0 was clean and should be cleared.
@@ -3347,7 +3345,7 @@ func TestSyncFileToServiceConcurrentWritePreservesDirtyGeneration(t *testing.T) 
 	}
 }
 
-func TestSyncFileToServiceRetriesFailedTruncateAndClearsSizeGen(t *testing.T) {
+func TestSetAttrTruncateFailureLeavesNodeCacheUnmodified(t *testing.T) {
 	baseClient, cleanup := createTestClient(t)
 	defer cleanup()
 
@@ -3356,25 +3354,25 @@ func TestSyncFileToServiceRetriesFailedTruncateAndClearsSizeGen(t *testing.T) {
 		failTruncateCount:        1,
 	}
 	cache := NewNodeCache(8 * 1024 * 1024)
-	fs := NewObjectFS(rec, "vol-retry-trunc", pb.WriteMode_FSYNC, cache)
+	fs := NewObjectFS(rec, "vol-failed-trunc", pb.WriteMode_FSYNC, cache)
 
 	var createOut fuse.CreateOut
 	if status := fs.Create(nil, &fuse.CreateIn{
 		InHeader: fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID},
 		Mode:     0644,
-	}, "test_retry_trunc.bin", &createOut); status != fuse.OK {
+	}, "test_failed_trunc.bin", &createOut); status != fuse.OK {
 		t.Fatalf("Create failed: %v", status)
 	}
 	fileID := createOut.EntryOut.NodeId
 
-	// Write 100 bytes and sync cleanly
+	// Write 100 bytes and flush cleanly
 	initialData := bytes.Repeat([]byte("A"), 100)
 	cache.WriteAt(fileID, 0, initialData, 0, ChunkBase{}, time.Now())
-	if err := fs.syncAndFsync(t.Context(), fileID, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST); err != nil {
-		t.Fatalf("Initial syncAndFsync failed: %v", err)
+	if err := fs.flushInodeToController(t.Context(), fileID); err != nil {
+		t.Fatalf("Initial flushInodeToController failed: %v", err)
 	}
 
-	// First SetAttr with FATTR_SIZE fails because TruncateFile fails
+	// SetAttr with FATTR_SIZE fails because TruncateFile fails
 	var setAttrOut fuse.AttrOut
 	status := fs.SetAttr(nil, &fuse.SetAttrIn{
 		SetAttrInCommon: fuse.SetAttrInCommon{
@@ -3387,43 +3385,42 @@ func TestSyncFileToServiceRetriesFailedTruncateAndClearsSizeGen(t *testing.T) {
 		t.Fatalf("Expected SetAttr to fail when TruncateFile fails, got OK")
 	}
 
-	// Confirm SizeGen is set and entry remains dirty
-	dirtySize, sizeGen, hasDirtySize := cache.GetDirtySize(fileID)
-	if !hasDirtySize || sizeGen == 0 || dirtySize != 50 {
-		t.Fatalf("Expected dirty size 50 with non-zero SizeGen, got dirty=%v size=%d gen=%d", hasDirtySize, dirtySize, sizeGen)
+	// NodeCache must NOT have been mutated and must remain clean at size 100.
+	if cache.IsInodeDirty(fileID) {
+		t.Fatalf("Expected entry to remain clean when TruncateFile fails")
 	}
-	if _, isDirty := cache.GetDirty(fileID); !isDirty {
-		t.Fatalf("Expected entry to remain dirty while SizeGen is set")
-	}
-
-	// The next syncAndFsync should retry TruncateFile and succeed
-	if err := fs.syncAndFsync(t.Context(), fileID, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST); err != nil {
-		t.Fatalf("Next syncAndFsync failed: %v", err)
+	if size, ok := cache.GetSize(fileID); !ok || size != 100 {
+		t.Fatalf("Expected cached size to remain 100 after failed TruncateFile, got (%d, %v)", size, ok)
 	}
 
-	// Confirm SizeGen is cleared and entry is clean
-	_, sizeGenAfter, hasDirtySizeAfter := cache.GetDirtySize(fileID)
-	if hasDirtySizeAfter || sizeGenAfter != 0 {
-		t.Fatalf("Expected SizeGen to be cleared after sync, got dirty=%v gen=%d", hasDirtySizeAfter, sizeGenAfter)
+	// A subsequent flush must NOT replay the failed truncate.
+	rec.mu.Lock()
+	rec.truncateReqs = nil
+	rec.mu.Unlock()
+	if err := fs.flushInodeToController(t.Context(), fileID); err != nil {
+		t.Fatalf("Subsequent flushInodeToController failed: %v", err)
 	}
-	if _, isDirty := cache.GetDirty(fileID); isDirty {
-		t.Fatalf("Expected entry to be clean after successful sync")
+	rec.mu.Lock()
+	replayedTruncates := len(rec.truncateReqs)
+	rec.mu.Unlock()
+	if replayedTruncates != 0 {
+		t.Fatalf("Expected 0 replayed TruncateFile RPCs after failed SetAttr, got %d", replayedTruncates)
 	}
 
-	// Confirm controller reports truncated size 50
+	// Confirm controller still reports original size 100
 	attrResp, err := baseClient.GetAttr(t.Context(), &pb.GetAttrRequest{
-		VolumeId: "vol-retry-trunc",
+		VolumeId: "vol-failed-trunc",
 		Inode:    fileID,
 	})
 	if err != nil {
 		t.Fatalf("GetAttr failed: %v", err)
 	}
-	if attrResp.GetAttr().GetInode().GetSize() != 50 {
-		t.Fatalf("Expected controller file size 50, got %d", attrResp.GetAttr().GetInode().GetSize())
+	if attrResp.GetAttr().GetInode().GetSize() != 100 {
+		t.Fatalf("Expected controller file size 100, got %d", attrResp.GetAttr().GetInode().GetSize())
 	}
 }
 
-func TestSyncFileToServiceOrderingDirtySizeBeforeChunksAndDropsBeyondEOF(t *testing.T) {
+func TestFlushInodeDropsChunksBeyondEOFAndTruncateFlushesFirst(t *testing.T) {
 	baseClient, cleanup := createTestClient(t)
 	defer cleanup()
 
@@ -3449,22 +3446,33 @@ func TestSyncFileToServiceOrderingDirtySizeBeforeChunksAndDropsBeyondEOF(t *test
 	c1 := bytes.Repeat([]byte("1"), int(cs))
 	cache.WriteAt(fileID, 0, append(c0, c1...), 0, ChunkBase{}, time.Now())
 
-	// Fail the next TruncateFile so SetAttr leaves SizeGen set
-	rec.failTruncateCount = 1
+	// Truncate to cs/2 (32 KiB): must flush dirty writes via WriteFile before TruncateFile.
 	var setAttrOut fuse.AttrOut
 	status := fs.SetAttr(nil, &fuse.SetAttrIn{
 		SetAttrInCommon: fuse.SetAttrInCommon{
 			InHeader: fuse.InHeader{NodeId: fileID},
 			Valid:    fuse.FATTR_SIZE,
-			Size:     uint64(cs / 2), // Truncate to cs/2 (32 KiB)
+			Size:     uint64(cs / 2),
 		},
 	}, &setAttrOut)
-	if status == fuse.OK {
-		t.Fatalf("Expected SetAttr to fail, got OK")
+	if status != fuse.OK {
+		t.Fatalf("SetAttr truncate failed: %v", status)
 	}
 
-	// Manually inject a dirty chunk beyond the new EOF (e.g. chunk 1 at 64KB) into the cache
-	// to simulate dirty size plus dirty chunks beyond the new EOF.
+	rec.mu.Lock()
+	callOrder := append([]string(nil), rec.callOrder...)
+	truncReqs := append([]*pb.TruncateFileRequest(nil), rec.truncateReqs...)
+	rec.mu.Unlock()
+
+	if len(truncReqs) != 1 || truncReqs[0].Size != cs/2 {
+		t.Fatalf("Expected 1 TruncateFile(size=%d), got %v", cs/2, truncReqs)
+	}
+	if len(callOrder) < 2 || callOrder[0] != "WriteFile" || callOrder[1] != "TruncateFile" {
+		t.Fatalf("Expected WriteFile before TruncateFile, got call order %v", callOrder)
+	}
+
+	// Manually inject a dirty chunk beyond EOF (chunk 1 at 64KB) to verify
+	// flushInodeToController drops chunks beyond entry.Size without uploading them.
 	entry, ok := cache.Get(fileID)
 	if !ok {
 		t.Fatalf("Entry not found")
@@ -3473,52 +3481,23 @@ func TestSyncFileToServiceOrderingDirtySizeBeforeChunksAndDropsBeyondEOF(t *test
 	entry.Chunks[1] = c1
 	entry.DirtyChunks[1] = gen
 
-	// Clear recorded RPC calls before sync
 	rec.mu.Lock()
-	rec.callOrder = nil
-	rec.truncateReqs = nil
 	rec.writeReqs = nil
 	rec.mu.Unlock()
 
-	// Run syncAndFsync
-	if err := fs.syncAndFsync(t.Context(), fileID, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST); err != nil {
-		t.Fatalf("syncAndFsync failed: %v", err)
+	if err := fs.flushInodeToController(t.Context(), fileID); err != nil {
+		t.Fatalf("flushInodeToController failed: %v", err)
 	}
 
 	rec.mu.Lock()
-	callOrder := append([]string(nil), rec.callOrder...)
 	writeReqs := append([]*pb.WriteFileRequest(nil), rec.writeReqs...)
-	truncReqs := append([]*pb.TruncateFileRequest(nil), rec.truncateReqs...)
 	rec.mu.Unlock()
 
-	// 1. Confirm TruncateFile was sent first
-	if len(truncReqs) != 1 {
-		t.Fatalf("Expected 1 TruncateFile RPC, got %d", len(truncReqs))
+	if len(writeReqs) != 0 {
+		t.Fatalf("Expected 0 WriteFile RPCs for chunks beyond EOF, got %d", len(writeReqs))
 	}
-	if truncReqs[0].Size != cs/2 {
-		t.Fatalf("Expected TruncateFile size %d, got %d", cs/2, truncReqs[0].Size)
-	}
-	if len(callOrder) == 0 || callOrder[0] != "TruncateFile" {
-		t.Fatalf("Expected TruncateFile to be sent first, got call order %v", callOrder)
-	}
-
-	// 2. Confirm chunks beyond new EOF were NOT written
-	for _, req := range writeReqs {
-		if req.Offset >= cs/2 {
-			t.Fatalf("WriteFile chunk beyond EOF was sent: offset=%d, eof=%d", req.Offset, cs/2)
-		}
-		if req.Offset+int64(len(req.Data)) > cs/2 {
-			t.Fatalf("WriteFile data extends past EOF: offset=%d len=%d eof=%d", req.Offset, len(req.Data), cs/2)
-		}
-	}
-
-	// 3. Confirm SizeGen is clean
-	_, _, hasDirtySize := cache.GetDirtySize(fileID)
-	if hasDirtySize {
-		t.Fatalf("Expected dirty size to be clean after sync")
-	}
-	if _, isDirty := cache.GetDirty(fileID); isDirty {
-		t.Fatalf("Expected entry to be clean after sync")
+	if cache.IsInodeDirty(fileID) {
+		t.Fatalf("Expected entry to be clean after dropping chunks beyond EOF")
 	}
 }
 
@@ -4100,26 +4079,19 @@ func testPushDirtyChunksToStagingDrainAndRetryOnInitialENOSPC(t *testing.T, gate
 		t.Fatalf("Write B failed: status=%v, n=%d", status, n)
 	}
 
-	// 3. Push File B's dirty chunks. Its very first run receives ENOSPC from the controller
-	// because File A occupies the staging cap. pushDirtyChunksToStaging must issue a blocking
-	// Fsync to drain File A's staged data (including local pack uploads on LOCAL volumes),
-	// then successfully retry and stage File B.
-	type pushResult struct {
-		epoch int64
-		runs  [][]int
-		gens  map[int]Generation
-		err   error
-	}
-	pushDone := make(chan pushResult, 1)
+	// 3. Flush File B's dirty chunks. Under LOCAL durability, its very first run receives
+	// ENOSPC from the controller because File A occupies the staging cap.
+	// flushInodeToController must issue a blocking Fsync to drain local pack uploads,
+	// then successfully retry and commit File B.
+	pushDone := make(chan error, 1)
 	go func() {
-		epoch, runs, gens, err := rawFS.pushDirtyChunksToStaging(t.Context(), fileB)
-		pushDone <- pushResult{epoch: epoch, runs: runs, gens: gens, err: err}
+		pushDone <- rawFS.flushInodeToController(t.Context(), fileB)
 	}()
 	if packGate != nil {
 		select {
 		case <-packGate.entered:
-		case result := <-pushDone:
-			t.Fatalf("pushDirtyChunksToStaging returned before pack upload entered gate: err=%v", result.err)
+		case err := <-pushDone:
+			t.Fatalf("flushInodeToController returned before pack upload entered gate: err=%v", err)
 		case <-time.After(5 * time.Second):
 			t.Fatal("timed out waiting for local pack upload to enter gate")
 		}
@@ -4131,25 +4103,23 @@ func testPushDirtyChunksToStagingDrainAndRetryOnInitialENOSPC(t *testing.T, gate
 				t.Fatalf("timed out waiting for local sync to commit while upload is gated (LocalStagingBytes=%d)", server.Stats().LocalStagingBytes)
 			}
 			select {
-			case result := <-pushDone:
-				t.Fatalf("pushDirtyChunksToStaging returned while local pack upload was still gated: err=%v", result.err)
+			case err := <-pushDone:
+				t.Fatalf("flushInodeToController returned while local pack upload was still gated: err=%v", err)
 			case <-time.After(2 * time.Millisecond):
 			}
 		}
 		select {
-		case result := <-pushDone:
-			t.Fatalf("pushDirtyChunksToStaging returned before local pack upload finished: err=%v", result.err)
+		case err := <-pushDone:
+			t.Fatalf("flushInodeToController returned before local pack upload finished: err=%v", err)
 		default:
 		}
 		close(packGate.release)
 	}
-	result := <-pushDone
-	epoch, runs, gens, err := result.epoch, result.runs, result.gens, result.err
-	if err != nil {
-		t.Fatalf("pushDirtyChunksToStaging failed on initial ENOSPC drain-and-retry: %v", err)
+	if err := <-pushDone; err != nil {
+		t.Fatalf("flushInodeToController failed on initial ENOSPC drain-and-retry: %v", err)
 	}
-	if epoch != 0 || len(runs) == 0 || len(gens) == 0 {
-		t.Fatalf("unexpected push result: epoch=%d (want 0), runs=%v, gens=%v", epoch, runs, gens)
+	if cache.IsInodeDirty(fileB) {
+		t.Fatalf("expected fileB to be clean after flushInodeToController succeeded")
 	}
 
 	// 4. Verify Fsync on File B succeeds
@@ -4897,10 +4867,9 @@ func TestDirtyReadSurvivesControllerRestartWhileSyncInFlight(t *testing.T) {
 		t.Fatalf("ReadDirPlus failed: %v", st)
 	}
 
-	// 11. Now trigger sync to Controller 2 (simulating retry / background sync)
-	// Because staging epoch changed on Controller 2, syncVolumeNonBlocking re-pushes dirty chunks
-	if err := rawFS.syncVolumeNonBlocking(ctx, pb.FsyncRequest_SYNC_TRIGGER_PERIODIC); err != nil {
-		t.Fatalf("syncVolumeNonBlocking failed: %v", err)
+	// 11. Now trigger flush to Controller 2 (simulating retry / background flush)
+	if err := rawFS.FlushToController(ctx); err != nil {
+		t.Fatalf("FlushToController failed: %v", err)
 	}
 
 	// 12. Verify Controller 2 now has the durable committed size and content
@@ -7251,12 +7220,12 @@ func (c *recordingControllerClient) getLastRequest() *pb.FsyncRequest {
 	return c.lastRequest
 }
 
-func TestSyncVolumeNonBlockingTrigger(t *testing.T) {
+func TestFlushToControllerCommitsWithoutFsync(t *testing.T) {
 	client, cleanup := createTestClient(t)
 	defer cleanup()
 
 	recClient := &recordingControllerClient{ObjectFSControllerClient: client}
-	volumeID := "vol-sync-trigger-test"
+	volumeID := "vol-flush-no-fsync-test"
 	cache := NewNodeCache(10 * 1024 * 1024)
 	rawFS := NewObjectFS(recClient, volumeID, pb.WriteMode_FSYNC, cache)
 
@@ -7271,7 +7240,7 @@ func TestSyncVolumeNonBlockingTrigger(t *testing.T) {
 	fileID := createOut.EntryOut.NodeId
 
 	// Write dirty data into cache
-	data1 := []byte("hello close trigger")
+	data1 := []byte("hello flush without fsync")
 	if _, st := rawFS.Write(nil, &fuse.WriteIn{
 		InHeader: fuse.InHeader{NodeId: fileID},
 		Fh:       createOut.OpenOut.Fh,
@@ -7280,44 +7249,14 @@ func TestSyncVolumeNonBlockingTrigger(t *testing.T) {
 		t.Fatalf("Write failed: %v", st)
 	}
 
-	// Trigger non-blocking sync with CLOSE
-	if err := rawFS.syncVolumeNonBlocking(ctx, pb.FsyncRequest_SYNC_TRIGGER_CLOSE); err != nil {
-		t.Fatalf("syncVolumeNonBlocking(CLOSE) failed: %v", err)
+	if err := rawFS.FlushToController(ctx); err != nil {
+		t.Fatalf("FlushToController failed: %v", err)
 	}
-	lastReq := recClient.getLastRequest()
-	if lastReq == nil {
-		t.Fatalf("Expected FsyncRequest to be recorded")
+	if lastReq := recClient.getLastRequest(); lastReq != nil {
+		t.Fatalf("Expected no FsyncRequest during FlushToController, got %+v", lastReq)
 	}
-	if lastReq.GetTrigger() != pb.FsyncRequest_SYNC_TRIGGER_CLOSE {
-		t.Errorf("Expected trigger %v, got %v", pb.FsyncRequest_SYNC_TRIGGER_CLOSE, lastReq.GetTrigger())
-	}
-	if lastReq.GetBlocking() {
-		t.Errorf("Expected blocking to be false")
-	}
-
-	// Write more dirty data into cache
-	data2 := []byte("hello periodic trigger")
-	if _, st := rawFS.Write(nil, &fuse.WriteIn{
-		InHeader: fuse.InHeader{NodeId: fileID},
-		Fh:       createOut.OpenOut.Fh,
-		Offset:   uint64(len(data1)),
-	}, data2); st != fuse.OK {
-		t.Fatalf("Write 2 failed: %v", st)
-	}
-
-	// Trigger non-blocking sync with PERIODIC
-	if err := rawFS.syncVolumeNonBlocking(ctx, pb.FsyncRequest_SYNC_TRIGGER_PERIODIC); err != nil {
-		t.Fatalf("syncVolumeNonBlocking(PERIODIC) failed: %v", err)
-	}
-	lastReq = recClient.getLastRequest()
-	if lastReq == nil {
-		t.Fatalf("Expected FsyncRequest to be recorded")
-	}
-	if lastReq.GetTrigger() != pb.FsyncRequest_SYNC_TRIGGER_PERIODIC {
-		t.Errorf("Expected trigger %v, got %v", pb.FsyncRequest_SYNC_TRIGGER_PERIODIC, lastReq.GetTrigger())
-	}
-	if lastReq.GetBlocking() {
-		t.Errorf("Expected blocking to be false")
+	if cache.IsInodeDirty(fileID) {
+		t.Fatalf("Expected inode %d to be clean after FlushToController", fileID)
 	}
 }
 
@@ -7374,7 +7313,7 @@ func TestSyncOnClose_SyncsOnlyClosedInode(t *testing.T) {
 		t.Fatalf("Expected fileB to be dirty in cache")
 	}
 
-	// Release fileA
+	// Release fileA without prior Flush (tests fallback async flush queue on Release)
 	rawFS.Release(nil, &fuse.ReleaseIn{
 		InHeader: fuse.InHeader{NodeId: fileA},
 		Fh:       createOutA.OpenOut.Fh,
@@ -7385,67 +7324,54 @@ func TestSyncOnClose_SyncsOnlyClosedInode(t *testing.T) {
 		t.Fatalf("syncClosedInodes failed: %v", err)
 	}
 
-	lastReq := recClient.getLastRequest()
-	if lastReq == nil {
-		t.Fatalf("Expected FsyncRequest to be recorded for closed inode")
-	}
-	if lastReq.GetInode() != fileA {
-		t.Errorf("Expected Fsync for closed inode %d, got %d", fileA, lastReq.GetInode())
-	}
-	if lastReq.GetTrigger() != pb.FsyncRequest_SYNC_TRIGGER_CLOSE {
-		t.Errorf("Expected trigger CLOSE, got %v", lastReq.GetTrigger())
-	}
-	if lastReq.GetBlocking() {
-		t.Errorf("Expected blocking to be false")
+	if lastReq := recClient.getLastRequest(); lastReq != nil {
+		t.Fatalf("Expected no FsyncRequest during syncClosedInodes, got %+v", lastReq)
 	}
 
 	// fileA must now be clean, while fileB must still be dirty
 	if rawFS.cache.IsInodeDirty(fileA) {
-		t.Errorf("Expected fileA to be clean in cache after syncOnClose")
+		t.Errorf("Expected fileA to be clean in cache after syncClosedInodes")
 	}
 	if !rawFS.cache.IsInodeDirty(fileB) {
-		t.Errorf("Expected fileB to remain dirty in cache after syncOnClose of fileA")
+		t.Errorf("Expected fileB to remain dirty in cache after syncClosedInodes of fileA")
 	}
 
-	// Now run periodic sync for the volume
-	if err := rawFS.syncVolumeNonBlocking(ctx, pb.FsyncRequest_SYNC_TRIGGER_PERIODIC); err != nil {
-		t.Fatalf("syncVolumeNonBlocking(PERIODIC) failed: %v", err)
+	// Now run periodic flush for the volume
+	if err := rawFS.FlushToController(ctx); err != nil {
+		t.Fatalf("FlushToController failed: %v", err)
 	}
 
-	lastReq = recClient.getLastRequest()
-	if lastReq == nil {
-		t.Fatalf("Expected FsyncRequest for periodic sync")
-	}
-	if lastReq.GetInode() != 1 {
-		t.Errorf("Expected volume-level Fsync inode 1, got %d", lastReq.GetInode())
-	}
-	if lastReq.GetTrigger() != pb.FsyncRequest_SYNC_TRIGGER_PERIODIC {
-		t.Errorf("Expected trigger PERIODIC, got %v", lastReq.GetTrigger())
+	if lastReq := recClient.getLastRequest(); lastReq != nil {
+		t.Fatalf("Expected no FsyncRequest during FlushToController, got %+v", lastReq)
 	}
 	if rawFS.cache.IsInodeDirty(fileB) {
-		t.Errorf("Expected fileB to be clean after periodic sync")
+		t.Errorf("Expected fileB to be clean after FlushToController")
 	}
 }
 
-type fsyncConcurrencyTrackingClient struct {
+type writeConcurrencyTrackingClient struct {
 	pb.ObjectFSControllerClient
 	concurrentInFlight atomic.Int32
 	maxInFlight        atomic.Int32
+	fsyncCalls         atomic.Int32
 }
 
-func (c *fsyncConcurrencyTrackingClient) Fsync(ctx context.Context, in *pb.FsyncRequest, opts ...grpc.CallOption) (*pb.FsyncResponse, error) {
-	if in.GetTrigger() == pb.FsyncRequest_SYNC_TRIGGER_CLOSE {
-		curr := c.concurrentInFlight.Add(1)
-		defer c.concurrentInFlight.Add(-1)
-		for {
-			oldMax := c.maxInFlight.Load()
-			if curr <= oldMax || c.maxInFlight.CompareAndSwap(oldMax, curr) {
-				break
-			}
+func (c *writeConcurrencyTrackingClient) WriteFile(ctx context.Context, in *pb.WriteFileRequest, opts ...grpc.CallOption) (*pb.WriteFileResponse, error) {
+	curr := c.concurrentInFlight.Add(1)
+	defer c.concurrentInFlight.Add(-1)
+	for {
+		oldMax := c.maxInFlight.Load()
+		if curr <= oldMax || c.maxInFlight.CompareAndSwap(oldMax, curr) {
+			break
 		}
-		// Hold briefly to ensure concurrent requests overlap in time
-		time.Sleep(30 * time.Millisecond)
 	}
+	// Hold briefly to ensure concurrent requests overlap in time
+	time.Sleep(30 * time.Millisecond)
+	return c.ObjectFSControllerClient.WriteFile(ctx, in, opts...)
+}
+
+func (c *writeConcurrencyTrackingClient) Fsync(ctx context.Context, in *pb.FsyncRequest, opts ...grpc.CallOption) (*pb.FsyncResponse, error) {
+	c.fsyncCalls.Add(1)
 	return c.ObjectFSControllerClient.Fsync(ctx, in, opts...)
 }
 
@@ -7453,8 +7379,8 @@ func TestSyncClosedInodes_TenClosedInodesOverlapInTime(t *testing.T) {
 	client, cleanup := createTestClient(t)
 	defer cleanup()
 
-	trackClient := &fsyncConcurrencyTrackingClient{ObjectFSControllerClient: client}
-	volumeID := "vol-concurrent-fsync-overlap-test"
+	trackClient := &writeConcurrencyTrackingClient{ObjectFSControllerClient: client}
+	volumeID := "vol-concurrent-flush-overlap-test"
 	cache := NewNodeCache(10 * 1024 * 1024)
 	rawFS := NewObjectFS(trackClient, volumeID, pb.WriteMode_FSYNC, cache)
 
@@ -7492,9 +7418,12 @@ func TestSyncClosedInodes_TenClosedInodesOverlapInTime(t *testing.T) {
 		t.Fatalf("syncClosedInodes failed: %v", err)
 	}
 
+	if gotFsyncs := trackClient.fsyncCalls.Load(); gotFsyncs != 0 {
+		t.Fatalf("Expected 0 Fsync calls during syncClosedInodes, got %d", gotFsyncs)
+	}
 	maxConcurrent := trackClient.maxInFlight.Load()
 	if maxConcurrent != numFiles {
-		t.Fatalf("Expected all %d close-triggered Fsync requests to overlap in time, got max concurrency %d", numFiles, maxConcurrent)
+		t.Fatalf("Expected all %d close-triggered WriteFile flushes to overlap in time, got max concurrency %d", numFiles, maxConcurrent)
 	}
 }
 
@@ -8370,7 +8299,7 @@ func TestSyncWithDiskCacheEvictsOnlySyncedInode(t *testing.T) {
 		t.Fatalf("fileB generation changed after syncing fileA: got %d, want %d", got, generationB)
 	}
 
-	// Volume-wide blocking sync should likewise evict only the synced dirty inode.
+	// Volume-wide flush should likewise evict only the flushed dirty inode.
 	updatedA := []byte("updated-content-for-a")
 	if written, status := rawFS.Write(nil, &fuse.WriteIn{
 		InHeader: fuse.InHeader{NodeId: fileA},
@@ -8378,14 +8307,14 @@ func TestSyncWithDiskCacheEvictsOnlySyncedInode(t *testing.T) {
 	}, updatedA); status != fuse.OK || int(written) != len(updatedA) {
 		t.Fatalf("second Write fileA failed: written=%d status=%v", written, status)
 	}
-	if err := rawFS.syncVolumeBlocking(t.Context(), pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST); err != nil {
-		t.Fatalf("syncVolumeBlocking failed: %v", err)
+	if err := rawFS.FlushToController(t.Context()); err != nil {
+		t.Fatalf("FlushToController failed: %v", err)
 	}
 	if _, ok := cache.Get(fileA); ok {
-		t.Fatalf("expected fileA clean RAM entry to be evicted after syncVolumeBlocking")
+		t.Fatalf("expected fileA clean RAM entry to be evicted after FlushToController")
 	}
 	if entryB, ok := cache.Get(fileB); !ok || !bytes.Equal(entryB.Data, cleanContentB) {
-		t.Fatalf("expected unrelated clean fileB to remain cached after syncVolumeBlocking")
+		t.Fatalf("expected unrelated clean fileB to remain cached after FlushToController")
 	}
 }
 

@@ -17,6 +17,7 @@ limitations under the License.
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -25,6 +26,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,8 +34,10 @@ import (
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller/controllertest"
+	objectfuse "github.com/gke-labs/in-cluster-storage/pkg/objectfs/fuse"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/fuseholder"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/volumemode"
+	gofuse "github.com/hanwen/go-fuse/v2/fuse"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -722,5 +726,125 @@ func TestNodePublishVolume_ServesAlreadyHeldTarget(t *testing.T) {
 	expectedVolumeDir := filepath.Join(driver.cacheDir, "vol-lost-reply")
 	if active.volumeID != "vol-lost-reply" || active.mode != "fuse" || active.volumeDir != expectedVolumeDir {
 		t.Errorf("active mount: got volumeID=%s mode=%s volumeDir=%s; want vol-lost-reply, fuse, %s", active.volumeID, active.mode, active.volumeDir, expectedVolumeDir)
+	}
+}
+
+type unpublishTraceClient struct {
+	pb.ObjectFSControllerClient
+	writeCalls atomic.Int32
+	fsyncCalls atomic.Int32
+	failWrite  atomic.Bool
+}
+
+func (c *unpublishTraceClient) WriteFile(ctx context.Context, in *pb.WriteFileRequest, opts ...grpc.CallOption) (*pb.WriteFileResponse, error) {
+	c.writeCalls.Add(1)
+	if c.failWrite.Load() {
+		return nil, status.Error(codes.Internal, "injected WriteFile failure during unpublish")
+	}
+	return c.ObjectFSControllerClient.WriteFile(ctx, in, opts...)
+}
+
+func (c *unpublishTraceClient) Fsync(ctx context.Context, in *pb.FsyncRequest, opts ...grpc.CallOption) (*pb.FsyncResponse, error) {
+	c.fsyncCalls.Add(1)
+	return c.ObjectFSControllerClient.Fsync(ctx, in, opts...)
+}
+
+func TestNodeUnpublishVolume_FlushesDirtyNodeCacheWithoutFsync(t *testing.T) {
+	ctx := t.Context()
+	driver := setupTestDriver(t)
+	baseClient, err := driver.getClient(ctx)
+	if err != nil {
+		t.Fatalf("getClient failed: %v", err)
+	}
+
+	traceClient := &unpublishTraceClient{ObjectFSControllerClient: baseClient}
+	volumeID := "vol-unpublish-flush-dirty"
+	nodeCache := objectfuse.NewNodeCache(4 * 1024 * 1024)
+	rawFS := objectfuse.NewObjectFS(traceClient, volumeID, pb.WriteMode_FSYNC, nodeCache)
+
+	var createOut gofuse.CreateOut
+	if st := rawFS.Create(nil, &gofuse.CreateIn{
+		InHeader: gofuse.InHeader{NodeId: gofuse.FUSE_ROOT_ID},
+		Mode:     0644,
+	}, "pending.txt", &createOut); st != gofuse.OK {
+		t.Fatalf("Create failed: %v", st)
+	}
+	fileID := createOut.EntryOut.NodeId
+	payload := []byte("unflushed-dirty-buffer-before-unpublish")
+	if written, st := rawFS.Write(nil, &gofuse.WriteIn{
+		InHeader: gofuse.InHeader{NodeId: fileID},
+		Fh:       createOut.OpenOut.Fh,
+		Offset:   0,
+	}, payload); st != gofuse.OK || int(written) != len(payload) {
+		t.Fatalf("Write failed: written=%d status=%v", written, st)
+	}
+	if !nodeCache.IsInodeDirty(fileID) {
+		t.Fatalf("expected inode %d to be dirty before unpublish", fileID)
+	}
+
+	targetDirectory := t.TempDir()
+	fakeHolder := &fakeHolderClient{}
+	driver.dialHolder = func(socketPath string) (fuseHolderClient, error) {
+		return fakeHolder, nil
+	}
+	driver.mounts[targetDirectory] = &activeMount{
+		rawFS:    rawFS,
+		volumeID: volumeID,
+		mode:     volumemode.String(pb.VolumeMode_FUSE),
+	}
+
+	// 1. If flushing dirty buffers fails, NodeUnpublishVolume must fail without unmounting.
+	traceClient.failWrite.Store(true)
+	if _, err := driver.NodeUnpublishVolume(ctx, &csi.NodeUnpublishVolumeRequest{
+		VolumeId:   volumeID,
+		TargetPath: targetDirectory,
+	}); err == nil {
+		t.Fatal("expected NodeUnpublishVolume to fail when flushing dirty NodeCache fails")
+	}
+	if fakeHolder.unmountCalled {
+		t.Fatal("expected holder.Unmount not to be called when flush fails")
+	}
+	driver.mu.Lock()
+	_, stillMounted := driver.mounts[targetDirectory]
+	driver.mu.Unlock()
+	if !stillMounted {
+		t.Fatal("expected active mount to remain tracked after failed flush")
+	}
+
+	// 2. Once WriteFile succeeds, NodeUnpublishVolume flushes dirty buffers with 0 Fsync RPCs.
+	traceClient.failWrite.Store(false)
+	traceClient.writeCalls.Store(0)
+	traceClient.fsyncCalls.Store(0)
+
+	if _, err := driver.NodeUnpublishVolume(ctx, &csi.NodeUnpublishVolumeRequest{
+		VolumeId:   volumeID,
+		TargetPath: targetDirectory,
+	}); err != nil {
+		t.Fatalf("NodeUnpublishVolume failed: %v", err)
+	}
+	if !fakeHolder.unmountCalled {
+		t.Fatal("expected holder.Unmount to be called after flush succeeds")
+	}
+	if gotWrites := traceClient.writeCalls.Load(); gotWrites != 1 {
+		t.Fatalf("expected 1 WriteFile flush during NodeUnpublishVolume, got %d", gotWrites)
+	}
+	if gotFsyncs := traceClient.fsyncCalls.Load(); gotFsyncs != 0 {
+		t.Fatalf("expected 0 Fsync RPCs during NodeUnpublishVolume, got %d", gotFsyncs)
+	}
+	if nodeCache.IsInodeDirty(fileID) {
+		t.Fatalf("expected inode %d to be clean after NodeUnpublishVolume", fileID)
+	}
+
+	readResp, err := baseClient.ReadFile(ctx, &pb.ReadFileRequest{
+		VolumeId: volumeID,
+		Inode:    fileID,
+		Offset:   0,
+		Size:     int64(len(payload)),
+	})
+	if err != nil || readResp.GetError() != 0 {
+		t.Fatalf("controller ReadFile failed: err=%v errno=%d", err, readResp.GetError())
+	}
+	if !bytes.Equal(readResp.GetData(), payload) {
+		t.Fatalf("controller ReadFile = %q, want %q", readResp.GetData(), payload)
 	}
 }

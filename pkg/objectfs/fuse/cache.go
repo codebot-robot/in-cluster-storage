@@ -51,16 +51,15 @@ type CachedEntry struct {
 	ChunkSize   uint32
 	Chunks      map[int][]byte
 	DirtyChunks map[int]Generation
-	SizeGen     Generation
 }
 
-// Dirty reports whether the entry holds local state the controller has not acknowledged:
-// unsynced chunks or an unsynced size. Derived, so it cannot drift from the data.
+// Dirty reports whether the entry holds locally-buffered dirty chunks that
+// have not yet been committed to the controller. Derived, so it cannot drift from the data.
 func (e *CachedEntry) Dirty() bool {
 	if e == nil {
 		return false
 	}
-	return len(e.DirtyChunks) > 0 || e.SizeGen != 0
+	return len(e.DirtyChunks) > 0
 }
 
 type NodeCache struct {
@@ -423,17 +422,6 @@ func (c *NodeCache) GetDirtyEntries() []*CachedEntry {
 	return dirty
 }
 
-func (c *NodeCache) GetDirtySize(inode uint64) (int64, Generation, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-
-	entry, ok := c.entries[inode]
-	if !ok || entry.SizeGen == 0 {
-		return 0, 0, false
-	}
-	return entry.Size, entry.SizeGen, true
-}
-
 func (c *NodeCache) IsInodeDirty(inode uint64) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -458,17 +446,6 @@ func (c *NodeCache) MaxBytes() int64 {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.maxBytes
-}
-
-func (c *NodeCache) MarkSizeClean(inode uint64, gen Generation) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if entry, ok := c.entries[inode]; ok {
-		if entry.SizeGen <= gen {
-			entry.SizeGen = 0
-		}
-	}
 }
 
 func entryBytes(e *CachedEntry) int64 {
@@ -690,29 +667,19 @@ func (c *NodeCache) WriteAt(inode uint64, offset int64, data []byte, knownSize i
 	return entry.Size, true
 }
 
-func (c *NodeCache) Truncate(inode uint64, size int64, modTime time.Time) Generation {
+// Truncate updates cached file size and trims cached chunks after the controller
+// commits a TruncateFile RPC. It advances the inode generation even when uncached
+// so racing pre-truncate reads cannot install stale chunks.
+func (c *NodeCache) Truncate(inode uint64, size int64, modTime time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	gen := c.nextGenerationLocked(inode)
+	c.nextGenerationLocked(inode)
 
 	entry, ok := c.entries[inode]
 	if !ok {
-		entry = &CachedEntry{
-			Inode:       inode,
-			Size:        size,
-			ModTime:     modTime,
-			LastRead:    time.Now(),
-			ChunkSize:   DefaultChunkSize,
-			Chunks:      make(map[int][]byte),
-			DirtyChunks: make(map[int]Generation),
-			SizeGen:     gen,
-		}
-		c.entries[inode] = entry
-		return gen
+		return
 	}
-
-	entry.SizeGen = gen
 
 	cs := int64(entry.ChunkSize)
 	if cs == 0 {
@@ -756,7 +723,6 @@ func (c *NodeCache) Truncate(inode uint64, size int64, modTime time.Time) Genera
 	entry.Size = size
 	entry.ModTime = modTime
 	entry.LastRead = time.Now()
-	return gen
 }
 
 // SyncSize updates the cached file size from an authoritative controller response
@@ -806,15 +772,15 @@ func (c *NodeCache) SyncSize(inode uint64, size int64, modifiedTime time.Time) {
 	}
 }
 
-func (c *NodeCache) PunchHole(inode uint64, offset, length int64, keepSize bool, modTime time.Time) Generation {
+func (c *NodeCache) PunchHole(inode uint64, offset, length int64, keepSize bool, modTime time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	gen := c.nextGenerationLocked(inode)
+	c.nextGenerationLocked(inode)
 
 	entry, ok := c.entries[inode]
 	if !ok {
-		return gen
+		return
 	}
 
 	cs := int64(entry.ChunkSize)
@@ -824,7 +790,6 @@ func (c *NodeCache) PunchHole(inode uint64, offset, length int64, keepSize bool,
 
 	if !keepSize && offset+length > entry.Size {
 		entry.Size = offset + length
-		entry.SizeGen = gen
 	}
 
 	punchStart := offset
@@ -887,7 +852,6 @@ func (c *NodeCache) PunchHole(inode uint64, offset, length int64, keepSize bool,
 
 	entry.ModTime = modTime
 	entry.LastRead = time.Now()
-	return gen
 }
 
 func (c *NodeCache) evictIfNeededLocked(neededBytes int64) {
