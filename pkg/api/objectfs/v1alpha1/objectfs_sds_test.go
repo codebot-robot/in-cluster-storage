@@ -91,4 +91,19 @@ func TestGeneratedObjectFSKeysMatchExtract(t *testing.T) {
 			assertKeyMatchesExtract(t, pb.VolumeInfoPrimaryKey, &pb.VolumeInfo{VolumeId: volumeID}, pb.VolumeInfoKey(volumeID))
 		}
 	})
+	t.Run("ExclusiveHold", func(t *testing.T) {
+		for _, volumeID := range stringValues {
+			if volumeID == "" {
+				// ExclusiveHold.volume_id is a proto3 implicit-presence string, so Extract rejects "".
+				if _, err := pb.ExclusiveHoldPrimaryKey.Extract(&pb.ExclusiveHold{VolumeId: ""}); !errors.Is(err, sdskey.ErrMissingPrimaryKey) {
+					t.Fatalf("Extract(empty VolumeId) err = %v, want %v", err, sdskey.ErrMissingPrimaryKey)
+				}
+				if got := pb.ExclusiveHoldKey(""); !got.IsZero() {
+					t.Fatalf("ExclusiveHoldKey(%q) = %x, want empty key", "", got.Bytes())
+				}
+				continue
+			}
+			assertKeyMatchesExtract(t, pb.ExclusiveHoldPrimaryKey, &pb.ExclusiveHold{VolumeId: volumeID}, pb.ExclusiveHoldKey(volumeID))
+		}
+	})
 }
