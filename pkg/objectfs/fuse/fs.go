@@ -22,6 +22,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
@@ -137,14 +138,15 @@ type ObjectFS struct {
 
 	lookupMu      sync.Mutex
 	lookups       map[uint64]uint64
-	dentries      map[uint64]map[string]struct{}
+	dentries      map[uint64]map[string]uint64
 	childDentries map[uint64]map[dentryKey]struct{}
 
 	inodeSyncMu    sync.Mutex
 	inodeSyncLocks map[uint64]*inodeSyncLock
 
-	inodeAttrsMu sync.RWMutex
-	inodeAttrs   map[uint64]*pb.Inode
+	inodeAttrsMu   sync.RWMutex
+	inodeAttrs     map[uint64]*pb.Inode
+	unlinkedInodes map[uint64]struct{}
 
 	logger logr.Logger
 
@@ -219,9 +221,10 @@ func NewObjectFSWithTimeouts(client pb.ObjectFSControllerClient, volumeID string
 		entryTimeout:           DefaultConnectedEntryTimeout,
 		attrTimeout:            DefaultConnectedAttrTimeout,
 		lookups:                make(map[uint64]uint64),
-		dentries:               make(map[uint64]map[string]struct{}),
+		dentries:               make(map[uint64]map[string]uint64),
 		childDentries:          make(map[uint64]map[dentryKey]struct{}),
 		inodeAttrs:             make(map[uint64]*pb.Inode),
+		unlinkedInodes:         make(map[uint64]struct{}),
 	}
 	fs.lookups[fuse.FUSE_ROOT_ID] = 1
 	fs.logger = scoped.Log(context.Background()).WithValues("volume", volumeID)
@@ -512,30 +515,77 @@ func (fs *ObjectFS) currentAttrTimeout() time.Duration {
 	return DisconnectedTimeout
 }
 
-func (fs *ObjectFS) trackDentryLocked(parent uint64, name string, childIno uint64) {
-	if parent == 0 || name == "" || childIno == 0 {
+func (fs *ObjectFS) trackDentryLocked(parent uint64, name string, childInode uint64) {
+	if parent == 0 || name == "" || childInode == 0 {
 		return
 	}
 	if fs.dentries == nil {
-		fs.dentries = make(map[uint64]map[string]struct{})
+		fs.dentries = make(map[uint64]map[string]uint64)
 	}
 	names, ok := fs.dentries[parent]
 	if !ok {
-		names = make(map[string]struct{})
+		names = make(map[string]uint64)
 		fs.dentries[parent] = names
 	}
-	names[name] = struct{}{}
+	key := dentryKey{parent: parent, name: name}
+	if oldChildInode, existed := names[name]; existed && oldChildInode != childInode {
+		if oldKeys, ok := fs.childDentries[oldChildInode]; ok {
+			delete(oldKeys, key)
+			if len(oldKeys) == 0 {
+				delete(fs.childDentries, oldChildInode)
+			}
+		}
+	}
+	names[name] = childInode
 
 	if fs.childDentries == nil {
 		fs.childDentries = make(map[uint64]map[dentryKey]struct{})
 	}
-	dk := dentryKey{parent: parent, name: name}
-	dkMap, ok := fs.childDentries[childIno]
+	dentryKeys, ok := fs.childDentries[childInode]
 	if !ok {
-		dkMap = make(map[dentryKey]struct{})
-		fs.childDentries[childIno] = dkMap
+		dentryKeys = make(map[dentryKey]struct{})
+		fs.childDentries[childInode] = dentryKeys
 	}
-	dkMap[dk] = struct{}{}
+	dentryKeys[key] = struct{}{}
+}
+
+func (fs *ObjectFS) lookupTrackedDentry(parent uint64, name string) uint64 {
+	if parent == 0 || name == "" {
+		return 0
+	}
+	fs.lookupMu.Lock()
+	defer fs.lookupMu.Unlock()
+	if fs.dentries == nil {
+		return 0
+	}
+	return fs.dentries[parent][name]
+}
+
+func (fs *ObjectFS) untrackDentry(parent uint64, name string) uint64 {
+	if parent == 0 || name == "" {
+		return 0
+	}
+	fs.lookupMu.Lock()
+	defer fs.lookupMu.Unlock()
+	names, ok := fs.dentries[parent]
+	if !ok {
+		return 0
+	}
+	childInode, ok := names[name]
+	if !ok {
+		return 0
+	}
+	delete(names, name)
+	if len(names) == 0 {
+		delete(fs.dentries, parent)
+	}
+	if dentryKeys, ok := fs.childDentries[childInode]; ok {
+		delete(dentryKeys, dentryKey{parent: parent, name: name})
+		if len(dentryKeys) == 0 {
+			delete(fs.childDentries, childInode)
+		}
+	}
+	return childInode
 }
 
 // TrackedDentries returns a sorted slice of all (parent, name) pairs currently tracked as held by the kernel.
@@ -571,12 +621,14 @@ func (fs *ObjectFS) Forget(nodeid, nlookup uint64) {
 	if cur <= nlookup {
 		delete(fs.lookups, nodeid)
 		if fs.childDentries != nil {
-			if dks, ok := fs.childDentries[nodeid]; ok {
-				for dk := range dks {
-					if names, ok := fs.dentries[dk.parent]; ok {
-						delete(names, dk.name)
-						if len(names) == 0 {
-							delete(fs.dentries, dk.parent)
+			if dentryKeys, ok := fs.childDentries[nodeid]; ok {
+				for key := range dentryKeys {
+					if names, ok := fs.dentries[key.parent]; ok {
+						if names[key.name] == nodeid {
+							delete(names, key.name)
+							if len(names) == 0 {
+								delete(fs.dentries, key.parent)
+							}
 						}
 					}
 				}
@@ -584,6 +636,7 @@ func (fs *ObjectFS) Forget(nodeid, nlookup uint64) {
 			}
 		}
 		fs.removeInodeAttr(nodeid)
+		fs.clearUnlinkedInode(nodeid)
 	} else {
 		fs.lookups[nodeid] = cur - nlookup
 	}
@@ -771,13 +824,19 @@ func (fs *ObjectFS) fillAttrOut(attr *pb.EntryAttr, out *fuse.Attr) {
 		if !isDir && attr.GetStreamPosition() > 0 {
 			fs.cache.RecordPosition(out.Ino, attr.GetStreamPosition())
 		}
-		if entry, isDirty := fs.cache.GetDirty(out.Ino); isDirty {
-			out.Size = uint64(entry.Size)
-			out.Mtime = uint64(entry.ModTime.Unix())
-			out.Mtimensec = uint32(entry.ModTime.Nanosecond())
-			// Cache tracks ModTime but no separate inode change time; align Ctime with Mtime.
-			out.Ctime = out.Mtime
-			out.Ctimensec = out.Mtimensec
+		if dirtySize, dirtyModTime, isDirty := fs.cache.GetDirtyAttr(out.Ino); isDirty {
+			out.Size = uint64(dirtySize)
+			dirtySeconds := uint64(dirtyModTime.Unix())
+			dirtyNanoseconds := uint32(dirtyModTime.Nanosecond())
+			out.Mtime = dirtySeconds
+			out.Mtimensec = dirtyNanoseconds
+			// Preserve the newer of controller Ctime and local dirty ModTime so
+			// metadata-only controller updates (Link, Unlink, Rename, SetXAttr,
+			// RemoveXAttr) do not regress Ctime while local writes still advance it.
+			if dirtySeconds > out.Ctime || (dirtySeconds == out.Ctime && dirtyNanoseconds > out.Ctimensec) {
+				out.Ctime = dirtySeconds
+				out.Ctimensec = dirtyNanoseconds
+			}
 		}
 	}
 	if attr != nil && attr.GetInode() != nil {
@@ -802,6 +861,85 @@ func (fs *ObjectFS) removeInodeAttr(inodeID uint64) {
 	defer fs.inodeAttrsMu.Unlock()
 	if fs.inodeAttrs != nil {
 		delete(fs.inodeAttrs, inodeID)
+	}
+}
+
+func (fs *ObjectFS) clearInodeAttrs() {
+	fs.inodeAttrsMu.Lock()
+	defer fs.inodeAttrsMu.Unlock()
+	fs.inodeAttrs = make(map[uint64]*pb.Inode)
+}
+
+func (fs *ObjectFS) markUnlinkedInode(inodeID uint64) {
+	if inodeID == 0 {
+		return
+	}
+	fs.inodeAttrsMu.Lock()
+	defer fs.inodeAttrsMu.Unlock()
+	if fs.unlinkedInodes == nil {
+		fs.unlinkedInodes = make(map[uint64]struct{})
+	}
+	fs.unlinkedInodes[inodeID] = struct{}{}
+}
+
+func (fs *ObjectFS) clearUnlinkedInode(inodeID uint64) {
+	fs.inodeAttrsMu.Lock()
+	defer fs.inodeAttrsMu.Unlock()
+	if fs.unlinkedInodes != nil {
+		delete(fs.unlinkedInodes, inodeID)
+	}
+}
+
+func (fs *ObjectFS) isUnlinkedInode(inodeID uint64) bool {
+	fs.inodeAttrsMu.RLock()
+	defer fs.inodeAttrsMu.RUnlock()
+	if fs.unlinkedInodes == nil {
+		return false
+	}
+	_, ok := fs.unlinkedInodes[inodeID]
+	return ok
+}
+
+func (fs *ObjectFS) discardDeletedInode(inode uint64) {
+	if fs.cache != nil {
+		fs.cache.Invalidate(inode)
+	}
+	fs.invalidateManifest(inode)
+	fs.removeInodeAttr(inode)
+	fs.clearUnlinkedInode(inode)
+	fs.closedInodesMu.Lock()
+	delete(fs.closedInodes, inode)
+	fs.closedInodesMu.Unlock()
+}
+
+func (fs *ObjectFS) pruneIfDeleted(ctx context.Context, inode uint64) {
+	if inode == 0 || fs.cache == nil || !fs.cache.IsInodeDirty(inode) {
+		return
+	}
+	request := &pb.GetAttrRequest{
+		VolumeId: fs.volumeID,
+		Inode:    inode,
+	}
+	response, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.GetAttrResponse, error) {
+		return fs.client.GetAttr(ctx, request)
+	})
+	if err != nil {
+		return
+	}
+	if response.GetError() == int32(syscall.ENOENT) {
+		unlock := fs.lockInodeSync(inode)
+		fs.discardDeletedInode(inode)
+		unlock()
+		return
+	}
+	if response.GetError() == 0 && response.GetAttr() != nil && response.GetAttr().GetInode() != nil {
+		inodeRow := response.GetAttr().GetInode()
+		fs.recordInodeAttr(inodeRow)
+		if !inodeRow.GetIsDir() && inodeRow.GetNlink() == 0 {
+			fs.markUnlinkedInode(inode)
+		} else {
+			fs.clearUnlinkedInode(inode)
+		}
 	}
 }
 
@@ -1242,6 +1380,20 @@ func (fs *ObjectFS) Create(cancel <-chan struct{}, input *fuse.CreateIn, name st
 	defer cancelFunc()
 
 	truncate := input.Flags&syscall.O_TRUNC != 0
+	var lockedInode uint64
+	var unlockInode func()
+	if truncate {
+		if existingInode := fs.lookupTrackedDentry(input.NodeId, name); existingInode != 0 {
+			lockedInode = existingInode
+			unlockInode = fs.lockInodeSync(existingInode)
+			defer func() {
+				if unlockInode != nil {
+					unlockInode()
+				}
+			}()
+		}
+	}
+
 	request := &pb.CreateFileRequest{
 		VolumeId:    fs.volumeID,
 		ParentInode: input.NodeId,
@@ -1267,20 +1419,36 @@ func (fs *ObjectFS) Create(cancel <-chan struct{}, input *fuse.CreateIn, name st
 		return fuse.EIO
 	}
 
+	inode := attr.GetInode().GetIno()
 	if truncate {
-		fs.invalidateManifest(attr.GetInode().GetIno())
+		if lockedInode != inode {
+			if unlockInode != nil {
+				unlockInode()
+				unlockInode = nil
+			}
+			lockedInode = inode
+			unlockInode = fs.lockInodeSync(inode)
+		}
+		if fs.cache != nil {
+			fs.cache.Invalidate(inode)
+			if attr.GetInode().GetSize() == 0 {
+				fs.cache.Put(inode, []byte{}, time.Now(), "")
+			}
+		}
+		fs.invalidateManifest(inode)
+		unlockInode()
+		unlockInode = nil
+	} else if fs.cache != nil && attr.GetInode().GetSize() == 0 {
+		fs.cache.Put(inode, []byte{}, time.Now(), "")
 	}
-	if fs.cache != nil {
-		if resp.GetStreamPosition() > 0 {
-			fs.cache.RecordPosition(input.NodeId, resp.GetStreamPosition())
-		}
-		if attr.GetInode().GetSize() == 0 {
-			fs.cache.Put(attr.GetInode().GetIno(), []byte{}, time.Now(), "")
-		}
+	if fs.cache != nil && resp.GetStreamPosition() > 0 {
+		fs.cache.RecordPosition(input.NodeId, resp.GetStreamPosition())
 	}
 	fs.fillEntryOut(attr, &out.EntryOut, input.NodeId, name)
 	out.OpenOut.Fh = resp.GetFh()
-	out.OpenOut.OpenFlags |= fuse.FOPEN_KEEP_CACHE
+	if !truncate {
+		out.OpenOut.OpenFlags |= fuse.FOPEN_KEEP_CACHE
+	}
 	return fuse.OK
 }
 
@@ -1348,6 +1516,9 @@ func (fs *ObjectFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name s
 	if fs.cache != nil && resp.GetStreamPosition() > 0 {
 		fs.cache.RecordPosition(header.NodeId, resp.GetStreamPosition())
 	}
+	if childInode := fs.untrackDentry(header.NodeId, name); childInode != 0 {
+		fs.pruneIfDeleted(ctx, childInode)
+	}
 	return fuse.OK
 }
 
@@ -1410,6 +1581,21 @@ func (fs *ObjectFS) Rename(cancel <-chan struct{}, input *fuse.RenameIn, oldName
 		if attr := resp.GetAttr(); attr != nil && attr.GetInode() != nil {
 			fs.cache.RecordPosition(attr.GetInode().GetIno(), pos)
 		}
+	}
+	targetInode := fs.untrackDentry(input.Newdir, newName)
+	sourceInode := fs.untrackDentry(input.NodeId, oldName)
+	if attr := resp.GetAttr(); attr != nil && attr.GetInode() != nil && attr.GetInode().GetIno() != 0 {
+		sourceInode = attr.GetInode().GetIno()
+	}
+	if sourceInode != 0 {
+		fs.lookupMu.Lock()
+		if fs.lookups[sourceInode] > 0 {
+			fs.trackDentryLocked(input.Newdir, newName, sourceInode)
+		}
+		fs.lookupMu.Unlock()
+	}
+	if targetInode != 0 && targetInode != sourceInode {
+		fs.pruneIfDeleted(ctx, targetInode)
 	}
 	return fuse.OK
 }
@@ -2211,6 +2397,10 @@ func (fs *ObjectFS) pushDirtyChunksToStaging(ctx context.Context, inode uint64) 
 			fs.logRPCError(ctx, "TruncateFile", err)
 			return 0, nil, nil, err
 		}
+		if resp.GetError() == int32(syscall.ENOENT) {
+			fs.discardDeletedInode(inode)
+			return 0, nil, nil, syscall.ENOENT
+		}
 		if resp.GetError() != 0 {
 			return 0, nil, nil, syscall.Errno(resp.GetError())
 		}
@@ -2331,6 +2521,13 @@ func (fs *ObjectFS) pushDirtyChunksToStaging(ctx context.Context, inode uint64) 
 					fs.logRPCError(ctx, "Fsync(ENOSPC)", fErr)
 					return 0, nil, nil, fErr
 				}
+				if fResp.GetError() == int32(syscall.ENOENT) {
+					fs.discardDeletedInode(inode)
+					return 0, nil, nil, syscall.ENOENT
+				}
+				if fResp.GetError() == int32(syscall.ESTALE) || (fResp.GetStagingEpoch() != 0 && lastEpoch != 0 && fResp.GetStagingEpoch() != lastEpoch) {
+					return 0, nil, nil, syscall.ESTALE
+				}
 				if fResp.GetError() != 0 {
 					return 0, nil, nil, syscall.Errno(fResp.GetError())
 				}
@@ -2343,7 +2540,7 @@ func (fs *ObjectFS) pushDirtyChunksToStaging(ctx context.Context, inode uint64) 
 					}
 				}
 				uncleanedRuns = nil
-				lastEpoch = fResp.GetStagingEpoch()
+				lastEpoch = 0
 
 				// Retry the current run now that controller staging is cleared
 				i--
@@ -2352,10 +2549,20 @@ func (fs *ObjectFS) pushDirtyChunksToStaging(ctx context.Context, inode uint64) 
 			return 0, nil, nil, syscall.ENOSPC
 		}
 		drained = false
+		if resp.GetError() == int32(syscall.ENOENT) {
+			fs.discardDeletedInode(inode)
+			return 0, nil, nil, syscall.ENOENT
+		}
 		if resp.GetError() != 0 {
 			return 0, nil, nil, syscall.Errno(resp.GetError())
 		}
-		lastEpoch = resp.GetStagingEpoch()
+		responseEpoch := resp.GetStagingEpoch()
+		if len(uncleanedRuns) > 0 && lastEpoch != 0 && responseEpoch != 0 && responseEpoch != lastEpoch {
+			return 0, nil, nil, syscall.ESTALE
+		}
+		if lastEpoch == 0 && responseEpoch != 0 {
+			lastEpoch = responseEpoch
+		}
 		uncleanedRuns = append(uncleanedRuns, run)
 		if fs.diskCache != nil {
 			for _, idx := range run {
@@ -2402,122 +2609,114 @@ type uncleanedItem struct {
 	gens  map[int]Generation
 }
 
+const maxStagingEpochRetries = 5
+
+func (fs *ObjectFS) pushDirtyChunksToStagingWithRetry(ctx context.Context, inode uint64) (int64, [][]int, map[int]Generation, error) {
+	for attempt := 0; attempt < maxStagingEpochRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return 0, nil, nil, err
+		}
+		epoch, runs, generations, err := fs.pushDirtyChunksToStaging(ctx, inode)
+		if !errors.Is(err, syscall.ESTALE) {
+			return epoch, runs, generations, err
+		}
+	}
+	return 0, nil, nil, syscall.ESTALE
+}
+
 func (fs *ObjectFS) syncVolumeBlocking(ctx context.Context, trigger pb.FsyncRequest_SyncTrigger) error {
-	entries := fs.cache.GetDirtyEntries()
-	if len(entries) == 0 {
-		return nil
-	}
-
-	var allUncleaned []uncleanedItem
-	var lastEpoch int64
-
-	for _, entry := range entries {
-		epoch, runs, gens, err := func() (int64, [][]int, map[int]Generation, error) {
-			unlock := fs.lockInodeSync(entry.Inode)
-			defer unlock()
-			return fs.pushDirtyChunksToStaging(ctx, entry.Inode)
-		}()
-		if err != nil {
-			return err
-		}
-		if len(runs) > 0 {
-			allUncleaned = append(allUncleaned, uncleanedItem{
-				inode: entry.Inode,
-				runs:  runs,
-				gens:  gens,
-			})
-			lastEpoch = epoch
-		}
-	}
-
-	if len(allUncleaned) == 0 {
-		return nil
-	}
-
-	request := &pb.FsyncRequest{
-		VolumeId:     fs.volumeID,
-		Inode:        1,
-		Blocking:     true,
-		StagingEpoch: lastEpoch,
-		Trigger:      trigger,
-	}
-	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
-		return fs.client.Fsync(ctx, request)
-	})
-	if err != nil {
-		fs.logRPCError(ctx, "Fsync(volume)", err)
-		return err
-	}
-	if resp.GetError() == int32(syscall.ESTALE) || (resp.GetStagingEpoch() != 0 && lastEpoch != 0 && resp.GetStagingEpoch() != lastEpoch) {
-		return fs.syncVolumeBlocking(ctx, trigger)
-	}
-	if resp.GetError() != 0 {
-		return syscall.Errno(resp.GetError())
-	}
-
-	for _, item := range allUncleaned {
-		fs.completeSync(item.inode, resp.GetStreamPosition(), item.runs, item.gens)
-	}
-	return nil
+	return fs.syncVolume(ctx, true, trigger)
 }
 
 func (fs *ObjectFS) syncVolumeNonBlocking(ctx context.Context, trigger pb.FsyncRequest_SyncTrigger) error {
-	entries := fs.cache.GetDirtyEntries()
-	if len(entries) == 0 {
-		return nil
-	}
+	return fs.syncVolume(ctx, false, trigger)
+}
 
-	var allUncleaned []uncleanedItem
-	var lastEpoch int64
-
-	for _, entry := range entries {
-		epoch, runs, gens, err := func() (int64, [][]int, map[int]Generation, error) {
-			unlock := fs.lockInodeSync(entry.Inode)
-			defer unlock()
-			return fs.pushDirtyChunksToStaging(ctx, entry.Inode)
-		}()
-		if err != nil {
+func (fs *ObjectFS) syncVolume(ctx context.Context, blocking bool, trigger pb.FsyncRequest_SyncTrigger) error {
+	for attempt := 0; attempt < maxStagingEpochRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if len(runs) > 0 {
-			allUncleaned = append(allUncleaned, uncleanedItem{
-				inode: entry.Inode,
-				runs:  runs,
-				gens:  gens,
-			})
-			lastEpoch = epoch
+		entries := fs.cache.GetDirtyEntries()
+		if len(entries) == 0 {
+			return nil
 		}
-	}
 
-	if len(allUncleaned) == 0 {
+		var allUncleaned []uncleanedItem
+		var syncEpoch int64
+		epochChanged := false
+
+		for _, entry := range entries {
+			epoch, runs, generations, err := func() (int64, [][]int, map[int]Generation, error) {
+				unlock := fs.lockInodeSync(entry.Inode)
+				defer unlock()
+				return fs.pushDirtyChunksToStaging(ctx, entry.Inode)
+			}()
+			if errors.Is(err, syscall.ENOENT) {
+				scoped.Log(ctx).V(2).Info("skipping deleted inode during volume sync", "inode", entry.Inode)
+				continue
+			}
+			if errors.Is(err, syscall.ESTALE) {
+				epochChanged = true
+				break
+			}
+			if err != nil {
+				return err
+			}
+			if len(runs) > 0 {
+				if epoch != 0 {
+					if syncEpoch == 0 {
+						syncEpoch = epoch
+					} else if epoch != syncEpoch {
+						scoped.Log(ctx).V(2).Info("staging epoch changed mid-volume-sync; retrying",
+							"inode", entry.Inode, "previousEpoch", syncEpoch, "newEpoch", epoch)
+						epochChanged = true
+						break
+					}
+				}
+				allUncleaned = append(allUncleaned, uncleanedItem{
+					inode: entry.Inode,
+					runs:  runs,
+					gens:  generations,
+				})
+			}
+		}
+
+		if epochChanged {
+			continue
+		}
+
+		if len(allUncleaned) == 0 {
+			return nil
+		}
+
+		request := &pb.FsyncRequest{
+			VolumeId:     fs.volumeID,
+			Inode:        1,
+			Blocking:     blocking,
+			StagingEpoch: syncEpoch,
+			Trigger:      trigger,
+		}
+		response, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
+			return fs.client.Fsync(ctx, request)
+		})
+		if err != nil {
+			fs.logRPCError(ctx, "Fsync(volume)", err)
+			return err
+		}
+		if response.GetError() == int32(syscall.ESTALE) || (response.GetStagingEpoch() != 0 && syncEpoch != 0 && response.GetStagingEpoch() != syncEpoch) {
+			continue
+		}
+		if response.GetError() != 0 {
+			return syscall.Errno(response.GetError())
+		}
+
+		for _, item := range allUncleaned {
+			fs.completeSync(item.inode, response.GetStreamPosition(), item.runs, item.gens)
+		}
 		return nil
 	}
-
-	request := &pb.FsyncRequest{
-		VolumeId:     fs.volumeID,
-		Inode:        1,
-		Blocking:     false,
-		StagingEpoch: lastEpoch,
-		Trigger:      trigger,
-	}
-	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
-		return fs.client.Fsync(ctx, request)
-	})
-	if err != nil {
-		fs.logRPCError(ctx, "Fsync(volume)", err)
-		return err
-	}
-	if resp.GetError() == int32(syscall.ESTALE) || (resp.GetStagingEpoch() != 0 && lastEpoch != 0 && resp.GetStagingEpoch() != lastEpoch) {
-		return fs.syncVolumeNonBlocking(ctx, trigger)
-	}
-	if resp.GetError() != 0 {
-		return syscall.Errno(resp.GetError())
-	}
-
-	for _, item := range allUncleaned {
-		fs.completeSync(item.inode, resp.GetStreamPosition(), item.runs, item.gens)
-	}
-	return nil
+	return syscall.ESTALE
 }
 
 func (fs *ObjectFS) syncClosedInodes(ctx context.Context) error {
@@ -2527,34 +2726,38 @@ func (fs *ObjectFS) syncClosedInodes(ctx context.Context) error {
 		return nil
 	}
 	inodes := make([]uint64, 0, len(fs.closedInodes))
-	for ino := range fs.closedInodes {
-		inodes = append(inodes, ino)
+	for inode := range fs.closedInodes {
+		inodes = append(inodes, inode)
 	}
 	fs.closedInodes = make(map[uint64]struct{})
 	fs.closedInodesMu.Unlock()
 
 	type pendingFsync struct {
-		inode uint64
-		epoch int64
-		runs  [][]int
-		gens  map[int]Generation
+		inode       uint64
+		epoch       int64
+		runs        [][]int
+		generations map[int]Generation
 	}
 	var pending []pendingFsync
-	for _, ino := range inodes {
-		epoch, runs, gens, err := func() (int64, [][]int, map[int]Generation, error) {
-			unlock := fs.lockInodeSync(ino)
+	for _, inode := range inodes {
+		epoch, runs, generations, err := func() (int64, [][]int, map[int]Generation, error) {
+			unlock := fs.lockInodeSync(inode)
 			defer unlock()
-			return fs.pushDirtyChunksToStaging(ctx, ino)
+			return fs.pushDirtyChunksToStagingWithRetry(ctx, inode)
 		}()
+		if errors.Is(err, syscall.ENOENT) {
+			scoped.Log(ctx).V(2).Info("skipping deleted closed inode during sync", "inode", inode)
+			continue
+		}
 		if err != nil {
 			return err
 		}
 		if len(runs) > 0 {
 			pending = append(pending, pendingFsync{
-				inode: ino,
-				epoch: epoch,
-				runs:  runs,
-				gens:  gens,
+				inode:       inode,
+				epoch:       epoch,
+				runs:        runs,
+				generations: generations,
 			})
 		}
 	}
@@ -2563,10 +2766,10 @@ func (fs *ObjectFS) syncClosedInodes(ctx context.Context) error {
 		return nil
 	}
 
-	g, gctx := errgroup.WithContext(ctx)
+	group, groupCtx := errgroup.WithContext(ctx)
 	for _, item := range pending {
 		item := item
-		g.Go(func() error {
+		group.Go(func() error {
 			request := &pb.FsyncRequest{
 				VolumeId:     fs.volumeID,
 				Inode:        item.inode,
@@ -2574,22 +2777,31 @@ func (fs *ObjectFS) syncClosedInodes(ctx context.Context) error {
 				StagingEpoch: item.epoch,
 				Trigger:      pb.FsyncRequest_SYNC_TRIGGER_CLOSE,
 			}
-			resp, err := grpcutil.Retry(gctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
+			response, err := grpcutil.Retry(groupCtx, func(ctx context.Context) (*pb.FsyncResponse, error) {
 				return fs.client.Fsync(ctx, request)
 			})
 			if err != nil {
-				fs.logRPCError(gctx, "Fsync", err)
+				fs.logRPCError(groupCtx, "Fsync", err)
 				return err
 			}
-			if resp.GetError() == int32(syscall.ESTALE) || (resp.GetStagingEpoch() != 0 && item.epoch != 0 && resp.GetStagingEpoch() != item.epoch) {
-				// Controller restarted / staging epoch changed; re-push dirty chunks and retry Fsync
-				newEpoch, newRuns, newGens, reErr := func() (int64, [][]int, map[int]Generation, error) {
+			if response.GetError() == int32(syscall.ENOENT) {
+				unlock := fs.lockInodeSync(item.inode)
+				fs.discardDeletedInode(item.inode)
+				unlock()
+				return nil
+			}
+			if response.GetError() == int32(syscall.ESTALE) || (response.GetStagingEpoch() != 0 && item.epoch != 0 && response.GetStagingEpoch() != item.epoch) {
+				// Controller restarted / staging epoch changed; re-push dirty chunks and retry Fsync.
+				newEpoch, newRuns, newGenerations, repushErr := func() (int64, [][]int, map[int]Generation, error) {
 					unlock := fs.lockInodeSync(item.inode)
 					defer unlock()
-					return fs.pushDirtyChunksToStaging(gctx, item.inode)
+					return fs.pushDirtyChunksToStagingWithRetry(groupCtx, item.inode)
 				}()
-				if reErr != nil {
-					return reErr
+				if errors.Is(repushErr, syscall.ENOENT) {
+					return nil
+				}
+				if repushErr != nil {
+					return repushErr
 				}
 				retryRequest := &pb.FsyncRequest{
 					VolumeId:     fs.volumeID,
@@ -2598,28 +2810,34 @@ func (fs *ObjectFS) syncClosedInodes(ctx context.Context) error {
 					StagingEpoch: newEpoch,
 					Trigger:      pb.FsyncRequest_SYNC_TRIGGER_CLOSE,
 				}
-				retryResp, rErr := grpcutil.Retry(gctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
+				retryResponse, retryErr := grpcutil.Retry(groupCtx, func(ctx context.Context) (*pb.FsyncResponse, error) {
 					return fs.client.Fsync(ctx, retryRequest)
 				})
-				if rErr != nil {
-					fs.logRPCError(gctx, "Fsync(retry)", rErr)
-					return rErr
+				if retryErr != nil {
+					fs.logRPCError(groupCtx, "Fsync(retry)", retryErr)
+					return retryErr
 				}
-				if retryResp.GetError() != 0 {
-					return syscall.Errno(retryResp.GetError())
+				if retryResponse.GetError() == int32(syscall.ENOENT) {
+					unlock := fs.lockInodeSync(item.inode)
+					fs.discardDeletedInode(item.inode)
+					unlock()
+					return nil
 				}
-				fs.completeSync(item.inode, retryResp.GetStreamPosition(), newRuns, newGens)
+				if retryResponse.GetError() != 0 {
+					return syscall.Errno(retryResponse.GetError())
+				}
+				fs.completeSync(item.inode, retryResponse.GetStreamPosition(), newRuns, newGenerations)
 				return nil
 			}
-			if resp.GetError() != 0 {
-				return syscall.Errno(resp.GetError())
+			if response.GetError() != 0 {
+				return syscall.Errno(response.GetError())
 			}
 
-			fs.completeSync(item.inode, resp.GetStreamPosition(), item.runs, item.gens)
+			fs.completeSync(item.inode, response.GetStreamPosition(), item.runs, item.generations)
 			return nil
 		})
 	}
-	return g.Wait()
+	return group.Wait()
 }
 
 func (fs *ObjectFS) syncAndFsync(ctx context.Context, inode uint64, blocking bool, trigger pb.FsyncRequest_SyncTrigger) error {
@@ -2629,7 +2847,7 @@ func (fs *ObjectFS) syncAndFsync(ctx context.Context, inode uint64, blocking boo
 }
 
 func (fs *ObjectFS) syncAndFsyncLocked(ctx context.Context, inode uint64, blocking bool, trigger pb.FsyncRequest_SyncTrigger) error {
-	epoch, runs, chunkGens, err := fs.pushDirtyChunksToStaging(ctx, inode)
+	epoch, runs, chunkGenerations, err := fs.pushDirtyChunksToStagingWithRetry(ctx, inode)
 	if err != nil {
 		return err
 	}
@@ -2644,18 +2862,22 @@ func (fs *ObjectFS) syncAndFsyncLocked(ctx context.Context, inode uint64, blocki
 		StagingEpoch: epoch,
 		Trigger:      trigger,
 	}
-	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
+	response, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
 		return fs.client.Fsync(ctx, request)
 	})
 	if err != nil {
 		fs.logRPCError(ctx, "Fsync", err)
 		return err
 	}
-	if resp.GetError() == int32(syscall.ESTALE) || (resp.GetStagingEpoch() != 0 && epoch != 0 && resp.GetStagingEpoch() != epoch) {
-		// Controller restarted / staging epoch changed; re-push dirty chunks and retry Fsync
-		newEpoch, newRuns, newGens, reErr := fs.pushDirtyChunksToStaging(ctx, inode)
-		if reErr != nil {
-			return reErr
+	if response.GetError() == int32(syscall.ENOENT) {
+		fs.discardDeletedInode(inode)
+		return syscall.ENOENT
+	}
+	if response.GetError() == int32(syscall.ESTALE) || (response.GetStagingEpoch() != 0 && epoch != 0 && response.GetStagingEpoch() != epoch) {
+		// Controller restarted / staging epoch changed; re-push dirty chunks and retry Fsync.
+		newEpoch, newRuns, newGenerations, repushErr := fs.pushDirtyChunksToStagingWithRetry(ctx, inode)
+		if repushErr != nil {
+			return repushErr
 		}
 		retryRequest := &pb.FsyncRequest{
 			VolumeId:     fs.volumeID,
@@ -2664,24 +2886,28 @@ func (fs *ObjectFS) syncAndFsyncLocked(ctx context.Context, inode uint64, blocki
 			StagingEpoch: newEpoch,
 			Trigger:      trigger,
 		}
-		retryResp, rErr := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
+		retryResponse, retryErr := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
 			return fs.client.Fsync(ctx, retryRequest)
 		})
-		if rErr != nil {
-			fs.logRPCError(ctx, "Fsync(retry)", rErr)
-			return rErr
+		if retryErr != nil {
+			fs.logRPCError(ctx, "Fsync(retry)", retryErr)
+			return retryErr
 		}
-		if retryResp.GetError() != 0 {
-			return syscall.Errno(retryResp.GetError())
+		if retryResponse.GetError() == int32(syscall.ENOENT) {
+			fs.discardDeletedInode(inode)
+			return syscall.ENOENT
 		}
-		fs.completeSync(inode, retryResp.GetStreamPosition(), newRuns, newGens)
+		if retryResponse.GetError() != 0 {
+			return syscall.Errno(retryResponse.GetError())
+		}
+		fs.completeSync(inode, retryResponse.GetStreamPosition(), newRuns, newGenerations)
 		return nil
 	}
-	if resp.GetError() != 0 {
-		return syscall.Errno(resp.GetError())
+	if response.GetError() != 0 {
+		return syscall.Errno(response.GetError())
 	}
 
-	fs.completeSync(inode, resp.GetStreamPosition(), runs, chunkGens)
+	fs.completeSync(inode, response.GetStreamPosition(), runs, chunkGenerations)
 	return nil
 }
 
@@ -2692,7 +2918,7 @@ func (fs *ObjectFS) Flush(cancel <-chan struct{}, input *fuse.FlushIn) fuse.Stat
 	unlock := fs.lockInodeSync(input.NodeId)
 	defer unlock()
 
-	_, _, _, err := fs.pushDirtyChunksToStaging(ctx, input.NodeId)
+	_, _, _, err := fs.pushDirtyChunksToStagingWithRetry(ctx, input.NodeId)
 	if err != nil {
 		return fs.grpcErrorToStatus(ctx, "Flush", err)
 	}
@@ -2752,18 +2978,6 @@ func (fs *ObjectFS) Release(cancel <-chan struct{}, input *fuse.ReleaseIn) {
 	delete(fs.furthestPrefetched, fh)
 	fs.prefetchMu.Unlock()
 
-	if fs.syncOnClose {
-		if fs.cache.IsInodeDirty(input.NodeId) {
-			fs.closedInodesMu.Lock()
-			fs.closedInodes[input.NodeId] = struct{}{}
-			fs.closedInodesMu.Unlock()
-			select {
-			case fs.syncTrigger <- struct{}{}:
-			default:
-			}
-		}
-	}
-
 	ctx, cancelFunc := fs.makeContext(cancel)
 	defer cancelFunc()
 
@@ -2778,10 +2992,20 @@ func (fs *ObjectFS) Release(cancel <-chan struct{}, input *fuse.ReleaseIn) {
 	if err != nil {
 		fs.logRPCError(ctx, "Release", err)
 		scoped.Log(ctx).Info("Release RPC failed", "inode", input.NodeId, "fh", input.Fh, "err", err)
-		return
-	}
-	if resp.GetError() != 0 {
+	} else if resp.GetError() != 0 {
 		scoped.Log(ctx).Info("Release returned error", "errno", resp.GetError(), "inode", input.NodeId, "fh", input.Fh)
+	} else if fs.isUnlinkedInode(input.NodeId) {
+		fs.pruneIfDeleted(ctx, input.NodeId)
+	}
+
+	if fs.syncOnClose && fs.cache != nil && fs.cache.IsInodeDirty(input.NodeId) {
+		fs.closedInodesMu.Lock()
+		fs.closedInodes[input.NodeId] = struct{}{}
+		fs.closedInodesMu.Unlock()
+		select {
+		case fs.syncTrigger <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -2975,6 +3199,13 @@ func handleWatchEvent(ctx context.Context, ev *pb.WatchVolumeResponse, cache *No
 
 	// Skip notifications for inodes the local cache holds dirty (the local writer wins locally; the #222/#263 rules)
 	// or when event.position <= KnownPosition(ino) for every inode the event targets.
+	if isDirty && ev.GetEventType() == pb.WatchEventType_EVENT_DELETED {
+		for _, f := range fs {
+			if f != nil {
+				f.markUnlinkedInode(ino)
+			}
+		}
+	}
 	if isDirty || skip {
 		return
 	}
@@ -3112,6 +3343,7 @@ func StartWatcher(ctx context.Context, client pb.ObjectFSControllerClient, volum
 				for _, f := range fs {
 					if f != nil {
 						f.invalidateAllManifests()
+						f.clearInodeAttrs()
 						f.SweepRevalidateInodes(ctx)
 					}
 				}

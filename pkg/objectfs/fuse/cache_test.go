@@ -474,3 +474,47 @@ func TestNodeCacheEvictIfClean(t *testing.T) {
 		t.Fatalf("expected WriteAt with generation captured before EvictIfClean to succeed")
 	}
 }
+
+func TestNodeCacheGetDirtyAttr(t *testing.T) {
+	cache := NewNodeCache(8 * 1024 * 1024)
+	cleanTime := time.Unix(1700000000, 123456789)
+	dirtyTime := time.Unix(1700000100, 987654321)
+
+	// Missing inode
+	if _, _, ok := cache.GetDirtyAttr(1); ok {
+		t.Fatalf("expected missing inode not to report dirty attr")
+	}
+
+	// Clean inode
+	cache.Put(2, []byte("clean"), cleanTime, "sha")
+	if _, _, ok := cache.GetDirtyAttr(2); ok {
+		t.Fatalf("expected clean inode not to report dirty attr")
+	}
+
+	// Large dirty inode (1 MiB across multiple chunks)
+	payload := make([]byte, 1024*1024)
+	if _, ok := cache.WriteAt(3, 0, payload, 0, ChunkBase{}, dirtyTime); !ok {
+		t.Fatalf("WriteAt failed")
+	}
+
+	size, modTime, ok := cache.GetDirtyAttr(3)
+	if !ok {
+		t.Fatalf("expected dirty inode 3 to report dirty attr")
+	}
+	if size != int64(len(payload)) {
+		t.Fatalf("GetDirtyAttr size = %d, want %d", size, len(payload))
+	}
+	if !modTime.Equal(dirtyTime) {
+		t.Fatalf("GetDirtyAttr modTime = %v, want %v", modTime, dirtyTime)
+	}
+
+	allocations := testing.AllocsPerRun(50, func() {
+		dirtySize, dirtyModTime, dirty := cache.GetDirtyAttr(3)
+		if !dirty || dirtySize != int64(len(payload)) || dirtyModTime.IsZero() {
+			t.Fatalf("unexpected GetDirtyAttr result: (%d, %v, %v)", dirtySize, dirtyModTime, dirty)
+		}
+	})
+	if allocations != 0 {
+		t.Fatalf("GetDirtyAttr allocated %v times per call, want 0", allocations)
+	}
+}

@@ -353,6 +353,19 @@ func (c *NodeCache) GetDirty(inode uint64) (*CachedEntry, bool) {
 	return &copyEntry, true
 }
 
+// GetDirtyAttr returns the size and modification time for inode when it holds
+// uncommitted local mutations, without copying or assembling chunk payloads.
+func (c *NodeCache) GetDirtyAttr(inode uint64) (int64, time.Time, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	entry, ok := c.entries[inode]
+	if !ok || !entry.Dirty() {
+		return 0, time.Time{}, false
+	}
+	return entry.Size, entry.ModTime, true
+}
+
 func (c *NodeCache) GetDirtyChunks(inode uint64) (map[int][]byte, map[int]Generation, uint32, int64, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
