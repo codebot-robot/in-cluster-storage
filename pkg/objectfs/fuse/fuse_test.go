@@ -3991,20 +3991,20 @@ func (b *gatedFirstPackPutBackend) PutObject(ctx context.Context, volumeID, key 
 }
 
 func TestPushDirtyChunksToStaging_DrainAndRetryOnInitialENOSPC(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		gatePackPut  bool
-		serverOption []controller.ServerOption
+	for _, testCase := range []struct {
+		name          string
+		gatePackPut   bool
+		serverOptions []controller.ServerOption
 	}{
 		{name: "default"},
 		{
-			name:         "local",
-			gatePackPut:  true,
-			serverOption: []controller.ServerOption{controller.WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL)},
+			name:          "local",
+			gatePackPut:   true,
+			serverOptions: []controller.ServerOption{controller.WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL)},
 		},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			testPushDirtyChunksToStagingDrainAndRetryOnInitialENOSPC(t, tc.gatePackPut, tc.serverOption)
+		t.Run(testCase.name, func(t *testing.T) {
+			testPushDirtyChunksToStagingDrainAndRetryOnInitialENOSPC(t, testCase.gatePackPut, testCase.serverOptions)
 		})
 	}
 }
@@ -4118,8 +4118,8 @@ func testPushDirtyChunksToStagingDrainAndRetryOnInitialENOSPC(t *testing.T, gate
 	if packGate != nil {
 		select {
 		case <-packGate.entered:
-		case res := <-pushDone:
-			t.Fatalf("pushDirtyChunksToStaging returned before pack upload entered gate: err=%v", res.err)
+		case result := <-pushDone:
+			t.Fatalf("pushDirtyChunksToStaging returned before pack upload entered gate: err=%v", result.err)
 		case <-time.After(5 * time.Second):
 			t.Fatal("timed out waiting for local pack upload to enter gate")
 		}
@@ -4131,20 +4131,20 @@ func testPushDirtyChunksToStagingDrainAndRetryOnInitialENOSPC(t *testing.T, gate
 				t.Fatalf("timed out waiting for local sync to commit while upload is gated (LocalStagingBytes=%d)", server.Stats().LocalStagingBytes)
 			}
 			select {
-			case res := <-pushDone:
-				t.Fatalf("pushDirtyChunksToStaging returned while local pack upload was still gated: err=%v", res.err)
+			case result := <-pushDone:
+				t.Fatalf("pushDirtyChunksToStaging returned while local pack upload was still gated: err=%v", result.err)
 			case <-time.After(2 * time.Millisecond):
 			}
 		}
 		select {
-		case res := <-pushDone:
-			t.Fatalf("pushDirtyChunksToStaging returned before local pack upload finished: err=%v", res.err)
+		case result := <-pushDone:
+			t.Fatalf("pushDirtyChunksToStaging returned before local pack upload finished: err=%v", result.err)
 		default:
 		}
 		close(packGate.release)
 	}
-	res := <-pushDone
-	epoch, runs, gens, err := res.epoch, res.runs, res.gens, res.err
+	result := <-pushDone
+	epoch, runs, gens, err := result.epoch, result.runs, result.gens, result.err
 	if err != nil {
 		t.Fatalf("pushDirtyChunksToStaging failed on initial ENOSPC drain-and-retry: %v", err)
 	}

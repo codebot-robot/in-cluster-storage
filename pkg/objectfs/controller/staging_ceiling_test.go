@@ -780,14 +780,14 @@ func testStagingDrainFailedSyncAdvancesToNextCandidate(t *testing.T, serverOptio
 	// Volume Mid: 2600 KiB (succeeds)
 	// Volume High: 3500 KiB (fails first upload attempt)
 	// Total: 512 + 2600 + 3500 = 6612 KiB > 6144 KiB (high-water). Distinct sizes.
-	volumeHighPre, getErr := server.getOrCreateVolume(ctx, volumeHighID)
-	if getErr != nil {
-		t.Fatalf("getOrCreateVolume %s failed: %v", volumeHighID, getErr)
+	volumeHigh, err := server.getOrCreateVolume(ctx, volumeHighID)
+	if err != nil {
+		t.Fatalf("getOrCreateVolume %s failed: %v", volumeHighID, err)
 	}
-	volumeHighPre.setLocalUploadInitialBackoff(10 * time.Minute)
+	volumeHigh.setLocalUploadInitialBackoff(10 * time.Minute)
 	setupTestVolume(ctx, t, server, "test-fail-vol-base", 512*1024, nil)
 	setupTestVolume(ctx, t, server, volumeMidID, 2600*1024, syncSignalHook(&midStartCount, midStarted))
-	volumeHigh := setupTestVolume(ctx, t, server, volumeHighID, 3500*1024, syncSignalHook(&highStartCount, nil))
+	setupTestVolume(ctx, t, server, volumeHighID, 3500*1024, syncSignalHook(&highStartCount, nil))
 
 	// Volume High fails backend upload. Drain must advance to Volume Mid.
 	select {
@@ -959,14 +959,14 @@ func testStagingDrainFailedSyncAfterEpisodeEndsDoesNotStaleSkip(t *testing.T, se
 	// Volume High: 3500 KiB (gated, largest).
 	// Total = 512 + 2600 + 3500 = 6612 KiB > 6144 KiB (high-water mark).
 	var highStartCount atomic.Int32
-	volumeHighPre, getErr := server.getOrCreateVolume(ctx, volumeHighID)
-	if getErr != nil {
-		t.Fatalf("getOrCreateVolume %s failed: %v", volumeHighID, getErr)
+	volumeHigh, err := server.getOrCreateVolume(ctx, volumeHighID)
+	if err != nil {
+		t.Fatalf("getOrCreateVolume %s failed: %v", volumeHighID, err)
 	}
-	volumeHighPre.setLocalUploadInitialBackoff(10 * time.Minute)
+	volumeHigh.setLocalUploadInitialBackoff(10 * time.Minute)
 	setupTestVolume(ctx, t, server, "test-stale-vol-base", 512*1024, nil)
 	volumeMid := setupTestVolume(ctx, t, server, volumeMidID, 2600*1024, nil)
-	volumeHigh := setupTestVolume(ctx, t, server, volumeHighID, 3500*1024, syncSignalHook(&highStartCount, nil))
+	setupTestVolume(ctx, t, server, volumeHighID, 3500*1024, syncSignalHook(&highStartCount, nil))
 
 	// Volume High is largest, starts drain sync, and enters the upload gate:
 	awaitGateEntered(t, gateEntered)
