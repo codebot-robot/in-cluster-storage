@@ -420,3 +420,179 @@ func TestServer_LostLeadershipVolumeRetriesDropWhenMoveSegmentsAsideFails(t *tes
 	}
 	assertDegradedSegmentsMovedAside(t, walDirectoryA, volumeID)
 }
+
+func TestServer_Shutdown_DropsLostLeadershipVolumeAndDrainsHealthyVolume(t *testing.T) {
+	createCommittedFile := func(t *testing.T, server *Server, volumeID, path string, content []byte) {
+		t.Helper()
+		ctx := t.Context()
+		created, err := testCreateFile(ctx, server, volumeID, path, 0644, content, 0, 0)
+		if err != nil || created.GetError() != 0 {
+			t.Fatalf("CreateFile(%s:%s) failed: err=%v code=%d", volumeID, path, err, created.GetError())
+		}
+		synced, err := server.Fsync(ctx, &pb.FsyncRequest{
+			VolumeId: volumeID,
+			Inode:    created.GetAttr().GetInode().GetIno(),
+			Blocking: true,
+		})
+		if err != nil || synced.GetError() != 0 {
+			t.Fatalf("Fsync(%s:%s) failed: err=%v code=%d", volumeID, path, err, synced.GetError())
+		}
+	}
+
+	for _, testCase := range []struct {
+		name                         string
+		loseLeadershipBeforeShutdown bool
+		failMoveAside                bool
+	}{
+		{name: "already_lost_leadership", loseLeadershipBeforeShutdown: true},
+		{name: "lost_leadership_while_draining", loseLeadershipBeforeShutdown: false},
+		{name: "move_aside_error", loseLeadershipBeforeShutdown: true, failMoveAside: true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			ctx := t.Context()
+			supersededVolumeID := "test-shutdown-superseded-" + testCase.name
+			healthyVolumeID := "test-shutdown-healthy-" + testCase.name
+
+			backend := NewMemoryBackend()
+			clock := &testClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+			bufferTest, _ := buffertest.Start(ctx, t,
+				buffertest.WithBackend(backend),
+				buffertest.WithWriterLockGrace(writerLockGracePeriod),
+				buffertest.WithClock(clock),
+			)
+
+			walDirectoryA := t.TempDir()
+			clientA := &partitionableWalBufferClient{WalBufferClient: bufferTest.Client}
+			controllerA := startLeadershipTestController(t, backend, bufferTest, clientA, walDirectoryA, "controller-a")
+			createCommittedFile(t, controllerA, supersededVolumeID, "/initial.txt", []byte("initial"))
+			createCommittedFile(t, controllerA, healthyVolumeID, "/initial.txt", []byte("initial"))
+
+			// Stage an un-fsynced write on the healthy volume so Shutdown must drain it via Volume.Stop.
+			stagedPayload := []byte("staged-on-healthy-volume-drained-by-shutdown")
+			createdStaged, err := testCreateFile(ctx, controllerA, healthyVolumeID, "/staged.txt", 0644, nil, 0, 0)
+			if err != nil || createdStaged.GetError() != 0 {
+				t.Fatalf("controllerA CreateFile(/staged.txt) failed: err=%v code=%d", err, createdStaged.GetError())
+			}
+			writtenStaged, err := controllerA.WriteFile(ctx, &pb.WriteFileRequest{
+				VolumeId:  healthyVolumeID,
+				Inode:     createdStaged.GetAttr().GetInode().GetIno(),
+				Offset:    0,
+				Data:      stagedPayload,
+				WriteMode: pb.WriteMode_FSYNC,
+			})
+			if err != nil || writtenStaged.GetError() != 0 {
+				t.Fatalf("controllerA WriteFile(/staged.txt) failed: err=%v code=%d", err, writtenStaged.GetError())
+			}
+
+			controllerA.mu.RLock()
+			supersededVolume := controllerA.volumes[supersededVolumeID]
+			healthyVolume := controllerA.volumes[healthyVolumeID]
+			controllerA.mu.RUnlock()
+			if healthyVolume.StagedBytes() == 0 {
+				t.Fatalf("expected staged bytes on healthy volume before Shutdown")
+			}
+
+			// Partition controllerA and append an uncommitted local record on the volume that will lose leadership.
+			clientA.Cut()
+			uncommittedCtx, uncommittedCancel := context.WithTimeout(ctx, 150*time.Millisecond)
+			defer uncommittedCancel()
+			if _, err := testCreateFile(uncommittedCtx, controllerA, supersededVolumeID, "/uncommitted.txt", 0644, []byte("superseded-epoch-write"), 0, 0); err == nil {
+				t.Fatalf("expected partitioned CreateFile(/uncommitted.txt) to fail witness wait")
+			}
+
+			// Replacement leader controllerB takes over only supersededVolumeID and commits a new file.
+			controllerB := startLeadershipTestController(t, backend, bufferTest, bufferTest.Client, t.TempDir(), "controller-b")
+			for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+				_, err := controllerB.Lookup(ctx, &pb.LookupRequest{VolumeId: supersededVolumeID, ParentInode: 1, Name: "initial.txt"})
+				if err == nil || !strings.Contains(err.Error(), "held by another client") {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			clock.Advance(writerLockGracePeriod)
+
+			committedByB := []byte("committed-by-controller-b")
+			createCommittedFile(t, controllerB, supersededVolumeID, "/from-b.txt", committedByB)
+
+			// Keep attemptTimeout and retryInterval larger than shutdownCtx's deadline so any retry
+			// on the volume that lost leadership would fail with DeadlineExceeded.
+			shutdownCtx, shutdownCancel := context.WithTimeout(ctx, 5*time.Second)
+			defer shutdownCancel()
+
+			var shutdownErr error
+			if testCase.loseLeadershipBeforeShutdown {
+				clientA.Restore()
+				for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline) && supersededVolume.LostLeadership() == nil; {
+					time.Sleep(10 * time.Millisecond)
+				}
+				if supersededVolume.LostLeadership() == nil {
+					t.Fatalf("expected controllerA to lose leadership for volume %s before Shutdown", supersededVolumeID)
+				}
+				if testCase.failMoveAside {
+					blockingFile := filepath.Join(t.TempDir(), "not-a-dir")
+					if err := os.WriteFile(blockingFile, []byte("block"), 0644); err != nil {
+						t.Fatalf("WriteFile(%s) failed: %v", blockingFile, err)
+					}
+					controllerA.mu.Lock()
+					controllerA.wal.dir = filepath.Join(blockingFile, "wal")
+					controllerA.mu.Unlock()
+				}
+				shutdownErr = controllerA.Shutdown(shutdownCtx, 10*time.Second, 10*time.Second)
+			} else {
+				if supersededVolume.LostLeadership() != nil {
+					t.Fatalf("expected volume %s not yet to report lost leadership while partitioned", supersededVolumeID)
+				}
+				shutdownDone := make(chan error, 1)
+				go func() {
+					shutdownDone <- controllerA.Shutdown(shutdownCtx, 10*time.Second, 10*time.Second)
+				}()
+				stopping := false
+				for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+					supersededVolume.stagingMu.Lock()
+					stopping = supersededVolume.stopping
+					supersededVolume.stagingMu.Unlock()
+					if stopping {
+						break
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				if !stopping {
+					t.Fatalf("timed out waiting for Shutdown to start stopping volume %s", supersededVolumeID)
+				}
+				clientA.Restore()
+				shutdownErr = <-shutdownDone
+			}
+
+			if testCase.failMoveAside {
+				if shutdownErr == nil || !strings.Contains(shutdownErr.Error(), "failed to move superseded WAL segments aside") {
+					t.Fatalf("controllerA.Shutdown error = %v, want move-aside failure", shutdownErr)
+				}
+			} else {
+				if shutdownErr != nil {
+					t.Fatalf("controllerA.Shutdown failed: %v", shutdownErr)
+				}
+				assertDegradedSegmentsMovedAside(t, walDirectoryA, supersededVolumeID)
+			}
+
+			// Verify healthy volume's staged write was drained cleanly by opening it on a fresh controller.
+			controllerC := startLeadershipTestController(t, backend, bufferTest, bufferTest.Client, t.TempDir(), "controller-c")
+			readStaged, err := testReadFile(ctx, controllerC, healthyVolumeID, "/staged.txt", 0, int64(len(stagedPayload)))
+			if err != nil || readStaged.GetError() != 0 || !bytes.Equal(readStaged.GetData(), stagedPayload) {
+				t.Fatalf("controllerC ReadFile(%s:/staged.txt) after Shutdown: err=%v code=%d data=%q, want %q",
+					healthyVolumeID, err, readStaged.GetError(), string(readStaged.GetData()), string(stagedPayload))
+			}
+
+			// Verify controllerB's authoritative volume state is intact and excludes controllerA's uncommitted write.
+			readFromB, err := testReadFile(ctx, controllerB, supersededVolumeID, "/from-b.txt", 0, int64(len(committedByB)))
+			if err != nil || readFromB.GetError() != 0 || !bytes.Equal(readFromB.GetData(), committedByB) {
+				t.Fatalf("controllerB ReadFile(%s:/from-b.txt): err=%v code=%d data=%q, want %q",
+					supersededVolumeID, err, readFromB.GetError(), string(readFromB.GetData()), string(committedByB))
+			}
+			lookupUncommitted, err := controllerB.Lookup(ctx, &pb.LookupRequest{VolumeId: supersededVolumeID, ParentInode: 1, Name: "uncommitted.txt"})
+			if err != nil || lookupUncommitted.GetError() != int32(syscall.ENOENT) {
+				t.Fatalf("controllerB Lookup(%s:/uncommitted.txt): err=%v code=%d, want ENOENT",
+					supersededVolumeID, err, lookupUncommitted.GetError())
+			}
+		})
+	}
+}

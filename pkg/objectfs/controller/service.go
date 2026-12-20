@@ -839,21 +839,30 @@ func (s *Server) openVolumeLocked(ctx context.Context, volumeID string) (volume 
 }
 
 // dropLostLeadershipVolumeLocked tears down a volume for which this controller
-// is no longer the leader and isolates its local WAL segments before reload.
-// It uses Close rather than Stop because a controller that has lost leadership
-// must not attempt to flush or commit into a stream it no longer owns. It
-// removes volumeID from s.volumes only after MoveSegmentsAside succeeds;
-// because Close is idempotent and stateClosed preserves LostLeadership, a
-// move-aside failure leaves the closed entry in s.volumes so the next lookup
-// retries dropLostLeadershipVolumeLocked instead of reopening over local
-// segments from the superseded leader epoch.
-func (s *Server) dropLostLeadershipVolumeLocked(ctx context.Context, volumeID string, volume *Volume, lostLeadershipError *walclient.FencedError) error {
+// is no longer the leader and isolates its local WAL segments before reload or
+// shutdown. It uses Close rather than Stop because a controller that has lost
+// leadership must not attempt to flush or commit into a stream it no longer
+// owns. It removes volumeID from s.volumes only after MoveSegmentsAside
+// succeeds; because Close is idempotent and stateClosed preserves
+// LostLeadership, a move-aside failure leaves the closed entry in s.volumes so
+// the next lookup retries dropLostLeadershipVolumeLocked instead of reopening
+// over local segments from the superseded leader epoch.
+func (s *Server) dropLostLeadershipVolumeLocked(ctx context.Context, volumeID string, volume *Volume, lostLeadershipError *walclient.FencedError, cause error, reason string) error {
 	log := scoped.Log(ctx)
-	log.Info("dropping volume after lost leadership for reload",
-		"volume", volumeID,
-		"writerEpoch", lostLeadershipError.WriterEpoch,
-		"acceptedEpoch", lostLeadershipError.AcceptedEpoch,
-	)
+	if lostLeadershipError != nil {
+		log.Info("dropping volume after lost leadership",
+			"volume", volumeID,
+			"reason", reason,
+			"writerEpoch", lostLeadershipError.WriterEpoch,
+			"acceptedEpoch", lostLeadershipError.AcceptedEpoch,
+		)
+	} else {
+		log.Info("dropping volume after lost leadership",
+			"volume", volumeID,
+			"reason", reason,
+			"err", cause,
+		)
+	}
 	if err := volume.Close(); err != nil {
 		log.Error(err, "failed to close volume after lost leadership", "volume", volumeID)
 	}
@@ -879,7 +888,7 @@ func (s *Server) getOrCreateVolume(ctx context.Context, volumeID string) (*Volum
 	volume, ok := s.volumes[volumeID]
 	if ok {
 		if lostLeadershipError := volume.LostLeadership(); lostLeadershipError != nil {
-			if err := s.dropLostLeadershipVolumeLocked(ctx, volumeID, volume, lostLeadershipError); err != nil {
+			if err := s.dropLostLeadershipVolumeLocked(ctx, volumeID, volume, lostLeadershipError, lostLeadershipError, "reload"); err != nil {
 				return nil, err
 			}
 			ok = false
@@ -991,32 +1000,76 @@ func (s *Server) closeVolumes(volumes []*Volume) []error {
 	return closeErrors
 }
 
+func lostLeadershipErrorForVolume(volume *Volume, err error) *walclient.FencedError {
+	var lostLeadershipError *walclient.FencedError
+	if errors.As(err, &lostLeadershipError) {
+		return lostLeadershipError
+	}
+	return volume.LostLeadership()
+}
+
+func (s *Server) dropLostLeadershipVolumeForShutdown(ctx context.Context, volume *Volume, lostLeadershipError *walclient.FencedError, cause error) error {
+	volumeID := volume.VolumeID()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.volumes[volumeID] != volume {
+		return nil
+	}
+	if err := s.dropLostLeadershipVolumeLocked(ctx, volumeID, volume, lostLeadershipError, cause, "shutdown"); err != nil {
+		scoped.Log(ctx).Error(err, "failed to drop volume after lost leadership during shutdown", "volume", volumeID)
+		return err
+	}
+	return nil
+}
+
 // stopVolumes runs Volume.Stop concurrently on volumes under timeout and returns
-// the volumes that failed along with their errors.
-func (s *Server) stopVolumes(ctx context.Context, volumes []*Volume, timeout time.Duration) ([]*Volume, []error) {
+// the volumes that failed to drain along with their retryable errors, plus any
+// non-retryable errors from dropping volumes after lost leadership. Volumes for
+// which this controller has already lost leadership, or loses leadership while
+// draining, are closed without draining, have their local WAL segments moved
+// aside, and are removed from s.volumes under s.mu instead of being returned
+// for retry.
+func (s *Server) stopVolumes(ctx context.Context, volumes []*Volume, timeout time.Duration) ([]*Volume, []error, []error) {
 	attemptCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	stopErrors := make([]error, len(volumes))
+	lostLeadershipDropErrors := make([]error, len(volumes))
 	var waitGroup sync.WaitGroup
 	for index, volume := range volumes {
 		waitGroup.Add(1)
 		go func() {
 			defer waitGroup.Done()
-			stopErrors[index] = volume.Stop(attemptCtx)
+			if lostLeadershipError := volume.LostLeadership(); lostLeadershipError != nil {
+				lostLeadershipDropErrors[index] = s.dropLostLeadershipVolumeForShutdown(ctx, volume, lostLeadershipError, lostLeadershipError)
+				return
+			}
+			err := volume.Stop(attemptCtx)
+			if err == nil {
+				return
+			}
+			if lostLeadershipError := lostLeadershipErrorForVolume(volume, err); lostLeadershipError != nil || errors.Is(err, walclient.ErrFenced) {
+				lostLeadershipDropErrors[index] = s.dropLostLeadershipVolumeForShutdown(ctx, volume, lostLeadershipError, err)
+				return
+			}
+			stopErrors[index] = err
 		}()
 	}
 	waitGroup.Wait()
 
 	var failed []*Volume
 	var failedErrors []error
+	var dropErrors []error
 	for index, volume := range volumes {
 		if err := stopErrors[index]; err != nil {
 			failed = append(failed, volume)
 			failedErrors = append(failedErrors, err)
 		}
+		if err := lostLeadershipDropErrors[index]; err != nil {
+			dropErrors = append(dropErrors, err)
+		}
 	}
-	return failed, failedErrors
+	return failed, failedErrors, dropErrors
 }
 
 // BeginShutdown marks the server as shutting down so open WatchVolume streams
@@ -1034,8 +1087,12 @@ func (s *Server) BeginShutdown() {
 // Shutdown marks the server as shutting down, stops background loops, and drains
 // all volumes with Volume.Stop in a loop until every volume has drained or ctx
 // is cancelled. Each attempt waits up to attemptTimeout per volume; failed
-// volumes are logged once per attempt and retried after retryInterval. Close is
-// called only after every volume has drained, so an early cancellation never
+// volumes are logged once per attempt and retried after retryInterval. Volumes
+// for which this controller has lost leadership are closed without draining and
+// have their local WAL segments moved aside under s.mu so shutdown does not loop
+// on a stream this controller no longer owns and a restarted controller cannot
+// replay uncommitted segments from the superseded leader epoch. Close is called
+// only after every remaining volume has drained, so an early cancellation never
 // discards staged data.
 func (s *Server) Shutdown(ctx context.Context, attemptTimeout, retryInterval time.Duration) error {
 	s.BeginShutdown()
@@ -1050,12 +1107,19 @@ func (s *Server) Shutdown(ctx context.Context, attemptTimeout, retryInterval tim
 	s.mu.RUnlock()
 
 	var lastErrors []error
+	var lostLeadershipDropErrors []error
 	for attempt := 1; len(pending) > 0; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("shutdown cancelled with %d undrained volumes: %w", len(pending), errors.Join(append(lastErrors, err)...))
+			cancelErr := fmt.Errorf("shutdown cancelled with %d undrained volumes: %w", len(pending), errors.Join(append(lastErrors, err)...))
+			if len(lostLeadershipDropErrors) == 0 {
+				return cancelErr
+			}
+			return errors.Join(append(lostLeadershipDropErrors, cancelErr)...)
 		}
 
-		pending, lastErrors = s.stopVolumes(ctx, pending, attemptTimeout)
+		var dropErrors []error
+		pending, lastErrors, dropErrors = s.stopVolumes(ctx, pending, attemptTimeout)
+		lostLeadershipDropErrors = append(lostLeadershipDropErrors, dropErrors...)
 		if len(pending) == 0 {
 			break
 		}
@@ -1073,7 +1137,11 @@ func (s *Server) Shutdown(ctx context.Context, attemptTimeout, retryInterval tim
 		}
 	}
 
-	return s.Close()
+	closeErr := s.Close()
+	if len(lostLeadershipDropErrors) == 0 {
+		return closeErr
+	}
+	return errors.Join(append(lostLeadershipDropErrors, closeErr)...)
 }
 
 func (s *Server) FlushAll(ctx context.Context) error {
