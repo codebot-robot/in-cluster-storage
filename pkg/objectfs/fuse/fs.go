@@ -2502,9 +2502,10 @@ func (fs *ObjectFS) pushDirtyChunksToStaging(ctx context.Context, inode uint64) 
 			return 0, nil, nil, err
 		}
 		if resp.GetError() == int32(syscall.ENOSPC) {
-			// Controller staging cap reached. Issue a blocking Fsync to pack and commit
-			// what has been staged so far (or whatever other inodes staged if this inode
-			// hasn't pushed anything yet), mark any pushed runs clean, then retry this run.
+			// Controller staging cap reached. Issue a blocking Fsync with
+			// SYNC_TRIGGER_CLIENT_REQUEST so BLOB_DURABILITY_LOCAL volumes also wait
+			// for local pack uploads to finish and free unuploadedPackBytes before
+			// retrying this run.
 			if !drained {
 				drained = true
 				fsyncRequest := &pb.FsyncRequest{
@@ -2512,7 +2513,7 @@ func (fs *ObjectFS) pushDirtyChunksToStaging(ctx context.Context, inode uint64) 
 					Inode:        inode,
 					Blocking:     true,
 					StagingEpoch: lastEpoch,
-					Trigger:      pb.FsyncRequest_SYNC_TRIGGER_BEFORE_OPERATION,
+					Trigger:      pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST,
 				}
 				fResp, fErr := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
 					return fs.client.Fsync(ctx, fsyncRequest)

@@ -3028,31 +3028,29 @@ func (s *Server) drainLoop(ctx context.Context) error {
 		s.mu.RUnlock()
 
 		var totalInFlight int64
-		for _, activeBytes := range activeDrainSyncs {
-			totalInFlight += activeBytes
-		}
-
 		candidates := make([]volumeStagedBytes, 0, len(volumes))
 		for _, candidateVolume := range volumes {
-			candidateStagedBytes, isSyncRunning := candidateVolume.stagingStatus()
+			candidateStagedBytes, inFlightUnuploadedBytes, retryableUnuploadedBytes, isSyncRunning := candidateVolume.stagingStatus()
+			activeBytes, isTrackedByDrain := activeDrainSyncs[candidateVolume.volumeID]
+			if isTrackedByDrain {
+				totalInFlight += min(activeBytes, candidateStagedBytes+retryableUnuploadedBytes) + inFlightUnuploadedBytes
+				continue
+			}
+			totalInFlight += inFlightUnuploadedBytes
 			if isSyncRunning {
-				if _, isTrackedByDrain := activeDrainSyncs[candidateVolume.volumeID]; !isTrackedByDrain {
-					totalInFlight += candidateStagedBytes
-				}
+				totalInFlight += candidateStagedBytes
 				continue
 			}
-			if candidateStagedBytes <= 0 || skippedThisEpisode[candidateVolume.volumeID] {
+			drainableBytes := candidateStagedBytes + retryableUnuploadedBytes
+			if drainableBytes <= 0 || skippedThisEpisode[candidateVolume.volumeID] {
 				continue
 			}
-			if _, isTrackedByDrain := activeDrainSyncs[candidateVolume.volumeID]; isTrackedByDrain {
-				continue
-			}
-			if candidateStagedBytes < stagingDrainMinimumBytes {
+			if drainableBytes < stagingDrainMinimumBytes {
 				continue
 			}
 			candidates = append(candidates, volumeStagedBytes{
 				volume:      candidateVolume,
-				stagedBytes: candidateStagedBytes,
+				stagedBytes: drainableBytes,
 			})
 		}
 
@@ -3084,12 +3082,12 @@ func (s *Server) drainLoop(ctx context.Context) error {
 	}
 }
 
-// runDrainVolumeSync executes a single drain-triggered volume coalesce sync under a span
+// runDrainVolumeSync executes a single drain-triggered volume sync under a span
 // and reports the outcome back to drainLoop.
 // Requires no locks held upon entry.
 func (s *Server) runDrainVolumeSync(ctx context.Context, volume *Volume, volumeID string, drainDone chan<- volumeDrainResult) {
 	ctx, span := scoped.StartSpan(ctx, spanStagingDrainSync, scoped.VolumeID(volumeID))
-	syncErr := volume.runCoalesceSync()
+	syncErr := volume.runDrainSync(ctx)
 	if syncErr != nil {
 		span.SetStatus(otelcodes.Error, syncErr.Error())
 	}
