@@ -6414,7 +6414,7 @@ func (v *Volume) truncateFileAttempt(ctx context.Context, inodeID uint64, size i
 		if growOnly {
 			// Ensure staged writes are drained before checking the size so
 			// GrowFile observes concurrent writes and respects shutdown.
-			if err := v.checkPendingClearForTruncate(inodeID); err != nil {
+			if err := v.checkPendingClear(inodeID); err != nil {
 				return nil, nil, err
 			}
 			if size <= node.Row.GetSize() {
