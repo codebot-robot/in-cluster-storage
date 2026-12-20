@@ -48,9 +48,9 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/sds"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds/record"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal"
-	walbuffer "github.com/gke-labs/in-cluster-storage/pkg/wal/buffer"
-	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -284,7 +284,7 @@ func volCreateFile(ctx context.Context, vol *Volume, p string, mode uint32, init
 
 var (
 	testStreamsMu sync.Mutex
-	testBuffers   = make(map[string]*buffertest.BufferTest)
+	testBuffers   = make(map[string]*streamservertest.BufferTest)
 	testWalDirs   = make(map[string]string)
 )
 
@@ -311,7 +311,7 @@ func MustNewVolume(t testing.TB, volumeID string, backend ObjectStorageBackend, 
 	}
 	if !hasStream {
 		var walDir string
-		var bt *buffertest.BufferTest
+		var bt *streamservertest.BufferTest
 		if localDir != "" {
 			testStreamsMu.Lock()
 			var hasWal, hasBuf bool
@@ -322,7 +322,7 @@ func MustNewVolume(t testing.TB, volumeID string, backend ObjectStorageBackend, 
 			}
 			bt, hasBuf = testBuffers[localDir]
 			if !hasBuf {
-				bt, _ = buffertest.Start(t.Context(), t, buffertest.WithBackend(backend))
+				bt, _ = streamservertest.Start(t.Context(), t, streamservertest.WithBackend(backend))
 				testBuffers[localDir] = bt
 			}
 			testStreamsMu.Unlock()
@@ -337,7 +337,7 @@ func MustNewVolume(t testing.TB, volumeID string, backend ObjectStorageBackend, 
 			}
 		} else {
 			walDir = t.TempDir()
-			bt, _ = buffertest.Start(t.Context(), t, buffertest.WithBackend(backend))
+			bt, _ = streamservertest.Start(t.Context(), t, streamservertest.WithBackend(backend))
 		}
 
 		streamID := StreamIDForVolume(volumeID)
@@ -2739,13 +2739,13 @@ func TestDeleteSnapshotReplayDependencyRule(t *testing.T) {
 	}
 }
 
-func startTestWalBufferServer(t *testing.T, dir string) (*walbuffer.Server, string, func()) {
+func startTestWalBufferServer(t *testing.T, dir string) (*streamserver.Server, string, func()) {
 	return startTestWalBufferServerWithBackend(t, dir, NewMemoryBackend())
 }
 
-func startTestWalBufferServerWithBackend(t *testing.T, dir string, backend ObjectStorageBackend) (*walbuffer.Server, string, func()) {
+func startTestWalBufferServerWithBackend(t *testing.T, dir string, backend ObjectStorageBackend) (*streamserver.Server, string, func()) {
 	ctx := t.Context()
-	srv, err := walbuffer.NewServer(ctx, walbuffer.ServerConfig{
+	srv, err := streamserver.NewServer(ctx, streamserver.ServerConfig{
 		Backend:       backend,
 		DataDir:       dir,
 		FlushInterval: 10 * time.Second,
@@ -3218,7 +3218,7 @@ func TestTargetlessWALDurabilityLocalOnly(t *testing.T) {
 
 	walDir := t.TempDir()
 	backend := NewMemoryBackend()
-	bt, _ := buffertest.Start(ctx, t, buffertest.WithBackend(backend))
+	bt, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
 	server := NewTestServer(t, backend,
 		WithServerWAL(walDir, bt.Target, walclient.Local),
 		WithServerWALDialOptions(bt.DialOpts...),
@@ -3893,7 +3893,7 @@ func TestSDSStepReplayScratch(t *testing.T) {
 	backend := NewMemoryBackend()
 	volumeID := "sds-replay-vol"
 
-	bt, _ := buffertest.Start(ctx, t, buffertest.WithBackend(backend))
+	bt, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
 	server := NewTestServer(t, backend,
 		WithServerWAL(walDir, bt.Target, walclient.Witness),
 		WithServerWALDialOptions(bt.DialOpts...),
@@ -5433,7 +5433,7 @@ func TestAuthoritativeRecoveryIgnoresStaleNodeSegments(t *testing.T) {
 	node1MetaDir := t.TempDir()
 	streamID := StreamIDForVolume(volumeID)
 
-	btStale, cleanupStale := buffertest.Start(ctx, t, buffertest.WithBackend(backend))
+	btStale, cleanupStale := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
 	localStream1, err := walclient.Open(ctx, node1WalDir, streamID, btStale.Target,
 		walclient.WithGRPCClient(btStale.Client),
 		walclient.WithDialOptions(btStale.DialOpts...),
@@ -6562,7 +6562,7 @@ func TestControllerWALStreamDegraded(t *testing.T) {
 	vol1ID := "test-degraded-vol1"
 	vol2ID := "test-healthy-vol2"
 
-	bt, _ := buffertest.Start(ctx, t)
+	bt, _ := streamservertest.Start(ctx, t)
 
 	// Create real stream for vol2
 	walDir2 := filepath.Join(dir, "wal2")
@@ -8029,7 +8029,7 @@ func TestMetadataStreamRegisteredTypeIDs(t *testing.T) {
 func TestDeleteVolume_RPCAndCSI(t *testing.T) {
 	ctx := t.Context()
 	backend := NewMemoryBackend()
-	bufferTest, _ := buffertest.Start(ctx, t, buffertest.WithBackend(backend))
+	bufferTest, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
 	newServer := func(t *testing.T, extraOpts ...ServerOption) *Server {
 		t.Helper()
 		opts := []ServerOption{

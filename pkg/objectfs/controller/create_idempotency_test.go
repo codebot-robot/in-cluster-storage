@@ -23,8 +23,8 @@ import (
 	"testing"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
-	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
 )
 
 func verifyCreateRepeat(t *testing.T, label string, keyA, keyB []byte, call func(requestID []byte) (*pb.EntryAttr, int32, error)) *pb.EntryAttr {
@@ -62,7 +62,7 @@ func TestDirEntryCreatedByRequest(t *testing.T) {
 func TestCreateIdempotency_MkdirAcrossSnapshotReload(t *testing.T) {
 	ctx := t.Context()
 	backend := NewMemoryBackend()
-	bufferServer, cleanup := buffertest.Start(ctx, t, buffertest.WithBackend(backend))
+	bufferServer, cleanup := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
 	t.Cleanup(cleanup)
 
 	const volumeID = "test-mkdir-idempotency"
@@ -187,7 +187,7 @@ func TestCreateIdempotency_SpecialFile(t *testing.T) {
 func TestCreateIdempotency_ExclusiveRegularFileAcrossSnapshotReload(t *testing.T) {
 	ctx := t.Context()
 	backend := NewMemoryBackend()
-	bufferServer, cleanup := buffertest.Start(ctx, t, buffertest.WithBackend(backend))
+	bufferServer, cleanup := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
 	t.Cleanup(cleanup)
 
 	const volumeID = "test-exclusive-regular-idempotency"

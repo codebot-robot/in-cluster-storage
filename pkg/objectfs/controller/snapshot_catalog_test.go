@@ -33,8 +33,8 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/inmemorystorage"
-	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -112,13 +112,13 @@ type snapshotCatalogEnvironment struct {
 	backend           *catalogTestBackend
 	walDirectory      string
 	metadataDirectory string
-	bufferTest        *buffertest.BufferTest
+	bufferTest        *streamservertest.BufferTest
 }
 
 func newSnapshotCatalogEnvironment(t *testing.T) *snapshotCatalogEnvironment {
 	t.Helper()
 	backend := &catalogTestBackend{Backend: inmemorystorage.New()}
-	bufferTest, cleanup := buffertest.Start(t.Context(), t, buffertest.WithBackend(backend))
+	bufferTest, cleanup := streamservertest.Start(t.Context(), t, streamservertest.WithBackend(backend))
 	t.Cleanup(cleanup)
 	return &snapshotCatalogEnvironment{
 		backend:           backend,

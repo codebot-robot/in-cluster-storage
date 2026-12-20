@@ -31,7 +31,7 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/inmemorystorage"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal"
-	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
 	"k8s.io/klog/v2"
@@ -59,7 +59,7 @@ func TestStreamImpl_Close(t *testing.T) {
 	ctx := t.Context()
 	streamID := uuid.New()
 	dir := t.TempDir()
-	bt, _ := buffertest.Start(ctx, t)
+	bt, _ := streamservertest.Start(ctx, t)
 
 	stream, err := Open(ctx, dir, streamID, bt.Target, WithGRPCClient(bt.Client), WithDialOptions(bt.DialOpts...))
 	if err != nil {

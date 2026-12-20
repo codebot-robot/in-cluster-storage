@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package buffertest
+package streamservertest
 
 import (
 	"context"
@@ -28,7 +28,7 @@ import (
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/inmemorystorage"
-	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/test/bufconn"
@@ -37,7 +37,7 @@ import (
 
 // BufferTest wraps an in-process WAL buffer server running over bufconn.
 type BufferTest struct {
-	Server    *buffer.Server
+	Server    *streamserver.Server
 	Target    string
 	DialOpts  []grpc.DialOption
 	Client    pb.WalBufferClient
@@ -93,7 +93,7 @@ type config struct {
 	noFsync            bool
 	acceptUnversioned  bool
 	writerLockGrace    time.Duration
-	clock              buffer.Clock
+	clock              streamserver.Clock
 }
 
 // WithBackend configures the backend object storage for the buffer.
@@ -152,7 +152,7 @@ func WithAcceptUnversioned(accept bool) Option {
 	}
 }
 
-// FakeClock implements buffer.Clock with a manually controlled timestamp.
+// FakeClock implements streamserver.Clock with a manually controlled timestamp.
 type FakeClock struct {
 	mu  sync.Mutex
 	now time.Time
@@ -185,7 +185,7 @@ func WithWriterLockGrace(gracePeriod time.Duration) Option {
 }
 
 // WithClock configures the clock used by the buffer server for writer lock grace periods.
-func WithClock(clock buffer.Clock) Option {
+func WithClock(clock streamserver.Clock) Option {
 	return func(c *config) {
 		c.clock = clock
 	}
@@ -221,7 +221,7 @@ func Start(ctx context.Context, t testing.TB, opts ...Option) (*BufferTest, func
 		}
 	}
 
-	srv, err := buffer.NewServer(ctx, buffer.ServerConfig{
+	srv, err := streamserver.NewServer(ctx, streamserver.ServerConfig{
 		Backend:            cfg.backend,
 		DataDir:            cfg.dataDir,
 		FlushInterval:      cfg.flushInterval,

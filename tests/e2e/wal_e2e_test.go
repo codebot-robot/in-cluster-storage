@@ -33,17 +33,17 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/inmemorystorage"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/s3storage"
-	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal/client"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver"
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-func startBufferServerOnListener(t *testing.T, backend objectstore.Backend, dataDir string, ln net.Listener) (*buffer.Server, func()) {
+func startBufferServerOnListener(t *testing.T, backend objectstore.Backend, dataDir string, ln net.Listener) (*streamserver.Server, func()) {
 	t.Helper()
 	ctx := t.Context()
-	srv, err := buffer.NewServer(ctx, buffer.ServerConfig{
+	srv, err := streamserver.NewServer(ctx, streamserver.ServerConfig{
 		Backend:       backend,
 		DataDir:       dataDir,
 		FlushInterval: 10 * time.Second,

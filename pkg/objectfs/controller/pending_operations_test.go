@@ -21,8 +21,8 @@ import (
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
-	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
 )
 
 func TestTruncateDuringInFlightSync(t *testing.T) {
@@ -51,7 +51,7 @@ func TestTruncateDuringInFlightSync(t *testing.T) {
 			release := sync.OnceFunc(func() { close(gateRelease) })
 			defer release()
 
-			bufferTest, _ := buffertest.Start(ctx, t, buffertest.WithBackend(backend))
+			bufferTest, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
 			volumeID := "truncate-inflight-" + testCase.name
 			openVolume := func() (*Server, *Volume) {
 				server := NewTestServer(t, backend, WithServerWAL(t.TempDir(), bufferTest.Target, walclient.Witness), WithServerWALDialOptions(bufferTest.DialOpts...))

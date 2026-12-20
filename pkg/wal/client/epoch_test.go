@@ -30,7 +30,7 @@ import (
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/inmemorystorage"
-	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -146,8 +146,8 @@ func (s *dropHelloAckAppendServer) Send(resp *pb.AppendResponse) error {
 // realBufferHarness wraps an in-process wal/buffer server with a fake clock,
 // session-end notifications, optional HelloAck dropping, and cuttable dialers.
 type realBufferHarness struct {
-	bufferTest       *buffertest.BufferTest
-	clock            *buffertest.FakeClock
+	bufferTest       *streamservertest.BufferTest
+	clock            *streamservertest.FakeClock
 	listener         *bufconn.Listener
 	dialOptions      []grpc.DialOption
 	sessionEnded     chan struct{}
@@ -156,14 +156,14 @@ type realBufferHarness struct {
 	droppedCount     atomic.Int32
 }
 
-func startRealBufferHarness(t *testing.T, ctx context.Context, extraOptions ...buffertest.Option) *realBufferHarness {
+func startRealBufferHarness(t *testing.T, ctx context.Context, extraOptions ...streamservertest.Option) *realBufferHarness {
 	t.Helper()
-	clock := buffertest.NewFakeClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
-	options := append([]buffertest.Option{
-		buffertest.WithWriterLockGrace(15 * time.Second),
-		buffertest.WithClock(clock),
+	clock := streamservertest.NewFakeClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	options := append([]streamservertest.Option{
+		streamservertest.WithWriterLockGrace(15 * time.Second),
+		streamservertest.WithClock(clock),
 	}, extraOptions...)
-	bufferTest, _ := buffertest.Start(ctx, t, options...)
+	bufferTest, _ := streamservertest.Start(ctx, t, options...)
 
 	harness := &realBufferHarness{
 		bufferTest:      bufferTest,
@@ -702,7 +702,7 @@ func TestNotLeader_MidSessionSupersede(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
 
-		bufferTest, _ := buffertest.Start(ctx, t, buffertest.WithWriterLockGrace(15*time.Second))
+		bufferTest, _ := streamservertest.Start(ctx, t, streamservertest.WithWriterLockGrace(15*time.Second))
 		streamID := uuid.New()
 
 		streamA := openTestStream(t, streamID, bufferTest.DialOpts, WithClientID("shared-client"))
@@ -718,7 +718,7 @@ func TestNotLeader_MidSessionSupersede(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
 
-		bufferTest, _ := buffertest.Start(ctx, t, buffertest.WithWriterLockGrace(15*time.Second))
+		bufferTest, _ := streamservertest.Start(ctx, t, streamservertest.WithWriterLockGrace(15*time.Second))
 		streamID := uuid.New()
 
 		streamA := openTestStream(t, streamID, bufferTest.DialOpts, WithClientID("shared-client"))
@@ -886,7 +886,7 @@ func TestEpoch_LeadershipRetainedAcrossBufferRestartAndIdleEviction(t *testing.T
 		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 		defer cancel()
 
-		harness := startRealBufferHarness(t, ctx, buffertest.WithStreamSealInterval(20*time.Millisecond))
+		harness := startRealBufferHarness(t, ctx, streamservertest.WithStreamSealInterval(20*time.Millisecond))
 		dialerA := newCuttableDialer(harness.listener)
 
 		streamID := uuid.New()

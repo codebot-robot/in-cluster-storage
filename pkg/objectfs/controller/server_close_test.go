@@ -30,8 +30,8 @@ import (
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	walpb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
-	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -154,7 +154,7 @@ type writerLockHarness struct {
 	t          *testing.T
 	backend    *MemoryBackend
 	clock      *testClock
-	bufferTest *buffertest.BufferTest
+	bufferTest *streamservertest.BufferTest
 	killClient *killableWalBufferClient
 	server1    *Server
 	volumeID   string
@@ -166,10 +166,10 @@ func startWriterLockHarness(t *testing.T, volumeID string, data []byte) *writerL
 	ctx := t.Context()
 	backend := NewMemoryBackend()
 	clock := &testClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
-	bufferTest, _ := buffertest.Start(ctx, t,
-		buffertest.WithBackend(backend),
-		buffertest.WithWriterLockGrace(writerLockGracePeriod),
-		buffertest.WithClock(clock),
+	bufferTest, _ := streamservertest.Start(ctx, t,
+		streamservertest.WithBackend(backend),
+		streamservertest.WithWriterLockGrace(writerLockGracePeriod),
+		streamservertest.WithClock(clock),
 	)
 
 	h := &writerLockHarness{

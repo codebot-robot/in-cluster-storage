@@ -30,14 +30,14 @@ import (
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/inmemorystorage"
-	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
 	"github.com/google/uuid"
 )
 
 var (
 	testStoreStreamsMu sync.Mutex
-	testStoreBuffers   = make(map[string]*buffertest.BufferTest)
+	testStoreBuffers   = make(map[string]*streamservertest.BufferTest)
 )
 
 func testOpenStream(t testing.TB, walDir string, streamID uuid.UUID, backend ObjectStorageBackend) walclient.Stream {
@@ -46,7 +46,7 @@ func testOpenStream(t testing.TB, walDir string, streamID uuid.UUID, backend Obj
 	testStoreStreamsMu.Lock()
 	bt, ok := testStoreBuffers[sid]
 	if !ok {
-		bt, _ = buffertest.Start(t.Context(), t, buffertest.WithBackend(backend))
+		bt, _ = streamservertest.Start(t.Context(), t, streamservertest.WithBackend(backend))
 		testStoreBuffers[sid] = bt
 		t.Cleanup(func() {
 			testStoreStreamsMu.Lock()

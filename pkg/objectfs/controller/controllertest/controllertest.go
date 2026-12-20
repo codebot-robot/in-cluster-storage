@@ -21,8 +21,8 @@ import (
 	"os"
 
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller"
-	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
 	"k8s.io/klog/v2"
 )
 
@@ -54,7 +54,7 @@ func NewTestServer(backend controller.ObjectStorageBackend, opts ...controller.S
 	}
 
 	ctx := context.Background()
-	bt, cleanup := buffertest.Start(ctx, nil, buffertest.WithBackend(backend))
+	bt, cleanup := streamservertest.Start(ctx, nil, streamservertest.WithBackend(backend))
 	walDir, err := os.MkdirTemp("", "controllertest-wal-*")
 	if err != nil {
 		panic(err)

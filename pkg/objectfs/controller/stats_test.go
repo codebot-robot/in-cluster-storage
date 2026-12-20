@@ -32,8 +32,8 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/inmemorystorage"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds/view"
-	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
 	"google.golang.org/protobuf/proto"
 	_ "modernc.org/sqlite"
 )
@@ -188,7 +188,7 @@ func TestVolume_InodeAllocatorNoReuseAcrossRestart(t *testing.T) {
 	storage := inmemorystorage.New()
 	dir := t.TempDir()
 	walDir := filepath.Join(dir, "wal")
-	bt, _ := buffertest.Start(ctx, t, buffertest.WithBackend(storage))
+	bt, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(storage))
 
 	volumeID := "test-allocator-vol"
 	var createdInodes []uint64
@@ -275,7 +275,7 @@ func TestVolume_InodeAllocatorRecomputeWhenStatsDeleted(t *testing.T) {
 	dir := t.TempDir()
 	localDir := filepath.Join(dir, "local")
 	walDir := filepath.Join(dir, "wal")
-	bt, _ := buffertest.Start(ctx, t, buffertest.WithBackend(storage))
+	bt, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(storage))
 
 	volumeID := "test-deleted-stats-vol"
 
@@ -392,7 +392,7 @@ func TestVolume_CrashWithUnappliedBacklogAndRecovery(t *testing.T) {
 	storage := inmemorystorage.New()
 	dir := t.TempDir()
 	walDir := filepath.Join(dir, "wal")
-	bt, _ := buffertest.Start(ctx, t, buffertest.WithBackend(storage))
+	bt, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(storage))
 
 	volumeID := "test-crash-backlog-vol"
 	var unappliedInodes []uint64
@@ -481,7 +481,7 @@ func TestVolume_LiveStatsMatchesFullRecountAfterRecovery(t *testing.T) {
 	storage := inmemorystorage.New()
 	dir := t.TempDir()
 	walDir := filepath.Join(dir, "wal")
-	bt, _ := buffertest.Start(ctx, t, buffertest.WithBackend(storage))
+	bt, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(storage))
 
 	volumeID := "test-recovery-stats-vol"
 
@@ -910,7 +910,7 @@ func TestVolume_SequenceNumberContinuityAcrossRestart(t *testing.T) {
 
 	volumeID := "test-seq-continuity-vol"
 
-	bt, _ := buffertest.Start(ctx, t, buffertest.WithBackend(storage))
+	bt, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(storage))
 
 	// Session 1: Create several files connected to the WAL buffer
 	var session1Pos uint64

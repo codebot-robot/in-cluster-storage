@@ -23,8 +23,8 @@ import (
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
-	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
 )
 
 // durabilityTestEnvironment manages shared backend, metadata, and buffer state across controller restarts.
@@ -32,13 +32,13 @@ type durabilityTestEnvironment struct {
 	backend           *MemoryBackend
 	metadataDirectory string
 	walDirectory      string
-	bufferTest        *buffertest.BufferTest
+	bufferTest        *streamservertest.BufferTest
 }
 
 // newDurabilityTestEnvironment initializes a shared test environment for metadata durability tests.
 func newDurabilityTestEnvironment(t *testing.T, ctx context.Context) *durabilityTestEnvironment {
 	backend := NewMemoryBackend()
-	bufferTest, _ := buffertest.Start(ctx, t, buffertest.WithBackend(backend))
+	bufferTest, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
 	return &durabilityTestEnvironment{
 		backend:           backend,
 		metadataDirectory: filepath.Join(t.TempDir(), "metadata"),

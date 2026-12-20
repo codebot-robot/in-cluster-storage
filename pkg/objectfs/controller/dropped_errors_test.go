@@ -36,8 +36,8 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/inmemorystorage"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds"
-	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -80,7 +80,7 @@ func (f *faultyRootApplyFactory) OpenLocal(ctx context.Context, streamID string,
 
 func openTestStream(t testing.TB, volID string) walclient.Stream {
 	t.Helper()
-	bt, _ := buffertest.Start(t.Context(), t)
+	bt, _ := streamservertest.Start(t.Context(), t)
 	s, err := walclient.Open(t.Context(), t.TempDir(), StreamIDForVolume(volID), bt.Target,
 		walclient.WithGRPCClient(bt.Client),
 		walclient.WithDialOptions(bt.DialOpts...),

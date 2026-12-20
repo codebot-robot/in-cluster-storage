@@ -25,8 +25,8 @@ import (
 
 	"github.com/gke-labs/in-cluster-storage/pkg/sds/record"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal"
-	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -34,7 +34,7 @@ func TestController_UnversionedUpgrade(t *testing.T) {
 	ctx := t.Context()
 	walDir := t.TempDir()
 	streamID := StreamIDForVolume("vol-legacy")
-	bt, _ := buffertest.Start(ctx, t)
+	bt, _ := streamservertest.Start(ctx, t)
 
 	payload, err := record.EncodeFrame(record.TypeIDPadding, []byte("legacy-padding"))
 	if err != nil {

@@ -24,7 +24,7 @@ import (
 	"testing"
 
 	"github.com/gke-labs/in-cluster-storage/pkg/wal"
-	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
 	"github.com/google/uuid"
 )
 
@@ -32,7 +32,7 @@ func TestClientOpen_UnversionedUpgrade(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
 	streamID := uuid.New()
-	bt, _ := buffertest.Start(ctx, t)
+	bt, _ := streamservertest.Start(ctx, t)
 
 	// Create legacy unversioned client segment file
 	clientRec := &wal.ClientRecord{
