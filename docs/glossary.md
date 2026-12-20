@@ -1,0 +1,124 @@
+# Glossary
+
+Canonical plain-English terminology for `in-cluster-storage` (streams, Structured Data Streams, and ObjectFS). Use these terms in documentation, issues, commit messages, and code comments so readers do not have to guess what ambiguous shorthand means.
+
+For deeper architecture and wire-format details, see [`docs/streams.md`](streams.md), [`docs/sds-spec.md`](sds-spec.md), [`docs/sds-snapshot-format.md`](sds-snapshot-format.md), and [`docs/objectfs.md`](objectfs.md).
+
+---
+
+## Stream & Leadership Terms
+
+### Leader / Superseded leader
+At most one active writer (for example, an `objectfs-controller` serving a volume) is the **leader** for a stream at a given **writer epoch**. When another writer claims the stream (`Hello.epoch == 0`) and receives a higher epoch from the stream server (`wal-buffer`), the previous writer is **no longer the leader** (a **superseded leader**):
+- `wal-buffer` closes its active session and refuses reconnects whose epoch does not match the stream's current accepted epoch.
+- Its stream handle transitions to a terminal refused state and cannot append, wait, or flush.
+- Its local un-witnessed segments belong to an older epoch and cannot be appended to the stream.
+- A superseded `objectfs-controller` must drop its in-memory volume state and reload from authoritative stream state before serving further writes.
+
+*Prefer **"leader"**, **"not the leader"**, and **"superseded leader"** in prose, issues, and comments instead of "fenced" (existing wire and Go identifiers such as `wal.v1alpha1.Fenced` and `wal/client.ErrFenced` retain their names for compatibility).*
+
+### Stream
+A named, append-only sequence of opaque byte records identified by a stream UUID (`stream_id`) and numbered by monotonically increasing per-stream sequence numbers (`stream_seq`), defined in `proto/wal.proto` and implemented across `pkg/wal/client` and `pkg/wal/buffer`. In ObjectFS, each volume has one metadata stream.
+
+### Shared log
+The single multiplexed write-ahead log maintained by a `wal-buffer` process (`pkg/wal/buffer`). Records from all streams are interleaved into one globally ordered sequence numbered by a monotonic 64-bit `position`, written in micro-batched group commits to local disk (`log-*.wal`), and periodically flushed to object storage as immutable segments (`streams/wal/segments/<first_pos>-<last_pos>.wal`).
+
+### Stream server (`wal-buffer`)
+The central buffer service (`cmd/wal-buffer`, `pkg/wal/buffer`) implementing the `wal.v1alpha1.WalBuffer` gRPC service (`Append`, `Flush`, `Tail`). It manages stream leadership and writer epochs, writes records to the shared log on its witness disk, flushes shared-log segments to object storage, and serves `Tail` readers across object storage, local disk, and live commits.
+
+### Stream client (`pkg/wal/client`)
+The client library embedded in a writer process (such as `objectfs-controller`). It appends records to local segment files, tracks `local`, `witness`, and `permanent` watermarks (`Watermarks()`), maintains the bidirectional `Append` session to `wal-buffer`, replays unacknowledged records across reconnects, and exposes `Tail` for reading authoritative stream history.
+
+### Writer epoch
+A monotonically increasing `uint64` issued and persisted per stream by `wal-buffer` (`Hello.epoch` / `HelloAck.epoch` in `proto/wal.proto`, persisted in `pkg/wal/buffer/writer_lock.go`). A fresh claim sends `epoch == 0`, causing `wal-buffer` to advance the stream's epoch (incrementing the persisted value, or seeding from `now.UnixNano()` when none was persisted so a wiped data directory cannot collide with earlier epochs). Reconnects on an existing handle present that issued epoch to confirm leadership; any mismatch is refused terminally.
+
+### Witness watermark (`witnessSeq`)
+The highest per-stream `stream_seq` committed and fsynced to local disk on `wal-buffer` (`witness_acked_stream_seq` in `HelloAck` and `Ack`). It defines the authoritative head for **witness** durability. Alongside it, the stream client tracks `localSeq` (fsynced to the writer's own local segments) and `s3Seq` (flushed to object storage).
+
+### Flushed watermark (`s3Seq` / `last_flushed_position`)
+The durable object-storage boundary, tracked at two granularities:
+- **Per-stream (`s3Seq`):** the highest `stream_seq` flushed to permanent object storage (`s3_acked_stream_seq` in `HelloAck` and `Ack`), after which the stream client may garbage-collect older local segments (`DeleteSegmentsBeforeS3Ack`).
+- **Shared-log global (`last_flushed_position`):** the highest global shared-log `position` flushed to permanent object storage (`Server.LastFlushedPosition()` in `pkg/wal/buffer`). Shared-log positions above `last_flushed_position` are provisional and may be reassigned across a `wal-buffer` restart, so `WalBuffer.Tail` clamps requests above it back to `last_flushed_position + 1`.
+
+### Local segments
+On-disk WAL segment files stored locally before object-storage flush and cleanup:
+- **Client local segments** (`ClientSegmentStore` in `pkg/wal/client`): per-stream files (`stream-<stream_id>-*.wal`) under the writer's local WAL directory (`--wal-dir`) holding appended records until acknowledged as permanent in object storage.
+- **Shared-log local segments** (`LogSegmentStore` in `pkg/wal/buffer`): multiplexed `log-*.wal` files on the `wal-buffer` disk holding witnessed records before they are flushed to object storage.
+
+### Degraded stream / volume
+- **Degraded stream:** a `pkg/wal/client` stream that encountered an unrecoverable local storage error (such as failing to truncate local segments during divergence reconciliation due to a read-only filesystem, `ENOSPC`, or permissions) and records a `*walclient.DegradedError`. While degraded, `Append`, `Wait`, and `Flush` fail immediately while a background loop retries truncation with exponential backoff.
+- **Degraded volume:** an ObjectFS volume reporting a structured `Degraded` status (`GetVolumeStats` / `ListVolumes` in `proto/objectfs.proto`), either `WAL_STREAM_DEGRADED` (its WAL stream is degraded) or `CATALOG_UNREADABLE` (its `volumes/<id>/volumeinfo.json` catalogue object cannot be decoded). A `WAL_STREAM_DEGRADED` volume stays readable while failing mutating/fsync operations with `EIO`, and can recover automatically once the local fault clears or manually via `objectfsctl volumes repair` (`RepairVolume`), which moves local segment files aside into `*.degraded/` and reopens from the witness watermark.
+
+---
+
+## Structured Data Streams (SDS) Terms
+
+### Structured Data Stream (SDS)
+The record-framing and relational change-log layer in `pkg/sds` (`proto/sds.proto`) carried inside opaque stream payloads. Each payload is framed as `varint(type_id) || body`: type ID `0` is invalid, `1`–`15` are reserved for framework records (`TypeDefinition`, `TxCommit`, `SnapshotPointer`, `Padding`, `OpRecord`), and `16+` are application-defined Protobuf types. The stream server never interprets SDS payloads.
+
+### Projection / Snapshot
+A materialized, point-in-time view derived from an SDS stream at a consistent transaction boundary (stream sequence position `P`), self-describing by embedding both `P` and the **type registry** in force at `P`, and announced on the stream via `sds.v1.SnapshotPointer`. Three projection/snapshot formats exist in the codebase:
+- **SQLite** (`pkg/sds/projection/sqlite`): relational SQLite database index and published `.sqlite` snapshots.
+- **EROFS** (`pkg/erofs`, `pkg/objectfs/controller`): immutable read-only Linux filesystem image projection storing directory hierarchy, inode metadata, content digests (`user.digest` / `user.sha256`), and root xattrs (`trusted.sds.position`, `trusted.sds.registry`, `trusted.sds.snapshot_time`).
+- **Pebble table** (`pkg/sds/projection/table`, `docs/sds-snapshot-format.md`): standalone compacted block-based SSTable (`TableFormatPebblev4`) storing `varint(type_id) || canonical_key -> non_key_proto` along with reserved type-0 metadata keys (`\x00position`, `\x00registry`, `\x00stream_id`).
+
+### Type registry
+The in-band schema map (`sds.v1.Registry`, `pkg/sds/record/registry.go`) mapping numeric `type_id`s to `sds.v1.TypeDefinition` records (fully-qualified Protobuf message name, SHA-256 canonical descriptor fingerprint, transitive `FileDescriptorSet`, and `key_fields` primary-key field numbers). Types are registered in-band with `TypeDefinition` records (type ID `1`) and embedded into every snapshot so streams and snapshots remain self-describing.
+
+### OpRecord / TxCommit
+- **`OpRecord`** (`sds.v1.OpRecord`, type ID `5`): a relational row mutation (`CREATE`, `UPDATE`, or `DELETE`) for a registered `type_id`, carrying canonical primary `key` bytes, non-key `value` bytes, and a `tx_id`. When `tx_id == 0`, the operation autocommits immediately; non-zero `tx_id` buffers the mutation as part of a multi-record transaction.
+- **`TxCommit`** (`sds.v1.TxCommit`, type ID `2`): commits all buffered `OpRecord`s sharing the same non-zero `tx_id` atomically at that stream position, with a `commit_time` timestamp.
+
+---
+
+## ObjectFS & Durability Terms
+
+### Controller (`objectfs-controller`)
+The central cluster service (`cmd/objectfs-controller`, `pkg/objectfs/controller`), typically deployed as a `StatefulSet`. It owns each volume's authoritative metadata (SDS stream, local metadata index, and snapshots), holds cloud object-storage credentials, stages and packs dirty file chunks into packfiles and loose blobs, coordinates exclusive-local holds, and broadcasts live filesystem change events over `WatchVolume`.
+
+### Node daemon (`objectfs-node-daemon`)
+The per-node `DaemonSet` (`cmd/objectfs-node-daemon`, `pkg/objectfs/fuse`) implementing the Kubernetes CSI node service (`NodePublishVolume`, `NodeUnpublishVolume`). It serves standard FUSE mounts (receiving `/dev/fuse` descriptors from `objectfs-fuse-holder`) backed by local read/write caches (`NodeCache`, `DiskBlobCache`) and `WatchVolume` invalidations, and manages `exclusive-local` OverlayFS mounts and checkpoints.
+
+### Flush
+Pushing locally buffered dirty writes (and pending size truncates) from the node daemon's `NodeCache` to `objectfs-controller` staging via `WriteFile` / `TruncateFile` RPCs—for example on FUSE `Flush` during `close(2)`, or before `SetAttr` so controller metadata sees the writes. **Flush is distinct from `fsync`:** it hands data to controller staging without uploading packfiles to object storage or waiting for WAL durability. *(In `pkg/wal`, `WalBuffer.Flush` / `Stream.Flush` is a separate WAL operation that asks `wal-buffer` to flush the shared log to permanent object storage.)*
+
+### Fsync
+An explicit durability barrier (`fsync(2)` / `fdatasync(2)` issuing a blocking `Fsync` RPC with `SYNC_TRIGGER_CLIENT_REQUEST`, or `FsyncDir` for a directory/volume barrier). It pushes any remaining dirty chunks to controller staging, uploads staged and pending local packs to object storage (except under `blob-durability: none`), commits the metadata transaction to the SDS stream, and waits until the volume's WAL sequence reaches its configured **WAL durability** level.
+
+### Blob durability
+Per-volume policy (`BlobDurability` in `proto/objectfs.proto`, StorageClass parameter `blob-durability`) controlling where file data blobs must be stored before metadata rows may reference them:
+- **`object-store`** *(default, `BLOB_DURABILITY_OBJECT_STORE`)*: blobs and packfiles must be uploaded to cloud object storage before metadata rows reference them.
+- **`local`** (`BLOB_DURABILITY_LOCAL`): sealed packfiles are fsynced to the controller's local disk first so non-fsync syncs (such as close or periodic sync) return quickly while uploading to object storage in the background; explicit client `Fsync`, snapshot publication (`CreateSnapshot` / `FlushToBackend`), and graceful `Volume.Stop` wait for pending local pack uploads to finish in object storage.
+- **`none`** (`BLOB_DURABILITY_NONE`): blobs stay on the controller's local disk only and are never uploaded to object storage (for ephemeral/scratch workloads; `CreateSnapshot` is rejected as unsupported).
+
+### Metadata durability
+Per-volume policy (`MetadataDurability` in `proto/objectfs.proto`, StorageClass parameter `metadata-durability`) controlling whether individual mutating metadata RPCs wait for WAL durability:
+- **`operation`** *(default, `OPERATION`)*: each mutating metadata RPC waits for the volume's configured WAL durability level before returning.
+- **`barrier`** (`BARRIER`): mutating metadata RPCs return after appending without waiting on WAL durability; durability is collected at explicit barriers (`Fsync` / `FsyncDir`) and on graceful controller shutdown.
+
+### WAL durability
+The replication acknowledgement level (`WalDurability` in `proto/objectfs.proto`, `DurabilityLevel` in `proto/wal.proto`, controller `--wal-durability`) required before a WAL write is considered durable:
+- **`local`**: appended and fsynced to the writer's local WAL segment files on host disk (`localSeq`).
+- **`witness`** *(default in `k8s/objectfs.yaml`)*: replicated to `wal-buffer` and fsynced to the stream server's shared-log disk (`witnessSeq`).
+- **`permanent`**: flushed by `wal-buffer` into an immutable shared-log segment in permanent cloud object storage (`s3Seq`).
+
+### Packfile / Loose blob
+The two Git-inspired content-addressed blob storage formats (`pkg/objectfs/blob`, `OBJB` binary format) keyed by SHA-256 digest:
+- **Loose blob:** a standalone object stored at `blobs/<sha256>`, used for large payloads (> 64 MiB).
+- **Packfile:** a consolidated `.pack` object (`packs/<volume>/<time>-<time>-<hash>.pack`, `OBJB` v1/v2) batching many small and medium blobs (<= 64 MiB) with a sorted SHA-256 index table for $O(\log N)$ lookup and byte-range reads, avoiding small-object API overhead in cloud object storage.
+
+### Exclusive-local mode
+The `mode: exclusive-local` CSI mount mode (requiring `ReadWriteOncePod`), where `objectfs-node-daemon` eagerly materialises the volume into a node-local `lower/` directory and mounts a kernel **OverlayFS** (`lower/`, `upper/`, `work/`) into the pod for local-disk speed with no FUSE overhead. Two mechanisms provide durability and single-writer hand-off:
+- **Checkpoint:** scanning OverlayFS `upper/` and committing changes back to `objectfs-controller` via normal filesystem RPCs followed by a blocking `Fsync`. Runs automatically at unmount (`NodeUnpublishVolume`), optionally on a periodic timer (`checkpointInterval`), or on demand via `objectfsctl checkpoint <volume>` (`Checkpoint` / `AckCheckpoint`).
+- **Exclusive hold:** a controller-managed lease (`AcquireExclusive`, `RenewExclusive`, `ReleaseExclusive`, default 30 s TTL, renewed every 10 s) ensuring at most one node owns an exclusive-local mount at a time and preventing another node from mounting before the previous node's final unmount checkpoint commits (or its lease expires after node loss).
+
+---
+
+## Terms to Avoid
+
+Use concrete, plain-English phrasing in documentation, issues, commit messages, and code comments:
+
+| Avoid | Prefer | Why |
+| :--- | :--- | :--- |
+| **fenced** | **not the leader**, **superseded leader** (or *epoch refused*, *lost leadership*) | "Fenced" is storage jargon that hides what actually happened: another writer became leader at a higher epoch, so this writer can no longer append and must drop and reload state. *(Keep existing wire/code names like `wal.v1alpha1.Fenced` and `ErrFenced` as-is until renamed deliberately.)* |
+| **gated** | **blocked on**, **requires**, **serialized by**, **waits for** | "Gated" is vague about whether an operation waits on an I/O barrier, depends on a prerequisite feature, or holds a lock. State the concrete relationship instead. |

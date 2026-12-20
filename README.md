@@ -44,6 +44,10 @@ Extends `objectfs` with features for agentic applications by reserving `.agentfs
 
 - [`docs/agentfs.md`](docs/agentfs.md) — planned design, existing primitives underneath, and open questions
 
+### Shared documentation
+
+- [`docs/glossary.md`](docs/glossary.md) — canonical terminology across streams, SDS, and ObjectFS (including leadership and durability terms)
+
 ---
 
 ## ObjectFS
