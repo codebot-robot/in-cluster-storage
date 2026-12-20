@@ -26,7 +26,6 @@ import (
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
-	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
@@ -50,6 +49,11 @@ type inodeWriteLock struct {
 	refs  int
 }
 
+type inodeContentGeneration struct {
+	epoch      uint64
+	generation uint64
+}
+
 type directChunkPayload struct {
 	index int
 	data  []byte
@@ -61,29 +65,38 @@ type directWrittenChunk struct {
 	packTimeUnixNano int64
 }
 
-type directChunkExpectation struct {
-	sha256     string
-	hasInline  bool
-	inlineLen  int
-	inlineHash [32]byte
-}
-
 type directChunkWritePlan struct {
-	currentSize       int64
 	chunkSize         int64
 	calculatedSize    int64
 	startChunk        int
 	endChunk          int
+	contentGen        inodeContentGeneration
 	baseChunks        map[int][]byte
-	expectedChunks    map[int]directChunkExpectation
 	promoteChunk0Data []byte
-	promoteChunk0Hash [32]byte
 	missing           []chunkBlobRequest
 }
 
 func isDirectWriteBlobDurability(durability pb.BlobDurability) bool {
 	return durability == pb.BlobDurability_BLOB_DURABILITY_LOCAL ||
 		durability == pb.BlobDurability_BLOB_DURABILITY_NONE
+}
+
+// inodeContentGenerationLocked returns the current content generation snapshot for inodeID.
+// Requires v.mu held (read or write).
+func (v *Volume) inodeContentGenerationLocked(inodeID uint64) inodeContentGeneration {
+	return inodeContentGeneration{
+		epoch:      v.contentGenEpoch,
+		generation: v.inodeContentGen[inodeID],
+	}
+}
+
+// bumpInodeContentGenerationLocked advances inodeID's content generation after a metadata commit.
+// Requires v.mu held for writing.
+func (v *Volume) bumpInodeContentGenerationLocked(inodeID uint64) {
+	if v.inodeContentGen == nil {
+		v.inodeContentGen = make(map[uint64]uint64)
+	}
+	v.inodeContentGen[inodeID]++
 }
 
 // lockInodeWrite acquires a per-inode write lock respecting ctx cancellation.
@@ -163,43 +176,28 @@ func (v *Volume) stopOpenPackSealTimerLocked() {
 func (v *Volume) runOpenPackSealTimer() {
 	v.stagingMu.Lock()
 	v.openPackSealTimer = nil
-	if v.stagingClosed || v.stopping {
-		v.stagingMu.Unlock()
-		return
+	if !v.stagingClosed && !v.stopping {
+		if packID, ok := v.detachOpenLocalPackLocked(); ok {
+			v.startPackUploadLocked(packID, pb.BlobDurability_BLOB_DURABILITY_LOCAL)
+		}
 	}
-	packID, pack, ok := v.detachOpenLocalPackLocked()
-	if !ok {
-		v.stagingMu.Unlock()
-		return
-	}
-	sealCtx := v.uploadContext
 	v.stagingMu.Unlock()
-
-	if err := v.sealDetachedLocalPack(sealCtx, packID, pack, pb.BlobDurability_BLOB_DURABILITY_LOCAL); err != nil &&
-		!errors.Is(err, context.Canceled) && !errors.Is(err, ErrVolumeStopping) {
-		scoped.Log(sealCtx).Error(err, "background open pack seal failed", "volume", v.volumeID, "packID", packID)
-	}
 }
 
-// detachOpenLocalPackLocked detaches a non-empty open local pack for sealing,
-// records its sealedAt bound (>= lastAppendAt >= openedAt), marks it as
-// localPersisting, and increments uploadWaitGroup so Close waits for sealing.
-// Callers receiving ok==true must invoke sealDetachedLocalPack exactly once.
-// Requires v.stagingMu held.
-func (v *Volume) detachOpenLocalPackLocked() (uint64, *blob.IncrementalPack, bool) {
+// detachOpenLocalPackLocked detaches a non-empty open local pack and records its
+// sealedAt bound (>= lastAppendAt >= openedAt). Requires v.stagingMu held.
+func (v *Volume) detachOpenLocalPackLocked() (uint64, bool) {
 	v.stopOpenPackSealTimerLocked()
 	if v.stagingClosed || v.activePack == nil || v.activePack.Count() == 0 {
-		return 0, nil, false
+		return 0, false
 	}
 	packID := v.activePackID
-	pack := v.activePack
 	info := v.packs[packID]
 	v.activePack = nil
 	v.activePackID = 0
 	if info == nil {
-		return 0, nil, false
+		return 0, false
 	}
-
 	sealedAt := v.now()
 	if sealedAt.Before(info.lastAppendAt) {
 		sealedAt = info.lastAppendAt
@@ -208,172 +206,57 @@ func (v *Volume) detachOpenLocalPackLocked() (uint64, *blob.IncrementalPack, boo
 		sealedAt = info.openedAt
 	}
 	info.sealedAt = sealedAt
-	info.sealError = nil
-	info.localPersisting = true
-	v.uploadWaitGroup.Add(1)
-	return packID, pack, true
-}
-
-// detachAndSealOpenLocalPackAsyncLocked detaches the active open local pack and
-// seals it in a background goroutine on v.uploadContext tracked by uploadWaitGroup.
-// Requires v.stagingMu held.
-func (v *Volume) detachAndSealOpenLocalPackAsyncLocked(blobDurability pb.BlobDurability) (uint64, bool) {
-	packID, pack, ok := v.detachOpenLocalPackLocked()
-	if !ok {
-		return 0, false
-	}
-	v.startDetachedPackSealLocked(packID, pack, blobDurability)
 	return packID, true
 }
 
-// startDetachedPackSealLocked launches sealDetachedLocalPack on v.uploadContext
-// for a pack whose uploadWaitGroup count has already been incremented.
+// sealNonePackAsyncLocked seals and registers a detached BLOB_DURABILITY_NONE pack
+// as packLocalOnly on v.uploadContext without fsync or object-store upload.
 // Requires v.stagingMu held.
-func (v *Volume) startDetachedPackSealLocked(packID uint64, pack *blob.IncrementalPack, blobDurability pb.BlobDurability) {
+func (v *Volume) sealNonePackAsyncLocked(packID uint64) {
 	sealCtx := v.uploadContext
+	v.uploadWaitGroup.Add(1)
 	go func() {
-		if err := v.sealDetachedLocalPack(sealCtx, packID, pack, blobDurability); err != nil &&
+		defer v.uploadWaitGroup.Done()
+		if err := v.registerLocalPackFile(sealCtx, packID); err != nil &&
 			!errors.Is(err, context.Canceled) && !errors.Is(err, ErrVolumeStopping) {
-			scoped.Log(sealCtx).Error(err, "async open pack seal failed", "volume", v.volumeID, "packID", packID)
+			scoped.Log(sealCtx).Error(err, "async local-only pack seal failed", "volume", v.volumeID, "packID", packID)
 		}
 	}()
 }
 
-// sealDetachedLocalPack seals a detached open local pack on disk, promotes its
-// blobStore registration from openKey to its deterministic sealed key, and
-// enqueues background upload on LOCAL. Balances uploadWaitGroup.Add(1).
-// Requires no volume locks held.
-func (v *Volume) sealDetachedLocalPack(ctx context.Context, packID uint64, pack *blob.IncrementalPack, blobDurability pb.BlobDurability) error {
-	defer v.uploadWaitGroup.Done()
-
-	if err := pack.Seal(ctx); err != nil {
-		v.failDetachedPackSeal(packID, fmt.Errorf("failed sealing open local pack %d: %w", packID, err))
-		return fmt.Errorf("failed sealing open local pack %d: %w", packID, err)
-	}
-	prepared, err := v.prepareSealedPack(packID, blobDurability)
-	if err != nil {
-		v.failDetachedPackSeal(packID, err)
-		return err
-	}
-	errutil.CloseAndLog(prepared.file, "pack file")
-
-	packBytes, packEntries, err := v.finishSealedLocalPack(packID, prepared.packKey, blobDurability)
-	if err != nil {
-		return err
-	}
-	if blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL {
-		scoped.Log(ctx).Info("sealed local pack", "volume", v.volumeID, "pack", prepared.packKey, "bytes", packBytes, "entries", packEntries)
-	} else {
-		scoped.Log(ctx).Info("registered local pack", "volume", v.volumeID, "pack", prepared.packKey, "bytes", packBytes, "entries", packEntries)
-	}
-	return nil
-}
-
-func (v *Volume) failDetachedPackSeal(packID uint64, sealErr error) {
-	v.stagingMu.Lock()
-	if info, ok := v.packs[packID]; ok && info != nil {
-		info.sealError = sealErr
-		info.localPersisting = false
-	}
-	v.syncCond.Broadcast()
-	v.stagingMu.Unlock()
-}
-
-func (v *Volume) finishSealedLocalPack(packID uint64, packKey string, blobDurability pb.BlobDurability) (int64, int, error) {
-	v.stagingMu.Lock()
-	defer v.stagingMu.Unlock()
-
-	if v.stagingClosed {
-		if info, ok := v.packs[packID]; ok && info != nil {
-			info.localPersisting = false
-		}
-		v.syncCond.Broadcast()
-		return 0, 0, ErrVolumeStopping
-	}
-	info, ok := v.packs[packID]
-	if !ok || info == nil || info.pack == nil {
-		v.syncCond.Broadcast()
-		return 0, 0, nil
-	}
-
-	v.registerSealedPackInBlobStoreLocked(info, packKey)
-	info.key = packKey
-	info.sealError = nil
-	info.localPersisting = false
-	if blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL {
-		info.directorySynced = true
-		info.localDurable = true
-		v.reconcilePackUnuploadedBytesLocked(info)
-		v.startPackUploadLocked(packID, pb.BlobDurability_BLOB_DURABILITY_LOCAL)
-	} else {
-		info.state = packLocalOnly
-		info.uploadError = nil
-	}
-	v.syncCond.Broadcast()
-	return info.pack.ByteSize(), info.pack.Count(), nil
-}
-
-// sealOpenLocalPack detaches any non-empty open local pack (and retries any
-// previously failed seal), sealing asynchronously on v.uploadContext so caller
-// ctx cancellation cannot orphan a detached pack, then waits for completion.
-// Requires no locks held.
+// sealOpenLocalPack detaches any non-empty open local pack and waits for it to
+// become locally durable. On LOCAL, sealing runs via startPackUploadLocked ->
+// runLocalPackUploadLoop -> persistLocalPack on v.uploadContext so caller ctx
+// cancellation cannot orphan a detached pack. Requires no locks held.
 func (v *Volume) sealOpenLocalPack(ctx context.Context, blobDurability pb.BlobDurability) error {
 	v.stagingMu.Lock()
 	if v.stagingClosed {
 		v.stagingMu.Unlock()
 		return ErrVolumeStopping
 	}
-	var watchedPackIDs []uint64
-	if packID, ok := v.detachAndSealOpenLocalPackAsyncLocked(blobDurability); ok {
-		watchedPackIDs = append(watchedPackIDs, packID)
-	}
-	for packID, info := range v.packs {
-		if info == nil || info.pack == nil || info.localPersisting || info.localDurable || info.state == packLocalOnly || info.openKey == "" || packID == v.activePackID {
-			continue
-		}
-		info.sealError = nil
-		info.localPersisting = true
-		v.uploadWaitGroup.Add(1)
-		v.startDetachedPackSealLocked(packID, info.pack, blobDurability)
-		watchedPackIDs = append(watchedPackIDs, packID)
-	}
-	v.stagingMu.Unlock()
-
-	return v.waitForLocalPersistingPacks(ctx, watchedPackIDs)
-}
-
-func (v *Volume) waitForLocalPersistingPacks(ctx context.Context, watchedPackIDs []uint64) error {
-	defer v.watchSyncCancel(ctx)()
-
-	v.stagingMu.Lock()
-	defer v.stagingMu.Unlock()
-	for {
-		if v.stagingClosed {
-			return ErrVolumeStopping
-		}
-		persisting := false
-		for _, info := range v.packs {
-			if info != nil && info.localPersisting {
-				persisting = true
-				break
-			}
-		}
-		if !persisting {
-			for _, packID := range watchedPackIDs {
-				if info := v.packs[packID]; info != nil && info.sealError != nil {
-					return info.sealError
-				}
-			}
+	detachedID, detached := v.detachOpenLocalPackLocked()
+	if blobDurability == pb.BlobDurability_BLOB_DURABILITY_NONE {
+		v.stagingMu.Unlock()
+		if !detached {
 			return nil
 		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := v.uploadContext.Err(); err != nil {
-			return err
-		}
-		v.syncCond.Wait()
+		return v.registerLocalPackFile(ctx, detachedID)
 	}
+	if detached {
+		v.startPackUploadLocked(detachedID, pb.BlobDurability_BLOB_DURABILITY_LOCAL)
+	}
+	pendingPackIDs := v.pendingLocalPackIDsLocked()
+	v.stagingMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for _, packID := range pendingPackIDs {
+		if err := v.persistLocalPack(ctx, packID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // wakeLocalUploadsLocked nudges any retrying LOCAL pack upload loops out of backoff.
@@ -472,13 +355,24 @@ func (v *Volume) appendChunksToOpenLocalPack(ctx context.Context, payloads []dir
 			sha256:           entry.SHA256Hex(),
 			packTimeUnixNano: appendTime.UnixNano(),
 		})
-		if v.activePack.Count() >= int(blob.DefaultPackSlots) ||
-			(v.limits.maxPackBytes > 0 && v.activePack.ByteSize() >= v.limits.maxPackBytes) {
-			v.slotSeals++
-			v.detachAndSealOpenLocalPackAsyncLocked(blobDurability)
-		}
+		v.sealActivePackIfFullLocked(isLocalDurability)
 	}
 	return written, nil
+}
+
+func (v *Volume) sealActivePackIfFullLocked(isLocalDurability bool) {
+	if v.activePack.Count() < int(blob.DefaultPackSlots) &&
+		(v.limits.maxPackBytes <= 0 || v.activePack.ByteSize() < v.limits.maxPackBytes) {
+		return
+	}
+	v.slotSeals++
+	if packID, ok := v.detachOpenLocalPackLocked(); ok {
+		if isLocalDurability {
+			v.startPackUploadLocked(packID, pb.BlobDurability_BLOB_DURABILITY_LOCAL)
+		} else {
+			v.sealNonePackAsyncLocked(packID)
+		}
+	}
 }
 
 // writeFileDirect commits a WriteFile directly into controller metadata (and
@@ -572,13 +466,12 @@ func (v *Volume) planDirectChunkedWriteLocked(ctx context.Context, inodeRow *pb.
 	startChunk := int(offset / chunkSize)
 	endChunk := int((offset + dataLength - 1) / chunkSize)
 	plan := &directChunkWritePlan{
-		currentSize:    inodeRow.GetSize(),
 		chunkSize:      chunkSize,
 		calculatedSize: calculatedSize,
 		startChunk:     startChunk,
 		endChunk:       endChunk,
+		contentGen:     v.inodeContentGenerationLocked(inodeID),
 		baseChunks:     make(map[int][]byte),
-		expectedChunks: make(map[int]directChunkExpectation),
 	}
 
 	for i := startChunk; i <= endChunk; i++ {
@@ -586,11 +479,6 @@ func (v *Volume) planDirectChunkedWriteLocked(ctx context.Context, inodeRow *pb.
 		if writeStart == 0 && writeEnd == expectedLength {
 			continue
 		}
-		expectation, err := v.chunkExpectationLocked(ctx, inodeID, uint32(i))
-		if err != nil {
-			return nil, err
-		}
-		plan.expectedChunks[i] = expectation
 		baseData, request, err := v.readPrefetchedChunkRowLocked(ctx, nil, inodeRow, i, prefetchedBlobs)
 		if err != nil {
 			return nil, err
@@ -604,35 +492,16 @@ func (v *Volume) planDirectChunkedWriteLocked(ctx context.Context, inodeRow *pb.
 		}
 	}
 
-	if len(plan.missing) == 0 && plan.currentSize > 0 && startChunk > 0 {
+	if len(plan.missing) == 0 && inodeRow.GetSize() > 0 && startChunk > 0 {
 		chunk0, found, err := v.getFileChunkLocked(ctx, nil, inodeID, 0)
 		if err != nil {
 			return nil, fmt.Errorf("read chunk: inode %d chunk 0: %w", inodeID, err)
 		}
 		if found && len(chunk0.GetInlineData()) > 0 {
 			plan.promoteChunk0Data = append([]byte(nil), chunk0.GetInlineData()...)
-			plan.promoteChunk0Hash = sha256.Sum256(plan.promoteChunk0Data)
 		}
 	}
 	return plan, nil
-}
-
-func (v *Volume) chunkExpectationLocked(ctx context.Context, inodeID uint64, chunkIndex uint32) (directChunkExpectation, error) {
-	chunkRow, found, err := v.getFileChunkLocked(ctx, nil, inodeID, chunkIndex)
-	if err != nil {
-		return directChunkExpectation{}, fmt.Errorf("read chunk: inode %d chunk %d: %w", inodeID, chunkIndex, err)
-	}
-	if !found {
-		return directChunkExpectation{}, nil
-	}
-	if inline := chunkRow.GetInlineData(); len(inline) > 0 {
-		return directChunkExpectation{
-			hasInline:  true,
-			inlineLen:  len(inline),
-			inlineHash: sha256.Sum256(inline),
-		}, nil
-	}
-	return directChunkExpectation{sha256: chunkRow.GetSha256()}, nil
 }
 
 func chunkWriteBounds(chunkIndex int, offset, dataLength, chunkSize, calculatedSize int64) (writeStart, writeEnd, expectedLength int64) {
@@ -752,6 +621,7 @@ func (v *Volume) commitDirectWriteTx(
 	if err != nil {
 		return 0, time.Time{}, 0, nil, nil, nil, fmt.Errorf("failed to commit direct write: %w", err)
 	}
+	v.bumpInodeContentGenerationLocked(inodeID)
 	return newSize, now, commitSeq, v.toEntryAttr(node.Row, "", node.RedirectURL), v.makeMetadataWaitFn(commitSeq), nil, nil
 }
 
@@ -799,7 +669,7 @@ func (v *Volume) writeFileDirectInline(ctx context.Context, inodeID uint64, offs
 
 func (v *Volume) commitDirectChunkedWrite(ctx context.Context, inodeID uint64, plan *directChunkWritePlan, writtenChunks []directWrittenChunk) (int64, time.Time, uint64, error) {
 	newSize, modTime, commitSeq, _, err := v.commitDirectWrite(ctx, inodeID, func(tx *sds.Tx, node *CachedInode, now, ctime time.Time) (int64, []chunkBlobRequest, error) {
-		if !v.verifyDirectWriteExpectationsLocked(node, plan, writtenChunks) {
+		if v.inodeContentGenerationLocked(inodeID) != plan.contentGen {
 			return 0, nil, errDirectWriteConflict
 		}
 		node.InlineData = nil
@@ -838,40 +708,4 @@ func (v *Volume) commitDirectChunkedWrite(ctx context.Context, inodeID uint64, p
 		return plan.calculatedSize, nil, nil
 	})
 	return newSize, modTime, commitSeq, err
-}
-
-func (v *Volume) verifyDirectWriteExpectationsLocked(node *CachedInode, plan *directChunkWritePlan, writtenChunks []directWrittenChunk) bool {
-	if node.Row.GetSize() != plan.currentSize || v.effectiveChunkSizeLocked(node.Row) != plan.chunkSize {
-		return false
-	}
-	if len(plan.promoteChunk0Data) > 0 {
-		if len(node.InlineData) != len(plan.promoteChunk0Data) || sha256.Sum256(node.InlineData) != plan.promoteChunk0Hash {
-			return false
-		}
-	} else if len(node.InlineData) > 0 {
-		if _, ok := plan.expectedChunks[0]; !ok && !containsChunkIndex(writtenChunks, 0) {
-			return false
-		}
-	}
-	for index, expectation := range plan.expectedChunks {
-		if index == 0 && len(node.InlineData) > 0 {
-			if !expectation.hasInline || len(node.InlineData) != expectation.inlineLen || sha256.Sum256(node.InlineData) != expectation.inlineHash {
-				return false
-			}
-			continue
-		}
-		if expectation.hasInline || node.Chunks[uint32(index)].Sha256 != expectation.sha256 {
-			return false
-		}
-	}
-	return true
-}
-
-func containsChunkIndex(writtenChunks []directWrittenChunk, target int) bool {
-	for _, writtenChunk := range writtenChunks {
-		if writtenChunk.index == target {
-			return true
-		}
-	}
-	return false
 }
