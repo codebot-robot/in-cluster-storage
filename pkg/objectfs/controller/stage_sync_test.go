@@ -1068,6 +1068,15 @@ func waitSyncDone(t *testing.T, syncDone <-chan error) error {
 	}
 }
 
+// isVolumeCloseSyncError reports whether err is an expected error returned by
+// an in-flight FsyncWithTrigger interrupted by Volume.Close. Depending on
+// whether FsyncWithTrigger is waiting on local pack uploads or on WAL
+// durability/flush when Close runs, it may observe context.Canceled,
+// ErrVolumeStopping, or walclient.ErrClosed.
+func isVolumeCloseSyncError(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, ErrVolumeStopping) || errors.Is(err, walclient.ErrClosed)
+}
+
 func TestVolume_Stop_TimesOutAndIsRetryable(t *testing.T) {
 	ctx := t.Context()
 	volume, inodeID, syncDone, unblock := setupParkedSync(t)
@@ -1101,8 +1110,8 @@ func TestVolume_Close_WithoutStopCancelsParkedSync(t *testing.T) {
 	}
 
 	unblock()
-	if err := waitSyncDone(t, syncDone); !errors.Is(err, context.Canceled) && !errors.Is(err, ErrVolumeStopping) {
-		t.Fatalf("expected cancellation or stopping error, got: %v", err)
+	if err := waitSyncDone(t, syncDone); !isVolumeCloseSyncError(err) {
+		t.Fatalf("expected cancellation, stopping, or stream closed error, got: %v", err)
 	}
 
 	volume.stagingMu.Lock()
@@ -1316,11 +1325,11 @@ func TestServer_Shutdown_ParkedUploadsTimeoutPreservesVolumes(t *testing.T) {
 		t.Fatalf("server.Close failed: %v", err)
 	}
 	unblock()
-	if err := waitSyncDone(t, syncDone1); !errors.Is(err, context.Canceled) && !errors.Is(err, ErrVolumeStopping) {
-		t.Fatalf("expected cancellation or stopping error for volume 1, got: %v", err)
+	if err := waitSyncDone(t, syncDone1); !isVolumeCloseSyncError(err) {
+		t.Fatalf("expected cancellation, stopping, or stream closed error for volume 1, got: %v", err)
 	}
-	if err := waitSyncDone(t, syncDone2); !errors.Is(err, context.Canceled) && !errors.Is(err, ErrVolumeStopping) {
-		t.Fatalf("expected cancellation or stopping error for volume 2, got: %v", err)
+	if err := waitSyncDone(t, syncDone2); !isVolumeCloseSyncError(err) {
+		t.Fatalf("expected cancellation, stopping, or stream closed error for volume 2, got: %v", err)
 	}
 }
 
