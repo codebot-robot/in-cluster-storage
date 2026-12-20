@@ -19,16 +19,21 @@ package buffer
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/filesystemstorage"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/inmemorystorage"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal"
@@ -364,4 +369,306 @@ func TestTail_ShortRemoteSealedObjectFails(t *testing.T) {
 		}
 		assertTailSequences(t, tailStream, 1, 2, 5)
 	})
+}
+
+type recordingSegmentBackend struct {
+	objectstore.Backend
+	failSegmentPuts    atomic.Bool
+	failSegmentDeletes atomic.Bool
+
+	mu          sync.Mutex
+	putKeys     []string
+	putPayloads map[string][][]byte
+}
+
+func newRecordingSegmentBackend() *recordingSegmentBackend {
+	return &recordingSegmentBackend{
+		Backend:     inmemorystorage.New(),
+		putPayloads: make(map[string][][]byte),
+	}
+}
+
+func (b *recordingSegmentBackend) PutObject(ctx context.Context, bucket, key string, data blob.ByteStream) (objectstore.ObjectVersion, error) {
+	if strings.HasPrefix(key, SegmentsPrefix) {
+		raw, err := io.ReadAll(data)
+		if err != nil {
+			return objectstore.ObjectVersion{}, err
+		}
+		b.mu.Lock()
+		b.putKeys = append(b.putKeys, key)
+		b.putPayloads[key] = append(b.putPayloads[key], raw)
+		b.mu.Unlock()
+		if b.failSegmentPuts.Load() {
+			return objectstore.ObjectVersion{}, fmt.Errorf("injected put failure: %w", objectstore.ErrUnavailable)
+		}
+		stream := blob.NewByteStreamFromBytes(raw)
+		defer stream.Close()
+		return b.Backend.PutObject(ctx, bucket, key, stream)
+	}
+	return b.Backend.PutObject(ctx, bucket, key, data)
+}
+
+func (b *recordingSegmentBackend) DeleteObject(ctx context.Context, bucket, key string) error {
+	if strings.HasPrefix(key, SegmentsPrefix) && b.failSegmentDeletes.Load() {
+		return errors.New("injected delete failure")
+	}
+	return b.Backend.DeleteObject(ctx, bucket, key)
+}
+
+func TestLocalSegmentMatchesUploadedObjectAndGCDeletesBoth(t *testing.T) {
+	ctx := t.Context()
+	backend := newRecordingSegmentBackend()
+	dataDir := t.TempDir()
+
+	srv := runServer(t, ctx, ServerConfig{
+		Backend:       backend,
+		DataDir:       dataDir,
+		FlushInterval: time.Hour,
+		BatchMaxDelay: 1 * time.Millisecond,
+	})
+
+	streamID := uuid.New()
+	for i := uint64(1); i <= 4; i++ {
+		appendDirectRecord(t, srv, streamID, i, fmt.Appendf(nil, "batch1-%d", i))
+	}
+	if _, err := srv.Flush(ctx, &pb.FlushRequest{}); err != nil {
+		t.Fatalf("first flush failed: %v", err)
+	}
+
+	for i := uint64(5); i <= 7; i++ {
+		appendDirectRecord(t, srv, streamID, i, fmt.Appendf(nil, "batch2-%d", i))
+	}
+	if _, err := srv.Flush(ctx, &pb.FlushRequest{}); err != nil {
+		t.Fatalf("second flush failed: %v", err)
+	}
+
+	// Both closed local files must exist under <data-dir>/segments/ and be byte-identical to their objects.
+	for _, r := range [][2]uint64{{1, 4}, {5, 7}} {
+		name := wal.FormatSegmentFileName(r[0], r[1])
+		localPath := filepath.Join(dataDir, "segments", name)
+		localBytes, err := os.ReadFile(localPath)
+		if err != nil {
+			t.Fatalf("failed reading local segment %s: %v", localPath, err)
+		}
+
+		objKey := SegmentsPrefix + name
+		var objBuf bytes.Buffer
+		if _, err := backend.GetObject(ctx, "", objKey, 0, 0, &objBuf); err != nil {
+			t.Fatalf("failed fetching object %s: %v", objKey, err)
+		}
+		if !bytes.Equal(localBytes, objBuf.Bytes()) {
+			t.Fatalf("segment %s local bytes (%d) != object bytes (%d)", name, len(localBytes), objBuf.Len())
+		}
+	}
+
+	// Inject DeleteObject failure: checkSegmentGC deletes local files first, then fails object delete
+	// and retains segmentReqs so a subsequent retry deletes the objects cleanly.
+	backend.failSegmentDeletes.Store(true)
+	if err := srv.SealStream(ctx, streamID); err != nil {
+		t.Fatalf("SealStream failed: %v", err)
+	}
+	// Local files were deleted on the GC attempt triggered by SealStream, while objects still exist.
+	for _, r := range [][2]uint64{{1, 4}, {5, 7}} {
+		name := wal.FormatSegmentFileName(r[0], r[1])
+		localPath := filepath.Join(dataDir, "segments", name)
+		if _, err := os.Stat(localPath); !os.IsNotExist(err) {
+			t.Fatalf("expected local segment %s to be deleted during GC attempt, stat err = %v", localPath, err)
+		}
+		objKey := SegmentsPrefix + name
+		if _, err := backend.GetObject(ctx, "", objKey, 0, 0, io.Discard); err != nil {
+			t.Fatalf("expected object %s to remain while DeleteObject fails: %v", objKey, err)
+		}
+	}
+
+	// Clear DeleteObject failure and retry GC: objects must now be deleted too.
+	backend.failSegmentDeletes.Store(false)
+	deleted, err := srv.streamStore.CheckSegmentGC(ctx)
+	if err != nil {
+		t.Fatalf("retry CheckSegmentGC failed: %v", err)
+	}
+	if len(deleted) != 2 {
+		t.Fatalf("expected 2 segments deleted on retry GC, got %v", deleted)
+	}
+	for _, r := range [][2]uint64{{1, 4}, {5, 7}} {
+		objKey := SegmentsPrefix + wal.FormatSegmentFileName(r[0], r[1])
+		if _, err := backend.GetObject(ctx, "", objKey, 0, 0, io.Discard); err == nil {
+			t.Fatalf("expected object %s to be deleted after retry GC", objKey)
+		}
+	}
+}
+
+func TestFlushRetry_IdempotentClosedSegmentAndNextActive(t *testing.T) {
+	ctx := t.Context()
+	backend := newRecordingSegmentBackend()
+	dataDir := t.TempDir()
+
+	srv := runServer(t, ctx, ServerConfig{
+		Backend:       backend,
+		DataDir:       dataDir,
+		FlushInterval: time.Hour,
+		BatchMaxDelay: 1 * time.Millisecond,
+	})
+
+	streamID := uuid.New()
+	appendDirectRecord(t, srv, streamID, 1, []byte("rec-1"))
+	appendDirectRecord(t, srv, streamID, 2, []byte("rec-2"))
+
+	// Outage: first flush rolls 1..2 and fails PutObject.
+	backend.failSegmentPuts.Store(true)
+	if _, err := srv.Flush(ctx, &pb.FlushRequest{}); err == nil {
+		t.Fatalf("expected first flush to fail during outage")
+	}
+
+	seg1Name := wal.FormatSegmentFileName(1, 2)
+	seg1Key := SegmentsPrefix + seg1Name
+	seg1LocalPath := filepath.Join(dataDir, "segments", seg1Name)
+	seg1Bytes, err := os.ReadFile(seg1LocalPath)
+	if err != nil {
+		t.Fatalf("expected rolled closed segment %s on disk after failed flush: %v", seg1LocalPath, err)
+	}
+
+	// While outage continues, append records 3..4 (must go to a new active file).
+	appendDirectRecord(t, srv, streamID, 3, []byte("rec-3"))
+	appendDirectRecord(t, srv, streamID, 4, []byte("rec-4"))
+
+	// Second flush while still failing must retry the EXACT same seg1 name and bytes
+	// without prematurely rolling records 3..4.
+	if _, err := srv.Flush(ctx, &pb.FlushRequest{}); err == nil {
+		t.Fatalf("expected second flush to fail during outage")
+	}
+	seg2Name := wal.FormatSegmentFileName(3, 4)
+	seg2LocalPath := filepath.Join(dataDir, "segments", seg2Name)
+	if _, err := os.Stat(seg2LocalPath); !os.IsNotExist(err) {
+		t.Fatalf("expected records 3..4 to stay in active file while %s upload is failing, stat err = %v", seg1Name, err)
+	}
+
+	// Recover backend and flush: must upload 1..2 (identical bytes) and then roll & upload 3..4.
+	backend.failSegmentPuts.Store(false)
+	resp, err := srv.Flush(ctx, &pb.FlushRequest{})
+	if err != nil {
+		t.Fatalf("recovery flush failed: %v", err)
+	}
+	if resp.LastPosition != 4 || srv.LastFlushedPosition() != 4 {
+		t.Fatalf("expected LastPosition=4 LastFlushedPosition=4, got %d / %d", resp.LastPosition, srv.LastFlushedPosition())
+	}
+
+	seg2Key := SegmentsPrefix + seg2Name
+	backend.mu.Lock()
+	putKeys := append([]string(nil), backend.putKeys...)
+	seg1Attempts := backend.putPayloads[seg1Key]
+	seg2Attempts := backend.putPayloads[seg2Key]
+	backend.mu.Unlock()
+
+	wantKeys := []string{seg1Key, seg1Key, seg1Key, seg2Key}
+	if len(putKeys) != len(wantKeys) {
+		t.Fatalf("PutObject keys = %v, want %v", putKeys, wantKeys)
+	}
+	for i := range wantKeys {
+		if putKeys[i] != wantKeys[i] {
+			t.Fatalf("PutObject key[%d] = %s, want %s (all=%v)", i, putKeys[i], wantKeys[i], putKeys)
+		}
+	}
+	for i, attempt := range seg1Attempts {
+		if !bytes.Equal(attempt, seg1Bytes) {
+			t.Fatalf("seg1 upload attempt %d bytes differed from closed local file", i)
+		}
+	}
+	seg2Bytes, err := os.ReadFile(seg2LocalPath)
+	if err != nil {
+		t.Fatalf("failed reading closed segment %s: %v", seg2LocalPath, err)
+	}
+	if len(seg2Attempts) != 1 || !bytes.Equal(seg2Attempts[0], seg2Bytes) {
+		t.Fatalf("seg2 uploaded bytes did not match closed local file")
+	}
+}
+
+func TestStartupRecovery_UploadsClosedAndUnrolledLocalSegmentsWithoutReuploading(t *testing.T) {
+	ctx := t.Context()
+	backend := newRecordingSegmentBackend()
+	dataDir := t.TempDir()
+	segmentsDir := filepath.Join(dataDir, "segments")
+	if err := os.MkdirAll(segmentsDir, 0755); err != nil {
+		t.Fatalf("MkdirAll failed: %v", err)
+	}
+
+	streamID := uuid.New()
+	encodeSegment := func(positions ...uint64) []byte {
+		var buf bytes.Buffer
+		buf.Write(wal.DefaultSegmentHeader().Encode())
+		for _, pos := range positions {
+			rec := &wal.LogRecord{
+				Position:  pos,
+				StreamID:  streamID,
+				StreamSeq: pos,
+				Payload:   fmt.Appendf(nil, "payload-%d", pos),
+			}
+			buf.Write(rec.Encode())
+		}
+		return buf.Bytes()
+	}
+
+	// 1. Closed segment 1..2 already uploaded in backend and present locally.
+	seg1Bytes := encodeSegment(1, 2)
+	seg1Name := wal.FormatSegmentFileName(1, 2)
+	seg1Key := SegmentsPrefix + seg1Name
+	if err := os.WriteFile(filepath.Join(segmentsDir, seg1Name), seg1Bytes, 0644); err != nil {
+		t.Fatalf("write seg1: %v", err)
+	}
+	if _, err := backend.Backend.PutObject(ctx, "", seg1Key, blob.NewByteStreamFromBytes(seg1Bytes)); err != nil {
+		t.Fatalf("seed seg1 in backend: %v", err)
+	}
+
+	// 2. Closed segment 3..4 on disk, not yet uploaded.
+	seg2Bytes := encodeSegment(3, 4)
+	seg2Name := wal.FormatSegmentFileName(3, 4)
+	seg2Key := SegmentsPrefix + seg2Name
+	if err := os.WriteFile(filepath.Join(segmentsDir, seg2Name), seg2Bytes, 0644); err != nil {
+		t.Fatalf("write seg2: %v", err)
+	}
+
+	// 3. Un-rolled active segment 5..6 on disk, not yet uploaded.
+	seg3Bytes := encodeSegment(5, 6)
+	openName := "log-0000000000000000005.wal"
+	seg3Name := wal.FormatSegmentFileName(5, 6)
+	seg3Key := SegmentsPrefix + seg3Name
+	if err := os.WriteFile(filepath.Join(segmentsDir, openName), seg3Bytes, 0644); err != nil {
+		t.Fatalf("write open seg3: %v", err)
+	}
+
+	srv := runServer(t, ctx, ServerConfig{
+		Backend:       backend,
+		DataDir:       dataDir,
+		FlushInterval: time.Hour,
+		BatchMaxDelay: 1 * time.Millisecond,
+	})
+
+	if srv.LastPosition() != 6 || srv.LastFlushedPosition() != 6 {
+		t.Fatalf("expected LastPosition=6 LastFlushedPosition=6, got %d / %d", srv.LastPosition(), srv.LastFlushedPosition())
+	}
+
+	// Un-rolled file must have been renamed to closed seg3Name.
+	if _, err := os.Stat(filepath.Join(segmentsDir, openName)); !os.IsNotExist(err) {
+		t.Fatalf("expected un-rolled %s to be renamed on startup, stat err = %v", openName, err)
+	}
+	if _, err := os.Stat(filepath.Join(segmentsDir, seg3Name)); err != nil {
+		t.Fatalf("expected closed %s on disk after startup: %v", seg3Name, err)
+	}
+
+	// Only seg2 and seg3 should have been uploaded (never re-uploading seg1).
+	backend.mu.Lock()
+	putKeys := append([]string(nil), backend.putKeys...)
+	backend.mu.Unlock()
+	if len(putKeys) != 2 || putKeys[0] != seg2Key || putKeys[1] != seg3Key {
+		t.Fatalf("startup PutObject keys = %v, want [%s %s]", putKeys, seg2Key, seg3Key)
+	}
+
+	for key, want := range map[string][]byte{seg1Key: seg1Bytes, seg2Key: seg2Bytes, seg3Key: seg3Bytes} {
+		var got bytes.Buffer
+		if _, err := backend.GetObject(ctx, "", key, 0, 0, &got); err != nil {
+			t.Fatalf("GetObject(%s) failed: %v", key, err)
+		}
+		if !bytes.Equal(got.Bytes(), want) {
+			t.Fatalf("object %s bytes mismatch", key)
+		}
+	}
 }

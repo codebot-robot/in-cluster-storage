@@ -504,9 +504,7 @@ func TestAppend_InFlightRecordFromSupersededSessionDiscarded(t *testing.T) {
 	lastPosition := server.lastPosition
 	server.mu.RUnlock()
 
-	server.unflushedMu.Lock()
-	unflushedCount := len(server.unflushedRecords)
-	server.unflushedMu.Unlock()
+	activeSize := server.localStore.ActiveSize()
 
 	stream.mu.Lock()
 	witnessSeq := stream.witnessSeq
@@ -516,8 +514,8 @@ func TestAppend_InFlightRecordFromSupersededSessionDiscarded(t *testing.T) {
 	if lastPosition != 0 {
 		t.Fatalf("expected lastPosition 0, got %d", lastPosition)
 	}
-	if unflushedCount != 0 {
-		t.Fatalf("expected 0 unflushed records, got %d", unflushedCount)
+	if activeSize != 0 {
+		t.Fatalf("expected 0 active local bytes, got %d", activeSize)
 	}
 	if witnessSeq != 0 {
 		t.Fatalf("expected witness watermark 0, got %d", witnessSeq)

@@ -58,6 +58,7 @@ type SegmentMeta struct {
 	LastSeq     uint64
 	Size        int64
 	RecordCount int
+	Closed      bool
 }
 
 // backupCorruptedSegment copies the file to <name>.<timestamp>.recover before truncation.
@@ -525,12 +526,13 @@ func (s *ClientSegmentStore) Close() error {
 	return nil
 }
 
-// LogSegmentStore manages local segment cache for the buffer service.
+// LogSegmentStore manages local segment files for the buffer service.
+// The store directory contains closed immutable <first>-<last>.wal files
+// (byte-identical to their uploaded object storage segments) and at most one
+// active append file named log-<first>.wal.
 type LogSegmentStore struct {
 	mu                sync.RWMutex
 	dir               string
-	maxSegmentSize    int64
-	filePrefix        string
 	acceptUnversioned bool
 	noFsync           bool
 
@@ -543,6 +545,7 @@ type LogSegmentStore struct {
 }
 
 const (
+	activeSegmentPrefix    = "log"
 	appendBatchMaxAttempts = 4
 	appendBatchRetryDelay  = 10 * time.Millisecond
 )
@@ -552,19 +555,38 @@ func (s *LogSegmentStore) ScanStats() (files int, bytes int64) {
 	return s.initialFilesScanned, s.initialBytesRead
 }
 
-// NewLogSegmentStore initializes or reopens a log segment store with a fixed prefix.
-func NewLogSegmentStore(dir string, filePrefix string, maxSegmentSize int64, opts ...ScanOption) (*LogSegmentStore, []*LogRecord, error) {
+type discoveredLogFile struct {
+	path     string
+	name     string
+	firstPos uint64
+	lastPos  uint64
+	closed   bool
+}
+
+func parseOpenLogFilename(name string) (uint64, bool) {
+	prefix := activeSegmentPrefix + "-"
+	if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".wal") {
+		return 0, false
+	}
+	raw := strings.TrimSuffix(strings.TrimPrefix(name, prefix), ".wal")
+	firstPos, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return firstPos, true
+}
+
+// NewLogSegmentStore initializes or reopens a log segment store in dir.
+// Closed <first>-<last>.wal files are validated strictly without repair.
+// Un-rolled log-<first>.wal files are scanned (with torn-tail repair on the
+// newest file overall), empty newest open files are removed, and non-empty
+// open files are renamed to closed <first>-<last>.wal files.
+func NewLogSegmentStore(dir string, opts ...ScanOption) (*LogSegmentStore, []*LogRecord, error) {
 	var opt ScanOptions
 	for _, o := range opts {
 		o(&opt)
 	}
 
-	if maxSegmentSize <= 0 {
-		maxSegmentSize = DefaultMaxSegmentSize
-	}
-	if filePrefix == "" {
-		filePrefix = "log"
-	}
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, nil, fmt.Errorf("failed to create directory %s: %w", dir, err)
 	}
@@ -574,33 +596,69 @@ func NewLogSegmentStore(dir string, filePrefix string, maxSegmentSize int64, opt
 		return nil, nil, fmt.Errorf("failed to read directory %s: %w", dir, err)
 	}
 
-	var walFiles []string
+	var files []discoveredLogFile
 	for _, entry := range entries {
-		if !entry.IsDir() && strings.HasPrefix(entry.Name(), filePrefix+"-") && strings.HasSuffix(entry.Name(), ".wal") {
-			walFiles = append(walFiles, filepath.Join(dir, entry.Name()))
+		if entry.IsDir() {
+			continue
 		}
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".wal") {
+			continue
+		}
+		if firstPos, ok := parseOpenLogFilename(name); ok {
+			files = append(files, discoveredLogFile{
+				path:     filepath.Join(dir, name),
+				name:     name,
+				firstPos: firstPos,
+				closed:   false,
+			})
+			continue
+		}
+		firstPos, lastPos, parseErr := ParseSegmentPath(name)
+		if parseErr != nil {
+			rootLogger().Info("ignoring unrecognized .wal file in log segment directory", "name", name, "err", parseErr)
+			continue
+		}
+		files = append(files, discoveredLogFile{
+			path:     filepath.Join(dir, name),
+			name:     name,
+			firstPos: firstPos,
+			lastPos:  lastPos,
+			closed:   true,
+		})
 	}
-	sort.Strings(walFiles)
+
+	sort.Slice(files, func(i, j int) bool {
+		if files[i].firstPos != files[j].firstPos {
+			return files[i].firstPos < files[j].firstPos
+		}
+		if files[i].closed != files[j].closed {
+			return files[i].closed
+		}
+		if files[i].lastPos != files[j].lastPos {
+			return files[i].lastPos < files[j].lastPos
+		}
+		return files[i].name < files[j].name
+	})
 
 	store := &LogSegmentStore{
 		dir:               dir,
-		maxSegmentSize:    maxSegmentSize,
-		filePrefix:        filePrefix,
 		acceptUnversioned: opt.AcceptUnversioned,
 		noFsync:           opt.NoFsync,
 	}
 
 	var allRecords []*LogRecord
-	for i, file := range walFiles {
-		isNewest := i == len(walFiles)-1
-		records, meta, err := scanLogSegmentFile(file, isNewest, opts...)
+	for i, file := range files {
+		isNewest := i == len(files)-1
+		repairTail := !file.closed && isNewest
+		records, meta, err := scanLogSegmentFile(file.path, repairTail, opts...)
 		if err != nil {
-			if isNewest && errors.Is(err, ErrTruncatedSegmentHeader) {
-				rootLogger().Info("torn segment header detected in newest log segment, creating recover backup and removing file", "err", err, "path", file)
-				backupCorruptedSegment(file)
+			if repairTail && errors.Is(err, ErrTruncatedSegmentHeader) {
+				rootLogger().Info("torn segment header detected in newest log segment, creating recover backup and removing file", "err", err, "path", file.path)
+				backupCorruptedSegment(file.path)
 				store.initialFilesScanned++
-				if removeError := os.Remove(file); removeError != nil && !os.IsNotExist(removeError) {
-					return nil, nil, fmt.Errorf("failed to remove truncated segment file %s: %w", file, removeError)
+				if removeError := os.Remove(file.path); removeError != nil && !os.IsNotExist(removeError) {
+					return nil, nil, fmt.Errorf("failed to remove truncated segment file %s: %w", file.path, removeError)
 				}
 				continue
 			}
@@ -608,25 +666,68 @@ func NewLogSegmentStore(dir string, filePrefix string, maxSegmentSize int64, opt
 		}
 		store.initialFilesScanned++
 		store.initialBytesRead += meta.Size
-		if meta.RecordCount > 0 {
-			store.segments = append(store.segments, meta)
-			allRecords = append(allRecords, records...)
-		} else {
-			if removeError := os.Remove(file); removeError != nil && !os.IsNotExist(removeError) {
-				return nil, nil, fmt.Errorf("failed to remove empty segment file %s: %w", file, removeError)
+		if meta.RecordCount == 0 {
+			if removeError := os.Remove(file.path); removeError != nil && !os.IsNotExist(removeError) {
+				return nil, nil, fmt.Errorf("failed to remove empty segment file %s: %w", file.path, removeError)
 			}
+			continue
 		}
+
+		if file.closed {
+			if meta.FirstSeq != file.firstPos || meta.LastSeq != file.lastPos {
+				return nil, nil, fmt.Errorf("closed log segment file %s has position range %d..%d, expected %d..%d",
+					file.path, meta.FirstSeq, meta.LastSeq, file.firstPos, file.lastPos)
+			}
+			meta.Closed = true
+		} else {
+			closedPath := filepath.Join(dir, FormatSegmentFileName(meta.FirstSeq, meta.LastSeq))
+			if _, statErr := os.Stat(closedPath); statErr == nil {
+				return nil, nil, fmt.Errorf("cannot rename un-rolled segment %s to %s: target already exists", file.path, closedPath)
+			} else if !os.IsNotExist(statErr) {
+				return nil, nil, fmt.Errorf("failed to stat target closed segment %s: %w", closedPath, statErr)
+			}
+			if renameErr := os.Rename(file.path, closedPath); renameErr != nil {
+				return nil, nil, fmt.Errorf("failed to rename un-rolled segment %s to %s: %w", file.path, closedPath, renameErr)
+			}
+			meta.Path = closedPath
+			meta.Closed = true
+		}
+
+		store.segments = append(store.segments, meta)
+		allRecords = append(allRecords, records...)
 	}
 
 	return store, allRecords, nil
 }
 
-func (s *LogSegmentStore) segmentFilename(firstPos uint64) string {
-	return filepath.Join(s.dir, fmt.Sprintf("%s-%019d.wal", s.filePrefix, firstPos))
+func (s *LogSegmentStore) activeSegmentFilename(firstPos uint64) string {
+	return filepath.Join(s.dir, fmt.Sprintf("%s-%019d.wal", activeSegmentPrefix, firstPos))
 }
 
-// AppendBatch writes a slice of LogRecords in a batch with a single fsync per segment chunk.
-// Retries re-write each chunk at the same offset before fsyncing again.
+// ActiveSize returns the current byte size of the active un-rolled append file,
+// or 0 if no active file is open.
+func (s *LogSegmentStore) ActiveSize() int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.activeMeta == nil {
+		return 0
+	}
+	return s.activeMeta.Size
+}
+
+// Segments returns a snapshot copy of all segments currently tracked by the store.
+func (s *LogSegmentStore) Segments() []SegmentMeta {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	res := make([]SegmentMeta, len(s.segments))
+	for i, seg := range s.segments {
+		res[i] = *seg
+	}
+	return res
+}
+
+// AppendBatch writes a slice of LogRecords to the active append file with a single fsync.
+// Retries re-write the batch at the same offset before fsyncing again.
 func (s *LogSegmentStore) AppendBatch(records []*LogRecord) error {
 	if len(records) == 0 {
 		return nil
@@ -635,43 +736,31 @@ func (s *LogSegmentStore) AppendBatch(records []*LogRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	for index := 0; index < len(records); {
-		encoded := records[index].Encode()
-		if s.activeFile == nil || (s.activeMeta.Size+int64(len(encoded)) > s.maxSegmentSize && s.activeMeta.RecordCount > 0) {
-			if err := s.rotateLocked(records[index].Position); err != nil {
-				return err
-			}
-		}
-
-		offset := s.activeMeta.Size
-		chunkStart := index
-		var buffer []byte
-		if s.activeMeta.RecordCount == 0 {
-			buffer = append(buffer, DefaultSegmentHeader().Encode()...)
-		}
-		buffer = append(buffer, encoded...)
-		index++
-		for index < len(records) {
-			nextEncoded := records[index].Encode()
-			if offset+int64(len(buffer))+int64(len(nextEncoded)) > s.maxSegmentSize {
-				break
-			}
-			buffer = append(buffer, nextEncoded...)
-			index++
-		}
-
-		if err := s.writeAndSyncChunkLocked(buffer, offset); err != nil {
+	if s.activeFile == nil {
+		if err := s.openActiveLocked(records[0].Position); err != nil {
 			return err
 		}
-
-		if s.activeMeta.RecordCount == 0 {
-			s.activeMeta.FirstSeq = records[chunkStart].Position
-		}
-		s.activeMeta.LastSeq = records[index-1].Position
-		s.activeMeta.Size = offset + int64(len(buffer))
-		s.activeMeta.RecordCount += index - chunkStart
 	}
 
+	offset := s.activeMeta.Size
+	var buffer []byte
+	if s.activeMeta.RecordCount == 0 {
+		buffer = append(buffer, DefaultSegmentHeader().Encode()...)
+	}
+	for _, record := range records {
+		buffer = append(buffer, record.Encode()...)
+	}
+
+	if err := s.writeAndSyncChunkLocked(buffer, offset); err != nil {
+		return err
+	}
+
+	if s.activeMeta.RecordCount == 0 {
+		s.activeMeta.FirstSeq = records[0].Position
+	}
+	s.activeMeta.LastSeq = records[len(records)-1].Position
+	s.activeMeta.Size = offset + int64(len(buffer))
+	s.activeMeta.RecordCount += len(records)
 	return nil
 }
 
@@ -696,16 +785,8 @@ func (s *LogSegmentStore) writeAndSyncChunkLocked(data []byte, offset int64) err
 	return lastError
 }
 
-func (s *LogSegmentStore) rotateLocked(firstPos uint64) error {
-	if s.activeFile != nil {
-		closeErr := s.activeFile.Close()
-		s.activeFile = nil
-		if closeErr != nil {
-			return fmt.Errorf("failed to close previous segment file: %w", closeErr)
-		}
-	}
-
-	path := s.segmentFilename(firstPos)
+func (s *LogSegmentStore) openActiveLocked(firstPos uint64) error {
+	path := s.activeSegmentFilename(firstPos)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
 		return fmt.Errorf("failed to create new segment file %s: %w", path, err)
@@ -723,9 +804,93 @@ func (s *LogSegmentStore) rotateLocked(firstPos uint64) error {
 	return nil
 }
 
+// Roll closes the active append file at a batch boundary and renames it to its
+// closed segment filename (<first>-<last>.wal). Returns (nil, nil) if there is
+// no non-empty active file to roll.
+func (s *LogSegmentStore) Roll() (*SegmentMeta, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.activeMeta == nil || s.activeMeta.RecordCount == 0 {
+		return nil, nil
+	}
+
+	if s.activeFile != nil {
+		activeFile := s.activeFile
+		s.activeFile = nil
+		if err := activeFile.Close(); err != nil {
+			return nil, fmt.Errorf("failed to close active segment file %s: %w", s.activeMeta.Path, err)
+		}
+	}
+
+	oldPath := s.activeMeta.Path
+	closedPath := filepath.Join(s.dir, FormatSegmentFileName(s.activeMeta.FirstSeq, s.activeMeta.LastSeq))
+	if err := os.Rename(oldPath, closedPath); err != nil {
+		return nil, fmt.Errorf("failed to rename segment file %s to %s: %w", oldPath, closedPath, err)
+	}
+
+	closedMeta := &SegmentMeta{
+		Path:        closedPath,
+		FirstSeq:    s.activeMeta.FirstSeq,
+		LastSeq:     s.activeMeta.LastSeq,
+		Size:        s.activeMeta.Size,
+		RecordCount: s.activeMeta.RecordCount,
+		Closed:      true,
+	}
+
+	for i := len(s.segments) - 1; i >= 0; i-- {
+		if s.segments[i] == s.activeMeta {
+			s.segments[i] = closedMeta
+			break
+		}
+	}
+	s.activeMeta = nil
+
+	result := *closedMeta
+	return &result, nil
+}
+
+// DeleteSegment removes a closed segment file by filename (or path) from local
+// disk and from the store's in-memory segment list. It never deletes the active file.
+func (s *LogSegmentStore) DeleteSegment(name string) error {
+	base := filepath.Base(name)
+	targetPath := filepath.Join(s.dir, base)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.activeMeta != nil && s.activeMeta.Path == targetPath {
+		return fmt.Errorf("cannot delete active segment %s", targetPath)
+	}
+
+	if err := os.Remove(targetPath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("failed to remove segment file %s: %w", targetPath, err)
+	}
+
+	remaining := make([]*SegmentMeta, 0, len(s.segments))
+	for _, seg := range s.segments {
+		if seg.Path != targetPath {
+			remaining = append(remaining, seg)
+		}
+	}
+	s.segments = remaining
+	return nil
+}
+
+func (s *LogSegmentStore) pathForFirstSeq(firstSeq uint64) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, seg := range s.segments {
+		if seg.FirstSeq == firstSeq {
+			return seg.Path
+		}
+	}
+	return ""
+}
+
 // ReadFrom scans log segment files starting from the segment containing or preceding position,
 // decodes LogRecords, and invokes fn for every record where Position >= position.
-// It tolerates the active file growing while being read by stopping at the last fully-written record.
+// It tolerates the active file growing or rolling while being read by stopping at the last fully-written record.
 func (s *LogSegmentStore) ReadFrom(position uint64, fn func(*LogRecord) error) error {
 	s.mu.RLock()
 	if len(s.segments) == 0 {
@@ -733,8 +898,10 @@ func (s *LogSegmentStore) ReadFrom(position uint64, fn func(*LogRecord) error) e
 		return nil
 	}
 
-	segs := make([]*SegmentMeta, len(s.segments))
-	copy(segs, s.segments)
+	segs := make([]SegmentMeta, len(s.segments))
+	for i, seg := range s.segments {
+		segs[i] = *seg
+	}
 	s.mu.RUnlock()
 
 	// Binary search for the first segment that could contain position
@@ -748,17 +915,24 @@ func (s *LogSegmentStore) ReadFrom(position uint64, fn func(*LogRecord) error) e
 
 	for _, seg := range segs[startIdx:] {
 		if err := func() error {
-			f, err := os.Open(seg.Path)
+			path := seg.Path
+			f, err := os.Open(path)
+			if err != nil && os.IsNotExist(err) && !seg.Closed {
+				if renamedPath := s.pathForFirstSeq(seg.FirstSeq); renamedPath != "" && renamedPath != path {
+					path = renamedPath
+					f, err = os.Open(path)
+				}
+			}
 			if err != nil {
 				if os.IsNotExist(err) {
 					return nil
 				}
-				return fmt.Errorf("failed to open segment %s: %w", seg.Path, err)
+				return fmt.Errorf("failed to open segment %s: %w", path, err)
 			}
-			defer errutil.CloseAndLog(f, fmt.Sprintf("segment %s", seg.Path))
+			defer errutil.CloseAndLog(f, fmt.Sprintf("segment %s", path))
 
 			if _, _, err := ReadSegmentHeader(f, s.acceptUnversioned); err != nil && !errors.Is(err, io.EOF) {
-				return fmt.Errorf("failed to read segment header %s: %w", seg.Path, err)
+				return fmt.Errorf("failed to read segment header %s: %w", path, err)
 			}
 
 			for {
@@ -767,7 +941,7 @@ func (s *LogSegmentStore) ReadFrom(position uint64, fn func(*LogRecord) error) e
 					if errors.Is(err, io.EOF) || errors.Is(err, ErrTruncatedRecord) || errors.Is(err, io.ErrUnexpectedEOF) {
 						break
 					}
-					return fmt.Errorf("failed decoding log record in %s: %w", seg.Path, err)
+					return fmt.Errorf("failed decoding log record in %s: %w", path, err)
 				}
 				if rec.Position >= position {
 					if err := fn(rec); err != nil {
@@ -784,42 +958,6 @@ func (s *LogSegmentStore) ReadFrom(position uint64, fn func(*LogRecord) error) e
 	return nil
 }
 
-// DeleteSegmentsThrough removes flushed segment files to stay within maxRetainedBytes.
-// A segment file is eligible for deletion only if it is not the active segment and all its records
-// are <= flushedPosition (i.e. LastSeq <= flushedPosition).
-// A segment containing any unflushed record is never deleted.
-func (s *LogSegmentStore) DeleteSegmentsThrough(flushedPosition uint64, maxRetainedBytes int64) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	var totalBytes int64
-	for _, seg := range s.segments {
-		totalBytes += seg.Size
-	}
-
-	if totalBytes <= maxRetainedBytes {
-		return nil
-	}
-
-	var remaining []*SegmentMeta
-	for _, seg := range s.segments {
-		// Never delete active file or segments containing unflushed records
-		if seg == s.activeMeta || seg.LastSeq > flushedPosition || totalBytes <= maxRetainedBytes {
-			remaining = append(remaining, seg)
-			continue
-		}
-
-		if err := os.Remove(seg.Path); err != nil && !os.IsNotExist(err) {
-			rootLogger().Info("failed to remove flushed segment file", "err", err, "path", seg.Path)
-			remaining = append(remaining, seg)
-			continue
-		}
-		totalBytes -= seg.Size
-	}
-	s.segments = remaining
-	return nil
-}
-
 // Close syncs and closes the active file.
 func (s *LogSegmentStore) Close() error {
 	s.mu.Lock()
@@ -829,9 +967,15 @@ func (s *LogSegmentStore) Close() error {
 		syncErr := s.activeFile.Sync()
 		closeErr := s.activeFile.Close()
 		s.activeFile = nil
+		s.activeMeta = nil
 		return errors.Join(syncErr, closeErr)
 	}
 	return nil
+}
+
+// FormatSegmentFileName formats the filename for a closed aggregated log segment.
+func FormatSegmentFileName(firstPos, lastPos uint64) string {
+	return fmt.Sprintf("%012d-%012d.wal", firstPos, lastPos)
 }
 
 // ParseSegmentPath parses a segment object path into (firstPosition, lastPosition).

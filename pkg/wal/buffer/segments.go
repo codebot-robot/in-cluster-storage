@@ -121,10 +121,23 @@ func readSegmentFromBackend(ctx context.Context, backend objectstore.Backend, se
 		o(&opt)
 	}
 
+	records, err := decodeSegmentBytes(buf.Bytes(), segPath, opt.AcceptUnversioned)
+	if err != nil {
+		return nil, bytesRead, err
+	}
+	if !strings.HasPrefix(segPath, SegmentsPrefix) {
+		if err := validateSealedStreamRecords(segPath, records); err != nil {
+			return nil, bytesRead, err
+		}
+	}
+	return records, bytesRead, nil
+}
+
+func decodeSegmentBytes(data []byte, segPath string, acceptUnversioned bool) ([]*wal.LogRecord, error) {
 	var records []*wal.LogRecord
-	r := bytes.NewReader(buf.Bytes())
-	if _, _, err := wal.ReadSegmentHeader(r, opt.AcceptUnversioned); err != nil {
-		return nil, bytesRead, fmt.Errorf("failed to read segment header in %s: %w", segPath, err)
+	r := bytes.NewReader(data)
+	if _, _, err := wal.ReadSegmentHeader(r, acceptUnversioned); err != nil {
+		return nil, fmt.Errorf("failed to read segment header in %s: %w", segPath, err)
 	}
 
 	for {
@@ -133,16 +146,11 @@ func readSegmentFromBackend(ctx context.Context, backend objectstore.Backend, se
 			if errors.Is(err, io.EOF) {
 				break
 			}
-			return nil, bytesRead, fmt.Errorf("failed to decode record in segment %s: %w", segPath, err)
+			return nil, fmt.Errorf("failed to decode record in segment %s: %w", segPath, err)
 		}
 		records = append(records, rec)
 	}
-	if !strings.HasPrefix(segPath, SegmentsPrefix) {
-		if err := validateSealedStreamRecords(segPath, records); err != nil {
-			return nil, bytesRead, err
-		}
-	}
-	return records, bytesRead, nil
+	return records, nil
 }
 
 // validateSealedStreamRecords checks that a sealed per-stream object yielded at

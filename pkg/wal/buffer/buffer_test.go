@@ -649,13 +649,12 @@ func TestTailMemoryBounded(t *testing.T) {
 
 	ctx := t.Context()
 	srv := runServer(t, ctx, ServerConfig{
-		Backend:        backend,
-		DataDir:        dataDir,
-		FlushInterval:  0,
-		FlushBytes:     64 * 1024 * 1024,
-		TailCacheBytes: 1024,
-		BatchMaxDelay:  1 * time.Millisecond,
-		BatchMaxSize:   64 * 1024,
+		Backend:       backend,
+		DataDir:       dataDir,
+		FlushInterval: 0,
+		FlushBytes:    64 * 1024 * 1024,
+		BatchMaxDelay: 1 * time.Millisecond,
+		BatchMaxSize:  64 * 1024,
 	})
 
 	streamID := uuid.New()
@@ -678,13 +677,16 @@ func TestTailMemoryBounded(t *testing.T) {
 		t.Fatalf("flush failed: %v", err)
 	}
 
-	// Verify server holds no in-memory record history
-	srv.unflushedMu.Lock()
-	unflushedLen := len(srv.unflushedRecords)
-	srv.unflushedMu.Unlock()
+	// Verify no pending uploads or active unflushed segment remain after flush
+	srv.flushMu.Lock()
+	pendingLen := len(srv.pendingUpload)
+	srv.flushMu.Unlock()
 
-	if unflushedLen != 0 {
-		t.Errorf("expected 0 unflushed records in memory after flush, got %d", unflushedLen)
+	if pendingLen != 0 {
+		t.Errorf("expected 0 pending uploads after flush, got %d", pendingLen)
+	}
+	if activeSize := srv.localStore.ActiveSize(); activeSize != 0 {
+		t.Errorf("expected active local segment size 0 after flush, got %d", activeSize)
 	}
 
 	witnessSeq, _ := streamWatermarks(t, ctx, srv, streamID)
@@ -699,12 +701,11 @@ func TestRetentionPreservesUnflushedFiles(t *testing.T) {
 
 	ctx := t.Context()
 	srv := runServer(t, ctx, ServerConfig{
-		Backend:        backend,
-		DataDir:        dataDir,
-		FlushInterval:  10 * time.Second,
-		FlushBytes:     256, // small segment files so rotation occurs
-		TailCacheBytes: 0,   // prune flushed files aggressively
-		BatchMaxDelay:  1 * time.Millisecond,
+		Backend:       backend,
+		DataDir:       dataDir,
+		FlushInterval: 10 * time.Second,
+		FlushBytes:    64 * 1024 * 1024,
+		BatchMaxDelay: 1 * time.Millisecond,
 	})
 
 	streamID := uuid.New()
@@ -723,19 +724,24 @@ func TestRetentionPreservesUnflushedFiles(t *testing.T) {
 		appendDirectRecord(t, srv, streamID, i, []byte(fmt.Sprintf("payload-long-string-to-cause-rotation-%d", i)))
 	}
 
-	// Check disk: files containing records > 10 (unflushed) must still exist
-	entries, err := os.ReadDir(dataDir)
+	// Check disk under <data-dir>/segments: both the closed flushed segment (1..10)
+	// and the active unflushed file (11..20) must exist.
+	segmentsDir := filepath.Join(dataDir, "segments")
+	entries, err := os.ReadDir(segmentsDir)
 	if err != nil {
-		t.Fatalf("failed to read dataDir: %v", err)
+		t.Fatalf("failed to read segments dir: %v", err)
 	}
 
-	var unflushedFileCount int
+	var closedFileCount, unflushedFileCount int
 	for _, entry := range entries {
 		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".wal") {
-			filePath := filepath.Join(dataDir, entry.Name())
+			filePath := filepath.Join(segmentsDir, entry.Name())
 			_, meta, err := wal.ScanLogSegmentFile(filePath)
 			if err != nil {
 				t.Fatalf("failed to scan log segment %s: %v", filePath, err)
+			}
+			if entry.Name() == wal.FormatSegmentFileName(1, 10) {
+				closedFileCount++
 			}
 			if meta.LastSeq > 10 {
 				unflushedFileCount++
@@ -743,8 +749,11 @@ func TestRetentionPreservesUnflushedFiles(t *testing.T) {
 		}
 	}
 
+	if closedFileCount != 1 {
+		t.Fatalf("expected closed flushed segment %s to be retained on disk until GC, found %d", wal.FormatSegmentFileName(1, 10), closedFileCount)
+	}
 	if unflushedFileCount == 0 {
-		t.Fatalf("expected unflushed segment files to be preserved on disk")
+		t.Fatalf("expected unflushed segment file to be preserved on disk")
 	}
 }
 

@@ -78,7 +78,7 @@ func TestNewLogSegmentStore_EmptySegmentRemovalFailure(t *testing.T) {
 		_ = os.Chmod(dir, 0755)
 	}()
 
-	_, _, err := NewLogSegmentStore(dir, "log", DefaultMaxSegmentSize)
+	_, _, err := NewLogSegmentStore(dir)
 	if err == nil {
 		t.Fatalf("expected error removing empty segment file in read-only dir, got nil")
 	}
@@ -156,7 +156,7 @@ func TestScanSegmentFile_Errors(t *testing.T) {
 
 func TestLogSegmentStore_ReadFromCallbackError(t *testing.T) {
 	dir := t.TempDir()
-	store, _, err := NewLogSegmentStore(dir, "log", DefaultMaxSegmentSize)
+	store, _, err := NewLogSegmentStore(dir)
 	if err != nil {
 		t.Fatalf("failed to create log segment store: %v", err)
 	}
