@@ -67,13 +67,49 @@ func (s *exclusiveHoldState) toProtoLocked(volumeID string) *pb.ExclusiveHold {
 	return hold
 }
 
-func (s *exclusiveHoldState) resetLocked() {
-	s.generation = 0
+func (s *exclusiveHoldState) clearHolderLocked() {
 	s.held = false
 	s.nodeID = ""
 	s.mountID = ""
 	s.acquiredAt = time.Time{}
 	s.leaseExpiry = time.Time{}
+}
+
+func (s *exclusiveHoldState) resetLocked() {
+	s.generation = 0
+	s.clearHolderLocked()
+}
+
+// tryResolveInMemoryLocked handles the cases that do not require a durable SDS write:
+// extending an active lease in memory or rejecting a conflicting caller.
+// It returns resolved=false when a new durable hold generation must be persisted.
+func (s *exclusiveHoldState) tryResolveInMemoryLocked(
+	volumeID, nodeID, mountID string,
+	now time.Time,
+	leaseTTL time.Duration,
+	isRenew bool,
+) (*pb.ExclusiveHold, error, bool) {
+	if !s.held {
+		return nil, nil, false
+	}
+	sameHolder := s.nodeID == nodeID && s.mountID == mountID
+	liveLease := now.Before(s.leaseExpiry)
+
+	if sameHolder && (isRenew || liveLease) {
+		s.leaseExpiry = now.Add(leaseTTL)
+		return s.toProtoLocked(volumeID), nil, true
+	}
+	if !liveLease {
+		return nil, nil, false
+	}
+	if isRenew {
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"cannot renew hold for volume %s: held by node %s (mount %s) until %s",
+			volumeID, s.nodeID, s.mountID, s.leaseExpiry.Format(time.RFC3339)), true
+	}
+	return nil, status.Errorf(codes.Aborted,
+		"volume %s is held by node %s (mount %s) until %s",
+		volumeID, s.nodeID, s.mountID, s.leaseExpiry.Format(time.RFC3339)), true
 }
 
 func (v *Volume) exclusiveLeaseTTLOrDefault() time.Duration {
@@ -88,137 +124,44 @@ func (v *Volume) exclusiveLeaseTTLOrDefault() time.Duration {
 // or taken over after lease expiry. Idempotent re-acquire by the active holder extends
 // the in-memory lease without changing the generation.
 func (v *Volume) AcquireExclusive(ctx context.Context, nodeID, mountID string) (*pb.ExclusiveHold, error) {
-	ttl := v.exclusiveLeaseTTLOrDefault()
-
-	// Fast path: live hold already exists (idempotent extension or conflict).
-	v.mu.RLock()
-	now := time.Now()
-	v.exclusiveHold.mu.Lock()
-	if v.exclusiveHold.held && now.Before(v.exclusiveHold.leaseExpiry) {
-		if v.exclusiveHold.nodeID == nodeID && v.exclusiveHold.mountID == mountID {
-			v.exclusiveHold.leaseExpiry = now.Add(ttl)
-			hold := v.exclusiveHold.toProtoLocked(v.volumeID)
-			v.exclusiveHold.mu.Unlock()
-			v.mu.RUnlock()
-			return hold, nil
-		}
-		conflict := status.Errorf(codes.Aborted, "volume %s is held by node %s (mount %s) until %s",
-			v.volumeID, v.exclusiveHold.nodeID, v.exclusiveHold.mountID, v.exclusiveHold.leaseExpiry.Format(time.RFC3339))
-		v.exclusiveHold.mu.Unlock()
-		v.mu.RUnlock()
-		return nil, conflict
-	}
-	v.exclusiveHold.mu.Unlock()
-	v.mu.RUnlock()
-
-	if err := v.rejectMutation(); err != nil {
-		return nil, err
-	}
-
-	v.mu.Lock()
-	now = time.Now()
-	v.exclusiveHold.mu.Lock()
-	if v.exclusiveHold.held && now.Before(v.exclusiveHold.leaseExpiry) {
-		if v.exclusiveHold.nodeID == nodeID && v.exclusiveHold.mountID == mountID {
-			v.exclusiveHold.leaseExpiry = now.Add(ttl)
-			hold := v.exclusiveHold.toProtoLocked(v.volumeID)
-			v.exclusiveHold.mu.Unlock()
-			v.mu.Unlock()
-			return hold, nil
-		}
-		conflict := status.Errorf(codes.Aborted, "volume %s is held by node %s (mount %s) until %s",
-			v.volumeID, v.exclusiveHold.nodeID, v.exclusiveHold.mountID, v.exclusiveHold.leaseExpiry.Format(time.RFC3339))
-		v.exclusiveHold.mu.Unlock()
-		v.mu.Unlock()
-		return nil, conflict
-	}
-	nextGeneration := v.exclusiveHold.generation + 1
-	v.exclusiveHold.mu.Unlock()
-
-	row := &pb.ExclusiveHold{
-		VolumeId:   v.volumeID,
-		NodeId:     nodeID,
-		MountId:    mountID,
-		AcquiredAt: timestamppb.New(now),
-		Generation: nextGeneration,
-	}
-	commitSeq, err := v.persistExclusiveHoldLocked(ctx, "AcquireExclusive", row)
-	if err != nil {
-		v.mu.Unlock()
-		return nil, err
-	}
-
-	v.exclusiveHold.mu.Lock()
-	v.exclusiveHold.generation = nextGeneration
-	v.exclusiveHold.held = true
-	v.exclusiveHold.nodeID = nodeID
-	v.exclusiveHold.mountID = mountID
-	v.exclusiveHold.acquiredAt = now
-	v.exclusiveHold.leaseExpiry = now.Add(ttl)
-	hold := v.exclusiveHold.toProtoLocked(v.volumeID)
-	v.exclusiveHold.mu.Unlock()
-
-	waitFn := v.makeWaitFn(commitSeq, v.effective.walDurability)
-	v.mu.Unlock()
-
-	if waitFn != nil {
-		if err := waitFn(ctx); err != nil {
-			return nil, err
-		}
-	}
-	return hold, nil
+	return v.acquireOrRenewExclusive(ctx, "AcquireExclusive", nodeID, mountID, false)
 }
 
 // RenewExclusive renews the lease for the current holder in memory, or establishes a new
 // durable hold generation when no active hold exists or the previous holder's lease has expired.
 func (v *Volume) RenewExclusive(ctx context.Context, nodeID, mountID string) (*pb.ExclusiveHold, error) {
-	ttl := v.exclusiveLeaseTTLOrDefault()
+	return v.acquireOrRenewExclusive(ctx, "RenewExclusive", nodeID, mountID, true)
+}
 
-	// Fast path: renew for current holder or reject while another holder's lease is live.
+func (v *Volume) acquireOrRenewExclusive(
+	ctx context.Context,
+	operationName, nodeID, mountID string,
+	isRenew bool,
+) (*pb.ExclusiveHold, error) {
+	leaseTTL := v.exclusiveLeaseTTLOrDefault()
+
+	// Fast path: extend lease in memory or reject conflict without taking the volume write lock.
 	v.mu.RLock()
-	now := time.Now()
 	v.exclusiveHold.mu.Lock()
-	if v.exclusiveHold.held {
-		if v.exclusiveHold.nodeID == nodeID && v.exclusiveHold.mountID == mountID {
-			v.exclusiveHold.leaseExpiry = now.Add(ttl)
-			hold := v.exclusiveHold.toProtoLocked(v.volumeID)
-			v.exclusiveHold.mu.Unlock()
-			v.mu.RUnlock()
-			return hold, nil
-		}
-		if now.Before(v.exclusiveHold.leaseExpiry) {
-			conflict := status.Errorf(codes.FailedPrecondition, "cannot renew hold for volume %s: held by node %s (mount %s) until %s",
-				v.volumeID, v.exclusiveHold.nodeID, v.exclusiveHold.mountID, v.exclusiveHold.leaseExpiry.Format(time.RFC3339))
-			v.exclusiveHold.mu.Unlock()
-			v.mu.RUnlock()
-			return nil, conflict
-		}
-	}
+	hold, err, resolved := v.exclusiveHold.tryResolveInMemoryLocked(v.volumeID, nodeID, mountID, time.Now(), leaseTTL, isRenew)
 	v.exclusiveHold.mu.Unlock()
 	v.mu.RUnlock()
+	if resolved {
+		return hold, err
+	}
 
 	if err := v.rejectMutation(); err != nil {
 		return nil, err
 	}
 
 	v.mu.Lock()
-	now = time.Now()
+	now := time.Now()
 	v.exclusiveHold.mu.Lock()
-	if v.exclusiveHold.held {
-		if v.exclusiveHold.nodeID == nodeID && v.exclusiveHold.mountID == mountID {
-			v.exclusiveHold.leaseExpiry = now.Add(ttl)
-			hold := v.exclusiveHold.toProtoLocked(v.volumeID)
-			v.exclusiveHold.mu.Unlock()
-			v.mu.Unlock()
-			return hold, nil
-		}
-		if now.Before(v.exclusiveHold.leaseExpiry) {
-			conflict := status.Errorf(codes.FailedPrecondition, "cannot renew hold for volume %s: held by node %s (mount %s) until %s",
-				v.volumeID, v.exclusiveHold.nodeID, v.exclusiveHold.mountID, v.exclusiveHold.leaseExpiry.Format(time.RFC3339))
-			v.exclusiveHold.mu.Unlock()
-			v.mu.Unlock()
-			return nil, conflict
-		}
+	hold, err, resolved = v.exclusiveHold.tryResolveInMemoryLocked(v.volumeID, nodeID, mountID, now, leaseTTL, isRenew)
+	if resolved {
+		v.exclusiveHold.mu.Unlock()
+		v.mu.Unlock()
+		return hold, err
 	}
 	nextGeneration := v.exclusiveHold.generation + 1
 	v.exclusiveHold.mu.Unlock()
@@ -230,7 +173,7 @@ func (v *Volume) RenewExclusive(ctx context.Context, nodeID, mountID string) (*p
 		AcquiredAt: timestamppb.New(now),
 		Generation: nextGeneration,
 	}
-	commitSeq, err := v.persistExclusiveHoldLocked(ctx, "RenewExclusive", row)
+	waitForDurability, err := v.persistExclusiveHoldLocked(ctx, operationName, row)
 	if err != nil {
 		v.mu.Unlock()
 		return nil, err
@@ -242,15 +185,13 @@ func (v *Volume) RenewExclusive(ctx context.Context, nodeID, mountID string) (*p
 	v.exclusiveHold.nodeID = nodeID
 	v.exclusiveHold.mountID = mountID
 	v.exclusiveHold.acquiredAt = now
-	v.exclusiveHold.leaseExpiry = now.Add(ttl)
-	hold := v.exclusiveHold.toProtoLocked(v.volumeID)
+	v.exclusiveHold.leaseExpiry = now.Add(leaseTTL)
+	hold = v.exclusiveHold.toProtoLocked(v.volumeID)
 	v.exclusiveHold.mu.Unlock()
-
-	waitFn := v.makeWaitFn(commitSeq, v.effective.walDurability)
 	v.mu.Unlock()
 
-	if waitFn != nil {
-		if err := waitFn(ctx); err != nil {
+	if waitForDurability != nil {
+		if err := waitForDurability(ctx); err != nil {
 			return nil, err
 		}
 	}
@@ -271,9 +212,8 @@ func (v *Volume) ReleaseExclusive(ctx context.Context, nodeID, mountID string) e
 	}
 
 	v.mu.RLock()
-	now := time.Now()
 	v.exclusiveHold.mu.RLock()
-	shouldRelease := canRelease(now)
+	shouldRelease := canRelease(time.Now())
 	v.exclusiveHold.mu.RUnlock()
 	v.mu.RUnlock()
 	if !shouldRelease {
@@ -285,9 +225,8 @@ func (v *Volume) ReleaseExclusive(ctx context.Context, nodeID, mountID string) e
 	}
 
 	v.mu.Lock()
-	now = time.Now()
 	v.exclusiveHold.mu.RLock()
-	if !canRelease(now) {
+	if !canRelease(time.Now()) {
 		v.exclusiveHold.mu.RUnlock()
 		v.mu.Unlock()
 		return nil
@@ -299,27 +238,19 @@ func (v *Volume) ReleaseExclusive(ctx context.Context, nodeID, mountID string) e
 		VolumeId:   v.volumeID,
 		Generation: generation,
 	}
-	commitSeq, err := v.persistExclusiveHoldLocked(ctx, "ReleaseExclusive", row)
+	waitForDurability, err := v.persistExclusiveHoldLocked(ctx, "ReleaseExclusive", row)
 	if err != nil {
 		v.mu.Unlock()
 		return err
 	}
 
 	v.exclusiveHold.mu.Lock()
-	v.exclusiveHold.held = false
-	v.exclusiveHold.nodeID = ""
-	v.exclusiveHold.mountID = ""
-	v.exclusiveHold.acquiredAt = time.Time{}
-	v.exclusiveHold.leaseExpiry = time.Time{}
+	v.exclusiveHold.clearHolderLocked()
 	v.exclusiveHold.mu.Unlock()
-
-	waitFn := v.makeWaitFn(commitSeq, v.effective.walDurability)
 	v.mu.Unlock()
 
-	if waitFn != nil {
-		if err := waitFn(ctx); err != nil {
-			return err
-		}
+	if waitForDurability != nil {
+		return waitForDurability(ctx)
 	}
 	return nil
 }
@@ -336,46 +267,45 @@ func (v *Volume) GetExclusiveHold() *pb.ExclusiveHold {
 }
 
 // persistExclusiveHoldLocked writes the singleton ExclusiveHold row into the volume's
-// SDS metadata stream. Requires v.mu held for writing.
-func (v *Volume) persistExclusiveHoldLocked(ctx context.Context, opName string, row *pb.ExclusiveHold) (uint64, error) {
-	tx := v.beginTxLocked(opName)
+// SDS metadata stream and returns a wait callback for WAL durability.
+// Requires v.mu held for writing.
+func (v *Volume) persistExclusiveHoldLocked(ctx context.Context, operationName string, row *pb.ExclusiveHold) (func(context.Context) error, error) {
+	tx := v.beginTxLocked(operationName)
 	key := pb.ExclusiveHoldKey(v.volumeID)
 	_, exists, err := v.getSQLiteRowLocked(ctx, tx, ExclusiveHoldTypeName, key)
 	if err != nil {
-		return 0, fmt.Errorf("failed to read exclusive hold row: %w", err)
+		return nil, fmt.Errorf("failed to read exclusive hold row: %w", err)
 	}
 	if exists {
 		if _, err := tx.Update(ctx, row); err != nil {
-			return 0, fmt.Errorf("failed to update exclusive hold row: %w", err)
+			return nil, fmt.Errorf("failed to update exclusive hold row: %w", err)
 		}
 	} else {
 		if _, err := tx.Insert(ctx, row); err != nil {
-			return 0, fmt.Errorf("failed to insert exclusive hold row: %w", err)
+			return nil, fmt.Errorf("failed to insert exclusive hold row: %w", err)
 		}
 	}
-	commitSeq, err := v.commitTxLocked(ctx, tx)
+	commitSequence, err := v.commitTxLocked(ctx, tx)
 	if err != nil {
-		return 0, fmt.Errorf("failed to commit exclusive hold transaction: %w", err)
+		return nil, fmt.Errorf("failed to commit exclusive hold transaction: %w", err)
 	}
-	return commitSeq, nil
+	return v.makeWaitFn(commitSequence, v.effective.walDurability), nil
 }
 
-// readExclusiveHoldRowLocked reads the persisted ExclusiveHold row from the volume's
-// metadata view, returning nil if no row exists. Requires v.mu held.
 func (v *Volume) readExclusiveHoldRowLocked(ctx context.Context) (*pb.ExclusiveHold, error) {
 	if v.metadataView == nil {
 		return nil, nil
 	}
-	msg, ok, err := v.getSQLiteRowLocked(ctx, nil, ExclusiveHoldTypeName, pb.ExclusiveHoldKey(v.volumeID))
+	message, ok, err := v.getSQLiteRowLocked(ctx, nil, ExclusiveHoldTypeName, pb.ExclusiveHoldKey(v.volumeID))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read exclusive hold state: %w", err)
 	}
-	if !ok || msg == nil {
+	if !ok || message == nil {
 		return nil, nil
 	}
-	row, ok := msg.(*pb.ExclusiveHold)
+	row, ok := message.(*pb.ExclusiveHold)
 	if !ok {
-		return nil, fmt.Errorf("unexpected exclusive hold row type %T", msg)
+		return nil, fmt.Errorf("unexpected exclusive hold row type %T", message)
 	}
 	return proto.CloneOf(row), nil
 }
@@ -383,7 +313,6 @@ func (v *Volume) readExclusiveHoldRowLocked(ctx context.Context) (*pb.ExclusiveH
 // loadExclusiveHoldLocked populates the volume's in-memory exclusive hold state from
 // the persisted SDS row. When a hold is active on open, it receives one full lease
 // window from now so the existing holder can renew before any takeover.
-// Requires v.mu held for writing.
 func (v *Volume) loadExclusiveHoldLocked(ctx context.Context) error {
 	row, err := v.readExclusiveHoldRowLocked(ctx)
 	if err != nil {
@@ -397,51 +326,84 @@ func (v *Volume) loadExclusiveHoldLocked(ctx context.Context) error {
 		v.exclusiveHold.resetLocked()
 		return nil
 	}
-
 	v.exclusiveHold.generation = row.GetGeneration()
-	if row.GetNodeId() != "" {
-		v.exclusiveHold.held = true
-		v.exclusiveHold.nodeID = row.GetNodeId()
-		v.exclusiveHold.mountID = row.GetMountId()
-		if row.GetAcquiredAt() != nil {
-			v.exclusiveHold.acquiredAt = row.GetAcquiredAt().AsTime()
-		} else {
-			v.exclusiveHold.acquiredAt = time.Time{}
-		}
-		v.exclusiveHold.leaseExpiry = time.Now().Add(v.exclusiveLeaseTTLOrDefault())
+	if row.GetNodeId() == "" {
+		v.exclusiveHold.clearHolderLocked()
+		return nil
+	}
+	v.exclusiveHold.held = true
+	v.exclusiveHold.nodeID = row.GetNodeId()
+	v.exclusiveHold.mountID = row.GetMountId()
+	if row.GetAcquiredAt() != nil {
+		v.exclusiveHold.acquiredAt = row.GetAcquiredAt().AsTime()
 	} else {
-		v.exclusiveHold.held = false
-		v.exclusiveHold.nodeID = ""
-		v.exclusiveHold.mountID = ""
 		v.exclusiveHold.acquiredAt = time.Time{}
-		v.exclusiveHold.leaseExpiry = time.Time{}
+	}
+	v.exclusiveHold.leaseExpiry = time.Now().Add(v.exclusiveLeaseTTLOrDefault())
+	return nil
+}
+
+// preserveExclusiveHoldInIndexLocked copies preservedHold into restoredIndex so
+// RestoreSnapshot never rewinds the hold generation or resurrects an older holder.
+func (v *Volume) preserveExclusiveHoldInIndexLocked(ctx context.Context, restoredIndex sds.LocalIndex, sequence uint64, preservedHold *pb.ExclusiveHold) error {
+	if preservedHold == nil {
+		return nil
+	}
+	definition, _, ok := restoredIndex.Registry().LookupByName(ExclusiveHoldTypeName)
+	if !ok || definition == nil {
+		return nil
+	}
+	holdClone := proto.CloneOf(preservedHold)
+	keyBytes, valueBytes, err := sds.SplitKeyAndNonKey(holdClone, definition.GetKeyFields())
+	if err != nil {
+		return fmt.Errorf("failed to split exclusive hold row: %w", err)
+	}
+	holdKey := sds.NewKeyFromBytes(keyBytes)
+	_, exists, err := restoredIndex.Get(ctx, ExclusiveHoldTypeName, holdKey)
+	if err != nil {
+		return fmt.Errorf("failed to read exclusive hold row from restored index: %w", err)
+	}
+	operation := sds.OpCreate
+	if exists {
+		operation = sds.OpUpdate
+	}
+	if err := restoredIndex.ApplyBatch(ctx, []sds.Change{{
+		Seq:      sequence,
+		TypeName: ExclusiveHoldTypeName,
+		TypeID:   definition.GetId(),
+		Op:       operation,
+		Key:      holdKey,
+		RawKey:   keyBytes,
+		RawVal:   valueBytes,
+		Row:      holdClone,
+	}}); err != nil {
+		return fmt.Errorf("failed to preserve exclusive hold in restored index: %w", err)
 	}
 	return nil
 }
 
 // clearExclusiveHoldRowsLocked removes any ExclusiveHold rows inherited from a source
 // volume's snapshot when initializing a new volume via InitFromSnapshot.
-// Requires v.mu held for writing.
 func (v *Volume) clearExclusiveHoldRowsLocked(ctx context.Context, index sds.LocalIndex) error {
 	if index == nil {
 		return nil
 	}
-	def, _, ok := index.Registry().LookupByName(ExclusiveHoldTypeName)
-	if !ok || def == nil {
+	definition, _, ok := index.Registry().LookupByName(ExclusiveHoldTypeName)
+	if !ok || definition == nil {
 		return nil
 	}
 	var deletions []sds.Change
-	for msg, err := range index.Scan(ctx, ExclusiveHoldTypeName, nil) {
+	for message, err := range index.Scan(ctx, ExclusiveHoldTypeName, nil) {
 		if err != nil {
 			return fmt.Errorf("failed to scan exclusive hold rows during snapshot init: %w", err)
 		}
-		keyBytes, _, err := sds.SplitKeyAndNonKey(msg, def.GetKeyFields())
+		keyBytes, _, err := sds.SplitKeyAndNonKey(message, definition.GetKeyFields())
 		if err != nil {
 			return fmt.Errorf("failed to split exclusive hold key during snapshot init: %w", err)
 		}
 		deletions = append(deletions, sds.Change{
 			Seq:      0,
-			TypeID:   def.GetId(),
+			TypeID:   definition.GetId(),
 			TypeName: ExclusiveHoldTypeName,
 			Op:       sds.OpDelete,
 			Key:      sds.NewKeyFromBytes(keyBytes),

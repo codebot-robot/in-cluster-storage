@@ -6493,8 +6493,8 @@ func (v *Volume) rebuildRestoreSnapshot(ctx context.Context, oldIdx sds.LocalInd
 			}
 		}
 		if preservedHold == nil {
-			if msg, ok, hErr := oldIdx.Get(ctx, ExclusiveHoldTypeName, pb.ExclusiveHoldKey(v.volumeID)); hErr == nil && ok && msg != nil {
-				if holdRow, ok := msg.(*pb.ExclusiveHold); ok && holdRow != nil {
+			if message, ok, holdError := oldIdx.Get(ctx, ExclusiveHoldTypeName, pb.ExclusiveHoldKey(v.volumeID)); holdError == nil && ok && message != nil {
+				if holdRow, ok := message.(*pb.ExclusiveHold); ok && holdRow != nil {
 					preservedHold = proto.CloneOf(holdRow)
 				}
 			}
@@ -6562,46 +6562,11 @@ func (v *Volume) rebuildRestoreSnapshot(ctx context.Context, oldIdx sds.LocalInd
 		}
 		return nil, err
 	}
-	if preservedHold != nil {
-		if def, _, ok := restoredIdx.Registry().LookupByName(ExclusiveHoldTypeName); ok && def != nil {
-			holdClone := proto.CloneOf(preservedHold)
-			keyBytes, valBytes, err := sds.SplitKeyAndNonKey(holdClone, def.GetKeyFields())
-			if err != nil {
-				if closeErr := restoredIdx.Close(); closeErr != nil {
-					return nil, fmt.Errorf("failed to split exclusive hold row (%v) and close failed: %w", err, closeErr)
-				}
-				return nil, fmt.Errorf("failed to split exclusive hold row: %w", err)
-			}
-			holdKey := sds.NewKeyFromBytes(keyBytes)
-			_, exists, getErr := restoredIdx.Get(ctx, ExclusiveHoldTypeName, holdKey)
-			if getErr != nil {
-				if closeErr := restoredIdx.Close(); closeErr != nil {
-					return nil, fmt.Errorf("failed to read exclusive hold row (%v) and close failed: %w", getErr, closeErr)
-				}
-				return nil, fmt.Errorf("failed to read exclusive hold row from restored index: %w", getErr)
-			}
-			op := sds.OpCreate
-			if exists {
-				op = sds.OpUpdate
-			}
-			if err := restoredIdx.ApplyBatch(ctx, []sds.Change{
-				{
-					Seq:      seq,
-					TypeName: ExclusiveHoldTypeName,
-					TypeID:   def.GetId(),
-					Op:       op,
-					Key:      holdKey,
-					RawKey:   keyBytes,
-					RawVal:   valBytes,
-					Row:      holdClone,
-				},
-			}); err != nil {
-				if closeErr := restoredIdx.Close(); closeErr != nil {
-					return nil, fmt.Errorf("failed to preserve exclusive hold (%v) and close failed: %w", err, closeErr)
-				}
-				return nil, fmt.Errorf("failed to preserve exclusive hold in restored index: %w", err)
-			}
+	if err := v.preserveExclusiveHoldInIndexLocked(ctx, restoredIdx, seq, preservedHold); err != nil {
+		if closeError := restoredIdx.Close(); closeError != nil {
+			return nil, fmt.Errorf("%v (and close failed: %w)", err, closeError)
 		}
+		return nil, err
 	}
 	return restoredIdx, nil
 }
@@ -8028,8 +7993,8 @@ func (v *Volume) InitFromSnapshot(ctx context.Context, sourceVolumeID, snapshotN
 	}
 
 	if err := v.clearExclusiveHoldRowsLocked(ctx, restoredIndex); err != nil {
-		if closeErr := restoredIndex.Close(); closeErr != nil {
-			return fmt.Errorf("failed to clear exclusive hold rows (%v) and close failed: %w", err, closeErr)
+		if closeError := restoredIndex.Close(); closeError != nil {
+			return fmt.Errorf("failed to clear exclusive hold rows (%v) and close failed: %w", err, closeError)
 		}
 		return err
 	}

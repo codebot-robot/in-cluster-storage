@@ -7207,7 +7207,7 @@ func TestExclusiveHold_LeaseExpiry(t *testing.T) {
 	volumeID := "test-expiry-vol"
 
 	// Node 1 acquires hold
-	acqResp1, err := server.AcquireExclusive(ctx, &pb.AcquireExclusiveRequest{
+	firstAcquire, err := server.AcquireExclusive(ctx, &pb.AcquireExclusiveRequest{
 		VolumeId: volumeID,
 		NodeId:   "node-1",
 		MountId:  "/mnt/target1",
@@ -7215,8 +7215,8 @@ func TestExclusiveHold_LeaseExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AcquireExclusive failed: %v", err)
 	}
-	if acqResp1.GetHold().GetGeneration() != 1 {
-		t.Fatalf("Expected initial generation 1, got %d", acqResp1.GetHold().GetGeneration())
+	if firstAcquire.GetHold().GetGeneration() != 1 {
+		t.Fatalf("Expected initial generation 1, got %d", firstAcquire.GetHold().GetGeneration())
 	}
 
 	// Node 2 rejected immediately
