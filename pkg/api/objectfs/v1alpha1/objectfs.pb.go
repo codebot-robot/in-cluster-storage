@@ -750,21 +750,22 @@ func (x *GetAttrResponse) GetError() int32 {
 }
 
 type SetAttrRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	VolumeId      string                 `protobuf:"bytes,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
-	Inode         uint64                 `protobuf:"varint,2,opt,name=inode,proto3" json:"inode,omitempty"`
-	Mode          *uint32                `protobuf:"varint,3,opt,name=mode,proto3,oneof" json:"mode,omitempty"`
-	Uid           *uint32                `protobuf:"varint,4,opt,name=uid,proto3,oneof" json:"uid,omitempty"`
-	Gid           *uint32                `protobuf:"varint,5,opt,name=gid,proto3,oneof" json:"gid,omitempty"`
-	Size          *int64                 `protobuf:"varint,6,opt,name=size,proto3,oneof" json:"size,omitempty"`
-	Atime         *timestamppb.Timestamp `protobuf:"bytes,7,opt,name=atime,proto3" json:"atime,omitempty"`
-	AtimeNow      bool                   `protobuf:"varint,8,opt,name=atime_now,json=atimeNow,proto3" json:"atime_now,omitempty"`
-	Mtime         *timestamppb.Timestamp `protobuf:"bytes,9,opt,name=mtime,proto3" json:"mtime,omitempty"`
-	MtimeNow      bool                   `protobuf:"varint,10,opt,name=mtime_now,json=mtimeNow,proto3" json:"mtime_now,omitempty"`
-	Ctime         *timestamppb.Timestamp `protobuf:"bytes,11,opt,name=ctime,proto3" json:"ctime,omitempty"`
-	CtimeNow      bool                   `protobuf:"varint,12,opt,name=ctime_now,json=ctimeNow,proto3" json:"ctime_now,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	VolumeId       string                 `protobuf:"bytes,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
+	Inode          uint64                 `protobuf:"varint,2,opt,name=inode,proto3" json:"inode,omitempty"`
+	Mode           *uint32                `protobuf:"varint,3,opt,name=mode,proto3,oneof" json:"mode,omitempty"`
+	Uid            *uint32                `protobuf:"varint,4,opt,name=uid,proto3,oneof" json:"uid,omitempty"`
+	Gid            *uint32                `protobuf:"varint,5,opt,name=gid,proto3,oneof" json:"gid,omitempty"`
+	Size           *int64                 `protobuf:"varint,6,opt,name=size,proto3,oneof" json:"size,omitempty"`
+	Atime          *timestamppb.Timestamp `protobuf:"bytes,7,opt,name=atime,proto3" json:"atime,omitempty"`
+	AtimeNow       bool                   `protobuf:"varint,8,opt,name=atime_now,json=atimeNow,proto3" json:"atime_now,omitempty"`
+	Mtime          *timestamppb.Timestamp `protobuf:"bytes,9,opt,name=mtime,proto3" json:"mtime,omitempty"`
+	MtimeNow       bool                   `protobuf:"varint,10,opt,name=mtime_now,json=mtimeNow,proto3" json:"mtime_now,omitempty"`
+	Ctime          *timestamppb.Timestamp `protobuf:"bytes,11,opt,name=ctime,proto3" json:"ctime,omitempty"`
+	CtimeNow       bool                   `protobuf:"varint,12,opt,name=ctime_now,json=ctimeNow,proto3" json:"ctime_now,omitempty"`
+	HoldGeneration uint64                 `protobuf:"varint,13,opt,name=hold_generation,json=holdGeneration,proto3" json:"hold_generation,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *SetAttrRequest) Reset() {
@@ -879,6 +880,13 @@ func (x *SetAttrRequest) GetCtimeNow() bool {
 		return x.CtimeNow
 	}
 	return false
+}
+
+func (x *SetAttrRequest) GetHoldGeneration() uint64 {
+	if x != nil {
+		return x.HoldGeneration
+	}
+	return 0
 }
 
 type SetAttrResponse struct {
@@ -1158,9 +1166,10 @@ type MkdirRequest struct {
 	Uid         uint32                 `protobuf:"varint,5,opt,name=uid,proto3" json:"uid,omitempty"`
 	Gid         uint32                 `protobuf:"varint,6,opt,name=gid,proto3" json:"gid,omitempty"`
 	// Idempotency key chosen by the caller; a repeat of the same request carries the same key; empty means none.
-	RequestId     []byte `protobuf:"bytes,7,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	RequestId      []byte `protobuf:"bytes,7,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	HoldGeneration uint64 `protobuf:"varint,8,opt,name=hold_generation,json=holdGeneration,proto3" json:"hold_generation,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *MkdirRequest) Reset() {
@@ -1242,6 +1251,13 @@ func (x *MkdirRequest) GetRequestId() []byte {
 	return nil
 }
 
+func (x *MkdirRequest) GetHoldGeneration() uint64 {
+	if x != nil {
+		return x.HoldGeneration
+	}
+	return 0
+}
+
 type MkdirResponse struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	Attr           *EntryAttr             `protobuf:"bytes,1,opt,name=attr,proto3" json:"attr,omitempty"`
@@ -1319,9 +1335,10 @@ type CreateFileRequest struct {
 	// Truncate an existing regular file when the name already exists (corresponds to O_TRUNC).
 	Truncate bool `protobuf:"varint,11,opt,name=truncate,proto3" json:"truncate,omitempty"`
 	// When true, create the node without allocating an open file handle (used by mknod).
-	NoHandle      bool `protobuf:"varint,12,opt,name=no_handle,json=noHandle,proto3" json:"no_handle,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	NoHandle       bool   `protobuf:"varint,12,opt,name=no_handle,json=noHandle,proto3" json:"no_handle,omitempty"`
+	HoldGeneration uint64 `protobuf:"varint,13,opt,name=hold_generation,json=holdGeneration,proto3" json:"hold_generation,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *CreateFileRequest) Reset() {
@@ -1436,6 +1453,13 @@ func (x *CreateFileRequest) GetNoHandle() bool {
 		return x.NoHandle
 	}
 	return false
+}
+
+func (x *CreateFileRequest) GetHoldGeneration() uint64 {
+	if x != nil {
+		return x.HoldGeneration
+	}
+	return 0
 }
 
 type CreateFileResponse struct {
@@ -1651,14 +1675,15 @@ func (x *ReadFileResponse) GetError() int32 {
 }
 
 type WriteFileRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	VolumeId      string                 `protobuf:"bytes,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
-	Inode         uint64                 `protobuf:"varint,2,opt,name=inode,proto3" json:"inode,omitempty"`
-	Offset        int64                  `protobuf:"varint,3,opt,name=offset,proto3" json:"offset,omitempty"`
-	Data          []byte                 `protobuf:"bytes,4,opt,name=data,proto3" json:"data,omitempty"`
-	WriteMode     WriteMode              `protobuf:"varint,5,opt,name=write_mode,json=writeMode,proto3,enum=objectfs.v1alpha1.WriteMode" json:"write_mode,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	VolumeId       string                 `protobuf:"bytes,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
+	Inode          uint64                 `protobuf:"varint,2,opt,name=inode,proto3" json:"inode,omitempty"`
+	Offset         int64                  `protobuf:"varint,3,opt,name=offset,proto3" json:"offset,omitempty"`
+	Data           []byte                 `protobuf:"bytes,4,opt,name=data,proto3" json:"data,omitempty"`
+	WriteMode      WriteMode              `protobuf:"varint,5,opt,name=write_mode,json=writeMode,proto3,enum=objectfs.v1alpha1.WriteMode" json:"write_mode,omitempty"`
+	HoldGeneration uint64                 `protobuf:"varint,6,opt,name=hold_generation,json=holdGeneration,proto3" json:"hold_generation,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *WriteFileRequest) Reset() {
@@ -1724,6 +1749,13 @@ func (x *WriteFileRequest) GetWriteMode() WriteMode {
 		return x.WriteMode
 	}
 	return WriteMode_WRITE_MODE_UNSPECIFIED
+}
+
+func (x *WriteFileRequest) GetHoldGeneration() uint64 {
+	if x != nil {
+		return x.HoldGeneration
+	}
+	return 0
 }
 
 type WriteFileResponse struct {
@@ -1818,9 +1850,10 @@ type TruncateFileRequest struct {
 	// When true, only extend the file if its current size is smaller than size;
 	// if the file is already at least size bytes, leave it untouched and return
 	// its current attributes.
-	GrowOnly      bool `protobuf:"varint,4,opt,name=grow_only,json=growOnly,proto3" json:"grow_only,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	GrowOnly       bool   `protobuf:"varint,4,opt,name=grow_only,json=growOnly,proto3" json:"grow_only,omitempty"`
+	HoldGeneration uint64 `protobuf:"varint,5,opt,name=hold_generation,json=holdGeneration,proto3" json:"hold_generation,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *TruncateFileRequest) Reset() {
@@ -1879,6 +1912,13 @@ func (x *TruncateFileRequest) GetGrowOnly() bool {
 		return x.GrowOnly
 	}
 	return false
+}
+
+func (x *TruncateFileRequest) GetHoldGeneration() uint64 {
+	if x != nil {
+		return x.HoldGeneration
+	}
+	return 0
 }
 
 type TruncateFileResponse struct {
@@ -1942,14 +1982,15 @@ func (x *TruncateFileResponse) GetStreamPosition() uint64 {
 }
 
 type PunchHoleRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	VolumeId      string                 `protobuf:"bytes,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
-	Inode         uint64                 `protobuf:"varint,2,opt,name=inode,proto3" json:"inode,omitempty"`
-	Offset        int64                  `protobuf:"varint,3,opt,name=offset,proto3" json:"offset,omitempty"`
-	Length        int64                  `protobuf:"varint,4,opt,name=length,proto3" json:"length,omitempty"`
-	KeepSize      bool                   `protobuf:"varint,5,opt,name=keep_size,json=keepSize,proto3" json:"keep_size,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	VolumeId       string                 `protobuf:"bytes,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
+	Inode          uint64                 `protobuf:"varint,2,opt,name=inode,proto3" json:"inode,omitempty"`
+	Offset         int64                  `protobuf:"varint,3,opt,name=offset,proto3" json:"offset,omitempty"`
+	Length         int64                  `protobuf:"varint,4,opt,name=length,proto3" json:"length,omitempty"`
+	KeepSize       bool                   `protobuf:"varint,5,opt,name=keep_size,json=keepSize,proto3" json:"keep_size,omitempty"`
+	HoldGeneration uint64                 `protobuf:"varint,6,opt,name=hold_generation,json=holdGeneration,proto3" json:"hold_generation,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *PunchHoleRequest) Reset() {
@@ -2015,6 +2056,13 @@ func (x *PunchHoleRequest) GetKeepSize() bool {
 		return x.KeepSize
 	}
 	return false
+}
+
+func (x *PunchHoleRequest) GetHoldGeneration() uint64 {
+	if x != nil {
+		return x.HoldGeneration
+	}
+	return 0
 }
 
 type PunchHoleResponse struct {
@@ -2083,9 +2131,10 @@ type UnlinkRequest struct {
 	ParentInode uint64                 `protobuf:"varint,2,opt,name=parent_inode,json=parentInode,proto3" json:"parent_inode,omitempty"`
 	Name        string                 `protobuf:"bytes,3,opt,name=name,proto3" json:"name,omitempty"`
 	// Idempotency key chosen by the caller; a repeat of the same request carries the same key; empty means none.
-	RequestId     []byte `protobuf:"bytes,4,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	RequestId      []byte `protobuf:"bytes,4,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	HoldGeneration uint64 `protobuf:"varint,5,opt,name=hold_generation,json=holdGeneration,proto3" json:"hold_generation,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *UnlinkRequest) Reset() {
@@ -2144,6 +2193,13 @@ func (x *UnlinkRequest) GetRequestId() []byte {
 		return x.RequestId
 	}
 	return nil
+}
+
+func (x *UnlinkRequest) GetHoldGeneration() uint64 {
+	if x != nil {
+		return x.HoldGeneration
+	}
+	return 0
 }
 
 type UnlinkResponse struct {
@@ -2212,9 +2268,10 @@ type RmdirRequest struct {
 	ParentInode uint64                 `protobuf:"varint,2,opt,name=parent_inode,json=parentInode,proto3" json:"parent_inode,omitempty"`
 	Name        string                 `protobuf:"bytes,3,opt,name=name,proto3" json:"name,omitempty"`
 	// Idempotency key chosen by the caller; a repeat of the same request carries the same key; empty means none.
-	RequestId     []byte `protobuf:"bytes,4,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	RequestId      []byte `protobuf:"bytes,4,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	HoldGeneration uint64 `protobuf:"varint,5,opt,name=hold_generation,json=holdGeneration,proto3" json:"hold_generation,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *RmdirRequest) Reset() {
@@ -2273,6 +2330,13 @@ func (x *RmdirRequest) GetRequestId() []byte {
 		return x.RequestId
 	}
 	return nil
+}
+
+func (x *RmdirRequest) GetHoldGeneration() uint64 {
+	if x != nil {
+		return x.HoldGeneration
+	}
+	return 0
 }
 
 type RmdirResponse struct {
@@ -2343,9 +2407,10 @@ type RenameRequest struct {
 	NewParentInode uint64                 `protobuf:"varint,4,opt,name=new_parent_inode,json=newParentInode,proto3" json:"new_parent_inode,omitempty"`
 	NewName        string                 `protobuf:"bytes,5,opt,name=new_name,json=newName,proto3" json:"new_name,omitempty"`
 	// Idempotency key chosen by the caller; a repeat of the same request carries the same key; empty means none.
-	RequestId     []byte `protobuf:"bytes,6,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	RequestId      []byte `protobuf:"bytes,6,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	HoldGeneration uint64 `protobuf:"varint,7,opt,name=hold_generation,json=holdGeneration,proto3" json:"hold_generation,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *RenameRequest) Reset() {
@@ -2420,6 +2485,13 @@ func (x *RenameRequest) GetRequestId() []byte {
 	return nil
 }
 
+func (x *RenameRequest) GetHoldGeneration() uint64 {
+	if x != nil {
+		return x.HoldGeneration
+	}
+	return 0
+}
+
 type RenameResponse struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	Attr           *EntryAttr             `protobuf:"bytes,1,opt,name=attr,proto3" json:"attr,omitempty"`
@@ -2481,14 +2553,15 @@ func (x *RenameResponse) GetStreamPosition() uint64 {
 }
 
 type FsyncRequest struct {
-	state         protoimpl.MessageState   `protogen:"open.v1"`
-	VolumeId      string                   `protobuf:"bytes,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
-	Inode         uint64                   `protobuf:"varint,2,opt,name=inode,proto3" json:"inode,omitempty"`
-	Blocking      bool                     `protobuf:"varint,3,opt,name=blocking,proto3" json:"blocking,omitempty"`
-	StagingEpoch  int64                    `protobuf:"varint,4,opt,name=staging_epoch,json=stagingEpoch,proto3" json:"staging_epoch,omitempty"`
-	Trigger       FsyncRequest_SyncTrigger `protobuf:"varint,5,opt,name=trigger,proto3,enum=objectfs.v1alpha1.FsyncRequest_SyncTrigger" json:"trigger,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState   `protogen:"open.v1"`
+	VolumeId       string                   `protobuf:"bytes,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
+	Inode          uint64                   `protobuf:"varint,2,opt,name=inode,proto3" json:"inode,omitempty"`
+	Blocking       bool                     `protobuf:"varint,3,opt,name=blocking,proto3" json:"blocking,omitempty"`
+	StagingEpoch   int64                    `protobuf:"varint,4,opt,name=staging_epoch,json=stagingEpoch,proto3" json:"staging_epoch,omitempty"`
+	Trigger        FsyncRequest_SyncTrigger `protobuf:"varint,5,opt,name=trigger,proto3,enum=objectfs.v1alpha1.FsyncRequest_SyncTrigger" json:"trigger,omitempty"`
+	HoldGeneration uint64                   `protobuf:"varint,6,opt,name=hold_generation,json=holdGeneration,proto3" json:"hold_generation,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *FsyncRequest) Reset() {
@@ -2554,6 +2627,13 @@ func (x *FsyncRequest) GetTrigger() FsyncRequest_SyncTrigger {
 		return x.Trigger
 	}
 	return FsyncRequest_SYNC_TRIGGER_UNSPECIFIED
+}
+
+func (x *FsyncRequest) GetHoldGeneration() uint64 {
+	if x != nil {
+		return x.HoldGeneration
+	}
+	return 0
 }
 
 type FsyncResponse struct {
@@ -2801,9 +2881,10 @@ type SymlinkRequest struct {
 	Uid         uint32                 `protobuf:"varint,5,opt,name=uid,proto3" json:"uid,omitempty"`
 	Gid         uint32                 `protobuf:"varint,6,opt,name=gid,proto3" json:"gid,omitempty"`
 	// Idempotency key chosen by the caller; a repeat of the same request carries the same key; empty means none.
-	RequestId     []byte `protobuf:"bytes,7,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	RequestId      []byte `protobuf:"bytes,7,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	HoldGeneration uint64 `protobuf:"varint,8,opt,name=hold_generation,json=holdGeneration,proto3" json:"hold_generation,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *SymlinkRequest) Reset() {
@@ -2883,6 +2964,13 @@ func (x *SymlinkRequest) GetRequestId() []byte {
 		return x.RequestId
 	}
 	return nil
+}
+
+func (x *SymlinkRequest) GetHoldGeneration() uint64 {
+	if x != nil {
+		return x.HoldGeneration
+	}
+	return 0
 }
 
 type SymlinkResponse struct {
@@ -3056,9 +3144,10 @@ type LinkRequest struct {
 	NewParentInode uint64                 `protobuf:"varint,3,opt,name=new_parent_inode,json=newParentInode,proto3" json:"new_parent_inode,omitempty"`
 	NewName        string                 `protobuf:"bytes,4,opt,name=new_name,json=newName,proto3" json:"new_name,omitempty"`
 	// Idempotency key chosen by the caller; a repeat of the same request carries the same key; empty means none.
-	RequestId     []byte `protobuf:"bytes,5,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	RequestId      []byte `protobuf:"bytes,5,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	HoldGeneration uint64 `protobuf:"varint,6,opt,name=hold_generation,json=holdGeneration,proto3" json:"hold_generation,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *LinkRequest) Reset() {
@@ -3124,6 +3213,13 @@ func (x *LinkRequest) GetRequestId() []byte {
 		return x.RequestId
 	}
 	return nil
+}
+
+func (x *LinkRequest) GetHoldGeneration() uint64 {
+	if x != nil {
+		return x.HoldGeneration
+	}
+	return 0
 }
 
 type LinkResponse struct {
@@ -3538,9 +3634,10 @@ type SetXAttrRequest struct {
 	Value    []byte                 `protobuf:"bytes,4,opt,name=value,proto3" json:"value,omitempty"`
 	Flags    SetXAttrRequest_Flags  `protobuf:"varint,5,opt,name=flags,proto3,enum=objectfs.v1alpha1.SetXAttrRequest_Flags" json:"flags,omitempty"`
 	// Idempotency key chosen by the caller; a repeat of the same request carries the same key; empty means none.
-	RequestId     []byte `protobuf:"bytes,6,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	RequestId      []byte `protobuf:"bytes,6,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	HoldGeneration uint64 `protobuf:"varint,7,opt,name=hold_generation,json=holdGeneration,proto3" json:"hold_generation,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *SetXAttrRequest) Reset() {
@@ -3613,6 +3710,13 @@ func (x *SetXAttrRequest) GetRequestId() []byte {
 		return x.RequestId
 	}
 	return nil
+}
+
+func (x *SetXAttrRequest) GetHoldGeneration() uint64 {
+	if x != nil {
+		return x.HoldGeneration
+	}
+	return 0
 }
 
 type SetXAttrResponse struct {
@@ -3769,9 +3873,10 @@ type RemoveXAttrRequest struct {
 	Inode    uint64                 `protobuf:"varint,2,opt,name=inode,proto3" json:"inode,omitempty"`
 	Name     string                 `protobuf:"bytes,3,opt,name=name,proto3" json:"name,omitempty"`
 	// Idempotency key chosen by the caller; a repeat of the same request carries the same key; empty means none.
-	RequestId     []byte `protobuf:"bytes,4,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	RequestId      []byte `protobuf:"bytes,4,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	HoldGeneration uint64 `protobuf:"varint,5,opt,name=hold_generation,json=holdGeneration,proto3" json:"hold_generation,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *RemoveXAttrRequest) Reset() {
@@ -3830,6 +3935,13 @@ func (x *RemoveXAttrRequest) GetRequestId() []byte {
 		return x.RequestId
 	}
 	return nil
+}
+
+func (x *RemoveXAttrRequest) GetHoldGeneration() uint64 {
+	if x != nil {
+		return x.HoldGeneration
+	}
+	return 0
 }
 
 type RemoveXAttrResponse struct {
@@ -5734,12 +5846,13 @@ func (x *AcquireExclusiveResponse) GetHold() *ExclusiveHold {
 }
 
 type RenewExclusiveRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	VolumeId      string                 `protobuf:"bytes,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
-	NodeId        string                 `protobuf:"bytes,2,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	MountId       string                 `protobuf:"bytes,3,opt,name=mount_id,json=mountId,proto3" json:"mount_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	VolumeId       string                 `protobuf:"bytes,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
+	NodeId         string                 `protobuf:"bytes,2,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	MountId        string                 `protobuf:"bytes,3,opt,name=mount_id,json=mountId,proto3" json:"mount_id,omitempty"`
+	HoldGeneration uint64                 `protobuf:"varint,4,opt,name=hold_generation,json=holdGeneration,proto3" json:"hold_generation,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *RenewExclusiveRequest) Reset() {
@@ -5793,6 +5906,13 @@ func (x *RenewExclusiveRequest) GetMountId() string {
 	return ""
 }
 
+func (x *RenewExclusiveRequest) GetHoldGeneration() uint64 {
+	if x != nil {
+		return x.HoldGeneration
+	}
+	return 0
+}
+
 type RenewExclusiveResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Hold          *ExclusiveHold         `protobuf:"bytes,1,opt,name=hold,proto3" json:"hold,omitempty"`
@@ -5838,12 +5958,13 @@ func (x *RenewExclusiveResponse) GetHold() *ExclusiveHold {
 }
 
 type ReleaseExclusiveRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	VolumeId      string                 `protobuf:"bytes,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
-	NodeId        string                 `protobuf:"bytes,2,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	MountId       string                 `protobuf:"bytes,3,opt,name=mount_id,json=mountId,proto3" json:"mount_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	VolumeId       string                 `protobuf:"bytes,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
+	NodeId         string                 `protobuf:"bytes,2,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	MountId        string                 `protobuf:"bytes,3,opt,name=mount_id,json=mountId,proto3" json:"mount_id,omitempty"`
+	HoldGeneration uint64                 `protobuf:"varint,4,opt,name=hold_generation,json=holdGeneration,proto3" json:"hold_generation,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *ReleaseExclusiveRequest) Reset() {
@@ -5895,6 +6016,13 @@ func (x *ReleaseExclusiveRequest) GetMountId() string {
 		return x.MountId
 	}
 	return ""
+}
+
+func (x *ReleaseExclusiveRequest) GetHoldGeneration() uint64 {
+	if x != nil {
+		return x.HoldGeneration
+	}
+	return 0
 }
 
 type ReleaseExclusiveResponse struct {
@@ -6761,7 +6889,7 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x05inode\x18\x02 \x01(\x04R\x05inode\"Y\n" +
 	"\x0fGetAttrResponse\x120\n" +
 	"\x04attr\x18\x01 \x01(\v2\x1c.objectfs.v1alpha1.EntryAttrR\x04attr\x12\x14\n" +
-	"\x05error\x18\x02 \x01(\x05R\x05error\"\xb2\x03\n" +
+	"\x05error\x18\x02 \x01(\x05R\x05error\"\xdb\x03\n" +
 	"\x0eSetAttrRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x14\n" +
 	"\x05inode\x18\x02 \x01(\x04R\x05inode\x12\x17\n" +
@@ -6775,7 +6903,8 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\tmtime_now\x18\n" +
 	" \x01(\bR\bmtimeNow\x120\n" +
 	"\x05ctime\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\x05ctime\x12\x1b\n" +
-	"\tctime_now\x18\f \x01(\bR\bctimeNowB\a\n" +
+	"\tctime_now\x18\f \x01(\bR\bctimeNow\x12'\n" +
+	"\x0fhold_generation\x18\r \x01(\x04R\x0eholdGenerationB\a\n" +
 	"\x05_modeB\x06\n" +
 	"\x04_uidB\x06\n" +
 	"\x04_gidB\a\n" +
@@ -6795,7 +6924,7 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x05inode\x18\x02 \x01(\x04R\x05inode\"_\n" +
 	"\x0fReadDirResponse\x126\n" +
 	"\aentries\x18\x01 \x03(\v2\x1c.objectfs.v1alpha1.EntryAttrR\aentries\x12\x14\n" +
-	"\x05error\x18\x02 \x01(\x05R\x05error\"\xb9\x01\n" +
+	"\x05error\x18\x02 \x01(\x05R\x05error\"\xe2\x01\n" +
 	"\fMkdirRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12!\n" +
 	"\fparent_inode\x18\x02 \x01(\x04R\vparentInode\x12\x12\n" +
@@ -6804,11 +6933,12 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x03uid\x18\x05 \x01(\rR\x03uid\x12\x10\n" +
 	"\x03gid\x18\x06 \x01(\rR\x03gid\x12\x1d\n" +
 	"\n" +
-	"request_id\x18\a \x01(\fR\trequestId\"\x80\x01\n" +
+	"request_id\x18\a \x01(\fR\trequestId\x12'\n" +
+	"\x0fhold_generation\x18\b \x01(\x04R\x0eholdGeneration\"\x80\x01\n" +
 	"\rMkdirResponse\x120\n" +
 	"\x04attr\x18\x01 \x01(\v2\x1c.objectfs.v1alpha1.EntryAttrR\x04attr\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\x05R\x05error\x12'\n" +
-	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\"\xd2\x02\n" +
+	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\"\xfb\x02\n" +
 	"\x11CreateFileRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12!\n" +
 	"\fparent_inode\x18\x02 \x01(\x04R\vparentInode\x12\x12\n" +
@@ -6823,7 +6953,8 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\texclusive\x18\n" +
 	" \x01(\bR\texclusive\x12\x1a\n" +
 	"\btruncate\x18\v \x01(\bR\btruncate\x12\x1b\n" +
-	"\tno_handle\x18\f \x01(\bR\bnoHandle\"\x95\x01\n" +
+	"\tno_handle\x18\f \x01(\bR\bnoHandle\x12'\n" +
+	"\x0fhold_generation\x18\r \x01(\x04R\x0eholdGeneration\"\x95\x01\n" +
 	"\x12CreateFileResponse\x120\n" +
 	"\x04attr\x18\x01 \x01(\v2\x1c.objectfs.v1alpha1.EntryAttrR\x04attr\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\x05R\x05error\x12\x0e\n" +
@@ -6840,60 +6971,65 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x03eof\x18\x03 \x01(\bR\x03eof\x12\x1d\n" +
 	"\n" +
 	"total_size\x18\x04 \x01(\x03R\ttotalSize\x12\x14\n" +
-	"\x05error\x18\x05 \x01(\x05R\x05error\"\xae\x01\n" +
+	"\x05error\x18\x05 \x01(\x05R\x05error\"\xd7\x01\n" +
 	"\x10WriteFileRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x14\n" +
 	"\x05inode\x18\x02 \x01(\x04R\x05inode\x12\x16\n" +
 	"\x06offset\x18\x03 \x01(\x03R\x06offset\x12\x12\n" +
 	"\x04data\x18\x04 \x01(\fR\x04data\x12;\n" +
 	"\n" +
-	"write_mode\x18\x05 \x01(\x0e2\x1c.objectfs.v1alpha1.WriteModeR\twriteMode\"\xee\x01\n" +
+	"write_mode\x18\x05 \x01(\x0e2\x1c.objectfs.v1alpha1.WriteModeR\twriteMode\x12'\n" +
+	"\x0fhold_generation\x18\x06 \x01(\x04R\x0eholdGeneration\"\xee\x01\n" +
 	"\x11WriteFileResponse\x12#\n" +
 	"\rbytes_written\x18\x01 \x01(\x03R\fbytesWritten\x12\x19\n" +
 	"\bnew_size\x18\x02 \x01(\x03R\anewSize\x125\n" +
 	"\bmod_time\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\amodTime\x12\x14\n" +
 	"\x05error\x18\x04 \x01(\x05R\x05error\x12#\n" +
 	"\rstaging_epoch\x18\x05 \x01(\x03R\fstagingEpoch\x12'\n" +
-	"\x0fstream_position\x18\x06 \x01(\x04R\x0estreamPosition\"y\n" +
+	"\x0fstream_position\x18\x06 \x01(\x04R\x0estreamPosition\"\xa2\x01\n" +
 	"\x13TruncateFileRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x14\n" +
 	"\x05inode\x18\x02 \x01(\x04R\x05inode\x12\x12\n" +
 	"\x04size\x18\x03 \x01(\x03R\x04size\x12\x1b\n" +
-	"\tgrow_only\x18\x04 \x01(\bR\bgrowOnly\"\x87\x01\n" +
+	"\tgrow_only\x18\x04 \x01(\bR\bgrowOnly\x12'\n" +
+	"\x0fhold_generation\x18\x05 \x01(\x04R\x0eholdGeneration\"\x87\x01\n" +
 	"\x14TruncateFileResponse\x120\n" +
 	"\x04attr\x18\x01 \x01(\v2\x1c.objectfs.v1alpha1.EntryAttrR\x04attr\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\x05R\x05error\x12'\n" +
-	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\"\x92\x01\n" +
+	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\"\xbb\x01\n" +
 	"\x10PunchHoleRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x14\n" +
 	"\x05inode\x18\x02 \x01(\x04R\x05inode\x12\x16\n" +
 	"\x06offset\x18\x03 \x01(\x03R\x06offset\x12\x16\n" +
 	"\x06length\x18\x04 \x01(\x03R\x06length\x12\x1b\n" +
-	"\tkeep_size\x18\x05 \x01(\bR\bkeepSize\"\x84\x01\n" +
+	"\tkeep_size\x18\x05 \x01(\bR\bkeepSize\x12'\n" +
+	"\x0fhold_generation\x18\x06 \x01(\x04R\x0eholdGeneration\"\x84\x01\n" +
 	"\x11PunchHoleResponse\x120\n" +
 	"\x04attr\x18\x01 \x01(\v2\x1c.objectfs.v1alpha1.EntryAttrR\x04attr\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\x05R\x05error\x12'\n" +
-	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\"\x82\x01\n" +
+	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\"\xab\x01\n" +
 	"\rUnlinkRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12!\n" +
 	"\fparent_inode\x18\x02 \x01(\x04R\vparentInode\x12\x12\n" +
 	"\x04name\x18\x03 \x01(\tR\x04name\x12\x1d\n" +
 	"\n" +
-	"request_id\x18\x04 \x01(\fR\trequestId\"i\n" +
+	"request_id\x18\x04 \x01(\fR\trequestId\x12'\n" +
+	"\x0fhold_generation\x18\x05 \x01(\x04R\x0eholdGeneration\"i\n" +
 	"\x0eUnlinkResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\x05R\x05error\x12'\n" +
-	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\"\x81\x01\n" +
+	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\"\xaa\x01\n" +
 	"\fRmdirRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12!\n" +
 	"\fparent_inode\x18\x02 \x01(\x04R\vparentInode\x12\x12\n" +
 	"\x04name\x18\x03 \x01(\tR\x04name\x12\x1d\n" +
 	"\n" +
-	"request_id\x18\x04 \x01(\fR\trequestId\"h\n" +
+	"request_id\x18\x04 \x01(\fR\trequestId\x12'\n" +
+	"\x0fhold_generation\x18\x05 \x01(\x04R\x0eholdGeneration\"h\n" +
 	"\rRmdirResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\x05R\x05error\x12'\n" +
-	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\"\xd5\x01\n" +
+	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\"\xfe\x01\n" +
 	"\rRenameRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12(\n" +
 	"\x10old_parent_inode\x18\x02 \x01(\x04R\x0eoldParentInode\x12\x19\n" +
@@ -6901,17 +7037,19 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x10new_parent_inode\x18\x04 \x01(\x04R\x0enewParentInode\x12\x19\n" +
 	"\bnew_name\x18\x05 \x01(\tR\anewName\x12\x1d\n" +
 	"\n" +
-	"request_id\x18\x06 \x01(\fR\trequestId\"\x81\x01\n" +
+	"request_id\x18\x06 \x01(\fR\trequestId\x12'\n" +
+	"\x0fhold_generation\x18\a \x01(\x04R\x0eholdGeneration\"\x81\x01\n" +
 	"\x0eRenameResponse\x120\n" +
 	"\x04attr\x18\x01 \x01(\v2\x1c.objectfs.v1alpha1.EntryAttrR\x04attr\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\x05R\x05error\x12'\n" +
-	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\"\xee\x02\n" +
+	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\"\x97\x03\n" +
 	"\fFsyncRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x14\n" +
 	"\x05inode\x18\x02 \x01(\x04R\x05inode\x12\x1a\n" +
 	"\bblocking\x18\x03 \x01(\bR\bblocking\x12#\n" +
 	"\rstaging_epoch\x18\x04 \x01(\x03R\fstagingEpoch\x12E\n" +
-	"\atrigger\x18\x05 \x01(\x0e2+.objectfs.v1alpha1.FsyncRequest.SyncTriggerR\atrigger\"\xa2\x01\n" +
+	"\atrigger\x18\x05 \x01(\x0e2+.objectfs.v1alpha1.FsyncRequest.SyncTriggerR\atrigger\x12'\n" +
+	"\x0fhold_generation\x18\x06 \x01(\x04R\x0eholdGeneration\"\xa2\x01\n" +
 	"\vSyncTrigger\x12\x1c\n" +
 	"\x18SYNC_TRIGGER_UNSPECIFIED\x10\x00\x12\x19\n" +
 	"\x15SYNC_TRIGGER_PERIODIC\x10\x01\x12\x16\n" +
@@ -6937,7 +7075,7 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x10old_parent_inode\x18\x06 \x01(\x04R\x0eoldParentInode\x12\x19\n" +
 	"\bold_name\x18\a \x01(\tR\aoldName\x12'\n" +
 	"\x0fstream_position\x18\b \x01(\x04R\x0estreamPosition\x122\n" +
-	"\x15checkpoint_request_id\x18\t \x01(\tR\x13checkpointRequestId\"\xbf\x01\n" +
+	"\x15checkpoint_request_id\x18\t \x01(\tR\x13checkpointRequestId\"\xe8\x01\n" +
 	"\x0eSymlinkRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12!\n" +
 	"\fparent_inode\x18\x02 \x01(\x04R\vparentInode\x12\x12\n" +
@@ -6946,7 +7084,8 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x03uid\x18\x05 \x01(\rR\x03uid\x12\x10\n" +
 	"\x03gid\x18\x06 \x01(\rR\x03gid\x12\x1d\n" +
 	"\n" +
-	"request_id\x18\a \x01(\fR\trequestId\"\x82\x01\n" +
+	"request_id\x18\a \x01(\fR\trequestId\x12'\n" +
+	"\x0fhold_generation\x18\b \x01(\x04R\x0eholdGeneration\"\x82\x01\n" +
 	"\x0fSymlinkResponse\x120\n" +
 	"\x04attr\x18\x01 \x01(\v2\x1c.objectfs.v1alpha1.EntryAttrR\x04attr\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\x05R\x05error\x12'\n" +
@@ -6956,14 +7095,15 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x05inode\x18\x02 \x01(\x04R\x05inode\"@\n" +
 	"\x10ReadlinkResponse\x12\x16\n" +
 	"\x06target\x18\x01 \x01(\tR\x06target\x12\x14\n" +
-	"\x05error\x18\x02 \x01(\x05R\x05error\"\xab\x01\n" +
+	"\x05error\x18\x02 \x01(\x05R\x05error\"\xd4\x01\n" +
 	"\vLinkRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x1b\n" +
 	"\told_inode\x18\x02 \x01(\x04R\boldInode\x12(\n" +
 	"\x10new_parent_inode\x18\x03 \x01(\x04R\x0enewParentInode\x12\x19\n" +
 	"\bnew_name\x18\x04 \x01(\tR\anewName\x12\x1d\n" +
 	"\n" +
-	"request_id\x18\x05 \x01(\fR\trequestId\"\x7f\n" +
+	"request_id\x18\x05 \x01(\fR\trequestId\x12'\n" +
+	"\x0fhold_generation\x18\x06 \x01(\x04R\x0eholdGeneration\"\x7f\n" +
 	"\fLinkResponse\x120\n" +
 	"\x04attr\x18\x01 \x01(\v2\x1c.objectfs.v1alpha1.EntryAttrR\x04attr\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\x05R\x05error\x12'\n" +
@@ -6989,7 +7129,7 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x04name\x18\x03 \x01(\tR\x04name\">\n" +
 	"\x10GetXAttrResponse\x12\x14\n" +
 	"\x05value\x18\x01 \x01(\fR\x05value\x12\x14\n" +
-	"\x05error\x18\x02 \x01(\x05R\x05error\"\x8b\x02\n" +
+	"\x05error\x18\x02 \x01(\x05R\x05error\"\xb4\x02\n" +
 	"\x0fSetXAttrRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x14\n" +
 	"\x05inode\x18\x02 \x01(\x04R\x05inode\x12\x12\n" +
@@ -6997,7 +7137,8 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x05value\x18\x04 \x01(\fR\x05value\x12>\n" +
 	"\x05flags\x18\x05 \x01(\x0e2(.objectfs.v1alpha1.SetXAttrRequest.FlagsR\x05flags\x12\x1d\n" +
 	"\n" +
-	"request_id\x18\x06 \x01(\fR\trequestId\"<\n" +
+	"request_id\x18\x06 \x01(\fR\trequestId\x12'\n" +
+	"\x0fhold_generation\x18\a \x01(\x04R\x0eholdGeneration\"<\n" +
 	"\x05Flags\x12\x0e\n" +
 	"\n" +
 	"FLAGS_NONE\x10\x00\x12\x10\n" +
@@ -7010,13 +7151,14 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x05inode\x18\x02 \x01(\x04R\x05inode\"[\n" +
 	"\x11ListXAttrResponse\x120\n" +
 	"\x06xattrs\x18\x01 \x03(\v2\x18.objectfs.v1alpha1.XAttrR\x06xattrs\x12\x14\n" +
-	"\x05error\x18\x02 \x01(\x05R\x05error\"z\n" +
+	"\x05error\x18\x02 \x01(\x05R\x05error\"\xa3\x01\n" +
 	"\x12RemoveXAttrRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x14\n" +
 	"\x05inode\x18\x02 \x01(\x04R\x05inode\x12\x12\n" +
 	"\x04name\x18\x03 \x01(\tR\x04name\x12\x1d\n" +
 	"\n" +
-	"request_id\x18\x04 \x01(\fR\trequestId\"+\n" +
+	"request_id\x18\x04 \x01(\fR\trequestId\x12'\n" +
+	"\x0fhold_generation\x18\x05 \x01(\x04R\x0eholdGeneration\"+\n" +
 	"\x13RemoveXAttrResponse\x12\x14\n" +
 	"\x05error\x18\x01 \x01(\x05R\x05error\"b\n" +
 	"\x10ListBlobsRequest\x12\x19\n" +
@@ -7169,17 +7311,19 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x12\x19\n" +
 	"\bmount_id\x18\x03 \x01(\tR\amountId\"P\n" +
 	"\x18AcquireExclusiveResponse\x124\n" +
-	"\x04hold\x18\x01 \x01(\v2 .objectfs.v1alpha1.ExclusiveHoldR\x04hold\"h\n" +
+	"\x04hold\x18\x01 \x01(\v2 .objectfs.v1alpha1.ExclusiveHoldR\x04hold\"\x91\x01\n" +
 	"\x15RenewExclusiveRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x17\n" +
 	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x12\x19\n" +
-	"\bmount_id\x18\x03 \x01(\tR\amountId\"N\n" +
+	"\bmount_id\x18\x03 \x01(\tR\amountId\x12'\n" +
+	"\x0fhold_generation\x18\x04 \x01(\x04R\x0eholdGeneration\"N\n" +
 	"\x16RenewExclusiveResponse\x124\n" +
-	"\x04hold\x18\x01 \x01(\v2 .objectfs.v1alpha1.ExclusiveHoldR\x04hold\"j\n" +
+	"\x04hold\x18\x01 \x01(\v2 .objectfs.v1alpha1.ExclusiveHoldR\x04hold\"\x93\x01\n" +
 	"\x17ReleaseExclusiveRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x17\n" +
 	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x12\x19\n" +
-	"\bmount_id\x18\x03 \x01(\tR\amountId\"\x1a\n" +
+	"\bmount_id\x18\x03 \x01(\tR\amountId\x12'\n" +
+	"\x0fhold_generation\x18\x04 \x01(\x04R\x0eholdGeneration\"\x1a\n" +
 	"\x18ReleaseExclusiveResponse\"6\n" +
 	"\x17GetExclusiveHoldRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\"P\n" +
