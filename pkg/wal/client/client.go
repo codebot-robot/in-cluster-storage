@@ -318,9 +318,9 @@ type stateDegraded struct {
 	truncateSeq uint64
 }
 
-func (s stateDegraded) UnusableError() error              { return s.err }
-func (s stateDegraded) DegradedError() *DegradedError     { return s.err }
-func (stateDegraded) LostLeadershipError() *FencedError   { return nil }
+func (s stateDegraded) UnusableError() error            { return s.err }
+func (s stateDegraded) DegradedError() *DegradedError   { return s.err }
+func (stateDegraded) LostLeadershipError() *FencedError { return nil }
 
 // stateRefused is terminal until Close: the stream server refused this handle
 // with a non-retryable error, every call fails with err, and the replication
