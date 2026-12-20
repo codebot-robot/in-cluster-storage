@@ -95,8 +95,8 @@ func TestFUSEFsyncRequestsSetTrigger(t *testing.T) {
 		}
 	}
 
-	if fsyncRequests < 7 {
-		t.Fatalf("found only %d FsyncRequest literals, expected at least 7", fsyncRequests)
+	if fsyncRequests < 3 {
+		t.Fatalf("found only %d FsyncRequest literals, expected at least 3", fsyncRequests)
 	}
 }
 

@@ -106,15 +106,14 @@ func TestNodeCacheWriteAndDirtyTracking(t *testing.T) {
 		t.Fatalf("Expected 0 dirty entries after MarkChunkClean")
 	}
 
-	// Truncate
-	truncGen := cache.Truncate(100, 5, time.Now())
+	// Truncate updates cached data/size without marking the entry dirty.
+	cache.Truncate(100, 5, time.Now())
 	entryTrunc, ok := cache.Get(100)
-	if !ok || !entryTrunc.Dirty() || string(entryTrunc.Data) != "hello" {
-		t.Fatalf("Expected dirty truncated entry 'hello', got %q (dirty=%v)", string(entryTrunc.Data), entryTrunc.Dirty())
+	if !ok || entryTrunc.Dirty() || string(entryTrunc.Data) != "hello" || entryTrunc.Size != 5 {
+		t.Fatalf("Expected clean truncated entry 'hello' (size 5), got %q (size=%d, dirty=%v)", string(entryTrunc.Data), entryTrunc.Size, entryTrunc.Dirty())
 	}
-	cache.MarkSizeClean(100, truncGen)
 	if _, isDirty := cache.GetDirty(100); isDirty {
-		t.Fatalf("Expected inode 100 to be clean after MarkSizeClean")
+		t.Fatalf("Expected inode 100 to remain clean after Truncate")
 	}
 }
 
@@ -223,9 +222,8 @@ func TestNodeCacheStaleReadSizeAfterTruncate(t *testing.T) {
 	// Op 111: mapread issues an RPC, capturing generation
 	readGen := c.GetGeneration(ino)
 
-	// Op 112: truncate down to 0x71046a and mark clean
-	truncGen := c.Truncate(ino, 0x71046a, now)
-	c.MarkSizeClean(ino, truncGen)
+	// Op 112: truncate down to 0x71046a
+	c.Truncate(ino, 0x71046a, now)
 
 	// Late readahead completes with older generation
 	c.PutChunk(ino, 0x81, DefaultChunkSize, 0x8110df, make([]byte, 0x10df), now, readGen)
@@ -260,17 +258,14 @@ func TestNodeCacheReadRacingTruncateRPC(t *testing.T) {
 	// File on remote has 3 chunks (size 3*cs)
 	c.PutChunk(ino, 0, DefaultChunkSize, 3*cs, make([]byte, cs), now, c.GetGeneration(ino))
 
-	// Local truncate down to cs/2; TruncateFile RPC in flight
-	truncGen := c.Truncate(ino, cs/2, now)
-
-	// Concurrent reader issues ReadFile carrying the current generation
+	// Concurrent reader starts ReadFile carrying the pre-truncate generation
 	readGen := c.GetGeneration(ino)
 
-	// Controller answers with pre-truncate size (3*cs) and chunk 2
-	c.PutChunk(ino, 2, DefaultChunkSize, 3*cs, make([]byte, cs), now, readGen)
+	// TruncateFile RPC completes and updates cache (advancing inode generation)
+	c.Truncate(ino, cs/2, now)
 
-	// TruncateFile RPC finishes and acknowledges size
-	c.MarkSizeClean(ino, truncGen)
+	// Stale pre-truncate ReadFile answers with size 3*cs and chunk 2
+	c.PutChunk(ino, 2, DefaultChunkSize, 3*cs, make([]byte, cs), now, readGen)
 
 	// Subsequent in-place write
 	c.WriteAt(ino, 0, []byte("x"), cs/2, ChunkBase{}, now)
@@ -283,7 +278,7 @@ func TestNodeCacheReadRacingTruncateRPC(t *testing.T) {
 		t.Fatalf("Size error: got %d, want %d (stale remote size resurrected after truncate)", entry.Size, cs/2)
 	}
 	if _, ok := c.GetChunk(ino, 2); ok {
-		t.Fatalf("Chunk 2 should have been dropped by PutChunk past local EOF")
+		t.Fatalf("Chunk 2 should have been dropped by PutChunk with stale generation")
 	}
 }
 
@@ -297,9 +292,8 @@ func TestNodeCacheGenerationsSurviveEviction(t *testing.T) {
 	c.WriteAt(ino, 0, []byte("initial-data"), 0, ChunkBase{}, now)
 	readGen := c.GetGeneration(ino)
 
-	// Truncate and mark size clean
-	truncGen := c.Truncate(ino, 3, now)
-	c.MarkSizeClean(ino, truncGen)
+	// Truncate updates size and advances generation
+	c.Truncate(ino, 3, now)
 	// Clear any dirty chunks from initial write so entry is fully clean
 	_, gens, _, _, _ := c.GetDirtyChunks(ino)
 	for idx, g := range gens {
@@ -366,8 +360,7 @@ func TestNodeCachePutChunkStalenessPerInode(t *testing.T) {
 
 	// Read of inode B overlaps a truncate of inode B followed by eviction: chunk must still be dropped.
 	staleAfterTruncateGeneration := cache.GetGeneration(inodeB)
-	truncateGeneration := cache.Truncate(inodeB, 4, now)
-	cache.MarkSizeClean(inodeB, truncateGeneration)
+	cache.Truncate(inodeB, 4, now)
 	_, dirtyGenerations, _, _, _ := cache.GetDirtyChunks(inodeB)
 	for index, generation := range dirtyGenerations {
 		cache.MarkChunkClean(inodeB, index, generation)
