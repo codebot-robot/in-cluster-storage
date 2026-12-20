@@ -1199,44 +1199,44 @@ func openFencingWriter(ctx context.Context, directory string, streamID uuid.UUID
 	}
 }
 
-func verifyFencedError(err error, streamID uuid.UUID, label string) (*client.FencedError, error) {
+func verifyNotLeaderError(err error, streamID uuid.UUID, label string) (*client.NotLeaderError, error) {
 	if err == nil {
-		return nil, fmt.Errorf("%s: expected ErrFenced, got nil", label)
+		return nil, fmt.Errorf("%s: expected ErrNotLeader, got nil", label)
 	}
-	if !errors.Is(err, client.ErrFenced) {
-		return nil, fmt.Errorf("%s: expected errors.Is(err, client.ErrFenced), got: %w", label, err)
+	if !errors.Is(err, client.ErrNotLeader) {
+		return nil, fmt.Errorf("%s: expected errors.Is(err, client.ErrNotLeader), got: %w", label, err)
 	}
-	var fencedError *client.FencedError
-	if !errors.As(err, &fencedError) {
-		return nil, fmt.Errorf("%s: expected *client.FencedError, got: %w", label, err)
+	var notLeaderError *client.NotLeaderError
+	if !errors.As(err, &notLeaderError) {
+		return nil, fmt.Errorf("%s: expected *client.NotLeaderError, got: %w", label, err)
 	}
-	if fencedError.StreamID != streamID {
-		return nil, fmt.Errorf("%s: FencedError.StreamID = %s, want %s", label, fencedError.StreamID, streamID)
+	if notLeaderError.StreamID != streamID {
+		return nil, fmt.Errorf("%s: NotLeaderError.StreamID = %s, want %s", label, notLeaderError.StreamID, streamID)
 	}
-	if fencedError.WriterEpoch == 0 || fencedError.AcceptedEpoch <= fencedError.WriterEpoch {
-		return nil, fmt.Errorf("%s: unexpected FencedError epochs (writer=%d accepted=%d)",
-			label, fencedError.WriterEpoch, fencedError.AcceptedEpoch)
+	if notLeaderError.WriterEpoch == 0 || notLeaderError.AcceptedEpoch <= notLeaderError.WriterEpoch {
+		return nil, fmt.Errorf("%s: unexpected NotLeaderError epochs (writer=%d accepted=%d)",
+			label, notLeaderError.WriterEpoch, notLeaderError.AcceptedEpoch)
 	}
-	return fencedError, nil
+	return notLeaderError, nil
 }
 
-func verifyWriterTerminallyFenced(ctx context.Context, stream client.Stream, streamID uuid.UUID, waitSequence uint64, label string) error {
+func verifyWriterTerminallyNotLeader(ctx context.Context, stream client.Stream, streamID uuid.UUID, waitSequence uint64, label string) error {
 	if degraded := stream.Degraded(); degraded != nil {
-		return fmt.Errorf("%s: expected Degraded() == nil on fenced writer, got: %w", label, degraded)
+		return fmt.Errorf("%s: expected Degraded() == nil on superseded writer, got: %w", label, degraded)
 	}
-	if _, err := stream.Append(ctx, []byte("fenced-post-takeover-append")); err == nil {
-		return fmt.Errorf("%s: post-fence Append succeeded unexpectedly", label)
-	} else if _, checkErr := verifyFencedError(err, streamID, label+" Append"); checkErr != nil {
+	if _, err := stream.Append(ctx, []byte("superseded-post-takeover-append")); err == nil {
+		return fmt.Errorf("%s: post-takeover Append succeeded unexpectedly", label)
+	} else if _, checkErr := verifyNotLeaderError(err, streamID, label+" Append"); checkErr != nil {
 		return checkErr
 	}
 	if err := stream.Wait(ctx, waitSequence, client.Witness, false); err == nil {
-		return fmt.Errorf("%s: post-fence Wait(%d) succeeded unexpectedly", label, waitSequence)
-	} else if _, checkErr := verifyFencedError(err, streamID, label+" Wait"); checkErr != nil {
+		return fmt.Errorf("%s: post-takeover Wait(%d) succeeded unexpectedly", label, waitSequence)
+	} else if _, checkErr := verifyNotLeaderError(err, streamID, label+" Wait"); checkErr != nil {
 		return checkErr
 	}
 	if err := stream.Flush(ctx); err == nil {
-		return fmt.Errorf("%s: post-fence Flush succeeded unexpectedly", label)
-	} else if _, checkErr := verifyFencedError(err, streamID, label+" Flush"); checkErr != nil {
+		return fmt.Errorf("%s: post-takeover Flush succeeded unexpectedly", label)
+	} else if _, checkErr := verifyNotLeaderError(err, streamID, label+" Flush"); checkErr != nil {
 		return checkErr
 	}
 	return nil
@@ -1631,13 +1631,13 @@ func (c *walTortureChaos) runCompetingWriterFencing(testCtx context.Context, cli
 	dialerA.restore()
 	select {
 	case waitErr := <-waitErrorA:
-		if _, err := verifyFencedError(waitErr, streamID, "writer A pending Wait while B active"); err != nil {
+		if _, err := verifyNotLeaderError(waitErr, streamID, "writer A pending Wait while B active"); err != nil {
 			return err
 		}
 	case <-time.After(15 * time.Second):
-		return errors.New("timed out waiting for writer A to fail with ErrFenced while writer B is active")
+		return errors.New("timed out waiting for writer A to fail with ErrNotLeader while writer B is active")
 	}
-	if err := verifyWriterTerminallyFenced(stepCtx, writerA, streamID, divergentSequenceA, "writer A while B active"); err != nil {
+	if err := verifyWriterTerminallyNotLeader(stepCtx, writerA, streamID, divergentSequenceA, "writer A while B active"); err != nil {
 		return err
 	}
 
@@ -1650,19 +1650,19 @@ func (c *walTortureChaos) runCompetingWriterFencing(testCtx context.Context, cli
 	if err := writerB.Flush(stepCtx); err != nil {
 		return fmt.Errorf("writer B Flush after wal-buffer restart: %w", err)
 	}
-	if err := verifyWriterTerminallyFenced(stepCtx, writerA, streamID, divergentSequenceA, "writer A after wal-buffer restart"); err != nil {
+	if err := verifyWriterTerminallyNotLeader(stepCtx, writerA, streamID, divergentSequenceA, "writer A after wal-buffer restart"); err != nil {
 		return err
 	}
 	if err := writerA.Close(); err != nil {
-		return fmt.Errorf("closing fenced writer A: %w", err)
+		return fmt.Errorf("closing superseded writer A: %w", err)
 	}
 	writerA = nil
 
 	// Phase 2: partition writer B, let competing writer C take over, flush, and
 	// close cleanly, then SIGKILL/restart wal-buffer before restoring writer B so
-	// fencing is verified against the persisted epoch with no active writer.
+	// not-leader refusal is verified against the persisted epoch with no active writer.
 	dialerB.cutConnections()
-	divergentSequenceB, err := writerB.Append(stepCtx, []byte("fenced-divergent-record-from-writer-B"))
+	divergentSequenceB, err := writerB.Append(stepCtx, []byte("superseded-divergent-record-from-writer-B"))
 	if err != nil {
 		return fmt.Errorf("writer B local divergent append while partitioned: %w", err)
 	}
@@ -1700,17 +1700,17 @@ func (c *walTortureChaos) runCompetingWriterFencing(testCtx context.Context, cli
 	dialerB.restore()
 	select {
 	case waitErr := <-waitErrorB:
-		if _, err := verifyFencedError(waitErr, streamID, "writer B pending Wait after C closed and buffer restarted"); err != nil {
+		if _, err := verifyNotLeaderError(waitErr, streamID, "writer B pending Wait after C closed and buffer restarted"); err != nil {
 			return err
 		}
 	case <-time.After(15 * time.Second):
-		return errors.New("timed out waiting for writer B to fail with ErrFenced after writer C closed and wal-buffer restarted")
+		return errors.New("timed out waiting for writer B to fail with ErrNotLeader after writer C closed and wal-buffer restarted")
 	}
-	if err := verifyWriterTerminallyFenced(stepCtx, writerB, streamID, divergentSequenceB, "writer B after C closed and buffer restarted"); err != nil {
+	if err := verifyWriterTerminallyNotLeader(stepCtx, writerB, streamID, divergentSequenceB, "writer B after C closed and buffer restarted"); err != nil {
 		return err
 	}
 	if err := writerB.Close(); err != nil {
-		return fmt.Errorf("closing fenced writer B: %w", err)
+		return fmt.Errorf("closing superseded writer B: %w", err)
 	}
 	writerB = nil
 

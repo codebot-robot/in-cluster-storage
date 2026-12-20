@@ -847,7 +847,7 @@ func (s *Server) openVolumeLocked(ctx context.Context, volumeID string) (volume 
 // LostLeadership, a move-aside failure leaves the closed entry in s.volumes so
 // the next lookup retries dropLostLeadershipVolumeLocked instead of reopening
 // over local segments from the superseded leader epoch.
-func (s *Server) dropLostLeadershipVolumeLocked(ctx context.Context, volumeID string, volume *Volume, lostLeadershipError *walclient.FencedError, cause error, reason string) error {
+func (s *Server) dropLostLeadershipVolumeLocked(ctx context.Context, volumeID string, volume *Volume, lostLeadershipError *walclient.NotLeaderError, cause error, reason string) error {
 	log := scoped.Log(ctx)
 	if lostLeadershipError != nil {
 		log.Info("dropping volume after lost leadership",
@@ -1000,15 +1000,15 @@ func (s *Server) closeVolumes(volumes []*Volume) []error {
 	return closeErrors
 }
 
-func lostLeadershipErrorForVolume(volume *Volume, err error) *walclient.FencedError {
-	var lostLeadershipError *walclient.FencedError
+func lostLeadershipErrorForVolume(volume *Volume, err error) *walclient.NotLeaderError {
+	var lostLeadershipError *walclient.NotLeaderError
 	if errors.As(err, &lostLeadershipError) {
 		return lostLeadershipError
 	}
 	return volume.LostLeadership()
 }
 
-func (s *Server) dropLostLeadershipVolumeForShutdown(ctx context.Context, volume *Volume, lostLeadershipError *walclient.FencedError, cause error) error {
+func (s *Server) dropLostLeadershipVolumeForShutdown(ctx context.Context, volume *Volume, lostLeadershipError *walclient.NotLeaderError, cause error) error {
 	volumeID := volume.VolumeID()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1048,7 +1048,7 @@ func (s *Server) stopVolumes(ctx context.Context, volumes []*Volume, timeout tim
 			if err == nil {
 				return
 			}
-			if lostLeadershipError := lostLeadershipErrorForVolume(volume, err); lostLeadershipError != nil || errors.Is(err, walclient.ErrFenced) {
+			if lostLeadershipError := lostLeadershipErrorForVolume(volume, err); lostLeadershipError != nil || errors.Is(err, walclient.ErrNotLeader) {
 				lostLeadershipDropErrors[index] = s.dropLostLeadershipVolumeForShutdown(ctx, volume, lostLeadershipError, err)
 				return
 			}

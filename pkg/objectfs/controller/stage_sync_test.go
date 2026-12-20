@@ -1605,7 +1605,7 @@ type fakeCloseStream struct {
 	walclient.Stream
 }
 
-func (f *fakeCloseStream) LostLeadership() *walclient.FencedError { return nil }
+func (f *fakeCloseStream) LostLeadership() *walclient.NotLeaderError { return nil }
 
 func (f *fakeCloseStream) Close() error { return nil }
 
@@ -2347,7 +2347,7 @@ func (s *durabilityCountingStream) Degraded() *walclient.DegradedError {
 	return nil
 }
 
-func (s *durabilityCountingStream) LostLeadership() *walclient.FencedError {
+func (s *durabilityCountingStream) LostLeadership() *walclient.NotLeaderError {
 	return nil
 }
 

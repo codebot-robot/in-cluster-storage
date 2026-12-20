@@ -2975,8 +2975,8 @@ func (v *Volume) Degraded() *walclient.DegradedError {
 	return stream.Degraded()
 }
 
-// LostLeadership returns the FencedError if this controller is no longer the leader for this volume's WAL stream, or nil otherwise.
-func (v *Volume) LostLeadership() *walclient.FencedError {
+// LostLeadership returns the NotLeaderError if this controller is no longer the leader for this volume's WAL stream, or nil otherwise.
+func (v *Volume) LostLeadership() *walclient.NotLeaderError {
 	v.mu.RLock()
 	stream := v.stream
 	v.mu.RUnlock()

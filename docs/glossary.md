@@ -15,7 +15,7 @@ At most one active writer (for example, an `objectfs-controller` serving a volum
 - Its local un-witnessed segments belong to an older epoch and cannot be appended to the stream.
 - A superseded `objectfs-controller` must drop its in-memory volume state and reload from authoritative stream state before serving further writes.
 
-*Prefer **"leader"**, **"not the leader"**, and **"superseded leader"** in prose, issues, and comments instead of "fenced" (existing wire and Go identifiers such as `wal.v1alpha1.Fenced` and `wal/client.ErrFenced` retain their names for compatibility).*
+*Prefer **"leader"**, **"not the leader"**, and **"superseded leader"** in prose, issues, comments, and identifiers (for example `wal.v1alpha1.NotLeader`, `wal/client.ErrNotLeader`, and `wal/client.NotLeaderError`) instead of "fenced".*
 
 ### Stream
 A named, append-only sequence of opaque byte records identified by a stream UUID (`stream_id`) and numbered by monotonically increasing per-stream sequence numbers (`stream_seq`), defined in `proto/wal.proto` and implemented across `pkg/wal/client` and `pkg/wal/buffer`. In ObjectFS, each volume has one metadata stream.
@@ -120,5 +120,5 @@ Use concrete, plain-English phrasing in documentation, issues, commit messages, 
 
 | Avoid | Prefer | Why |
 | :--- | :--- | :--- |
-| **fenced** | **not the leader**, **superseded leader** (or *epoch refused*, *lost leadership*) | "Fenced" is storage jargon that hides what actually happened: another writer became leader at a higher epoch, so this writer can no longer append and must drop and reload state. *(Keep existing wire/code names like `wal.v1alpha1.Fenced` and `ErrFenced` as-is until renamed deliberately.)* |
+| **fenced** | **not the leader**, **superseded leader** (or *epoch refused*, *lost leadership*) | "Fenced" is storage jargon that hides what actually happened: another writer became leader at a higher epoch, so this writer can no longer append and must drop and reload state. |
 | **gated** | **blocked on**, **requires**, **serialized by**, **waits for** | "Gated" is vague about whether an operation waits on an I/O barrier, depends on a prerequisite feature, or holds a lock. State the concrete relationship instead. |

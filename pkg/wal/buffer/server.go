@@ -289,17 +289,17 @@ func (st *streamState) raiseWatermarksLocked(uploadedTo uint64) {
 	}
 }
 
-// fencedStatus creates a gRPC status error with code FailedPrecondition carrying pb.Fenced details.
+// notLeaderStatus creates a gRPC status error with code FailedPrecondition carrying pb.NotLeader details.
 // Attaching the details must not fail silently.
-func fencedStatus(streamID uuid.UUID, writerEpoch, acceptedEpoch uint64) error {
+func notLeaderStatus(streamID uuid.UUID, writerEpoch, acceptedEpoch uint64) error {
 	statusObject := status.New(codes.FailedPrecondition, fmt.Sprintf("stream %s writer epoch %d does not match accepted epoch %d", streamID, writerEpoch, acceptedEpoch))
-	statusWithDetails, err := statusObject.WithDetails(&pb.Fenced{
+	statusWithDetails, err := statusObject.WithDetails(&pb.NotLeader{
 		StreamId:      streamID[:],
 		WriterEpoch:   writerEpoch,
 		AcceptedEpoch: acceptedEpoch,
 	})
 	if err != nil {
-		return status.Errorf(codes.Internal, "failed to attach Fenced detail to status: %v", err)
+		return status.Errorf(codes.Internal, "failed to attach NotLeader detail to status: %v", err)
 	}
 	return statusWithDetails.Err()
 }
@@ -995,7 +995,7 @@ func (s *Server) ensureStream(ctx context.Context, streamID uuid.UUID) error {
 //
 // When requestedEpoch is non-zero (confirmation of an existing handle's epoch),
 // the presented epoch is checked against the stream's persisted epoch before
-// decideGrant so a replaced writer is immediately refused with Fenced even while
+// decideGrant so a replaced writer is immediately refused with NotLeader even while
 // the new writer is attached. Matching confirmations do not advance the epoch or
 // wait on grace checks.
 //
@@ -1021,7 +1021,7 @@ func (s *Server) attachSession(ctx context.Context, streamID uuid.UUID, requeste
 	// raiseWatermarksLocked runs before the epoch check because uploadedTo comes
 	// from what EnsureDiscovered found in object storage for the stream, not from
 	// the connecting writer. It only moves the watermarks up, so applying it even
-	// for a session that is then refused as fenced changes nothing a stale writer
+	// for a session that is then refused as not the leader changes nothing a stale writer
 	// controls. A refused session must not change anything else.
 	state.raiseWatermarksLocked(uploadedTo)
 	state.attachments++
@@ -1099,7 +1099,7 @@ func (s *Server) attachSession(ctx context.Context, streamID uuid.UUID, requeste
 			acceptedEpoch := state.epoch
 			state.mu.Unlock()
 			s.mu.Unlock()
-			return nil, 0, 0, 0, fencedStatus(streamID, requestedEpoch, acceptedEpoch)
+			return nil, 0, 0, 0, notLeaderStatus(streamID, requestedEpoch, acceptedEpoch)
 		}
 		issuedEpoch = state.epoch
 	}
@@ -1154,7 +1154,7 @@ func (s *Server) attachSession(ctx context.Context, streamID uuid.UUID, requeste
 // immediately, clearing the holder in memory and in the writer-lock file on disk
 // (while preserving its recorded epoch) so the release survives idle eviction and
 // server restarts. Any other termination (context cancellation, severed connection,
-// server shutdown, fencing, or commit errors) leaves released false so the lock
+// server shutdown, lost leadership, or commit errors) leaves released false so the lock
 // remains reserved for the previous holder for the grace period. Only sessions
 // belonging to the stream's current epoch update holder state.
 //
@@ -1332,7 +1332,7 @@ func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
 				acceptedEpoch := st.epoch
 				st.mu.Unlock()
 				select {
-				case forwarderErrChan <- fencedStatus(streamID, sessionEpoch, acceptedEpoch):
+				case forwarderErrChan <- notLeaderStatus(streamID, sessionEpoch, acceptedEpoch):
 				default:
 				}
 				return
@@ -1440,7 +1440,7 @@ func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
 				if sessionEpoch < st.epoch {
 					acceptedEpoch := st.epoch
 					st.mu.Unlock()
-					return fencedStatus(streamID, sessionEpoch, acceptedEpoch)
+					return notLeaderStatus(streamID, sessionEpoch, acceptedEpoch)
 				}
 				if rejectedError := sessionError.Load(); rejectedError != nil {
 					st.mu.Unlock()
@@ -1466,7 +1466,7 @@ func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
 		if sessionEpoch < st.epoch {
 			acceptedEpoch := st.epoch
 			st.mu.Unlock()
-			return fencedStatus(streamID, sessionEpoch, acceptedEpoch)
+			return notLeaderStatus(streamID, sessionEpoch, acceptedEpoch)
 		}
 
 		// Idempotency: duplicate records at or below witness watermark trigger an Ack from the forwarder
@@ -1764,10 +1764,10 @@ func (s *Server) commitItems(ctx context.Context, items []incomingItem) {
 			scoped.Log(ctx).Info("WAL buffer: discarded in-flight record from superseded session",
 				"stream", streamKey, "recordEpoch", item.epoch, "acceptedEpoch", acceptedEpoch, "streamSeq", item.streamSeq)
 			// The discarded item is dropped without sending a per-record error.
-			// The session that submitted it learns of the fence at session level:
+			// The session that submitted it learns it lost leadership at session level:
 			// the Hello handshake that accepted the higher epoch broadcast the
 			// stream's condition, causing the superseded session's forwarder to
-			// terminate the session with the Fenced status. If the stream state
+			// terminate the session with the NotLeader status. If the stream state
 			// was evicted, no session remains attached.
 			// Asserted by TestAppend_InFlightRecordFromSupersededSessionDiscarded.
 			continue

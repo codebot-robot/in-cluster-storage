@@ -3335,7 +3335,7 @@ func (s *fakeBlockingStream) Degraded() *walclient.DegradedError {
 	return nil
 }
 
-func (s *fakeBlockingStream) LostLeadership() *walclient.FencedError {
+func (s *fakeBlockingStream) LostLeadership() *walclient.NotLeaderError {
 	return nil
 }
 

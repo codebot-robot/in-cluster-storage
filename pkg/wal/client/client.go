@@ -81,35 +81,35 @@ var ErrRecordDiscarded = errors.New("WAL record discarded due to history diverge
 // ErrClosed is returned when an operation is attempted on a closed stream or when the stream is closed while waiting.
 var ErrClosed = errors.New("stream closed")
 
-// ErrFenced is matched via errors.Is when a stream handle is fenced because its
-// writer epoch no longer matches the WAL buffer's current epoch.
-var ErrFenced = errors.New("WAL stream writer fenced")
+// ErrNotLeader is matched via errors.Is when a stream handle is no longer the
+// leader because its writer epoch no longer matches the WAL buffer's current epoch.
+var ErrNotLeader = errors.New("WAL stream writer is not the leader")
 
-// FencedError describes a terminal fencing refusal from the WAL buffer.
-// It matches ErrFenced via errors.Is and wraps the underlying gRPC status error.
-type FencedError struct {
+// NotLeaderError describes a terminal not-leader refusal from the WAL buffer.
+// It matches ErrNotLeader via errors.Is and wraps the underlying gRPC status error.
+type NotLeaderError struct {
 	StreamID      uuid.UUID
 	WriterEpoch   uint64
 	AcceptedEpoch uint64
 	Cause         error
 }
 
-func (e *FencedError) Error() string {
+func (e *NotLeaderError) Error() string {
 	if e == nil {
 		return ""
 	}
-	return fmt.Sprintf("WAL stream %s fenced (writer epoch %d, accepted epoch %d)", e.StreamID, e.WriterEpoch, e.AcceptedEpoch)
+	return fmt.Sprintf("WAL stream %s writer is not the leader (writer epoch %d, accepted epoch %d)", e.StreamID, e.WriterEpoch, e.AcceptedEpoch)
 }
 
-func (e *FencedError) Unwrap() error {
+func (e *NotLeaderError) Unwrap() error {
 	if e == nil {
 		return nil
 	}
 	return e.Cause
 }
 
-func (e *FencedError) Is(target error) bool {
-	return target == ErrFenced
+func (e *NotLeaderError) Is(target error) bool {
+	return target == ErrNotLeader
 }
 
 // processClientID is generated once per process and sent in Hello.client_id
@@ -163,8 +163,8 @@ type Stream interface {
 	Tail(ctx context.Context, fromSeq uint64) (iter.Seq2[uint64, []byte], error)
 	// Degraded returns any fatal, unrecoverable stream error encountered by the stream.
 	Degraded() *DegradedError
-	// LostLeadership returns the FencedError if this stream handle has lost leadership to a newer writer epoch, or nil otherwise.
-	LostLeadership() *FencedError
+	// LostLeadership returns the NotLeaderError if this stream handle has lost leadership to a newer writer epoch, or nil otherwise.
+	LostLeadership() *NotLeaderError
 	Close() error
 }
 
@@ -281,25 +281,25 @@ type syncWaiter struct {
 type streamState interface {
 	UnusableError() error
 	DegradedError() *DegradedError
-	LostLeadershipError() *FencedError
+	LostLeadershipError() *NotLeaderError
 }
 
 // stateConnecting means no HelloAck has been received, so the buffer cannot
 // have granted this handle the writer lock.
 type stateConnecting struct{}
 
-func (stateConnecting) UnusableError() error              { return nil }
-func (stateConnecting) DegradedError() *DegradedError     { return nil }
-func (stateConnecting) LostLeadershipError() *FencedError { return nil }
+func (stateConnecting) UnusableError() error                 { return nil }
+func (stateConnecting) DegradedError() *DegradedError        { return nil }
+func (stateConnecting) LostLeadershipError() *NotLeaderError { return nil }
 
 // stateVerifying means a HelloAck has been received (or degraded truncation
 // just succeeded) and the local records are not yet reconciled with the buffer.
 // Append blocks.
 type stateVerifying struct{}
 
-func (stateVerifying) UnusableError() error              { return nil }
-func (stateVerifying) DegradedError() *DegradedError     { return nil }
-func (stateVerifying) LostLeadershipError() *FencedError { return nil }
+func (stateVerifying) UnusableError() error                 { return nil }
+func (stateVerifying) DegradedError() *DegradedError        { return nil }
+func (stateVerifying) LostLeadershipError() *NotLeaderError { return nil }
 
 // stateReady means the local records agree with the buffer and the server has
 // granted this handle writer epoch. It persists across reconnects.
@@ -307,9 +307,9 @@ type stateReady struct {
 	epoch uint64
 }
 
-func (stateReady) UnusableError() error              { return nil }
-func (stateReady) DegradedError() *DegradedError     { return nil }
-func (stateReady) LostLeadershipError() *FencedError { return nil }
+func (stateReady) UnusableError() error                 { return nil }
+func (stateReady) DegradedError() *DegradedError        { return nil }
+func (stateReady) LostLeadershipError() *NotLeaderError { return nil }
 
 // stateDegraded means the local truncate failed and every call fails with err
 // until the background truncate retry succeeds.
@@ -318,9 +318,9 @@ type stateDegraded struct {
 	truncateSeq uint64
 }
 
-func (s stateDegraded) UnusableError() error            { return s.err }
-func (s stateDegraded) DegradedError() *DegradedError   { return s.err }
-func (stateDegraded) LostLeadershipError() *FencedError { return nil }
+func (s stateDegraded) UnusableError() error               { return s.err }
+func (s stateDegraded) DegradedError() *DegradedError      { return s.err }
+func (stateDegraded) LostLeadershipError() *NotLeaderError { return nil }
 
 // stateRefused is terminal until Close: the stream server refused this handle
 // with a non-retryable error, every call fails with err, and the replication
@@ -331,8 +331,8 @@ type stateRefused struct {
 
 func (s stateRefused) UnusableError() error        { return s.err }
 func (stateRefused) DegradedError() *DegradedError { return nil }
-func (s stateRefused) LostLeadershipError() *FencedError {
-	var lostLeadershipError *FencedError
+func (s stateRefused) LostLeadershipError() *NotLeaderError {
+	var lostLeadershipError *NotLeaderError
 	if errors.As(s.err, &lostLeadershipError) {
 		return lostLeadershipError
 	}
@@ -344,12 +344,12 @@ func (s stateRefused) LostLeadershipError() *FencedError {
 // report them after Close.
 type stateClosed struct {
 	degraded       *DegradedError
-	lostLeadership *FencedError
+	lostLeadership *NotLeaderError
 }
 
-func (stateClosed) UnusableError() error                { return ErrClosed }
-func (s stateClosed) DegradedError() *DegradedError     { return s.degraded }
-func (s stateClosed) LostLeadershipError() *FencedError { return s.lostLeadership }
+func (stateClosed) UnusableError() error                   { return ErrClosed }
+func (s stateClosed) DegradedError() *DegradedError        { return s.degraded }
+func (s stateClosed) LostLeadershipError() *NotLeaderError { return s.lostLeadership }
 
 type streamImpl struct {
 	dir      string
@@ -861,8 +861,8 @@ func (s *streamImpl) Degraded() *DegradedError {
 	return s.state.DegradedError()
 }
 
-// LostLeadership returns the FencedError if this stream handle has lost leadership to a newer writer epoch, or nil otherwise.
-func (s *streamImpl) LostLeadership() *FencedError {
+// LostLeadership returns the NotLeaderError if this stream handle has lost leadership to a newer writer epoch, or nil otherwise.
+func (s *streamImpl) LostLeadership() *NotLeaderError {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.state.LostLeadershipError()
@@ -904,9 +904,9 @@ type terminalSessionError struct {
 func (e *terminalSessionError) Error() string { return e.err.Error() }
 func (e *terminalSessionError) Unwrap() error { return e.err }
 
-// fencedErrorFromStatus extracts a typed FencedError when err carries a gRPC
-// FailedPrecondition status with a pb.Fenced detail.
-func fencedErrorFromStatus(err error) (*FencedError, bool) {
+// notLeaderErrorFromStatus extracts a typed NotLeaderError when err carries a gRPC
+// FailedPrecondition status with a pb.NotLeader detail.
+func notLeaderErrorFromStatus(err error) (*NotLeaderError, bool) {
 	if err == nil {
 		return nil, false
 	}
@@ -915,18 +915,18 @@ func fencedErrorFromStatus(err error) (*FencedError, bool) {
 		return nil, false
 	}
 	for _, detail := range statusObject.Details() {
-		fenced, ok := detail.(*pb.Fenced)
+		notLeader, ok := detail.(*pb.NotLeader)
 		if !ok {
 			continue
 		}
 		var streamID uuid.UUID
-		if len(fenced.GetStreamId()) == len(streamID) {
-			copy(streamID[:], fenced.GetStreamId())
+		if len(notLeader.GetStreamId()) == len(streamID) {
+			copy(streamID[:], notLeader.GetStreamId())
 		}
-		return &FencedError{
+		return &NotLeaderError{
 			StreamID:      streamID,
-			WriterEpoch:   fenced.GetWriterEpoch(),
-			AcceptedEpoch: fenced.GetAcceptedEpoch(),
+			WriterEpoch:   notLeader.GetWriterEpoch(),
+			AcceptedEpoch: notLeader.GetAcceptedEpoch(),
 			Cause:         err,
 		}, true
 	}
@@ -939,8 +939,8 @@ func terminalRefusalError(err error) (error, bool) {
 	if err == nil {
 		return nil, false
 	}
-	if fencedErr, ok := fencedErrorFromStatus(err); ok {
-		return fencedErr, true
+	if notLeaderError, ok := notLeaderErrorFromStatus(err); ok {
+		return notLeaderError, true
 	}
 	var terminalErr *terminalSessionError
 	if errors.As(err, &terminalErr) {
@@ -1393,7 +1393,7 @@ func (s *streamImpl) connectAndHello(ctx context.Context, client pb.WalBufferCli
 
 	// Request epoch 0 (fresh claim) only before the handle has finished initial
 	// reconciliation and entered stateReady. Every reconnect after stateReady
-	// confirms the issued epoch so a superseded handle is fenced rather than re-claiming.
+	// confirms the issued epoch so a superseded handle is refused as not the leader rather than re-claiming.
 	s.mu.RLock()
 	var requestedEpoch uint64
 	if ready, ok := s.state.(stateReady); ok {
@@ -1418,7 +1418,7 @@ func (s *streamImpl) connectAndHello(ctx context.Context, client pb.WalBufferCli
 	})
 	if err != nil {
 		// gRPC returns io.EOF from Send when the server has already terminated the
-		// stream with a status error; call Recv to recover the actual status (e.g. Fenced).
+		// stream with a status error; call Recv to recover the actual status (e.g. NotLeader).
 		if errors.Is(err, io.EOF) {
 			if _, receiveErr := stream.Recv(); receiveErr != nil {
 				return nil, nil, fmt.Errorf("failed to receive HelloAck: %w", receiveErr)

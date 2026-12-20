@@ -118,12 +118,12 @@ func openSession(ctx context.Context, t *testing.T, address string, streamID uui
 	return openClientEpochSession(ctx, t, address, streamID, epoch, "test-client")
 }
 
-// assertFencedError verifies that err is a gRPC status error with codes.FailedPrecondition
-// carrying pb.Fenced in its details matching streamID, expectedWriterEpoch, and expectedAcceptedEpoch.
-func assertFencedError(t *testing.T, err error, streamID uuid.UUID, expectedWriterEpoch, expectedAcceptedEpoch uint64) {
+// assertNotLeaderError verifies that err is a gRPC status error with codes.FailedPrecondition
+// carrying pb.NotLeader in its details matching streamID, expectedWriterEpoch, and expectedAcceptedEpoch.
+func assertNotLeaderError(t *testing.T, err error, streamID uuid.UUID, expectedWriterEpoch, expectedAcceptedEpoch uint64) {
 	t.Helper()
 	if err == nil {
-		t.Fatal("expected fenced error, got nil")
+		t.Fatal("expected not-leader error, got nil")
 	}
 
 	statusObject, ok := status.FromError(err)
@@ -132,16 +132,16 @@ func assertFencedError(t *testing.T, err error, streamID uuid.UUID, expectedWrit
 	}
 
 	for _, detail := range statusObject.Details() {
-		fenced, isFenced := detail.(*pb.Fenced)
-		if isFenced {
-			if !bytes.Equal(fenced.StreamId, streamID[:]) || fenced.WriterEpoch != expectedWriterEpoch || fenced.AcceptedEpoch != expectedAcceptedEpoch {
-				t.Fatalf("fenced detail mismatch: got %+v, want streamID=%v, writerEpoch=%d, acceptedEpoch=%d",
-					fenced, streamID, expectedWriterEpoch, expectedAcceptedEpoch)
+		notLeader, isNotLeader := detail.(*pb.NotLeader)
+		if isNotLeader {
+			if !bytes.Equal(notLeader.StreamId, streamID[:]) || notLeader.WriterEpoch != expectedWriterEpoch || notLeader.AcceptedEpoch != expectedAcceptedEpoch {
+				t.Fatalf("not-leader detail mismatch: got %+v, want streamID=%v, writerEpoch=%d, acceptedEpoch=%d",
+					notLeader, streamID, expectedWriterEpoch, expectedAcceptedEpoch)
 			}
 			return
 		}
 	}
-	t.Fatalf("expected pb.Fenced detail in gRPC status details: %v", statusObject.Details())
+	t.Fatalf("expected pb.NotLeader detail in gRPC status details: %v", statusObject.Details())
 }
 
 // TestAppend_ClaimIssuesMonotonicEpoch verifies that a fresh claim (Hello.epoch == 0)
@@ -200,7 +200,7 @@ func TestAppend_ClaimIssuesMonotonicEpoch(t *testing.T) {
 
 // TestAppend_MismatchedEpochRefusedBeforeLockCheck verifies that a confirmation
 // presenting a stale lower epoch or an unrecognized higher epoch is refused
-// immediately with Fenced even while the current writer is attached.
+// immediately with NotLeader even while the current writer is attached.
 func TestAppend_MismatchedEpochRefusedBeforeLockCheck(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -239,20 +239,20 @@ func TestAppend_MismatchedEpochRefusedBeforeLockCheck(t *testing.T) {
 	}
 
 	// While client-2 is still attached, client-1 confirming its stale epoch1 must
-	// be told Fenced immediately rather than Unavailable.
+	// be told NotLeader immediately rather than Unavailable.
 	staleSession, _, err := openClientEpochSession(ctx, t, address, streamID, epoch1, "client-1")
 	if staleSession != nil {
 		staleSession.close(t)
 	}
-	assertFencedError(t, err, streamID, epoch1, epoch2)
+	assertNotLeaderError(t, err, streamID, epoch1, epoch2)
 
-	// Unilateral client-asserted higher epochs must also be refused with Fenced.
+	// Unilateral client-asserted higher epochs must also be refused with NotLeader.
 	higherEpoch := epoch2 + 100
 	higherSession, _, err := openClientEpochSession(ctx, t, address, streamID, higherEpoch, "client-1")
 	if higherSession != nil {
 		higherSession.close(t)
 	}
-	assertFencedError(t, err, streamID, higherEpoch, epoch2)
+	assertNotLeaderError(t, err, streamID, higherEpoch, epoch2)
 }
 
 // TestAppend_EqualEpochConfirmationAccepted verifies that a writer reconnecting
@@ -299,10 +299,10 @@ func TestAppend_EqualEpochConfirmationAccepted(t *testing.T) {
 	}
 }
 
-// TestAppend_WipedDataDirFencesOldEpochAndSeedsFreshEpoch verifies that wiping
+// TestAppend_WipedDataDirRefusesOldEpochAndSeedsFreshEpoch verifies that wiping
 // the server's data directory does not allow an old handle's epoch to collide
-// with a new claim or bypass fencing.
-func TestAppend_WipedDataDirFencesOldEpochAndSeedsFreshEpoch(t *testing.T) {
+// with a new claim or bypass epoch refusal.
+func TestAppend_WipedDataDirRefusesOldEpochAndSeedsFreshEpoch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
@@ -338,12 +338,12 @@ func TestAppend_WipedDataDirFencesOldEpochAndSeedsFreshEpoch(t *testing.T) {
 	})
 	defer cleanup2()
 
-	// Before any new claim, presenting the old epoch against persisted epoch 0 is fenced.
+	// Before any new claim, presenting the old epoch against persisted epoch 0 is refused as not the leader.
 	staleBeforeClaim, _, err := openClientEpochSession(ctx, t, address2, streamID, oldEpoch, "client-1")
 	if staleBeforeClaim != nil {
 		staleBeforeClaim.close(t)
 	}
-	assertFencedError(t, err, streamID, oldEpoch, 0)
+	assertNotLeaderError(t, err, streamID, oldEpoch, 0)
 
 	// A new claim seeds from t2 and cannot collide with oldEpoch.
 	newSession, newAck, err := openClientEpochSession(ctx, t, address2, streamID, 0, "client-2")
@@ -360,13 +360,13 @@ func TestAppend_WipedDataDirFencesOldEpochAndSeedsFreshEpoch(t *testing.T) {
 	if staleAfterClaim != nil {
 		staleAfterClaim.close(t)
 	}
-	assertFencedError(t, err, streamID, oldEpoch, newEpoch)
+	assertNotLeaderError(t, err, streamID, oldEpoch, newEpoch)
 }
 
-// TestAppend_SameProcessSecondClaimFencesLiveSession verifies that a fresh claim
+// TestAppend_SameProcessSecondClaimSupersedesLiveSession verifies that a fresh claim
 // (Hello.epoch == 0) from the same client ID advances the epoch and promptly
-// closes an idle earlier session with Fenced without waiting for it to send a record.
-func TestAppend_SameProcessSecondClaimFencesLiveSession(t *testing.T) {
+// closes an idle earlier session with NotLeader without waiting for it to send a record.
+func TestAppend_SameProcessSecondClaimSupersedesLiveSession(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
@@ -394,7 +394,7 @@ func TestAppend_SameProcessSecondClaimFencesLiveSession(t *testing.T) {
 	}
 
 	_, receiveError := firstSession.stream.Recv()
-	assertFencedError(t, receiveError, streamID, epoch1, epoch2)
+	assertNotLeaderError(t, receiveError, streamID, epoch1, epoch2)
 
 	// The new session retains the writer lock and can append.
 	ack, err := secondSession.appendRecord(1, []byte("record-1"))
@@ -410,10 +410,10 @@ func TestAppend_SameProcessSecondClaimFencesLiveSession(t *testing.T) {
 	}
 }
 
-// TestAppend_SupersededSessionHalfCloseReturnsFenced verifies that a superseded
-// session half-closing its stream receives Fenced rather than releasing the new
+// TestAppend_SupersededSessionHalfCloseReturnsNotLeader verifies that a superseded
+// session half-closing its stream receives NotLeader rather than releasing the new
 // writer's lock.
-func TestAppend_SupersededSessionHalfCloseReturnsFenced(t *testing.T) {
+func TestAppend_SupersededSessionHalfCloseReturnsNotLeader(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
@@ -441,7 +441,7 @@ func TestAppend_SupersededSessionHalfCloseReturnsFenced(t *testing.T) {
 		t.Logf("firstSession.stream.CloseSend returned: %v", err)
 	}
 	_, receiveError := firstSession.stream.Recv()
-	assertFencedError(t, receiveError, streamID, epoch1, epoch2)
+	assertNotLeaderError(t, receiveError, streamID, epoch1, epoch2)
 
 	otherSession, _, otherErr := openClientEpochSession(ctx, t, address, streamID, 0, "other-client")
 	if otherSession != nil {

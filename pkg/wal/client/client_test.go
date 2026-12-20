@@ -1348,7 +1348,7 @@ func copyWriterLocks(t *testing.T, sourceDataDir, destinationDataDir string) {
 	}
 }
 
-func TestWait_FailsWhenFencedOnReconnect(t *testing.T) {
+func TestWait_FailsWhenNotLeaderOnReconnect(t *testing.T) {
 	backend1 := inmemorystorage.New()
 	handle1 := startBufferServer(t, backend1, t.TempDir())
 	addr := handle1.addr
@@ -1421,33 +1421,33 @@ func TestWait_FailsWhenFencedOnReconnect(t *testing.T) {
 	handle2 := startBufferServerOnAddr(t, backend2, srv2DataDir, addr)
 	defer handle2.StopGraceful()
 
-	// 7. When stream reconnects with its server-issued epoch, server 2 refuses it with Fenced.
-	// The in-flight waiter for seq 3 MUST fail promptly with ErrFenced.
+	// 7. When stream reconnects with its server-issued epoch, server 2 refuses it with NotLeader.
+	// The in-flight waiter for seq 3 MUST fail promptly with ErrNotLeader.
 	select {
 	case err := <-waitErrCh:
-		if !errors.Is(err, ErrFenced) {
-			t.Fatalf("expected ErrFenced, got: %v", err)
+		if !errors.Is(err, ErrNotLeader) {
+			t.Fatalf("expected ErrNotLeader, got: %v", err)
 		}
-		var fencedErr *FencedError
-		if !errors.As(err, &fencedErr) {
-			t.Fatalf("expected *FencedError, got: %v", err)
+		var notLeaderError *NotLeaderError
+		if !errors.As(err, &notLeaderError) {
+			t.Fatalf("expected *NotLeaderError, got: %v", err)
 		}
-		if fencedErr.StreamID != streamID || fencedErr.WriterEpoch == 0 || fencedErr.AcceptedEpoch == 0 || fencedErr.WriterEpoch == fencedErr.AcceptedEpoch {
-			t.Fatalf("unexpected FencedError fields: %+v", fencedErr)
+		if notLeaderError.StreamID != streamID || notLeaderError.WriterEpoch == 0 || notLeaderError.AcceptedEpoch == 0 || notLeaderError.WriterEpoch == notLeaderError.AcceptedEpoch {
+			t.Fatalf("unexpected NotLeaderError fields: %+v", notLeaderError)
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatalf("in-flight waiter for fenced handle hung!")
+		t.Fatalf("in-flight waiter for superseded handle hung!")
 	}
 
-	// 8. Subsequent Wait, Append, and Flush calls must also fail immediately with ErrFenced.
-	if err := stream.Wait(ctx, seq3, Witness, false); !errors.Is(err, ErrFenced) {
-		t.Fatalf("expected subsequent Wait to return ErrFenced, got: %v", err)
+	// 8. Subsequent Wait, Append, and Flush calls must also fail immediately with ErrNotLeader.
+	if err := stream.Wait(ctx, seq3, Witness, false); !errors.Is(err, ErrNotLeader) {
+		t.Fatalf("expected subsequent Wait to return ErrNotLeader, got: %v", err)
 	}
-	if _, err := stream.Append(ctx, []byte("after-fence")); !errors.Is(err, ErrFenced) {
-		t.Fatalf("expected subsequent Append to return ErrFenced, got: %v", err)
+	if _, err := stream.Append(ctx, []byte("after-lost-leadership")); !errors.Is(err, ErrNotLeader) {
+		t.Fatalf("expected subsequent Append to return ErrNotLeader, got: %v", err)
 	}
-	if err := stream.Flush(ctx); !errors.Is(err, ErrFenced) {
-		t.Fatalf("expected subsequent Flush to return ErrFenced, got: %v", err)
+	if err := stream.Flush(ctx); !errors.Is(err, ErrNotLeader) {
+		t.Fatalf("expected subsequent Flush to return ErrNotLeader, got: %v", err)
 	}
 }
 
