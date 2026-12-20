@@ -1398,3 +1398,50 @@ func UpdateCheckpointManifest(m *CheckpointManifest, upperDir string, ops []File
 	}
 	return nil
 }
+
+const checkpointManifestFile = "checkpoint.json"
+
+// commitUpper scans the overlay upper layer against the lower layer and checkpoint manifest,
+// replays the resulting operations to the controller, updates the checkpoint manifest in memory,
+// and saves the manifest when operations were committed.
+func commitUpper(ctx context.Context, client pb.ObjectFSControllerClient, volumeID, volumeDirectory string) (uint64, error) {
+	if ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+
+	lowerPath := filepath.Join(volumeDirectory, "lower")
+	upperPath := filepath.Join(volumeDirectory, "upper")
+	manifestPath := filepath.Join(volumeDirectory, checkpointManifestFile)
+
+	manifest, err := LoadCheckpointManifest(manifestPath)
+	if err != nil {
+		scoped.Log(ctx).Info("failed to load checkpoint manifest, proceeding with full scan", "path", manifestPath, "err", err)
+		manifest = NewCheckpointManifest()
+	}
+
+	operations, err := ScanUpperLayer(ctx, lowerPath, upperPath, manifest)
+	if err != nil {
+		return 0, fmt.Errorf("scan upper layer: %w", err)
+	}
+
+	if ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+
+	commitSequence, err := ReplayOperations(ctx, client, volumeID, operations)
+	if err != nil {
+		return 0, fmt.Errorf("replay operations: %w", err)
+	}
+
+	if err := UpdateCheckpointManifest(manifest, upperPath, operations); err != nil {
+		return 0, fmt.Errorf("update checkpoint manifest: %w", err)
+	}
+
+	if len(operations) > 0 {
+		if err := SaveCheckpointManifest(manifestPath, manifest); err != nil {
+			scoped.Log(ctx).Info("failed to save checkpoint manifest", "err", err)
+		}
+	}
+
+	return commitSequence, nil
+}

@@ -772,7 +772,7 @@ func (d *objectFSDriver) NodeUnpublishVolume(ctx context.Context, req *csi.NodeU
 	log := scoped.Log(ctx).WithValues("volume", volumeID)
 
 	volumeDir := filepath.Join(d.cacheDir, volumeID)
-	if (ok && mountInfo != nil && mountInfo.mode == volumemode.String(pb.VolumeMode_EXCLUSIVE_LOCAL)) || isExclusiveLocalDir(volumeDir) {
+	if (ok && mountInfo != nil && mountInfo.mode == volumemode.String(pb.VolumeMode_EXCLUSIVE_LOCAL)) || isExclusiveLocalDir(scoped.WithLog(ctx, log), volumeDir) {
 		d.mu.Lock()
 		delete(d.mounts, targetPath)
 		d.mu.Unlock()
