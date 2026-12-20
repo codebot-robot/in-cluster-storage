@@ -916,3 +916,220 @@ func TestDirectWrite_ObjectStore_UploadBeforeMetadataAndConcurrency(t *testing.T
 		assertReadFileMatches(t, ctx, server, volumeID, inodeID, want)
 	})
 }
+
+func TestDirectWrite_ObjectStore_LocalPackCacheHitAndLRUEviction(t *testing.T) {
+	ctx := t.Context()
+	clock := &testClock{now: time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)}
+	backend := newRecordingBackend(NewMemoryBackend())
+	// Target holds two 128 KiB packs (~256 KiB + small headers) but not three (~384 KiB).
+	const targetBytes int64 = 270 * 1024
+	server := NewTestServer(t, backend,
+		WithServerClock(clock),
+		WithServerLocalPackCacheTargetBytes(targetBytes),
+	)
+	defer closeTestServer(t, server)
+
+	volumeID := "vol-direct-object-store-pack-cache"
+	volume := createDirectWriteVolume(t, ctx, server, volumeID, map[string]string{
+		"blob-durability": "object-store",
+	})
+
+	inode1 := mustCreateFile(t, ctx, server, volumeID, "file1.bin")
+	inode2 := mustCreateFile(t, ctx, server, volumeID, "file2.bin")
+	inode3 := mustCreateFile(t, ctx, server, volumeID, "file3.bin")
+
+	const payloadSize = 2 * 64 * 1024
+	payload1 := makeIncompressiblePayload(payloadSize, 101)
+	payload2 := makeIncompressiblePayload(payloadSize, 102)
+	payload3 := makeIncompressiblePayload(payloadSize, 103)
+
+	// Write file 1: pack must be uploaded, retained locally, and accounted in LocalPackCacheBytes.
+	mustWriteFileDirect(t, ctx, server, volumeID, inode1, 0, payload1)
+	if got := backend.getPackCount(); got != 1 {
+		t.Fatalf("uploaded pack count = %d, want 1", got)
+	}
+	diskBytes1 := uploadedPackBytesOnDisk(t, volume)
+	if diskBytes1 == 0 {
+		t.Fatal("expected uploaded OBJECT_STORE pack to be retained on local disk")
+	}
+	if got := server.Stats().LocalPackCacheBytes; got != diskBytes1 {
+		t.Fatalf("LocalPackCacheBytes = %d, want %d", got, diskBytes1)
+	}
+
+	// Read file 1 immediately: must serve from local disk with zero backend.GetObject calls.
+	assertReadFileMatches(t, ctx, server, volumeID, inode1, payload1)
+	if got := backend.getPackGetCount(); got != 0 {
+		t.Fatalf("backend pack GetObject count after local cached read = %d, want 0", got)
+	}
+
+	// Advance clock and write file 2: total stays under targetBytes, so both packs stay cached.
+	clock.Advance(10 * time.Minute)
+	mustWriteFileDirect(t, ctx, server, volumeID, inode2, 0, payload2)
+	diskBytes12 := uploadedPackBytesOnDisk(t, volume)
+	if got := server.Stats().LocalPackCacheBytes; got != diskBytes12 {
+		t.Fatalf("LocalPackCacheBytes after 2nd write = %d, want %d", got, diskBytes12)
+	}
+	if diskBytes12 > targetBytes {
+		t.Fatalf("expected two packs (%d bytes) to fit within targetBytes (%d)", diskBytes12, targetBytes)
+	}
+
+	// Advance clock and read file 1 again so file 1 has a newer LRU timestamp than file 2.
+	clock.Advance(10 * time.Minute)
+	assertReadFileMatches(t, ctx, server, volumeID, inode1, payload1)
+	if got := backend.getPackGetCount(); got != 0 {
+		t.Fatalf("backend pack GetObject count after second cached read = %d, want 0", got)
+	}
+
+	// Advance clock and write file 3: pushes LocalPackCacheBytes over targetBytes and triggers
+	// background packCacheEvictor to LRU-evict pack 2 (least recently read).
+	clock.Advance(10 * time.Minute)
+	mustWriteFileDirect(t, ctx, server, volumeID, inode3, 0, payload3)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for server.Stats().LocalPackCacheBytes > targetBytes {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for packCacheEvictor to reduce LocalPackCacheBytes (%d) <= %d",
+				server.Stats().LocalPackCacheBytes, targetBytes)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	volume.stagingMu.Lock()
+	_, pack1Exists := volume.packs[1]
+	_, pack2Exists := volume.packs[2]
+	_, pack3Exists := volume.packs[3]
+	volume.stagingMu.Unlock()
+	if !pack1Exists || pack2Exists || !pack3Exists {
+		t.Fatalf("unexpected LRU eviction state: pack1=%v pack2=%v pack3=%v, want true/false/true",
+			pack1Exists, pack2Exists, pack3Exists)
+	}
+	if got, want := server.Stats().LocalPackCacheBytes, uploadedPackBytesOnDisk(t, volume); got != want {
+		t.Fatalf("LocalPackCacheBytes after eviction = %d, want on-disk %d", got, want)
+	}
+
+	// Retained packs (file 1 and file 3) still serve locally with zero backend.GetObject calls.
+	assertReadFileMatches(t, ctx, server, volumeID, inode1, payload1)
+	assertReadFileMatches(t, ctx, server, volumeID, inode3, payload3)
+	if got := backend.getPackGetCount(); got != 0 {
+		t.Fatalf("backend pack GetObject count for retained packs = %d, want 0", got)
+	}
+
+	// Evicted pack (file 2) seamlessly falls back to backend.GetObject.
+	assertReadFileMatches(t, ctx, server, volumeID, inode2, payload2)
+	if got := backend.getPackGetCount(); got == 0 {
+		t.Fatal("expected evicted pack read to fetch from backend.GetObject")
+	}
+}
+
+func TestDirectWrite_ObjectStore_LocalPackCacheSharedPathsAndRecovery(t *testing.T) {
+	ctx := t.Context()
+	clock := &testClock{now: time.Date(2026, 12, 20, 14, 0, 0, 0, time.UTC)}
+	memoryBackend := NewMemoryBackend()
+	backend := newRecordingBackend(memoryBackend)
+	metadataDir := t.TempDir()
+	server := NewTestServer(t, backend,
+		WithServerClock(clock),
+		WithServerMetadataDir(metadataDir),
+	)
+
+	volumeID := "vol-direct-object-store-shared-cache"
+	volume := createDirectWriteVolume(t, ctx, server, volumeID, map[string]string{
+		"blob-durability": "object-store",
+	})
+
+	// 1. CreateFile with chunked initial content retains uploaded pack locally.
+	initialPayload := makeIncompressiblePayload(2*64*1024+1024, 201)
+	createResp, err := server.CreateFile(ctx, &pb.CreateFileRequest{
+		VolumeId:       volumeID,
+		ParentInode:    1,
+		Name:           "created.bin",
+		Mode:           0644,
+		InitialContent: initialPayload,
+	})
+	if err != nil || createResp.GetError() != 0 {
+		t.Fatalf("CreateFile failed: err=%v code=%d", err, createResp.GetError())
+	}
+	createdInode := createResp.GetAttr().GetInode().GetIno()
+	if got, want := server.Stats().LocalPackCacheBytes, uploadedPackBytesOnDisk(t, volume); got == 0 || got != want {
+		t.Fatalf("LocalPackCacheBytes after CreateFile = %d, want non-zero on-disk %d", got, want)
+	}
+	assertReadFileMatches(t, ctx, server, volumeID, createdInode, initialPayload)
+	if got := backend.getPackGetCount(); got != 0 {
+		t.Fatalf("backend pack GetObject count after CreateFile read = %d, want 0", got)
+	}
+
+	// 2. TruncateFile mid-chunk retains uploaded truncated chunk pack locally.
+	clock.Advance(time.Minute)
+	truncatedSize := int64(64*1024 + 512)
+	truncResp, err := server.TruncateFile(ctx, &pb.TruncateFileRequest{
+		VolumeId: volumeID,
+		Inode:    createdInode,
+		Size:     truncatedSize,
+	})
+	if err != nil || truncResp.GetError() != 0 {
+		t.Fatalf("TruncateFile failed: err=%v code=%d", err, truncResp.GetError())
+	}
+	wantAfterTrunc := append([]byte(nil), initialPayload[:truncatedSize]...)
+	assertReadFileMatches(t, ctx, server, volumeID, createdInode, wantAfterTrunc)
+	if got := backend.getPackGetCount(); got != 0 {
+		t.Fatalf("backend pack GetObject count after TruncateFile read = %d, want 0", got)
+	}
+
+	// 3. PunchHole partial chunk retains uploaded modified chunk pack locally.
+	clock.Advance(time.Minute)
+	punchResp, err := server.PunchHole(ctx, &pb.PunchHoleRequest{
+		VolumeId: volumeID,
+		Inode:    createdInode,
+		Offset:   1024,
+		Length:   2048,
+		KeepSize: true,
+	})
+	if err != nil || punchResp.GetError() != 0 {
+		t.Fatalf("PunchHole failed: err=%v code=%d", err, punchResp.GetError())
+	}
+	wantAfterPunch := append([]byte(nil), wantAfterTrunc...)
+	clear(wantAfterPunch[1024 : 1024+2048])
+	assertReadFileMatches(t, ctx, server, volumeID, createdInode, wantAfterPunch)
+	if got := backend.getPackGetCount(); got != 0 {
+		t.Fatalf("backend pack GetObject count after PunchHole read = %d, want 0", got)
+	}
+
+	// 4. Duplicate writes with identical payload at the same clock timestamp must not double-count cache bytes.
+	clock.Advance(time.Minute)
+	dupInode1 := mustCreateFile(t, ctx, server, volumeID, "dup1.bin")
+	dupInode2 := mustCreateFile(t, ctx, server, volumeID, "dup2.bin")
+	dupPayload := makeIncompressiblePayload(64*1024, 202)
+	mustWriteFileDirect(t, ctx, server, volumeID, dupInode1, 0, dupPayload)
+	bytesAfterFirstDup := server.Stats().LocalPackCacheBytes
+	mustWriteFileDirect(t, ctx, server, volumeID, dupInode2, 0, dupPayload)
+	if got := server.Stats().LocalPackCacheBytes; got != bytesAfterFirstDup {
+		t.Fatalf("LocalPackCacheBytes after identical pack write = %d, want unchanged %d", got, bytesAfterFirstDup)
+	}
+	if got, want := server.Stats().LocalPackCacheBytes, uploadedPackBytesOnDisk(t, volume); got != want {
+		t.Fatalf("LocalPackCacheBytes = %d, want on-disk %d", got, want)
+	}
+
+	// 5. Close resets LocalPackCacheBytes to 0 while preserving verified sealed packs for restart recovery.
+	if err := server.Close(); err != nil {
+		t.Fatalf("server.Close failed: %v", err)
+	}
+	if got := server.Stats().LocalPackCacheBytes; got != 0 {
+		t.Fatalf("LocalPackCacheBytes after Close = %d, want 0", got)
+	}
+
+	blockingBackend := &blockingPackGetBackend{ObjectStorageBackend: memoryBackend, emptyPacks: true}
+	server2 := NewTestServer(t, blockingBackend, WithServerMetadataDir(metadataDir))
+	defer closeTestServer(t, server2)
+
+	if _, err := server2.getOrCreateVolume(ctx, volumeID); err != nil {
+		t.Fatalf("getOrCreateVolume(server2) failed: %v", err)
+	}
+	if server2.Stats().LocalPackCacheBytes == 0 {
+		t.Fatal("expected recovered OBJECT_STORE packs to populate LocalPackCacheBytes after restart")
+	}
+	assertReadFileMatches(t, ctx, server2, volumeID, createdInode, wantAfterPunch)
+	assertReadFileMatches(t, ctx, server2, volumeID, dupInode1, dupPayload)
+	if got := blockingBackend.packGetCount.Load(); got != 0 {
+		t.Fatalf("backend pack GetObject count after restart recovery = %d, want 0", got)
+	}
+}

@@ -846,7 +846,9 @@ func (v *Volume) now() time.Time {
 // On BLOB_DURABILITY_NONE volumes, blobs are written to a local sealed pack
 // and registered without uploading to object storage. On BLOB_DURABILITY_LOCAL
 // volumes, blobs are fsynced to a local sealed pack, registered immediately,
-// and queued for background upload to object storage.
+// and queued for background upload to object storage. On
+// BLOB_DURABILITY_OBJECT_STORE volumes, blobs are written to a sealed pack,
+// uploaded to object storage, and retained in the local pack cache.
 // Requires v.mu held.
 func (v *Volume) putBlobs(ctx context.Context, blobs map[string]blob.ByteStream) (int64, error) {
 	if v.blobStore == nil || len(blobs) == 0 {
@@ -860,10 +862,108 @@ func (v *Volume) putBlobs(ctx context.Context, blobs map[string]blob.ByteStream)
 		}
 		return packTime.UnixNano(), nil
 	}
-	if err := v.blobStore.PutBlobs(ctx, v.volumeID, packTime, blobs); err != nil {
+	if err := v.putBlobsObjectStore(ctx, packTime, blobs); err != nil {
 		return 0, err
 	}
 	return packTime.UnixNano(), nil
+}
+
+// putBlobsObjectStore builds a sealed packfile on local disk, uploads it to
+// object storage, and on success renames it to its canonical pack-key path,
+// registers it in v.blobStore for local reads, and accounts its bytes in
+// Server's local pack cache for LRU eviction.
+// Safe to call with or without v.mu held; must be called without v.stagingMu held.
+func (v *Volume) putBlobsObjectStore(ctx context.Context, packTime time.Time, blobs map[string]blob.ByteStream) error {
+	if v.blobStore == nil || len(blobs) == 0 {
+		return nil
+	}
+	if packTime.UnixNano() < 0 {
+		return fmt.Errorf("pack time %v must not precede the Unix epoch", packTime)
+	}
+	v.stagingMu.Lock()
+	if err := v.rejectMutationLocked(); err != nil {
+		v.stagingMu.Unlock()
+		return err
+	}
+	if err := v.uploadContext.Err(); err != nil {
+		v.stagingMu.Unlock()
+		return err
+	}
+	v.nextPackID++
+	packID := v.nextPackID
+	closeContext := v.uploadContext
+	v.uploadWaitGroup.Add(1)
+	v.stagingMu.Unlock()
+	defer v.uploadWaitGroup.Done()
+
+	pack, hashFile, packKey, scratchPath, err := v.buildSealedScratchPackFile(ctx, packID, packTime, blobs)
+	if err != nil {
+		return err
+	}
+	cleanupScratch := func() {
+		errutil.CloseAndLog(pack, "aborted object-store pack")
+		v.removeStagingFileAndLog(ctx, scratchPath, "failed removing aborted object-store pack")
+	}
+
+	putContext, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stopCancel := context.AfterFunc(closeContext, cancel)
+	defer stopCancel()
+
+	packStream := blob.NewByteStreamFromFile(hashFile, pack.ByteSize(), false)
+	uploadStartTime := time.Now()
+	if err := v.blobStore.UploadPackFile(putContext, packKey, packStream); err != nil {
+		errutil.CloseAndLog(packStream, "failed object-store pack stream")
+		cleanupScratch()
+		return fmt.Errorf("failed to upload sealed pack %s: %w", packKey, err)
+	}
+	uploadDuration := time.Since(uploadStartTime)
+	if err := packStream.Close(); err != nil {
+		scoped.Log(ctx).Error(err, "failed to close uploaded pack stream", "volume", v.volumeID, "pack", packKey)
+	}
+
+	v.stagingMu.Lock()
+	if v.stagingClosed {
+		v.stagingMu.Unlock()
+		cleanupScratch()
+		return ErrVolumeStopping
+	}
+	if err := closeContext.Err(); err != nil {
+		v.stagingMu.Unlock()
+		cleanupScratch()
+		return err
+	}
+	for _, existing := range v.packs {
+		if existing != nil && existing.key == packKey && existing.state == packUploaded && existing.pack != nil {
+			existing.pack.RecordRead(v.now())
+			v.stagingMu.Unlock()
+			cleanupScratch()
+			return nil
+		}
+	}
+	sealedPath := v.sealedPackPath(packKey)
+	if err := os.Rename(scratchPath, sealedPath); err != nil {
+		v.stagingMu.Unlock()
+		cleanupScratch()
+		return fmt.Errorf("failed renaming uploaded pack %s to %s: %w", scratchPath, sealedPath, err)
+	}
+	info := &packInfo{
+		pack:     pack,
+		state:    packUploaded,
+		key:      packKey,
+		sealedAt: packTime,
+	}
+	v.packs[packID] = info
+	v.blobStore.RegisterLocalPack(packKey, pack.Entries(), pack)
+	packBytes := pack.ByteSize()
+	packEntries := pack.Count()
+	if v.server != nil {
+		v.server.addLocalPackCacheBytes(packBytes)
+	}
+	v.stagingMu.Unlock()
+
+	scoped.Log(ctx).Info("uploaded sealed pack", "volume", v.volumeID, "pack", packKey, "bytes", packBytes, "entries", packEntries, "duration", uploadDuration)
+	return nil
 }
 
 func openAndHashPackFile(packPath string) (*os.File, string, error) {
@@ -933,46 +1033,60 @@ func (v *Volume) putBlobsLocalLocked(ctx context.Context, packTime time.Time, bl
 	return nil
 }
 
-func (v *Volume) buildSealedLocalPackFile(ctx context.Context, packID uint64, packTime time.Time, blobs map[string]blob.ByteStream, syncToDisk bool) (*blob.IncrementalPack, string, string, error) {
+// buildSealedScratchPackFile writes blobs into a sealed v2 packfile at
+// v.scratchPackPath(packID), hashes the sealed file to derive its PackKey,
+// and returns the open IncrementalPack, a read handle rewound to offset 0,
+// the deterministic packKey, and the scratch path.
+func (v *Volume) buildSealedScratchPackFile(ctx context.Context, packID uint64, packTime time.Time, blobs map[string]blob.ByteStream) (*blob.IncrementalPack, *os.File, string, string, error) {
 	packPath := v.scratchPackPath(packID)
 	pack, err := blob.NewIncrementalPack(ctx, packPath, uint32(len(blobs)))
 	if err != nil {
-		return nil, "", "", fmt.Errorf("failed creating local pack %s: %w", packPath, err)
+		return nil, nil, "", "", fmt.Errorf("failed creating local pack %s: %w", packPath, err)
 	}
-	cleanupPath := packPath
 	cleanup := func() {
 		errutil.CloseAndLog(pack, "aborted local pack")
-		if removeErr := os.Remove(cleanupPath); removeErr != nil && !os.IsNotExist(removeErr) {
-			scoped.Log(ctx).Error(removeErr, "failed removing aborted local pack", "path", cleanupPath)
-		}
+		v.removeStagingFileAndLog(ctx, packPath, "failed removing aborted local pack")
 	}
 	for _, stream := range blobs {
 		if err := stream.Rewind(); err != nil {
 			cleanup()
-			return nil, "", "", fmt.Errorf("failed rewinding blob stream: %w", err)
+			return nil, nil, "", "", fmt.Errorf("failed rewinding blob stream: %w", err)
 		}
 		data, err := io.ReadAll(stream)
 		if err != nil {
 			cleanup()
-			return nil, "", "", fmt.Errorf("failed reading blob stream: %w", err)
+			return nil, nil, "", "", fmt.Errorf("failed reading blob stream: %w", err)
 		}
 		if _, err := pack.Append(ctx, data); err != nil {
 			cleanup()
-			return nil, "", "", fmt.Errorf("failed appending blob to local pack: %w", err)
+			return nil, nil, "", "", fmt.Errorf("failed appending blob to local pack: %w", err)
 		}
 	}
 	if err := pack.Seal(ctx); err != nil {
 		cleanup()
-		return nil, "", "", fmt.Errorf("failed sealing local pack: %w", err)
+		return nil, nil, "", "", fmt.Errorf("failed sealing local pack: %w", err)
 	}
 	hashFile, packHash, err := openAndHashPackFile(packPath)
 	if err != nil {
 		cleanup()
+		return nil, nil, "", "", err
+	}
+	packKey := blob.PackKey(v.volumeID, packTime, packTime, packHash)
+	return pack, hashFile, packKey, packPath, nil
+}
+
+func (v *Volume) buildSealedLocalPackFile(ctx context.Context, packID uint64, packTime time.Time, blobs map[string]blob.ByteStream, syncToDisk bool) (*blob.IncrementalPack, string, string, error) {
+	pack, hashFile, packKey, packPath, err := v.buildSealedScratchPackFile(ctx, packID, packTime, blobs)
+	if err != nil {
 		return nil, "", "", err
 	}
 	errutil.CloseAndLog(hashFile, "pack file")
 
-	packKey := blob.PackKey(v.volumeID, packTime, packTime, packHash)
+	cleanupPath := packPath
+	cleanup := func() {
+		errutil.CloseAndLog(pack, "aborted local pack")
+		v.removeStagingFileAndLog(ctx, cleanupPath, "failed removing aborted local pack")
+	}
 	sealedPath := v.sealedPackPath(packKey)
 	if syncToDisk {
 		if err := pack.Sync(); err != nil {
