@@ -185,3 +185,180 @@ func TestParsePackFileName(t *testing.T) {
 		}
 	}
 }
+
+func TestRecoverUnsealedIncrementalPack(t *testing.T) {
+	ctx := t.Context()
+
+	writeUnsealed := func(t *testing.T, packPath string, slots uint32, seal bool, payloads ...[]byte) (int64, []BlobEntry) {
+		t.Helper()
+		pack, err := NewIncrementalPack(ctx, packPath, slots)
+		if err != nil {
+			t.Fatalf("NewIncrementalPack: %v", err)
+		}
+		entries := make([]BlobEntry, 0, len(payloads))
+		for i, payload := range payloads {
+			entry, err := pack.Append(ctx, payload)
+			if err != nil {
+				t.Fatalf("Append(%d): %v", i, err)
+			}
+			entries = append(entries, entry)
+		}
+		if seal {
+			if err := pack.Seal(ctx); err != nil {
+				t.Fatalf("Seal: %v", err)
+			}
+		}
+		size := pack.ByteSize()
+		if err := pack.Close(); err != nil {
+			t.Fatalf("pack.Close: %v", err)
+		}
+		return size, entries
+	}
+
+	assertRecovered := func(t *testing.T, packPath string, wantSize int64, wantPayloads ...[]byte) {
+		t.Helper()
+		recovered, err := RecoverUnsealedIncrementalPack(ctx, packPath)
+		if err != nil {
+			t.Fatalf("RecoverUnsealedIncrementalPack: %v", err)
+		}
+		defer func() {
+			if closeErr := recovered.Close(); closeErr != nil {
+				t.Errorf("recovered.Close: %v", closeErr)
+			}
+		}()
+		if recovered == nil || recovered.Count() != len(wantPayloads) || recovered.ByteSize() != wantSize {
+			t.Fatalf("recovered = %v (count=%d size=%d), want count=%d size=%d", recovered, recovered.Count(), recovered.ByteSize(), len(wantPayloads), wantSize)
+		}
+		if err := recovered.Sync(); err != nil {
+			t.Fatalf("Sync: %v", err)
+		}
+		if _, err := recovered.Append(ctx, []byte("after-seal")); err == nil {
+			t.Fatal("expected Append on recovered pack to fail")
+		}
+		for _, want := range wantPayloads {
+			entry, ok := recovered.Lookup(sha256.Sum256(want))
+			if !ok {
+				t.Fatalf("Lookup missing payload len=%d", len(want))
+			}
+			stream, err := recovered.ReadBlob(ctx, entry)
+			if err != nil {
+				t.Fatalf("ReadBlob: %v", err)
+			}
+			got, readErr := io.ReadAll(stream)
+			if closeErr := stream.Close(); readErr != nil || closeErr != nil || !bytes.Equal(got, want) {
+				t.Fatalf("ReadBlob mismatch: read=%v close=%v got=%d want=%d", readErr, closeErr, len(got), len(want))
+			}
+		}
+		fileBytes, err := os.ReadFile(packPath)
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		digest := sha256.Sum256(fileBytes)
+		reopened, err := OpenSealedIncrementalPack(packPath, hex.EncodeToString(digest[:]))
+		if err != nil {
+			t.Fatalf("OpenSealedIncrementalPack: %v", err)
+		}
+		if err := reopened.Close(); err != nil {
+			t.Fatalf("reopened.Close: %v", err)
+		}
+	}
+
+	t.Run("torn payload tail", func(t *testing.T) {
+		packPath := filepath.Join(t.TempDir(), "pack-torn-tail.pack")
+		payloads := [][]byte{[]byte("raw-short"), bytes.Repeat([]byte("compressible-"), 256), {}}
+		validSize, _ := writeUnsealed(t, packPath, 8, false, payloads...)
+		file, err := os.OpenFile(packPath, os.O_WRONLY|os.O_APPEND, 0)
+		if err != nil {
+			t.Fatalf("OpenFile: %v", err)
+		}
+		if _, err := file.Write([]byte("partial-torn-tail")); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if err := file.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		assertRecovered(t, packPath, validSize, payloads...)
+	})
+
+	t.Run("torn slot zeroes unused slots", func(t *testing.T) {
+		packPath := filepath.Join(t.TempDir(), "pack-torn-slot.pack")
+		payloadA, payloadB, payloadC := []byte("alpha"), []byte("beta"), []byte("truncated-gamma-payload")
+		pack, err := NewIncrementalPack(ctx, packPath, 4)
+		if err != nil {
+			t.Fatalf("NewIncrementalPack: %v", err)
+		}
+		for _, payload := range [][]byte{payloadA, payloadB} {
+			if _, err := pack.Append(ctx, payload); err != nil {
+				t.Fatalf("Append: %v", err)
+			}
+		}
+		sizeAfterB := pack.ByteSize()
+		if _, err := pack.Append(ctx, payloadC); err != nil {
+			t.Fatalf("Append(C): %v", err)
+		}
+		if err := pack.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if err := os.Truncate(packPath, sizeAfterB+BlobItemHeaderSize+4); err != nil {
+			t.Fatalf("Truncate: %v", err)
+		}
+		assertRecovered(t, packPath, sizeAfterB, payloadA, payloadB)
+
+		raw, err := os.ReadFile(packPath)
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		if !isAllZero(raw[PackV2HeaderSize+2*PackV2SlotSize : PackV2HeaderSize+4*PackV2SlotSize]) {
+			t.Fatal("expected unused slots to be zeroed")
+		}
+	})
+
+	t.Run("empty and torn-first return nil", func(t *testing.T) {
+		emptyPath := filepath.Join(t.TempDir(), "empty.pack")
+		writeUnsealed(t, emptyPath, 4, false)
+		if recovered, err := RecoverUnsealedIncrementalPack(ctx, emptyPath); err != nil || recovered != nil {
+			t.Fatalf("empty pack = (%v, %v), want (nil, nil)", recovered, err)
+		}
+
+		tornPath := filepath.Join(t.TempDir(), "torn-first.pack")
+		_, entries := writeUnsealed(t, tornPath, 4, false, []byte("corrupt-only-entry"))
+		raw, err := os.ReadFile(tornPath)
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		raw[entries[0].DataOffset] ^= 0xff
+		if err := os.WriteFile(tornPath, raw, 0644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if recovered, err := RecoverUnsealedIncrementalPack(ctx, tornPath); err != nil || recovered != nil {
+			t.Fatalf("torn-first pack = (%v, %v), want (nil, nil)", recovered, err)
+		}
+	})
+
+	t.Run("already-sealed before rename", func(t *testing.T) {
+		packPath := filepath.Join(t.TempDir(), "already-sealed.pack")
+		payloads := [][]byte{[]byte("sealed-1"), []byte("sealed-2")}
+		size, _ := writeUnsealed(t, packPath, 4, true, payloads...)
+		assertRecovered(t, packPath, size, payloads...)
+	})
+
+	t.Run("rejects invalid headers", func(t *testing.T) {
+		directory := t.TempDir()
+		for name, content := range map[string][]byte{
+			"zero.pack":  nil,
+			"short.pack": []byte("OBJB"),
+			"bad.pack":   bytes.Repeat([]byte("X"), 128),
+		} {
+			path := filepath.Join(directory, name)
+			if err := os.WriteFile(path, content, 0644); err != nil {
+				t.Fatalf("WriteFile(%s): %v", name, err)
+			}
+			if recovered, err := RecoverUnsealedIncrementalPack(ctx, path); err == nil {
+				if recovered != nil {
+					_ = recovered.Close()
+				}
+				t.Fatalf("RecoverUnsealedIncrementalPack(%s) succeeded, want error", name)
+			}
+		}
+	})
+}
