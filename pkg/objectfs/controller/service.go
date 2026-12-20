@@ -314,8 +314,6 @@ type Server struct {
 	checkpointMu      sync.Mutex
 	checkpointWaiters map[string]checkpointWaiter
 
-	exclusiveHoldsMu sync.RWMutex
-	exclusiveHolds   map[string]*ExclusiveHold
 	// exclusiveLeaseTTL configures the lease duration for exclusive-local holds.
 	exclusiveLeaseTTL time.Duration
 
@@ -335,30 +333,6 @@ type Server struct {
 type cachedVolumeInfo struct {
 	changeTag string
 	info      *pb.VolumeInfo
-}
-
-// ExclusiveHold tracks an active exclusive-local hold on a volume.
-// An in-memory lease table is enough: the stream is the source of truth for data,
-// and a controller restart simply forgets holds, which the next renew re-establishes.
-type ExclusiveHold struct {
-	VolumeID    string
-	NodeID      string
-	MountID     string
-	AcquiredAt  time.Time
-	LeaseExpiry time.Time
-}
-
-func (h *ExclusiveHold) toProto() *pb.ExclusiveHold {
-	if h == nil {
-		return nil
-	}
-	return &pb.ExclusiveHold{
-		VolumeId:    h.VolumeID,
-		NodeId:      h.NodeID,
-		MountId:     h.MountID,
-		AcquiredAt:  timestamppb.New(h.AcquiredAt),
-		LeaseExpiry: timestamppb.New(h.LeaseExpiry),
-	}
 }
 
 // WithExclusiveLeaseTTL configures the lease duration for exclusive-local holds.
@@ -610,8 +584,7 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) (*Server, err
 		blobStore:                blob.NewStore(backend, 0),
 		broadcaster:              NewEventBroadcaster(),
 		checkpointWaiters:        make(map[string]checkpointWaiter),
-		exclusiveHolds:           make(map[string]*ExclusiveHold),
-		exclusiveLeaseTTL:        30 * time.Second,
+		exclusiveLeaseTTL:        defaultExclusiveLeaseTTL,
 		syncTimeout:              10 * time.Minute,
 		compactDeleteGracePeriod: DefaultCompactDeleteGracePeriod,
 		wal: serverWAL{
@@ -756,6 +729,9 @@ func (s *Server) createVolumeInstanceLocked(ctx context.Context, volumeID string
 	}
 	if s.acceptUnversioned {
 		volumeOptions = append(volumeOptions, WithAcceptUnversioned(true))
+	}
+	if s.exclusiveLeaseTTL > 0 {
+		volumeOptions = append(volumeOptions, WithVolumeExclusiveLeaseTTL(s.exclusiveLeaseTTL))
 	}
 	volumeOptions = append(volumeOptions, WithBlobStore(s.blobStore), WithServer(s))
 
@@ -2534,6 +2510,19 @@ func (s *Server) AckCheckpoint(ctx context.Context, req *pb.AckCheckpointRequest
 	return &pb.AckCheckpointResponse{}, nil
 }
 
+func exclusiveHoldRPCError(err error) error {
+	if errors.Is(err, walclient.ErrNotLeader) {
+		return status.Errorf(codes.Unavailable, "%v", err)
+	}
+	if rpcError := checkRPCErr(err); rpcError != nil {
+		return rpcError
+	}
+	if statusError, ok := status.FromError(err); ok {
+		return statusError.Err()
+	}
+	return status.Errorf(codes.Internal, "%v", err)
+}
+
 // AcquireExclusive records an exclusive-local hold on the volume for a specific node and mount.
 // If another holder exists and its lease is live, it returns codes.Aborted with the holder's node id,
 // allowing the node daemon to surface this as a retryable CSI error so kubelet retries with backoff.
@@ -2551,44 +2540,17 @@ func (s *Server) AcquireExclusive(ctx context.Context, req *pb.AcquireExclusiveR
 		return nil, status.Error(codes.InvalidArgument, "mount_id is required")
 	}
 
-	volumeID := req.GetVolumeId()
-	s.exclusiveHoldsMu.Lock()
-	defer s.exclusiveHoldsMu.Unlock()
-
-	now := time.Now()
-	ttl := s.exclusiveLeaseTTL
-	if ttl <= 0 {
-		ttl = 30 * time.Second
-	}
-
-	if hold, exists := s.exclusiveHolds[volumeID]; exists && now.Before(hold.LeaseExpiry) {
-		// If held by the same node and mount, this is an idempotent re-acquire / lease extension.
-		if hold.NodeID == req.GetNodeId() && hold.MountID == req.GetMountId() {
-			hold.LeaseExpiry = now.Add(ttl)
-			return &pb.AcquireExclusiveResponse{
-				Hold: hold.toProto(),
-			}, nil
+	return withVolume(ctx, s, req.GetVolumeId(), func(volume *Volume) (*pb.AcquireExclusiveResponse, error) {
+		hold, err := volume.AcquireExclusive(ctx, req.GetNodeId(), req.GetMountId())
+		if err != nil {
+			return nil, exclusiveHoldRPCError(err)
 		}
-		return nil, status.Errorf(codes.Aborted, "volume %s is held by node %s (mount %s) until %s",
-			volumeID, hold.NodeID, hold.MountID, hold.LeaseExpiry.Format(time.RFC3339))
-	}
-
-	newHold := &ExclusiveHold{
-		VolumeID:    volumeID,
-		NodeID:      req.GetNodeId(),
-		MountID:     req.GetMountId(),
-		AcquiredAt:  now,
-		LeaseExpiry: now.Add(ttl),
-	}
-	s.exclusiveHolds[volumeID] = newHold
-
-	return &pb.AcquireExclusiveResponse{
-		Hold: newHold.toProto(),
-	}, nil
+		return &pb.AcquireExclusiveResponse{Hold: hold}, nil
+	})
 }
 
 // RenewExclusive renews the lease on an exclusive-local hold for the holding node and mount.
-// If the controller restarted and holds were lost, the periodic renew re-establishes the hold.
+// When no active hold exists or the prior holder's lease has expired, it establishes a new durable hold.
 func (s *Server) RenewExclusive(ctx context.Context, req *pb.RenewExclusiveRequest) (*pb.RenewExclusiveResponse, error) {
 	if req.GetVolumeId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
@@ -2603,57 +2565,13 @@ func (s *Server) RenewExclusive(ctx context.Context, req *pb.RenewExclusiveReque
 		return nil, status.Error(codes.InvalidArgument, "mount_id is required")
 	}
 
-	volumeID := req.GetVolumeId()
-	s.exclusiveHoldsMu.Lock()
-	defer s.exclusiveHoldsMu.Unlock()
-
-	now := time.Now()
-	ttl := s.exclusiveLeaseTTL
-	if ttl <= 0 {
-		ttl = 30 * time.Second
-	}
-
-	hold, exists := s.exclusiveHolds[volumeID]
-	if !exists {
-		// Controller restart: in-memory lease table was lost, renew re-establishes it.
-		newHold := &ExclusiveHold{
-			VolumeID:    volumeID,
-			NodeID:      req.GetNodeId(),
-			MountID:     req.GetMountId(),
-			AcquiredAt:  now,
-			LeaseExpiry: now.Add(ttl),
+	return withVolume(ctx, s, req.GetVolumeId(), func(volume *Volume) (*pb.RenewExclusiveResponse, error) {
+		hold, err := volume.RenewExclusive(ctx, req.GetNodeId(), req.GetMountId())
+		if err != nil {
+			return nil, exclusiveHoldRPCError(err)
 		}
-		s.exclusiveHolds[volumeID] = newHold
-		return &pb.RenewExclusiveResponse{
-			Hold: newHold.toProto(),
-		}, nil
-	}
-
-	if hold.NodeID == req.GetNodeId() && hold.MountID == req.GetMountId() {
-		hold.LeaseExpiry = now.Add(ttl)
-		return &pb.RenewExclusiveResponse{
-			Hold: hold.toProto(),
-		}, nil
-	}
-
-	// Held by a different node or mount
-	if now.Before(hold.LeaseExpiry) {
-		return nil, status.Errorf(codes.FailedPrecondition, "cannot renew hold for volume %s: held by node %s (mount %s) until %s",
-			volumeID, hold.NodeID, hold.MountID, hold.LeaseExpiry.Format(time.RFC3339))
-	}
-
-	// Previous hold has expired, caller re-establishes
-	newHold := &ExclusiveHold{
-		VolumeID:    volumeID,
-		NodeID:      req.GetNodeId(),
-		MountID:     req.GetMountId(),
-		AcquiredAt:  now,
-		LeaseExpiry: now.Add(ttl),
-	}
-	s.exclusiveHolds[volumeID] = newHold
-	return &pb.RenewExclusiveResponse{
-		Hold: newHold.toProto(),
-	}, nil
+		return &pb.RenewExclusiveResponse{Hold: hold}, nil
+	})
 }
 
 // ReleaseExclusive releases an active exclusive-local hold after the final unmount checkpoint has committed.
@@ -2665,39 +2583,19 @@ func (s *Server) ReleaseExclusive(ctx context.Context, req *pb.ReleaseExclusiveR
 		return nil, status.Error(codes.InvalidArgument, "node_id is required")
 	}
 
-	volumeID := req.GetVolumeId()
-	s.exclusiveHoldsMu.Lock()
-	defer s.exclusiveHoldsMu.Unlock()
-
-	if hold, exists := s.exclusiveHolds[volumeID]; exists {
-		if hold.NodeID == req.GetNodeId() && (req.GetMountId() == "" || hold.MountID == req.GetMountId()) {
-			delete(s.exclusiveHolds, volumeID)
-		} else if time.Now().After(hold.LeaseExpiry) {
-			delete(s.exclusiveHolds, volumeID)
+	return withVolume(ctx, s, req.GetVolumeId(), func(volume *Volume) (*pb.ReleaseExclusiveResponse, error) {
+		if err := volume.ReleaseExclusive(ctx, req.GetNodeId(), req.GetMountId()); err != nil {
+			return nil, exclusiveHoldRPCError(err)
 		}
-	}
-
-	return &pb.ReleaseExclusiveResponse{}, nil
+		return &pb.ReleaseExclusiveResponse{}, nil
+	})
 }
 
 // GetExclusiveHold returns the current exclusive-local hold for a volume, or empty if no active hold exists.
 func (s *Server) GetExclusiveHold(ctx context.Context, req *pb.GetExclusiveHoldRequest) (*pb.GetExclusiveHoldResponse, error) {
-	if req.GetVolumeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
-	}
-
-	volumeID := req.GetVolumeId()
-	s.exclusiveHoldsMu.RLock()
-	defer s.exclusiveHoldsMu.RUnlock()
-
-	hold, exists := s.exclusiveHolds[volumeID]
-	if !exists || time.Now().After(hold.LeaseExpiry) {
-		return &pb.GetExclusiveHoldResponse{}, nil
-	}
-
-	return &pb.GetExclusiveHoldResponse{
-		Hold: hold.toProto(),
-	}, nil
+	return withVolume(ctx, s, req.GetVolumeId(), func(volume *Volume) (*pb.GetExclusiveHoldResponse, error) {
+		return &pb.GetExclusiveHoldResponse{Hold: volume.GetExclusiveHold()}, nil
+	})
 }
 
 // RepairVolume repairs a degraded volume by closing its stream and segment store,

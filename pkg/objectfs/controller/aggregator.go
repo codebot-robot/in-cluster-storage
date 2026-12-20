@@ -153,6 +153,10 @@ func UpdateVolumeStats(stats, before, after proto.Message) error {
 		// XAttr row changes do not affect VolumeStats
 		return nil
 
+	case *pb.ExclusiveHold:
+		// ExclusiveHold row changes do not affect VolumeStats
+		return nil
+
 	default:
 		typeName := string(target.ProtoReflect().Descriptor().FullName())
 		if typeName == VolumeStatsTypeName || typeName == VolumeInfoTypeName {
