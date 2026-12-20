@@ -188,23 +188,22 @@ Additional failure-mode behavior:
 
 ### Single-Writer Assumption & Current Boundaries
 
-The stream layer assumes **at most one active writer per `stream_id`**. On `wal-buffer`, any incoming `Append` record with `stream_seq <= witnessSeq` is treated as an idempotent retry (silently dropped without comparing payloads, triggering an `Ack`), and any record with `stream_seq > witnessSeq + 1` is rejected as a sequence gap (`codes.InvalidArgument`).
+The stream layer enforces **at most one active leader per `stream_id`** using durable server-issued writer epochs and a per-stream writer lock. On `wal-buffer`, any incoming `Append` record with `stream_seq <= witnessSeq` is treated as an idempotent retry (silently dropped without comparing payloads, triggering an `Ack`), and any record with `stream_seq > witnessSeq + 1` is rejected as a sequence gap (`codes.InvalidArgument`).
 
-How single-writer ownership is coordinated today:
+How single-writer leadership is coordinated today:
 
-- **Writer-lock holder file & grace period:** `pkg/wal/client` generates one random UUID per process (`client_id`) sent in `Hello.client_id`. When `client_id` is non-empty, `wal-buffer` persists the holder to `<data-dir>/writer-locks/<stream_id>` (temp file, `fsync`, atomic rename, directory `fsync`). While a holder is attached, another `client_id` is immediately refused with `codes.Unavailable` (and `Open` fails immediately instead of retrying).
-- **Clean release vs. crash/disconnect:** Calling `Stream.Close()` half-closes the `Append` RPC (`CloseSend()`, bounded by a `2s` release timeout). Once `wal-buffer` drains `inFlight` records and observes clean EOF, it clears the holder and removes the holder file immediately so a replacement writer can attach without waiting. Any unclean disconnect (crash, network drop, or `Close` timeout) sets `lastSessionEnd` at disconnect and keeps the holder reserved until both `--writer-lock-grace` (default `15s`) has elapsed and any remaining `inFlight` commits have drained. The same `client_id` may reconnect during the grace period (`HelloAck.resumed = true`), while other clients are refused. After a `wal-buffer` restart with `--data-dir` preserved, a loaded holder file gets one grace period counted from server startup.
-- **Client-side divergence handling (`ErrRecordDiscarded`):** On `HelloAck(witnessHead, s3Seq)`:
+- **Durable writer-lock & epoch file:** `pkg/wal/client` generates one random UUID per process (`client_id`) sent in `Hello.client_id`; `wal-buffer` rejects an empty `client_id` with `codes.InvalidArgument`. For each stream, `wal-buffer` (`pkg/wal/buffer/writer_lock.go`) persists both the current writer `epoch` and `holder` (`<epoch> <hex-holder>\n`) to `<data-dir>/writer-locks/<stream_id>` via temp file, `fsync`, atomic rename, and directory `fsync`. The persisted `epoch` survives clean release, grace-period expiry, idle stream eviction, and `wal-buffer` restarts (clearing the holder rewrites the file with an empty holder while keeping `epoch` intact).
+- **Fresh claims (`Hello.epoch == 0`) & grace period:** When `client.Open` opens a stream handle, it sends `Hello.epoch == 0` to request a fresh writer claim (`pkg/wal/buffer/server.go`). While another `client_id` has an active session attached, has `inFlight` commits draining, or is within its grace period (`--writer-lock-grace`, default `15s`), `wal-buffer` refuses the claim with `codes.Unavailable` and a resend delay (causing `client.Open` to fail immediately instead of retrying). Once granted, `wal-buffer` advances the stream's epoch—incrementing the persisted epoch, or seeding from wall-clock nanoseconds (`now.UnixNano()`, falling back to `1`) when no lock file exists—persists `{epoch, holder}` atomically before returning `HelloAck(witness_acked_stream_seq, s3_acked_stream_seq, epoch)`, and broadcasts the stream's condition variable so any live session from an older epoch (including another handle opened in the same process) is immediately superseded.
+- **Reconnects & superseded-leader refusal (`NotLeader` / `ErrNotLeader`):** After a handle completes initial reconciliation and enters its ready state (`pkg/wal/client/client.go`), every subsequent reconnect presents its issued non-zero `Hello.epoch`. `wal-buffer` validates `Hello.epoch` against the stream's persisted epoch before checking the writer lock: any mismatch is terminally refused with `codes.FailedPrecondition` carrying a `wal.v1alpha1.NotLeader` detail (`stream_id`, `writer_epoch`, `accepted_epoch`). Active sessions from an older epoch are likewise terminated with `NotLeader`, and `commitItems` checks `item.epoch < acceptedEpoch` under `Server.mu` so no queued `inFlight` record from a superseded leader can commit after the new leader's `HelloAck`. On receiving `NotLeader`, `pkg/wal/client` transitions the handle to a terminal refused state, stops replication, fails pending and future `Append`, `Wait`, and `Flush` calls with `*NotLeaderError` (matching `ErrNotLeader` via `errors.Is`, and exposed via `Stream.LostLeadership()`), permanently preventing the superseded leader from appending even if the newer leader later closes or expires. On reconnect of a ready handle, a mismatched `HelloAck.epoch` or `witnessHead > localSeq` is also treated as a terminal invariant violation.
+- **Clean release vs. crash/disconnect:** Calling `Stream.Close()` half-closes the `Append` RPC (`CloseSend()`, bounded by a `2s` release timeout). Once `wal-buffer` drains `inFlight` records and observes clean EOF on a session at the current epoch, it clears the holder in memory and persists the cleared holder (preserving `epoch`) immediately so a replacement writer can claim the stream without waiting. Any unclean disconnect (crash, network drop, `Close` timeout, or lost leadership) sets `lastSessionEnd` on disconnect and keeps the holder reserved until both `--writer-lock-grace` (default `15s`) has elapsed and any remaining `inFlight` commits have drained. The current leader may reconnect by presenting its matching `epoch` (without advancing the epoch or waiting on grace checks), while other clients requesting a fresh claim are refused during the grace period. After a `wal-buffer` restart with `--data-dir` preserved, a loaded holder file gets one grace period counted from server startup.
+- **Client-side divergence handling (`ErrRecordDiscarded`):** On initial connect (`HelloAck(witnessHead, s3Seq, epoch)`, before the handle enters its ready state):
   - If `witnessHead > localSeq`, the client advances `localSeq = witnessHead` and does not resend stale local records `<= witnessHead`.
   - If `witnessHead > 0 && localSeq > witnessHead` and the client still retains a local record at `witnessHead`, it tails `wal-buffer` at `witnessHead` and compares payloads. On mismatch, it truncates the local segment store after `witnessHead` (`TruncateAfter`, persisted before updating memory), trims retained records above `witnessHead`, resets `localSeq = witnessHead`, and fails in-flight and subsequent `Wait` calls for sequences `> witnessHead` with `ErrRecordDiscarded`. If `TruncateAfter` fails, the stream enters `Degraded` (`DegradedError`), rejects operations, and retries truncation in the background (`1s` to `1m`) before re-verifying.
 
 Current gaps and limits (not enforced by the stream layer today):
 
-- **No durable fencing across `--data-dir` loss:** Writer-lock holder files live only in `wal-buffer`'s local `--data-dir`, not in object storage; losing `--data-dir` discards all active grace-period reservations.
-- **Grace period is not permanent fencing:** After the grace period expires, a replacement writer can attach, but an old partitioned writer is not permanently fenced. If the replacement later closes or expires, the old writer can reconnect and append if its next `stream_seq` matches `witnessSeq + 1`.
-- **Epoch fencing is not yet wired end-to-end:** `wal-buffer` implements monotonic `Hello.epoch` checking (`codes.FailedPrecondition` for lower epochs, plus discarding lower-epoch `inFlight` items at commit), but `epoch` is held only in memory (resets to `0` on restart or idle stream eviction) and `pkg/wal/client` currently always sends `epoch = 0`.
-- **Empty `client_id` and same-process handles:** A raw gRPC caller omitting `client_id` bypasses the writer lock; two `Stream` handles opened in the same process share one `client_id` and are both admitted by the lock.
-- **Divergence check scope:** The client-side check inspects only the single record at `witnessHead` when `witnessHead > 0`, `localSeq > witnessHead`, and `witnessHead` is still in `retainedRecords`. It does not surface `ErrRecordDiscarded` when `witnessHead == 0`, when `witnessHead >= localSeq` (stale local records `<= witnessHead` are silently skipped), when `witnessHead` was already GC'd from `retainedRecords`, or when the payloads at `witnessHead` happen to be byte-identical.
+- **Loss of `--data-dir` discards persisted lock and epoch files:** Writer-lock files (`<data-dir>/writer-locks/<stream_id>`) live only in `wal-buffer`'s local `--data-dir`, not in object storage. Losing `--data-dir` discards active grace-period reservations (allowing a replacement writer to claim the stream immediately instead of waiting for `--writer-lock-grace`) and resets persisted epochs to `0`. This is mitigated for epoch safety by wall-clock seeding: a fresh claim (`Hello.epoch == 0`) after `--data-dir` loss seeds a new epoch from wall-clock nanoseconds (`now.UnixNano()`) so it does not collide with earlier epochs, and any existing handle reconnecting with its pre-wipe non-zero epoch is refused with `NotLeader` (both against the wiped `0` epoch and against any newly seeded epoch).
+- **Divergence check scope:** The client-side check runs on initial connect and inspects only the single record at `witnessHead` when `witnessHead > 0`, `localSeq > witnessHead`, and `witnessHead` is still in `retainedRecords`. It does not surface `ErrRecordDiscarded` when `witnessHead == 0`, when `witnessHead >= localSeq` (stale local records `<= witnessHead` are silently skipped), when `witnessHead` was already GC'd from `retainedRecords`, or when the payloads at `witnessHead` happen to be byte-identical.
 
 ### Recovery & Tail Invariants
 
@@ -307,8 +306,8 @@ The gRPC service contract is defined in [`proto/wal.proto`](../proto/wal.proto) 
 
 ### Connection Handshake & Replay Semantics
 
-1. When opening the stream, the client sends `Hello(stream_id)`.
-2. The server responds with `HelloAck(witness_acked_stream_seq, s3_acked_stream_seq)`.
+1. When opening the stream, the client sends `Hello(stream_id, epoch, client_id)` (`epoch = 0` for a fresh claim, or its previously issued non-zero `epoch` on reconnect).
+2. The server responds with `HelloAck(witness_acked_stream_seq, s3_acked_stream_seq, epoch)`.
 3. If the server restarted, `witness_acked_stream_seq` might have reset to the last flushed watermark (`s3_acked_stream_seq`). The client automatically scans its retained records and replays all records where `stream_seq > witness_acked_stream_seq`.
 4. Idempotency: The buffer server discards any incoming records with `stream_seq <= witnessSeq` and sends an updated `Ack`.
 
@@ -344,6 +343,24 @@ The gRPC service contract is defined in [`proto/wal.proto`](../proto/wal.proto) 
 
 ### 5. Structured Data Streams (SQL / OLTP / OLAP)
 - A typed payload format (varint type id + proto body, with table schemas defined in-band) turns a stream into a logical row-change log, with SQLite and Parquet snapshots as derived projections. See [`docs/structured-data-streams.md`](structured-data-streams.md).
+
+---
+
+## How We Scale in the Future (Sharding Streamservers)
+
+**We do not need this today.** A single stream server (`wal-buffer`) meets current throughput needs; this note records our future scaling direction if a single stream server ever becomes a throughput bottleneck.
+
+### Partitioning `stream_id` Across Streamservers by Epoch
+
+To scale write throughput horizontally across multiple stream servers, we can partition the `stream_id` space into shards (for example, hashing `stream_id` into a fixed shard range) and assign each stream server a contiguous shard range `[ss, se]` for a given sharding **epoch**:
+
+- **Self-describing object names:** Each stream server writes its own streamserver log segments to GCS/S3 with the epoch and shard range encoded directly into the segment filename—for example, `e12ss32se63` for epoch `12`, shard start `32`, shard end `63` (alongside the segment's position range).
+- **Scoped global positions & contiguous per-stream history:** Global streamserver log `position` values only need to be sequential within a single `(epoch, shard_range)`. When splitting or merging shard ranges into a new epoch, the previous epoch's stream server flushes its buffered records and steps down before the new epoch accepts appends for those shards, so per-stream `stream_seq` remains contiguous across epoch transitions.
+- **Simple shard recovery:** Readers recovering shard `k` simply walk epochs in order and skip any streamserver log file whose `[ss, se]` range does not contain `k`, without requiring a central shard-history manifest.
+
+### Next Scaling Limit
+
+In this design, **a single stream (`stream_id`) cannot span two stream servers simultaneously**, so the throughput of any individual stream remains bounded by a single stream server. This does not appear to be a problem in practice—in ObjectFS each volume is its own stream, so cluster throughput scales with the number of volumes—but it is the explicit scaling boundary of this approach.
 
 ---
 
