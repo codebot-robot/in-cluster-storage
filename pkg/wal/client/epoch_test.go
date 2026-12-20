@@ -209,71 +209,71 @@ func (h *realBufferHarness) waitSessionEnded(t *testing.T, ctx context.Context) 
 	}
 }
 
-func assertFencedError(t *testing.T, err error, streamID uuid.UUID) *FencedError {
+func assertNotLeaderError(t *testing.T, err error, streamID uuid.UUID) *NotLeaderError {
 	t.Helper()
 	if err == nil {
-		t.Fatalf("expected fenced error, got nil")
+		t.Fatalf("expected not-leader error, got nil")
 	}
-	if !errors.Is(err, ErrFenced) {
-		t.Fatalf("expected errors.Is(err, ErrFenced) to be true, got: %v", err)
+	if !errors.Is(err, ErrNotLeader) {
+		t.Fatalf("expected errors.Is(err, ErrNotLeader) to be true, got: %v", err)
 	}
-	var fencedErr *FencedError
-	if !errors.As(err, &fencedErr) {
-		t.Fatalf("expected errors.As(err, &fencedErr) to succeed, got: %v", err)
+	var notLeaderError *NotLeaderError
+	if !errors.As(err, &notLeaderError) {
+		t.Fatalf("expected errors.As(err, &notLeaderError) to succeed, got: %v", err)
 	}
 	if status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("expected gRPC status FailedPrecondition, got %v (err=%v)", status.Code(err), err)
 	}
-	if fencedErr.StreamID != streamID {
-		t.Fatalf("FencedError.StreamID = %s, want %s", fencedErr.StreamID, streamID)
+	if notLeaderError.StreamID != streamID {
+		t.Fatalf("NotLeaderError.StreamID = %s, want %s", notLeaderError.StreamID, streamID)
 	}
-	if fencedErr.WriterEpoch == 0 || fencedErr.AcceptedEpoch == 0 || fencedErr.WriterEpoch == fencedErr.AcceptedEpoch {
-		t.Fatalf("unexpected FencedError epochs: writer=%d accepted=%d", fencedErr.WriterEpoch, fencedErr.AcceptedEpoch)
+	if notLeaderError.WriterEpoch == 0 || notLeaderError.AcceptedEpoch == 0 || notLeaderError.WriterEpoch == notLeaderError.AcceptedEpoch {
+		t.Fatalf("unexpected NotLeaderError epochs: writer=%d accepted=%d", notLeaderError.WriterEpoch, notLeaderError.AcceptedEpoch)
 	}
-	return fencedErr
+	return notLeaderError
 }
 
-func assertHandleTerminallyFenced(t *testing.T, ctx context.Context, stream Stream, streamID uuid.UUID, waitSeq uint64) *FencedError {
+func assertHandleTerminallyNotLeader(t *testing.T, ctx context.Context, stream Stream, streamID uuid.UUID, waitSeq uint64) *NotLeaderError {
 	t.Helper()
 	impl := stream.(*streamImpl)
 	select {
 	case <-impl.replicationDone:
 	case <-ctx.Done():
-		t.Fatalf("replication loop did not exit after fencing: %v", ctx.Err())
+		t.Fatalf("replication loop did not exit after losing leadership: %v", ctx.Err())
 	}
 
 	if degraded := stream.Degraded(); degraded != nil {
-		t.Fatalf("expected Degraded() == nil on fenced handle, got %v", degraded)
+		t.Fatalf("expected Degraded() == nil on superseded handle, got %v", degraded)
 	}
 	lostLeadershipFromStream := stream.LostLeadership()
 	if lostLeadershipFromStream == nil {
 		t.Fatalf("expected LostLeadership() != nil on handle that lost leadership")
 	}
 
-	_, appendErr := stream.Append(ctx, []byte("post-fence-write"))
-	fencedErr := assertFencedError(t, appendErr, streamID)
-	if lostLeadershipFromStream != fencedErr {
-		t.Fatalf("LostLeadership() = %v, want %v", lostLeadershipFromStream, fencedErr)
+	_, appendErr := stream.Append(ctx, []byte("post-takeover-write"))
+	notLeaderError := assertNotLeaderError(t, appendErr, streamID)
+	if lostLeadershipFromStream != notLeaderError {
+		t.Fatalf("LostLeadership() = %v, want %v", lostLeadershipFromStream, notLeaderError)
 	}
 
-	if waitErr := stream.Wait(ctx, waitSeq, Witness, false); !errors.Is(waitErr, ErrFenced) {
-		t.Fatalf("expected post-fence Wait(%d) to fail with ErrFenced, got: %v", waitSeq, waitErr)
+	if waitErr := stream.Wait(ctx, waitSeq, Witness, false); !errors.Is(waitErr, ErrNotLeader) {
+		t.Fatalf("expected post-takeover Wait(%d) to fail with ErrNotLeader, got: %v", waitSeq, waitErr)
 	}
-	if flushErr := stream.Flush(ctx); !errors.Is(flushErr, ErrFenced) {
-		t.Fatalf("expected post-fence Flush to fail with ErrFenced, got: %v", flushErr)
+	if flushErr := stream.Flush(ctx); !errors.Is(flushErr, ErrNotLeader) {
+		t.Fatalf("expected post-takeover Flush to fail with ErrNotLeader, got: %v", flushErr)
 	}
 
 	closeStart := time.Now()
 	if err := stream.Close(); err != nil {
-		t.Fatalf("Close on fenced handle failed: %v", err)
+		t.Fatalf("Close on superseded handle failed: %v", err)
 	}
 	if elapsed := time.Since(closeStart); elapsed >= 500*time.Millisecond {
-		t.Fatalf("Close on fenced handle waited too long (%v)", elapsed)
+		t.Fatalf("Close on superseded handle waited too long (%v)", elapsed)
 	}
-	if afterClose := stream.LostLeadership(); afterClose != fencedErr {
-		t.Fatalf("LostLeadership() after Close = %v, want %v", afterClose, fencedErr)
+	if afterClose := stream.LostLeadership(); afterClose != notLeaderError {
+		t.Fatalf("LostLeadership() after Close = %v, want %v", afterClose, notLeaderError)
 	}
-	return fencedErr
+	return notLeaderError
 }
 
 func readStreamPayloads(t *testing.T, ctx context.Context, target string, dialOptions []grpc.DialOption, streamID uuid.UUID, expectedCount int) []string {
@@ -329,12 +329,12 @@ func TestOpen_ZeroEpochHelloAckFailsTerminally(t *testing.T) {
 	}
 }
 
-func TestFencedErrorClassification(t *testing.T) {
+func TestNotLeaderErrorClassification(t *testing.T) {
 	streamID := uuid.New()
 
 	plainFailedPrecondition := status.Error(codes.FailedPrecondition, "unrelated precondition")
-	if _, ok := fencedErrorFromStatus(plainFailedPrecondition); ok {
-		t.Fatalf("plain FailedPrecondition without pb.NotLeader detail must not match fencedErrorFromStatus")
+	if _, ok := notLeaderErrorFromStatus(plainFailedPrecondition); ok {
+		t.Fatalf("plain FailedPrecondition without pb.NotLeader detail must not match notLeaderErrorFromStatus")
 	}
 	if _, terminal := terminalRefusalError(plainFailedPrecondition); terminal {
 		t.Fatalf("plain FailedPrecondition without pb.NotLeader detail must not be classified as terminal")
@@ -351,11 +351,11 @@ func TestFencedErrorClassification(t *testing.T) {
 	wrapped := fmt.Errorf("failed to receive HelloAck: %w", st.Err())
 	terminalErr, terminal := terminalRefusalError(wrapped)
 	if !terminal {
-		t.Fatal("expected wrapped Fenced status to be classified as terminal")
+		t.Fatal("expected wrapped NotLeader status to be classified as terminal")
 	}
-	fencedErr := assertFencedError(t, terminalErr, streamID)
-	if fencedErr.WriterEpoch != 4 || fencedErr.AcceptedEpoch != 9 {
-		t.Fatalf("got epochs (%d, %d), want (4, 9)", fencedErr.WriterEpoch, fencedErr.AcceptedEpoch)
+	notLeaderError := assertNotLeaderError(t, terminalErr, streamID)
+	if notLeaderError.WriterEpoch != 4 || notLeaderError.AcceptedEpoch != 9 {
+		t.Fatalf("got epochs (%d, %d), want (4, 9)", notLeaderError.WriterEpoch, notLeaderError.AcceptedEpoch)
 	}
 }
 
@@ -580,7 +580,7 @@ func TestReconnect_CarriesIssuedEpochAndValidatesInvariants(t *testing.T) {
 	})
 }
 
-func TestFenced_SupersededWriterTakeover(t *testing.T) {
+func TestNotLeader_SupersededWriterTakeover(t *testing.T) {
 	cases := []struct {
 		name           string
 		writeInitialA  bool
@@ -669,12 +669,12 @@ func TestFenced_SupersededWriterTakeover(t *testing.T) {
 
 			select {
 			case waitErr := <-waitErrCh:
-				assertFencedError(t, waitErr, streamID)
+				assertNotLeaderError(t, waitErr, streamID)
 			case <-time.After(5 * time.Second):
-				t.Fatal("timed out waiting for A's pending Wait to fail with ErrFenced")
+				t.Fatal("timed out waiting for A's pending Wait to fail with ErrNotLeader")
 			}
 
-			assertHandleTerminallyFenced(t, ctx, streamA, streamID, unackedSeqA)
+			assertHandleTerminallyNotLeader(t, ctx, streamA, streamID, unackedSeqA)
 
 			payloads := readStreamPayloads(t, ctx, "passthrough://bufnet", harness.dialOptions, streamID, len(testCase.expectedStream))
 			if len(payloads) != len(testCase.expectedStream) {
@@ -689,8 +689,8 @@ func TestFenced_SupersededWriterTakeover(t *testing.T) {
 	}
 }
 
-func TestFenced_MidSessionSupersede(t *testing.T) {
-	t.Run("idle_session_fenced_mid_session", func(t *testing.T) {
+func TestNotLeader_MidSessionSupersede(t *testing.T) {
+	t.Run("idle_session_superseded_mid_session", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
 
@@ -703,10 +703,10 @@ func TestFenced_MidSessionSupersede(t *testing.T) {
 		streamB := openTestStream(t, streamID, bufferTest.DialOpts, WithClientID("shared-client"))
 		appendAndWaitWitness(t, streamB, "from-B-2")
 
-		assertHandleTerminallyFenced(t, ctx, streamA, streamID, 1)
+		assertHandleTerminallyNotLeader(t, ctx, streamA, streamID, 1)
 	})
 
-	t.Run("send_eof_delivers_fenced_status", func(t *testing.T) {
+	t.Run("send_eof_delivers_not_leader_status", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
 
@@ -719,26 +719,26 @@ func TestFenced_MidSessionSupersede(t *testing.T) {
 		streamB := openTestStream(t, streamID, bufferTest.DialOpts, WithClientID("shared-client"))
 
 		var lastSeq uint64 = 1
-		var fencedErr error
+		var notLeaderError error
 		for i := 0; i < 64; i++ {
 			seq, err := streamA.Append(ctx, []byte(fmt.Sprintf("burst-%d", i)))
 			if err != nil {
-				fencedErr = err
+				notLeaderError = err
 				break
 			}
 			lastSeq = seq
 		}
-		if fencedErr == nil {
-			fencedErr = streamA.Wait(ctx, lastSeq, Witness, false)
+		if notLeaderError == nil {
+			notLeaderError = streamA.Wait(ctx, lastSeq, Witness, false)
 		}
-		assertFencedError(t, fencedErr, streamID)
-		assertHandleTerminallyFenced(t, ctx, streamA, streamID, lastSeq)
+		assertNotLeaderError(t, notLeaderError, streamID)
+		assertHandleTerminallyNotLeader(t, ctx, streamA, streamID, lastSeq)
 
 		appendAndWaitWitness(t, streamB, "from-B-2")
 	})
 }
 
-func TestEpoch_NotFencedAcrossBufferRestartAndIdleEviction(t *testing.T) {
+func TestEpoch_LeadershipRetainedAcrossBufferRestartAndIdleEviction(t *testing.T) {
 	t.Run("buffer_restart_same_data_dir", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 		defer cancel()
@@ -857,7 +857,7 @@ func TestEpoch_DroppedHelloAckBehavesCleanly(t *testing.T) {
 		}
 	})
 
-	t.Run("reconnect_dropped_hello_ack_then_takeover_fences_A", func(t *testing.T) {
+	t.Run("reconnect_dropped_hello_ack_then_takeover_supersedes_A", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 		defer cancel()
 
@@ -898,11 +898,11 @@ func TestEpoch_DroppedHelloAckBehavesCleanly(t *testing.T) {
 
 		select {
 		case waitErr := <-waitErrCh:
-			assertFencedError(t, waitErr, streamID)
+			assertNotLeaderError(t, waitErr, streamID)
 		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for A's Wait to fail with ErrFenced")
+			t.Fatal("timed out waiting for A's Wait to fail with ErrNotLeader")
 		}
-		assertHandleTerminallyFenced(t, ctx, streamA, streamID, unackedSeqA)
+		assertHandleTerminallyNotLeader(t, ctx, streamA, streamID, unackedSeqA)
 
 		payloads := readStreamPayloads(t, ctx, "passthrough://bufnet", harness.dialOptions, streamID, 2)
 		if len(payloads) != 2 || payloads[0] != "from-A-1" || payloads[1] != "from-B-2" {
