@@ -1537,7 +1537,7 @@ func TestUnpublishExclusiveLocal_ReplayFailurePreservesHoldUntilRetrySucceeds(t 
 	defer renewCancel()
 
 	// Start background renew ticker
-	driver.startExclusiveLocalSync(syncCtx, &syncWg, renewCtx, &renewWg, client, volumeID, volumeDir, lowerDir, upperDir, mountID, 0)
+	driver.startExclusiveLocalSync(syncCtx, &syncWg, renewCtx, &renewWg, client, volumeID, volumeDir, mountID, 0)
 
 	mountInfo := &activeMount{
 		volumeID:    volumeID,
@@ -1873,6 +1873,328 @@ func TestMaterialiseVolume_SpecialBits(t *testing.T) {
 		}
 		if got := info.Mode() & modeMask; got != entry.wantMode {
 			t.Errorf("%s mode = %v, want %v", entry.name, got, entry.wantMode)
+		}
+	}
+}
+
+func TestMountMetadata_SaveLoadAndLegacyFallback(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("save and load mount.json", func(t *testing.T) {
+		volumeDirectory := t.TempDir()
+		want := mountMetadata{
+			Mode:               "exclusive-local",
+			VolumeID:           "vol-json",
+			TargetPath:         "/var/lib/kubelet/pods/p1/mount",
+			CheckpointInterval: 15 * time.Second,
+		}
+		if err := saveMountMetadata(ctx, volumeDirectory, want); err != nil {
+			t.Fatalf("saveMountMetadata failed: %v", err)
+		}
+
+		entries, err := os.ReadDir(volumeDirectory)
+		if err != nil {
+			t.Fatalf("ReadDir failed: %v", err)
+		}
+		if len(entries) != 1 || entries[0].Name() != mountMetadataFile {
+			t.Fatalf("expected only %s in %s, got %v", mountMetadataFile, volumeDirectory, entries)
+		}
+
+		got, found, err := loadMountMetadata(ctx, volumeDirectory)
+		if err != nil {
+			t.Fatalf("loadMountMetadata failed: %v", err)
+		}
+		if !found {
+			t.Fatal("expected mount metadata to be found")
+		}
+		if got != want {
+			t.Fatalf("loaded metadata = %+v, want %+v", got, want)
+		}
+		if !isExclusiveLocalDir(ctx, volumeDirectory) {
+			t.Fatal("expected isExclusiveLocalDir to return true from mount.json")
+		}
+	})
+
+	t.Run("legacy individual files fallback", func(t *testing.T) {
+		volumeDirectory := t.TempDir()
+		legacyFiles := map[string]string{
+			legacyModeFile:               "exclusive-local\n",
+			legacyVolumeIDFile:           "vol-legacy\n",
+			legacyTargetPathFile:         "/var/lib/kubelet/pods/p2/mount\n",
+			legacyCheckpointIntervalFile: "30s\n",
+		}
+		for name, content := range legacyFiles {
+			if err := os.WriteFile(filepath.Join(volumeDirectory, name), []byte(content), 0644); err != nil {
+				t.Fatalf("WriteFile %s failed: %v", name, err)
+			}
+		}
+
+		got, found, err := loadMountMetadata(ctx, volumeDirectory)
+		if err != nil {
+			t.Fatalf("loadMountMetadata failed: %v", err)
+		}
+		if !found {
+			t.Fatal("expected legacy mount metadata to be found")
+		}
+		want := mountMetadata{
+			Mode:               "exclusive-local",
+			VolumeID:           "vol-legacy",
+			TargetPath:         "/var/lib/kubelet/pods/p2/mount",
+			CheckpointInterval: 30 * time.Second,
+		}
+		if got != want {
+			t.Fatalf("loaded legacy metadata = %+v, want %+v", got, want)
+		}
+		if !isExclusiveLocalDir(ctx, volumeDirectory) {
+			t.Fatal("expected isExclusiveLocalDir to return true from legacy mode file")
+		}
+	})
+
+	t.Run("mount.json takes precedence over legacy files", func(t *testing.T) {
+		volumeDirectory := t.TempDir()
+		if err := os.WriteFile(filepath.Join(volumeDirectory, legacyTargetPathFile), []byte("/legacy/path"), 0644); err != nil {
+			t.Fatalf("WriteFile legacy target_path failed: %v", err)
+		}
+		want := mountMetadata{
+			Mode:               "exclusive-local",
+			VolumeID:           "vol-precedence",
+			TargetPath:         "/new/path",
+			CheckpointInterval: 5 * time.Second,
+		}
+		if err := saveMountMetadata(ctx, volumeDirectory, want); err != nil {
+			t.Fatalf("saveMountMetadata failed: %v", err)
+		}
+		got, found, err := loadMountMetadata(ctx, volumeDirectory)
+		if err != nil || !found || got != want {
+			t.Fatalf("loadMountMetadata = (%+v, %v, %v), want (%+v, true, nil)", got, found, err, want)
+		}
+	})
+
+	t.Run("empty directory and corrupt mount.json", func(t *testing.T) {
+		emptyDirectory := t.TempDir()
+		if _, found, err := loadMountMetadata(ctx, emptyDirectory); err != nil || found {
+			t.Fatalf("loadMountMetadata on empty dir = (found=%v, err=%v), want (false, nil)", found, err)
+		}
+		if isExclusiveLocalDir(ctx, emptyDirectory) {
+			t.Fatal("expected isExclusiveLocalDir to return false on empty directory")
+		}
+
+		corruptDirectory := t.TempDir()
+		if err := os.WriteFile(filepath.Join(corruptDirectory, mountMetadataFile), []byte("{not-json"), 0644); err != nil {
+			t.Fatalf("WriteFile corrupt mount.json failed: %v", err)
+		}
+		if _, found, err := loadMountMetadata(ctx, corruptDirectory); err == nil || found {
+			t.Fatalf("loadMountMetadata on corrupt mount.json = (found=%v, err=%v), want (false, non-nil)", found, err)
+		}
+		if isExclusiveLocalDir(ctx, corruptDirectory) {
+			t.Fatal("expected isExclusiveLocalDir to return false on corrupt mount.json")
+		}
+	})
+}
+
+func TestReadoptExclusiveLocalMounts_MountJSONAndLegacy(t *testing.T) {
+	targetPath := "/dev/shm"
+	notMount, err := isNotMountPoint(targetPath)
+	if err != nil || notMount {
+		t.Skipf("skipping: %s is not recognized as a mount point in this environment", targetPath)
+	}
+
+	tests := []struct {
+		name      string
+		volumeID  string
+		setupMeta func(t *testing.T, volumeDirectory, volumeID string)
+	}{
+		{
+			name:     "mount.json",
+			volumeID: "readopt-json-vol",
+			setupMeta: func(t *testing.T, volumeDirectory, volumeID string) {
+				t.Helper()
+				if err := saveMountMetadata(t.Context(), volumeDirectory, mountMetadata{
+					Mode:               "exclusive-local",
+					VolumeID:           volumeID,
+					TargetPath:         targetPath,
+					CheckpointInterval: 100 * time.Millisecond,
+				}); err != nil {
+					t.Fatalf("saveMountMetadata failed: %v", err)
+				}
+			},
+		},
+		{
+			name:     "legacy files",
+			volumeID: "readopt-legacy-vol",
+			setupMeta: func(t *testing.T, volumeDirectory, volumeID string) {
+				t.Helper()
+				files := map[string]string{
+					legacyModeFile:               "exclusive-local",
+					legacyVolumeIDFile:           volumeID,
+					legacyTargetPathFile:         targetPath,
+					legacyCheckpointIntervalFile: "100ms",
+				}
+				for name, content := range files {
+					if err := os.WriteFile(filepath.Join(volumeDirectory, name), []byte(content), 0644); err != nil {
+						t.Fatalf("WriteFile %s failed: %v", name, err)
+					}
+				}
+			},
+		},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			ctx := t.Context()
+			driver := setupTestDriver(t)
+			volumeDirectory := filepath.Join(driver.cacheDir, testCase.volumeID)
+			lowerDirectory := filepath.Join(volumeDirectory, "lower")
+			upperDirectory := filepath.Join(volumeDirectory, "upper")
+			if err := os.MkdirAll(lowerDirectory, 0755); err != nil {
+				t.Fatalf("MkdirAll lower failed: %v", err)
+			}
+			if err := os.MkdirAll(upperDirectory, 0755); err != nil {
+				t.Fatalf("MkdirAll upper failed: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(upperDirectory, "adopted.txt"), []byte("from-adopted"), 0644); err != nil {
+				t.Fatalf("WriteFile upper failed: %v", err)
+			}
+			testCase.setupMeta(t, volumeDirectory, testCase.volumeID)
+
+			if err := driver.readoptExclusiveLocalMounts(ctx); err != nil {
+				t.Fatalf("readoptExclusiveLocalMounts failed: %v", err)
+			}
+			t.Cleanup(func() {
+				driver.mu.Lock()
+				mountInfo := driver.mounts[targetPath]
+				delete(driver.mounts, targetPath)
+				driver.mu.Unlock()
+				if mountInfo != nil {
+					if mountInfo.cancelFunc != nil {
+						mountInfo.cancelFunc()
+					}
+					if mountInfo.syncWg != nil {
+						mountInfo.syncWg.Wait()
+					}
+					if mountInfo.renewCancel != nil {
+						mountInfo.renewCancel()
+					}
+					if mountInfo.renewWg != nil {
+						mountInfo.renewWg.Wait()
+					}
+				}
+			})
+
+			holdResponse, err := driver.client.GetExclusiveHold(ctx, &pb.GetExclusiveHoldRequest{VolumeId: testCase.volumeID})
+			if err != nil {
+				t.Fatalf("GetExclusiveHold failed: %v", err)
+			}
+			if holdResponse.GetHold() == nil || holdResponse.GetHold().GetNodeId() != driver.nodeID {
+				t.Fatalf("expected active hold for node %q, got %v", driver.nodeID, holdResponse.GetHold())
+			}
+
+			// Verify periodic checkpoint loop was restarted with the persisted checkpoint interval.
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				lookupResponse, lookupErr := driver.client.Lookup(ctx, &pb.LookupRequest{
+					VolumeId:    testCase.volumeID,
+					ParentInode: 1,
+					Name:        "adopted.txt",
+				})
+				if lookupErr == nil && lookupResponse.GetError() == 0 {
+					return
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			t.Fatalf("periodic checkpoint on re-adopted mount did not commit adopted.txt within deadline")
+		})
+	}
+}
+
+func TestCommitUpper_IncrementalAndLeftoverRecovery(t *testing.T) {
+	ctx := t.Context()
+	driver := setupTestDriver(t)
+	volumeID := "commit-upper-vol"
+
+	volumeDirectory := filepath.Join(driver.cacheDir, volumeID)
+	lowerDirectory := filepath.Join(volumeDirectory, "lower")
+	upperDirectory := filepath.Join(volumeDirectory, "upper")
+	if err := os.MkdirAll(lowerDirectory, 0755); err != nil {
+		t.Fatalf("MkdirAll lower failed: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(upperDirectory, "nested"), 0755); err != nil {
+		t.Fatalf("MkdirAll upper/nested failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(upperDirectory, "nested", "first.txt"), []byte("first"), 0644); err != nil {
+		t.Fatalf("WriteFile first.txt failed: %v", err)
+	}
+
+	// First commit creates nested/ and nested/first.txt and persists checkpoint.json.
+	if _, err := commitUpper(ctx, driver.client, volumeID, volumeDirectory); err != nil {
+		t.Fatalf("first commitUpper failed: %v", err)
+	}
+
+	// Write a second file in the same directory; leftover publish recovery should use
+	// checkpoint.json via commitUpper and commit second.txt without EEXIST on nested/.
+	if err := os.WriteFile(filepath.Join(upperDirectory, "nested", "second.txt"), []byte("second"), 0644); err != nil {
+		t.Fatalf("WriteFile second.txt failed: %v", err)
+	}
+
+	targetPath := filepath.Join(t.TempDir(), "target")
+	_, err := driver.NodePublishVolume(ctx, newExclusiveLocalPublishRequest(volumeID, targetPath))
+	if err == nil {
+		t.Cleanup(func() {
+			if _, unpubErr := driver.NodeUnpublishVolume(context.WithoutCancel(ctx), &csi.NodeUnpublishVolumeRequest{
+				VolumeId:   volumeID,
+				TargetPath: targetPath,
+			}); unpubErr != nil {
+				t.Errorf("NodeUnpublishVolume cleanup failed: %v", unpubErr)
+			}
+		})
+	} else if !strings.Contains(err.Error(), "operation not permitted") && !strings.Contains(err.Error(), "permission denied") {
+		t.Fatalf("NodePublishVolume failed during leftover recovery with manifest: %v", err)
+	}
+
+	// Verify publishExclusiveLocal wrote mount.json and none of the legacy individual metadata files.
+	if _, statErr := os.Stat(filepath.Join(volumeDirectory, mountMetadataFile)); statErr != nil {
+		t.Fatalf("expected %s to exist after publish: %v", mountMetadataFile, statErr)
+	}
+	for _, legacyFile := range []string{legacyModeFile, legacyVolumeIDFile, legacyCheckpointIntervalFile, legacyTargetPathFile} {
+		if _, statErr := os.Stat(filepath.Join(volumeDirectory, legacyFile)); !os.IsNotExist(statErr) {
+			t.Fatalf("expected legacy file %s not to exist after publish, stat err = %v", legacyFile, statErr)
+		}
+	}
+
+	dirLookup, err := driver.client.Lookup(ctx, &pb.LookupRequest{
+		VolumeId:    volumeID,
+		ParentInode: 1,
+		Name:        "nested",
+	})
+	if err != nil || dirLookup.GetError() != 0 {
+		t.Fatalf("Lookup nested failed: err=%v resp=%v", err, dirLookup)
+	}
+	for _, wantFile := range []struct {
+		name    string
+		content string
+	}{
+		{name: "first.txt", content: "first"},
+		{name: "second.txt", content: "second"},
+	} {
+		fileLookup, lookupErr := driver.client.Lookup(ctx, &pb.LookupRequest{
+			VolumeId:    volumeID,
+			ParentInode: dirLookup.GetAttr().GetInode().GetIno(),
+			Name:        wantFile.name,
+		})
+		if lookupErr != nil || fileLookup.GetError() != 0 {
+			t.Fatalf("Lookup %s failed: err=%v resp=%v", wantFile.name, lookupErr, fileLookup)
+		}
+		readResponse, readErr := driver.client.ReadFile(ctx, &pb.ReadFileRequest{
+			VolumeId: volumeID,
+			Inode:    fileLookup.GetAttr().GetInode().GetIno(),
+			Offset:   0,
+			Size:     64,
+		})
+		if readErr != nil || readResponse.GetError() != 0 {
+			t.Fatalf("ReadFile %s failed: err=%v resp=%v", wantFile.name, readErr, readResponse)
+		}
+		if string(readResponse.GetData()) != wantFile.content {
+			t.Fatalf("ReadFile %s = %q, want %q", wantFile.name, readResponse.GetData(), wantFile.content)
 		}
 	}
 }

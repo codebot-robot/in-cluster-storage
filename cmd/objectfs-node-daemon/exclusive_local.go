@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -31,7 +32,9 @@ import (
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/volumemode"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
+	"github.com/gke-labs/in-cluster-storage/pkg/tempfile"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -42,18 +45,110 @@ import (
 const requestedCheckpointTimeout = 60 * time.Second
 
 const (
-	checkpointIntervalFile = "checkpoint_interval"
-	targetPathFile         = "target_path"
+	mountMetadataFile            = "mount.json"
+	legacyModeFile               = "mode"
+	legacyVolumeIDFile           = "volume_id"
+	legacyCheckpointIntervalFile = "checkpoint_interval"
+	legacyTargetPathFile         = "target_path"
 )
 
-func isExclusiveLocalDir(volumeDir string) bool {
+type mountMetadata struct {
+	Mode               string
+	VolumeID           string
+	TargetPath         string
+	CheckpointInterval time.Duration
+}
+
+type mountMetadataRecord struct {
+	Mode               string `json:"mode,omitempty"`
+	VolumeID           string `json:"volume_id,omitempty"`
+	TargetPath         string `json:"target_path,omitempty"`
+	CheckpointInterval string `json:"checkpoint_interval,omitempty"`
+}
+
+func saveMountMetadata(ctx context.Context, volumeDirectory string, metadata mountMetadata) error {
+	record := mountMetadataRecord{
+		Mode:               metadata.Mode,
+		VolumeID:           metadata.VolumeID,
+		TargetPath:         metadata.TargetPath,
+		CheckpointInterval: metadata.CheckpointInterval.String(),
+	}
+	data, err := json.MarshalIndent(record, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal mount metadata: %w", err)
+	}
+
+	tempFile, err := tempfile.Create(volumeDirectory, ".mount.json.tmp-*")
+	if err != nil {
+		return fmt.Errorf("create temp mount metadata in %s: %w", volumeDirectory, err)
+	}
+	defer tempFile.CloseAndLog(ctx)
+
+	if _, err := tempFile.Write(data); err != nil {
+		return fmt.Errorf("write temp mount metadata: %w", err)
+	}
+	if err := tempFile.Chmod(0644); err != nil {
+		return fmt.Errorf("chmod temp mount metadata: %w", err)
+	}
+	if err := tempFile.Sync(); err != nil {
+		return fmt.Errorf("sync temp mount metadata: %w", err)
+	}
+
+	targetPath := filepath.Join(volumeDirectory, mountMetadataFile)
+	if err := tempFile.RenameTo(targetPath); err != nil {
+		return fmt.Errorf("rename temp mount metadata to %s: %w", targetPath, err)
+	}
+	if err := tempFile.Close(); err != nil {
+		return fmt.Errorf("close temp mount metadata: %w", err)
+	}
+	return nil
+}
+
+func loadMountMetadata(ctx context.Context, volumeDirectory string) (mountMetadata, bool, error) {
+	metadataPath := filepath.Join(volumeDirectory, mountMetadataFile)
+	data, err := os.ReadFile(metadataPath)
+	if err == nil {
+		var record mountMetadataRecord
+		if unmarshalErr := json.Unmarshal(data, &record); unmarshalErr != nil {
+			return mountMetadata{}, false, fmt.Errorf("unmarshal mount metadata %s: %w", metadataPath, unmarshalErr)
+		}
+		return mountMetadata{
+			Mode:               strings.TrimSpace(record.Mode),
+			VolumeID:           strings.TrimSpace(record.VolumeID),
+			TargetPath:         strings.TrimSpace(record.TargetPath),
+			CheckpointInterval: parseCheckpointInterval(ctx, strings.TrimSpace(record.CheckpointInterval)),
+		}, true, nil
+	}
+	if !os.IsNotExist(err) {
+		return mountMetadata{}, false, fmt.Errorf("read mount metadata %s: %w", metadataPath, err)
+	}
+
+	// Fall back to legacy individual metadata files created before mount.json consolidation.
+	mode := readTrimmedFile(ctx, filepath.Join(volumeDirectory, legacyModeFile))
+	volumeID := readTrimmedFile(ctx, filepath.Join(volumeDirectory, legacyVolumeIDFile))
+	targetPath := readTrimmedFile(ctx, filepath.Join(volumeDirectory, legacyTargetPathFile))
+	rawInterval := readTrimmedFile(ctx, filepath.Join(volumeDirectory, legacyCheckpointIntervalFile))
+	if mode == "" && volumeID == "" && targetPath == "" && rawInterval == "" {
+		return mountMetadata{}, false, nil
+	}
+	return mountMetadata{
+		Mode:               mode,
+		VolumeID:           volumeID,
+		TargetPath:         targetPath,
+		CheckpointInterval: parseCheckpointInterval(ctx, rawInterval),
+	}, true, nil
+}
+
+func isExclusiveLocalDir(ctx context.Context, volumeDir string) bool {
 	if fi, err := os.Stat(filepath.Join(volumeDir, "upper")); err == nil && fi.IsDir() {
 		return true
 	}
-	if b, err := os.ReadFile(filepath.Join(volumeDir, "mode")); err == nil && strings.TrimSpace(string(b)) == "exclusive-local" {
-		return true
+	metadata, found, err := loadMountMetadata(ctx, volumeDir)
+	if err != nil {
+		scoped.Log(ctx).Info("failed to load mount metadata while checking volume mode", "path", volumeDir, "err", err)
+		return false
 	}
-	return false
+	return found && metadata.Mode == volumemode.String(pb.VolumeMode_EXCLUSIVE_LOCAL)
 }
 
 func isUpperNonEmpty(upperPath string) (bool, error) {
@@ -232,13 +327,9 @@ func (d *objectFSDriver) publishExclusiveLocal(ctx context.Context, req *csi.Nod
 		return nil, fmt.Errorf("failed to inspect upper directory at %s: %w", upperPath, err)
 	} else if hasLeftover {
 		log.Info("found non-empty upper directory from previous uncommitted session, replaying checkpoint first", "path", upperPath)
-		opList, scanErr := ScanUpperLayer(ctx, lowerPath, upperPath)
-		if scanErr != nil {
-			return nil, fmt.Errorf("failed to scan leftover upper layer at %s: %w", upperPath, scanErr)
-		}
-		if _, replayErr := ReplayOperations(ctx, client, volumeID, opList); replayErr != nil {
+		if _, commitErr := commitUpper(ctx, client, volumeID, volumeDir); commitErr != nil {
 			// On failure, leave upper intact and fail publish naming upperPath
-			return nil, fmt.Errorf("failed to recover and commit leftover upper layer from previous session at %s: %w", upperPath, replayErr)
+			return nil, fmt.Errorf("failed to recover and commit leftover upper layer from previous session at %s: %w", upperPath, commitErr)
 		}
 		log.Info("successfully recovered and committed leftover upper layer from previous session")
 		// After successful recovery, wipe volumeDir clean to materialise fresh
@@ -267,17 +358,13 @@ func (d *objectFSDriver) publishExclusiveLocal(ctx context.Context, req *csi.Nod
 		}
 	}
 
-	if err := os.WriteFile(filepath.Join(volumeDir, "mode"), []byte("exclusive-local"), 0644); err != nil {
-		return nil, fmt.Errorf("failed to write mode file: %w", err)
-	}
-	if err := os.WriteFile(filepath.Join(volumeDir, "volume_id"), []byte(volumeID), 0644); err != nil {
-		return nil, fmt.Errorf("failed to write volume_id file: %w", err)
-	}
-	if err := os.WriteFile(filepath.Join(volumeDir, checkpointIntervalFile), []byte(checkpointInterval.String()), 0644); err != nil {
-		return nil, fmt.Errorf("failed to write checkpoint_interval file: %w", err)
-	}
-	if err := os.WriteFile(filepath.Join(volumeDir, targetPathFile), []byte(targetPath), 0644); err != nil {
-		return nil, fmt.Errorf("failed to write target_path file: %w", err)
+	if err := saveMountMetadata(ctx, volumeDir, mountMetadata{
+		Mode:               volumemode.String(pb.VolumeMode_EXCLUSIVE_LOCAL),
+		VolumeID:           volumeID,
+		TargetPath:         targetPath,
+		CheckpointInterval: checkpointInterval,
+	}); err != nil {
+		return nil, fmt.Errorf("failed to write mount metadata: %w", err)
 	}
 
 	if err := d.materialiseVolume(ctx, client, volumeID, lowerPath); err != nil {
@@ -302,7 +389,7 @@ func (d *objectFSDriver) publishExclusiveLocal(ctx context.Context, req *csi.Nod
 		}
 	}
 
-	d.registerExclusiveLocalMount(client, volumeID, targetPath, volumeDir, lowerPath, upperPath, mountID, checkpointInterval)
+	d.registerExclusiveLocalMount(client, volumeID, targetPath, volumeDir, mountID, checkpointInterval)
 	publishSuccess = true
 
 	log.Info("successfully mounted ObjectFS exclusive-local volume", "target", targetPath)
@@ -311,7 +398,7 @@ func (d *objectFSDriver) publishExclusiveLocal(ctx context.Context, req *csi.Nod
 
 func (d *objectFSDriver) registerExclusiveLocalMount(
 	client pb.ObjectFSControllerClient,
-	volumeID, targetPath, volumeDir, lowerPath, upperPath, mountID string,
+	volumeID, targetPath, volumeDir, mountID string,
 	checkpointInterval time.Duration,
 ) {
 	var syncWg sync.WaitGroup
@@ -319,7 +406,7 @@ func (d *objectFSDriver) registerExclusiveLocalMount(
 	watchCtx, cancel := context.WithCancel(scoped.WithLog(context.Background(), mountLogger))
 	var renewWg sync.WaitGroup
 	renewCtx, renewCancel := context.WithCancel(scoped.WithLog(context.Background(), mountLogger))
-	d.startExclusiveLocalSync(watchCtx, &syncWg, renewCtx, &renewWg, client, volumeID, volumeDir, lowerPath, upperPath, mountID, checkpointInterval)
+	d.startExclusiveLocalSync(watchCtx, &syncWg, renewCtx, &renewWg, client, volumeID, volumeDir, mountID, checkpointInterval)
 
 	d.mu.Lock()
 	if old, ok := d.mounts[targetPath]; ok {
@@ -343,7 +430,7 @@ func (d *objectFSDriver) registerExclusiveLocalMount(
 	}
 	d.mounts[targetPath] = &activeMount{
 		volumeID:    volumeID,
-		mode:        "exclusive-local",
+		mode:        volumemode.String(pb.VolumeMode_EXCLUSIVE_LOCAL),
 		volumeDir:   volumeDir,
 		mountID:     mountID,
 		cancelFunc:  cancel,
@@ -365,8 +452,7 @@ func readTrimmedFile(ctx context.Context, path string) string {
 	return strings.TrimSpace(string(data))
 }
 
-func readCheckpointInterval(ctx context.Context, volumeDir string) time.Duration {
-	raw := readTrimmedFile(ctx, filepath.Join(volumeDir, checkpointIntervalFile))
+func parseCheckpointInterval(ctx context.Context, raw string) time.Duration {
 	if raw == "" {
 		return 0
 	}
@@ -403,10 +489,15 @@ func (d *objectFSDriver) readoptExclusiveLocalMounts(ctx context.Context) (err e
 		}
 		volumeID := entry.Name()
 		volumeDir := filepath.Join(d.cacheDir, volumeID)
-		if readTrimmedFile(ctx, filepath.Join(volumeDir, "mode")) != "exclusive-local" {
+		metadata, found, metadataErr := loadMountMetadata(ctx, volumeDir)
+		if metadataErr != nil {
+			scoped.Log(ctx).Info("failed to load mount metadata during re-adoption", "volume", volumeID, "path", volumeDir, "err", metadataErr)
 			continue
 		}
-		targetPath := readTrimmedFile(ctx, filepath.Join(volumeDir, targetPathFile))
+		if !found || metadata.Mode != volumemode.String(pb.VolumeMode_EXCLUSIVE_LOCAL) {
+			continue
+		}
+		targetPath := metadata.TargetPath
 		if targetPath == "" {
 			continue
 		}
@@ -447,8 +538,8 @@ func (d *objectFSDriver) readoptExclusiveLocalMounts(ctx context.Context) (err e
 			mountLogger.Info("failed to re-acquire exclusive hold at startup; adopting mount so renewal loop can re-establish hold", "err", acquireErr)
 		}
 
-		checkpointInterval := readCheckpointInterval(mountCtx, volumeDir)
-		d.registerExclusiveLocalMount(client, volumeID, targetPath, volumeDir, filepath.Join(volumeDir, "lower"), filepath.Join(volumeDir, "upper"), targetPath, checkpointInterval)
+		checkpointInterval := metadata.CheckpointInterval
+		d.registerExclusiveLocalMount(client, volumeID, targetPath, volumeDir, targetPath, checkpointInterval)
 		if acquireErr == nil {
 			mountLogger.Info("re-adopted exclusive-local mount",
 				"checkpointInterval", checkpointInterval,
@@ -462,48 +553,18 @@ func (d *objectFSDriver) startExclusiveLocalSync(
 	ctx context.Context, wg *sync.WaitGroup,
 	renewCtx context.Context, renewWg *sync.WaitGroup,
 	client pb.ObjectFSControllerClient,
-	volumeID, volumeDir, lowerPath, upperPath, mountID string,
+	volumeID, volumeDir, mountID string,
 	interval time.Duration,
 ) {
 	if mountID == "" {
 		mountID = filepath.Join(volumeDir, "mount")
 	}
-	var cpMu sync.Mutex
-	manifestPath := filepath.Join(volumeDir, "checkpoint.json")
+	var checkpointMu sync.Mutex
 
 	doCheckpoint := func(checkpointCtx context.Context) (uint64, error) {
-		cpMu.Lock()
-		defer cpMu.Unlock()
-
-		if checkpointCtx.Err() != nil {
-			return 0, checkpointCtx.Err()
-		}
-
-		manifest, err := LoadCheckpointManifest(manifestPath)
-		if err != nil {
-			return 0, fmt.Errorf("load checkpoint manifest: %w", err)
-		}
-
-		opList, err := ScanUpperLayer(checkpointCtx, lowerPath, upperPath, manifest)
-		if err != nil {
-			return 0, fmt.Errorf("scan upper layer: %w", err)
-		}
-
-		if checkpointCtx.Err() != nil {
-			return 0, checkpointCtx.Err()
-		}
-
-		commitSeq, err := ReplayOperations(checkpointCtx, client, volumeID, opList)
-		if err != nil {
-			return 0, fmt.Errorf("replay operations: %w", err)
-		}
-		if err := UpdateCheckpointManifest(manifest, upperPath, opList); err != nil {
-			return 0, fmt.Errorf("update checkpoint manifest: %w", err)
-		}
-		if err := SaveCheckpointManifest(manifestPath, manifest); err != nil {
-			scoped.Log(checkpointCtx).Info("failed to save checkpoint manifest", "err", err)
-		}
-		return commitSeq, nil
+		checkpointMu.Lock()
+		defer checkpointMu.Unlock()
+		return commitUpper(checkpointCtx, client, volumeID, volumeDir)
 	}
 
 	// 1. Periodic interval checkpoint
@@ -650,10 +711,6 @@ func (d *objectFSDriver) unpublishExclusiveLocal(ctx context.Context, req *csi.N
 	targetPath := req.GetTargetPath()
 	log.Info("unpublishing ObjectFS exclusive-local volume", "target", targetPath)
 
-	lowerPath := filepath.Join(volumeDir, "lower")
-	upperPath := filepath.Join(volumeDir, "upper")
-	manifestPath := filepath.Join(volumeDir, "checkpoint.json")
-
 	mountID := targetPath
 	if mountInfo != nil && mountInfo.mountID != "" {
 		mountID = mountInfo.mountID
@@ -708,36 +765,18 @@ func (d *objectFSDriver) unpublishExclusiveLocal(ctx context.Context, req *csi.N
 		return nil, fmt.Errorf("failed to unmount overlay at %s: %w", targetPath, err)
 	}
 
-	// 4. Scan upper layer against checkpoint manifest
-	manifest, err := LoadCheckpointManifest(manifestPath)
-	if err != nil {
-		log.Info("failed to load checkpoint manifest", "err", err)
-		manifest = nil
+	// 4. Commit final unmount checkpoint from upper layer to controller
+	if _, err := commitUpper(ctx, client, volumeID, volumeDir); err != nil {
+		log.Error(err, "failed to commit final checkpoint, leaving upper layer intact")
+		return nil, fmt.Errorf("final checkpoint commit failed: %w", err)
 	}
 
-	opList, err := ScanUpperLayer(ctx, lowerPath, upperPath, manifest)
-	if err != nil {
-		log.Error(err, "failed to scan upper layer, leaving upper layer intact")
-		return nil, fmt.Errorf("checkpoint scan failed: %w", err)
-	}
-
-	// 5. Connect to controller and replay operations (commits final unmount checkpoint)
-	if _, err := ReplayOperations(ctx, client, volumeID, opList); err != nil {
-		log.Error(err, "failed to replay checkpoint operations, leaving upper layer intact")
-		return nil, fmt.Errorf("checkpoint replay failed: %w", err)
-	}
-
-	if err := UpdateCheckpointManifest(manifest, upperPath, opList); err != nil {
-		log.Error(err, "failed to update checkpoint manifest, leaving upper layer intact")
-		return nil, fmt.Errorf("checkpoint manifest update failed: %w", err)
-	}
-
-	// 6. On SUCCESS only, clean up volumeDir
+	// 5. On SUCCESS only, clean up volumeDir
 	if err := os.RemoveAll(volumeDir); err != nil {
 		log.Info("failed to cleanup volume directory after checkpoint", "path", volumeDir, "err", err)
 	}
 
-	// 7. Release exclusive hold AFTER the final checkpoint has committed, never before.
+	// 6. Release exclusive hold AFTER the final checkpoint has committed, never before.
 	relCtx, relCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer relCancel()
 	releaseRequest := &pb.ReleaseExclusiveRequest{
@@ -753,7 +792,7 @@ func (d *objectFSDriver) unpublishExclusiveLocal(ctx context.Context, req *csi.N
 		log.Info("released exclusive hold", "node", d.nodeID, "mount", mountID)
 	}
 
-	// 8. Now that ReleaseExclusive has completed, stop the background renew ticker.
+	// 7. Now that ReleaseExclusive has completed, stop the background renew ticker.
 	if mountInfo != nil && mountInfo.renewCancel != nil {
 		mountInfo.renewCancel()
 		if mountInfo.renewWg != nil {

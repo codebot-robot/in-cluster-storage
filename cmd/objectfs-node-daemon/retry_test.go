@@ -386,7 +386,7 @@ func TestStartExclusiveLocalSync_PeriodicCheckpointBoundedOnUnavailable(t *testi
 		syncGroup.Wait()
 	}()
 
-	driver.startExclusiveLocalSync(watchCtx, &syncGroup, nil, nil, client, volumeID, volumeDir, lowerDir, upperDir, "/mnt/target", interval)
+	driver.startExclusiveLocalSync(watchCtx, &syncGroup, nil, nil, client, volumeID, volumeDir, "/mnt/target", interval)
 
 	select {
 	case <-secondTickSeen:
