@@ -19,6 +19,7 @@ package buffer
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -670,5 +671,317 @@ func TestStartupRecovery_UploadsClosedAndUnrolledLocalSegmentsWithoutReuploading
 		if !bytes.Equal(got.Bytes(), want) {
 			t.Fatalf("object %s bytes mismatch", key)
 		}
+	}
+}
+
+func encodeTestSegment(streamID uuid.UUID, positions ...uint64) []byte {
+	var buffer bytes.Buffer
+	buffer.Write(wal.DefaultSegmentHeader().Encode())
+	for _, position := range positions {
+		record := &wal.LogRecord{
+			Position:  position,
+			StreamID:  streamID,
+			StreamSeq: position,
+			Payload:   fmt.Appendf(nil, "payload-%d", position),
+		}
+		buffer.Write(record.Encode())
+	}
+	return buffer.Bytes()
+}
+
+func TestStartupRecovery_WarmAndColdRestart(t *testing.T) {
+	ctx := t.Context()
+	backend := inmemorystorage.New()
+	warmDirectory := t.TempDir()
+	streamID := uuid.New()
+
+	firstServer, stopFirst := startServer(t, ctx, ServerConfig{
+		Backend:       backend,
+		DataDir:       warmDirectory,
+		FlushInterval: time.Hour,
+		BatchMaxDelay: 1 * time.Millisecond,
+	})
+	for sequence := uint64(1); sequence <= 3; sequence++ {
+		appendDirectRecord(t, firstServer, streamID, sequence, fmt.Appendf(nil, "record-%d", sequence))
+	}
+	if _, err := firstServer.Flush(ctx, &pb.FlushRequest{}); err != nil {
+		t.Fatalf("first Flush failed: %v", err)
+	}
+	for sequence := uint64(4); sequence <= 6; sequence++ {
+		appendDirectRecord(t, firstServer, streamID, sequence, fmt.Appendf(nil, "record-%d", sequence))
+	}
+	if _, err := firstServer.Flush(ctx, &pb.FlushRequest{}); err != nil {
+		t.Fatalf("second Flush failed: %v", err)
+	}
+	if err := stopFirst(); err != nil {
+		t.Fatalf("stop first server failed: %v", err)
+	}
+
+	assertRecovered := func(t *testing.T, server *Server) {
+		t.Helper()
+		if server.LastPosition() != 6 || server.LastFlushedPosition() != 6 {
+			t.Fatalf("positions = (last=%d, flushed=%d), want (6, 6)", server.LastPosition(), server.LastFlushedPosition())
+		}
+		witnessSeq, flushedSeq := streamWatermarks(t, ctx, server, streamID)
+		if witnessSeq != 6 || flushedSeq != 6 {
+			t.Fatalf("watermarks = (witness=%d, flushed=%d), want (6, 6)", witnessSeq, flushedSeq)
+		}
+		var records []*wal.LogRecord
+		if err := server.localStore.ReadFrom(1, func(record *wal.LogRecord) error {
+			records = append(records, record)
+			return nil
+		}); err != nil {
+			t.Fatalf("localStore.ReadFrom(1) failed: %v", err)
+		}
+		if len(records) != 6 {
+			t.Fatalf("localStore record count = %d, want 6", len(records))
+		}
+		for i, record := range records {
+			want := uint64(i + 1)
+			if record.Position != want || record.StreamSeq != want {
+				t.Fatalf("record[%d] = (pos=%d, seq=%d), want (%d, %d)", i, record.Position, record.StreamSeq, want, want)
+			}
+		}
+	}
+
+	// Warm restart with local segments intact must perform 0 segment GETs.
+	warmBackend := &countingSegmentBackend{Backend: backend}
+	warmServer := runServer(t, ctx, ServerConfig{
+		Backend:       warmBackend,
+		DataDir:       warmDirectory,
+		FlushInterval: time.Hour,
+		BatchMaxDelay: 1 * time.Millisecond,
+	})
+	if got := warmBackend.readSegmentCalls.Load(); got != 0 {
+		t.Fatalf("warm restart segment GetObject count = %d, want 0", got)
+	}
+	assertRecovered(t, warmServer)
+
+	// Cold restart with empty local segments directory downloads both uncovered segments.
+	coldBackend := &countingSegmentBackend{Backend: backend}
+	coldServer := runServer(t, ctx, ServerConfig{
+		Backend:       coldBackend,
+		DataDir:       t.TempDir(),
+		FlushInterval: time.Hour,
+		BatchMaxDelay: 1 * time.Millisecond,
+	})
+	if got := coldBackend.readSegmentCalls.Load(); got != 2 {
+		t.Fatalf("cold restart segment GetObject count = %d, want 2", got)
+	}
+	assertRecovered(t, coldServer)
+}
+
+func TestStartupRecovery_RepairsMissingWrongSizeAndSameSizeCorruptSegments(t *testing.T) {
+	streamID := uuid.New()
+	firstBytes := encodeTestSegment(streamID, 1, 2)
+	secondBytes := encodeTestSegment(streamID, 3, 4)
+	firstName := wal.FormatSegmentFileName(1, 2)
+	secondName := wal.FormatSegmentFileName(3, 4)
+	firstKey := SegmentsPrefix + firstName
+	secondKey := SegmentsPrefix + secondName
+
+	seedBackendAndDisk := func(t *testing.T) (*countingSegmentBackend, string, string) {
+		t.Helper()
+		ctx := t.Context()
+		baseBackend := inmemorystorage.New()
+		for key, content := range map[string][]byte{firstKey: firstBytes, secondKey: secondBytes} {
+			if _, err := baseBackend.PutObject(ctx, "", key, blob.NewByteStreamFromBytes(content)); err != nil {
+				t.Fatalf("PutObject(%s) failed: %v", key, err)
+			}
+		}
+		dataDirectory := t.TempDir()
+		segmentsDirectory := filepath.Join(dataDirectory, "segments")
+		if err := os.MkdirAll(segmentsDirectory, 0755); err != nil {
+			t.Fatalf("MkdirAll failed: %v", err)
+		}
+		for name, content := range map[string][]byte{firstName: firstBytes, secondName: secondBytes} {
+			if err := os.WriteFile(filepath.Join(segmentsDirectory, name), content, 0644); err != nil {
+				t.Fatalf("WriteFile(%s) failed: %v", name, err)
+			}
+		}
+		return &countingSegmentBackend{Backend: baseBackend}, dataDirectory, segmentsDirectory
+	}
+
+	repairCases := []struct {
+		name   string
+		damage func(t *testing.T, targetPath string)
+	}{
+		{
+			name: "missing local copy",
+			damage: func(t *testing.T, targetPath string) {
+				if err := os.Remove(targetPath); err != nil {
+					t.Fatalf("Remove failed: %v", err)
+				}
+			},
+		},
+		{
+			name: "truncated wrong-size local copy",
+			damage: func(t *testing.T, targetPath string) {
+				if err := os.WriteFile(targetPath, secondBytes[:len(secondBytes)/2], 0644); err != nil {
+					t.Fatalf("WriteFile truncated failed: %v", err)
+				}
+			},
+		},
+		{
+			name: "same-size corrupt local copy",
+			damage: func(t *testing.T, targetPath string) {
+				corrupted := append([]byte(nil), secondBytes...)
+				corrupted[len(corrupted)-1] ^= 0xFF
+				if err := os.WriteFile(targetPath, corrupted, 0644); err != nil {
+					t.Fatalf("WriteFile corrupt failed: %v", err)
+				}
+			},
+		},
+	}
+
+	for _, testCase := range repairCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			ctx := t.Context()
+			backend, dataDirectory, segmentsDirectory := seedBackendAndDisk(t)
+			targetPath := filepath.Join(segmentsDirectory, secondName)
+			testCase.damage(t, targetPath)
+
+			server := runServer(t, ctx, ServerConfig{
+				Backend:       backend,
+				DataDir:       dataDirectory,
+				FlushInterval: time.Hour,
+				BatchMaxDelay: 1 * time.Millisecond,
+			})
+			if got := backend.readSegmentCalls.Load(); got != 1 {
+				t.Fatalf("segment GetObject count = %d, want 1", got)
+			}
+			if server.LastPosition() != 4 || server.LastFlushedPosition() != 4 {
+				t.Fatalf("positions = (last=%d, flushed=%d), want (4, 4)", server.LastPosition(), server.LastFlushedPosition())
+			}
+			witnessSeq, flushedSeq := streamWatermarks(t, ctx, server, streamID)
+			if witnessSeq != 4 || flushedSeq != 4 {
+				t.Fatalf("watermarks = (witness=%d, flushed=%d), want (4, 4)", witnessSeq, flushedSeq)
+			}
+			restored, err := os.ReadFile(targetPath)
+			if err != nil {
+				t.Fatalf("ReadFile restored segment failed: %v", err)
+			}
+			if !bytes.Equal(restored, secondBytes) {
+				t.Fatalf("restored local segment bytes do not match backend")
+			}
+		})
+	}
+
+	t.Run("zero-byte backend object fails startup", func(t *testing.T) {
+		ctx := t.Context()
+		backend := inmemorystorage.New()
+		if _, err := backend.PutObject(ctx, "", firstKey, blob.NewByteStreamFromBytes(nil)); err != nil {
+			t.Fatalf("PutObject failed: %v", err)
+		}
+		if _, err := NewServer(ctx, ServerConfig{Backend: backend, DataDir: t.TempDir()}); err == nil {
+			t.Fatalf("expected startup failure for zero-byte backend object")
+		}
+	})
+
+	t.Run("corrupt backend object fails startup even with matching local size", func(t *testing.T) {
+		ctx := t.Context()
+		corrupted := append([]byte(nil), firstBytes...)
+		corrupted[len(corrupted)-1] ^= 0xFF
+		backend := &countingSegmentBackend{Backend: inmemorystorage.New()}
+		if _, err := backend.PutObject(ctx, "", firstKey, blob.NewByteStreamFromBytes(corrupted)); err != nil {
+			t.Fatalf("PutObject failed: %v", err)
+		}
+		dataDirectory := t.TempDir()
+		segmentsDirectory := filepath.Join(dataDirectory, "segments")
+		if err := os.MkdirAll(segmentsDirectory, 0755); err != nil {
+			t.Fatalf("MkdirAll failed: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(segmentsDirectory, firstName), corrupted, 0644); err != nil {
+			t.Fatalf("WriteFile failed: %v", err)
+		}
+		if _, err := NewServer(ctx, ServerConfig{Backend: backend, DataDir: dataDirectory}); err == nil {
+			t.Fatalf("expected startup failure for corrupt backend object")
+		}
+		if got := backend.readSegmentCalls.Load(); got != 1 {
+			t.Fatalf("corrupt backend segment GetObject count = %d, want 1", got)
+		}
+	})
+
+	t.Run("corrupt local-only closed segment fails startup loudly", func(t *testing.T) {
+		ctx := t.Context()
+		backend := &countingSegmentBackend{Backend: inmemorystorage.New()}
+		dataDirectory := t.TempDir()
+		segmentsDirectory := filepath.Join(dataDirectory, "segments")
+		if err := os.MkdirAll(segmentsDirectory, 0755); err != nil {
+			t.Fatalf("MkdirAll failed: %v", err)
+		}
+		corrupted := append([]byte(nil), firstBytes...)
+		corrupted[len(corrupted)-1] ^= 0xFF
+		if err := os.WriteFile(filepath.Join(segmentsDirectory, firstName), corrupted, 0644); err != nil {
+			t.Fatalf("WriteFile failed: %v", err)
+		}
+		if _, err := NewServer(ctx, ServerConfig{Backend: backend, DataDir: dataDirectory}); err == nil {
+			t.Fatalf("expected startup failure for corrupt local-only closed segment")
+		}
+		if got := backend.readSegmentCalls.Load(); got != 0 {
+			t.Fatalf("local-only corrupt segment GetObject count = %d, want 0", got)
+		}
+	})
+}
+
+func TestStartupRecovery_DeletesCoveredLocalSegmentsWithoutDownloading(t *testing.T) {
+	ctx := t.Context()
+	backend := &countingSegmentBackend{Backend: inmemorystorage.New()}
+	dataDirectory := t.TempDir()
+	segmentsDirectory := filepath.Join(dataDirectory, "segments")
+	if err := os.MkdirAll(segmentsDirectory, 0755); err != nil {
+		t.Fatalf("MkdirAll failed: %v", err)
+	}
+
+	streamID := uuid.New()
+	segments := []struct {
+		name  string
+		bytes []byte
+	}{
+		{wal.FormatSegmentFileName(1, 2), encodeTestSegment(streamID, 1, 2)},
+		{wal.FormatSegmentFileName(3, 4), encodeTestSegment(streamID, 3, 4)},
+		{wal.FormatSegmentFileName(5, 6), encodeTestSegment(streamID, 5, 6)},
+	}
+	for _, segment := range segments {
+		if _, err := backend.PutObject(ctx, "", SegmentsPrefix+segment.name, blob.NewByteStreamFromBytes(segment.bytes)); err != nil {
+			t.Fatalf("PutObject(%s) failed: %v", segment.name, err)
+		}
+		if err := os.WriteFile(filepath.Join(segmentsDirectory, segment.name), segment.bytes, 0644); err != nil {
+			t.Fatalf("WriteFile(%s) failed: %v", segment.name, err)
+		}
+	}
+
+	coverageData, err := json.Marshal(StreamCoverage{CoveredPos: 4})
+	if err != nil {
+		t.Fatalf("Marshal coverage failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDirectory, "coverage.json"), coverageData, 0644); err != nil {
+		t.Fatalf("WriteFile coverage.json failed: %v", err)
+	}
+
+	server := runServer(t, ctx, ServerConfig{
+		Backend:       backend,
+		DataDir:       dataDirectory,
+		FlushInterval: time.Hour,
+		BatchMaxDelay: 1 * time.Millisecond,
+	})
+
+	if got := backend.readSegmentCalls.Load(); got != 0 {
+		t.Fatalf("segment GetObject count = %d, want 0", got)
+	}
+	for _, coveredName := range []string{segments[0].name, segments[1].name} {
+		if _, statErr := os.Stat(filepath.Join(segmentsDirectory, coveredName)); !os.IsNotExist(statErr) {
+			t.Fatalf("expected covered local segment %s to be deleted, stat err = %v", coveredName, statErr)
+		}
+	}
+	if _, statErr := os.Stat(filepath.Join(segmentsDirectory, segments[2].name)); statErr != nil {
+		t.Fatalf("expected uncovered local segment %s to remain: %v", segments[2].name, statErr)
+	}
+	if server.LastPosition() != 6 || server.LastFlushedPosition() != 6 {
+		t.Fatalf("positions = (last=%d, flushed=%d), want (6, 6)", server.LastPosition(), server.LastFlushedPosition())
+	}
+	witnessSeq, flushedSeq := streamWatermarks(t, ctx, server, streamID)
+	if witnessSeq != 6 || flushedSeq != 6 {
+		t.Fatalf("watermarks = (witness=%d, flushed=%d), want (6, 6)", witnessSeq, flushedSeq)
 	}
 }

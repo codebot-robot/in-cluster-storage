@@ -77,7 +77,14 @@ func TestNewServerWithRetry_UnavailableThenRecovers(t *testing.T) {
 		failListCalls: 2,
 		failGetCalls:  1,
 	}
-	segmentStream := blob.NewByteStreamFromBytes(wal.DefaultSegmentHeader().Encode())
+	seedRecord := &wal.LogRecord{
+		Position:  1,
+		StreamID:  uuid.New(),
+		StreamSeq: 1,
+		Payload:   []byte("seed"),
+	}
+	seedBytes := append(wal.DefaultSegmentHeader().Encode(), seedRecord.Encode()...)
+	segmentStream := blob.NewByteStreamFromBytes(seedBytes)
 	defer errutil.CloseAndLog(segmentStream, "seed segment")
 	if _, err := backend.PutObject(ctx, "", SegmentsPrefix+"000000000001-000000000001.wal", segmentStream); err != nil {
 		t.Fatalf("PutObject failed: %v", err)
@@ -93,8 +100,9 @@ func TestNewServerWithRetry_UnavailableThenRecovers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newServerWithRetry failed after backend recovered: %v", err)
 	}
-	if listCount, getCount := backend.listAttempts.Load(), backend.getAttempts.Load(); listCount != 4 || getCount != 2 {
-		t.Errorf("startup attempts = (list=%d, get=%d), want (4, 2)", listCount, getCount)
+	// 4 segment-prefix listings (2 failed + 1 failed download + 1 succeeded) plus 1 per-stream sealed-file listing during StreamStore.Recover.
+	if listCount, getCount := backend.listAttempts.Load(), backend.getAttempts.Load(); listCount != 5 || getCount != 2 {
+		t.Errorf("startup attempts = (list=%d, get=%d), want (5, 2)", listCount, getCount)
 	}
 
 	stop := startRunningServer(ctx, server)

@@ -39,29 +39,40 @@ const (
 	attributeStartupListSegments      = "wal.startup.list_segments.segments"
 )
 
+type backendSegment struct {
+	key           string
+	firstPosition uint64
+	lastPosition  uint64
+	size          int64
+}
+
 // ListSegmentsFromBackend lists all segment objects in permanent storage under streams/wal/segments/,
 // sorted in ascending order by start position. It returns the list of segment object keys
 // and the highest last_position across all discovered segments (0 if no segments exist).
-func ListSegmentsFromBackend(ctx context.Context, backend objectstore.Backend) (keys []string, lastPos uint64, err error) {
+func ListSegmentsFromBackend(ctx context.Context, backend objectstore.Backend) ([]string, uint64, error) {
+	segments, lastPosition, err := listBackendSegments(ctx, backend)
+	if err != nil {
+		return nil, 0, err
+	}
+	keys := make([]string, len(segments))
+	for i, segment := range segments {
+		keys[i] = segment.key
+	}
+	return keys, lastPosition, nil
+}
+
+func listBackendSegments(ctx context.Context, backend objectstore.Backend) (segments []backendSegment, lastPosition uint64, err error) {
 	ctx, span := scoped.StartSpan(ctx, spanStartupListSegments)
 	var objectsListed int64
 	defer func() {
 		span.SetAttributes(
 			attribute.Int64(attributeStartupListObjectsListed, objectsListed),
-			attribute.Int64(attributeStartupListSegments, int64(len(keys))),
+			attribute.Int64(attributeStartupListSegments, int64(len(segments))),
 		)
 		scoped.EndSpan(span, &err)
 	}()
 
-	type segEntry struct {
-		key      string
-		firstPos uint64
-		lastPos  uint64
-	}
-
-	var validEntries []segEntry
-	var maxLastPos uint64
-
+	var maxLastPosition uint64
 	for entry, listErr := range backend.ListObjects(ctx, "", SegmentsPrefix) {
 		if listErr != nil {
 			return nil, 0, fmt.Errorf("failed to list segments under %s: %w", SegmentsPrefix, listErr)
@@ -70,33 +81,29 @@ func ListSegmentsFromBackend(ctx context.Context, backend objectstore.Backend) (
 		if !strings.HasPrefix(entry.Key, SegmentsPrefix) || !strings.HasSuffix(entry.Key, ".wal") {
 			continue
 		}
-		firstPos, lastPos, parseErr := wal.ParseSegmentPath(entry.Key)
+		firstPosition, entryLastPosition, parseErr := wal.ParseSegmentPath(entry.Key)
 		if parseErr != nil {
 			continue
 		}
-		validEntries = append(validEntries, segEntry{
-			key:      entry.Key,
-			firstPos: firstPos,
-			lastPos:  lastPos,
+		segments = append(segments, backendSegment{
+			key:           entry.Key,
+			firstPosition: firstPosition,
+			lastPosition:  entryLastPosition,
+			size:          entry.Size,
 		})
-		if lastPos > maxLastPos {
-			maxLastPos = lastPos
+		if entryLastPosition > maxLastPosition {
+			maxLastPosition = entryLastPosition
 		}
 	}
 
-	sort.Slice(validEntries, func(i, j int) bool {
-		if validEntries[i].firstPos != validEntries[j].firstPos {
-			return validEntries[i].firstPos < validEntries[j].firstPos
+	sort.Slice(segments, func(i, j int) bool {
+		if segments[i].firstPosition != segments[j].firstPosition {
+			return segments[i].firstPosition < segments[j].firstPosition
 		}
-		return validEntries[i].lastPos < validEntries[j].lastPos
+		return segments[i].lastPosition < segments[j].lastPosition
 	})
 
-	sortedKeys := make([]string, len(validEntries))
-	for i, entry := range validEntries {
-		sortedKeys[i] = entry.key
-	}
-
-	return sortedKeys, maxLastPos, nil
+	return segments, maxLastPosition, nil
 }
 
 // ReadSegmentFromBackend reads and decodes all LogRecords from a segment path in object storage.
@@ -105,16 +112,10 @@ func ListSegmentsFromBackend(ctx context.Context, backend objectstore.Backend) (
 // (paths outside SegmentsPrefix), it also fails unless the object contains at least one record
 // whose first and last StreamSeq values match the inclusive [from, to] range encoded in its name.
 func ReadSegmentFromBackend(ctx context.Context, backend objectstore.Backend, segPath string, opts ...wal.ScanOption) ([]*wal.LogRecord, error) {
-	records, _, err := readSegmentFromBackend(ctx, backend, segPath, opts...)
-	return records, err
-}
-
-func readSegmentFromBackend(ctx context.Context, backend objectstore.Backend, segPath string, opts ...wal.ScanOption) ([]*wal.LogRecord, int64, error) {
 	var buf bytes.Buffer
 	if _, err := backend.GetObject(ctx, "", segPath, 0, 0, &buf); err != nil {
-		return nil, 0, fmt.Errorf("failed to fetch segment %s: %w", segPath, err)
+		return nil, fmt.Errorf("failed to fetch segment %s: %w", segPath, err)
 	}
-	bytesRead := int64(buf.Len())
 
 	var opt wal.ScanOptions
 	for _, o := range opts {
@@ -123,14 +124,14 @@ func readSegmentFromBackend(ctx context.Context, backend objectstore.Backend, se
 
 	records, err := decodeSegmentBytes(buf.Bytes(), segPath, opt.AcceptUnversioned)
 	if err != nil {
-		return nil, bytesRead, err
+		return nil, err
 	}
 	if !strings.HasPrefix(segPath, SegmentsPrefix) {
 		if err := validateSealedStreamRecords(segPath, records); err != nil {
-			return nil, bytesRead, err
+			return nil, err
 		}
 	}
-	return records, bytesRead, nil
+	return records, nil
 }
 
 func decodeSegmentBytes(data []byte, segPath string, acceptUnversioned bool) ([]*wal.LogRecord, error) {

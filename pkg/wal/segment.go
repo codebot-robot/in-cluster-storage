@@ -576,12 +576,39 @@ func parseOpenLogFilename(name string) (uint64, bool) {
 	return firstPos, true
 }
 
+// ScannedLogSegment pairs a scanned local segment's metadata with its decoded records.
+type ScannedLogSegment struct {
+	Meta    SegmentMeta
+	Records []*LogRecord
+}
+
 // NewLogSegmentStore initializes or reopens a log segment store in dir.
 // Closed <first>-<last>.wal files are validated strictly without repair.
 // Un-rolled log-<first>.wal files are scanned (with torn-tail repair on the
 // newest file overall), empty newest open files are removed, and non-empty
 // open files are renamed to closed <first>-<last>.wal files.
 func NewLogSegmentStore(dir string, opts ...ScanOption) (*LogSegmentStore, []*LogRecord, error) {
+	store, scannedSegments, err := OpenLogSegmentStore(dir, nil, opts...)
+	if err != nil {
+		return nil, nil, err
+	}
+	var allRecords []*LogRecord
+	for _, scanned := range scannedSegments {
+		allRecords = append(allRecords, scanned.Records...)
+	}
+	return store, allRecords, nil
+}
+
+// OpenLogSegmentStore initializes or reopens a log segment store in dir and
+// returns each scanned segment alongside its decoded records.
+// If repairClosed is non-nil and a closed <first>-<last>.wal file fails strict
+// validation, repairClosed is called once with the file's base name and full
+// path; when it returns (true, nil), the file is strictly re-validated once.
+func OpenLogSegmentStore(
+	dir string,
+	repairClosed func(name, path string) (bool, error),
+	opts ...ScanOption,
+) (*LogSegmentStore, []ScannedLogSegment, error) {
 	var opt ScanOptions
 	for _, o := range opts {
 		o(&opt)
@@ -647,10 +674,46 @@ func NewLogSegmentStore(dir string, opts ...ScanOption) (*LogSegmentStore, []*Lo
 		noFsync:           opt.NoFsync,
 	}
 
-	var allRecords []*LogRecord
+	validateClosed := func(file discoveredLogFile) ([]*LogRecord, *SegmentMeta, error) {
+		records, meta, err := scanLogSegmentFile(file.path, false, opts...)
+		if err != nil {
+			return nil, nil, err
+		}
+		if meta.FirstSeq != file.firstPos || meta.LastSeq != file.lastPos {
+			return nil, nil, fmt.Errorf("closed log segment file %s has position range %d..%d, expected %d..%d",
+				file.path, meta.FirstSeq, meta.LastSeq, file.firstPos, file.lastPos)
+		}
+		meta.Closed = true
+		return records, meta, nil
+	}
+
+	var scannedSegments []ScannedLogSegment
 	for i, file := range files {
-		isNewest := i == len(files)-1
-		repairTail := !file.closed && isNewest
+		if file.closed {
+			records, meta, err := validateClosed(file)
+			if err != nil && repairClosed != nil {
+				repaired, repairErr := repairClosed(file.name, file.path)
+				if repairErr != nil {
+					return nil, nil, repairErr
+				}
+				if repaired {
+					records, meta, err = validateClosed(file)
+				}
+			}
+			if err != nil {
+				return nil, nil, err
+			}
+			store.initialFilesScanned++
+			store.initialBytesRead += meta.Size
+			store.segments = append(store.segments, meta)
+			scannedSegments = append(scannedSegments, ScannedLogSegment{
+				Meta:    *meta,
+				Records: records,
+			})
+			continue
+		}
+
+		repairTail := i == len(files)-1
 		records, meta, err := scanLogSegmentFile(file.path, repairTail, opts...)
 		if err != nil {
 			if repairTail && errors.Is(err, ErrTruncatedSegmentHeader) {
@@ -673,31 +736,26 @@ func NewLogSegmentStore(dir string, opts ...ScanOption) (*LogSegmentStore, []*Lo
 			continue
 		}
 
-		if file.closed {
-			if meta.FirstSeq != file.firstPos || meta.LastSeq != file.lastPos {
-				return nil, nil, fmt.Errorf("closed log segment file %s has position range %d..%d, expected %d..%d",
-					file.path, meta.FirstSeq, meta.LastSeq, file.firstPos, file.lastPos)
-			}
-			meta.Closed = true
-		} else {
-			closedPath := filepath.Join(dir, FormatSegmentFileName(meta.FirstSeq, meta.LastSeq))
-			if _, statErr := os.Stat(closedPath); statErr == nil {
-				return nil, nil, fmt.Errorf("cannot rename un-rolled segment %s to %s: target already exists", file.path, closedPath)
-			} else if !os.IsNotExist(statErr) {
-				return nil, nil, fmt.Errorf("failed to stat target closed segment %s: %w", closedPath, statErr)
-			}
-			if renameErr := os.Rename(file.path, closedPath); renameErr != nil {
-				return nil, nil, fmt.Errorf("failed to rename un-rolled segment %s to %s: %w", file.path, closedPath, renameErr)
-			}
-			meta.Path = closedPath
-			meta.Closed = true
+		closedPath := filepath.Join(dir, FormatSegmentFileName(meta.FirstSeq, meta.LastSeq))
+		if _, statErr := os.Stat(closedPath); statErr == nil {
+			return nil, nil, fmt.Errorf("cannot rename un-rolled segment %s to %s: target already exists", file.path, closedPath)
+		} else if !os.IsNotExist(statErr) {
+			return nil, nil, fmt.Errorf("failed to stat target closed segment %s: %w", closedPath, statErr)
 		}
+		if renameErr := os.Rename(file.path, closedPath); renameErr != nil {
+			return nil, nil, fmt.Errorf("failed to rename un-rolled segment %s to %s: %w", file.path, closedPath, renameErr)
+		}
+		meta.Path = closedPath
+		meta.Closed = true
 
 		store.segments = append(store.segments, meta)
-		allRecords = append(allRecords, records...)
+		scannedSegments = append(scannedSegments, ScannedLogSegment{
+			Meta:    *meta,
+			Records: records,
+		})
 	}
 
-	return store, allRecords, nil
+	return store, scannedSegments, nil
 }
 
 func (s *LogSegmentStore) activeSegmentFilename(firstPos uint64) string {
