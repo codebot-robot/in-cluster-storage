@@ -84,16 +84,16 @@ For deployment and installation instructions with real object storage (GCS/S3) a
 
 1. **Central Controller Service (`objectfs-controller`, `pkg/objectfs/controller`):**
    - Runs as a central service or `StatefulSet` in the Kubernetes cluster.
-   - Maintains a metadata engine for sub-millisecond lookup and directory traversal (currently in-memory; TODO: index only "hot" entries in memory while keeping the full metadata structure on local disk replicated from S3/GCS snapshots).
+   - Owns the single authoritative view of each volume (`Inode`, `DirEntry`, `FileChunk`, `XAttr`, and blob references), backed by a local disk metadata index (`--metadata-dir`) with a bounded in-memory hot cache, the WAL change-log stream, and periodic snapshots.
    - Manages credentials to backend cloud object storage (GCS/S3), isolating sensitive storage secrets from worker nodes.
-   - Manages periodic consolidation of active volume states into read-only EROFS snapshots and flushes dirty blobs to object storage.
+   - Manages local packfiles, pack uploads to object storage according to each volume's `blob-durability` mode, and periodic consolidation of active volume states into snapshots.
    - Hosts an `EventBroadcaster` that transmits live filesystem events (`EVENT_CREATED`, `EVENT_MODIFIED`, `EVENT_DELETED`, `EVENT_RENAMED`) over `WatchVolume` gRPC streams to connected node daemons.
 
 2. **Node CSI Driver & FUSE Client (`objectfs-node-daemon`, `pkg/objectfs/fuse`):**
    - Deployed as a `DaemonSet` on every Kubernetes node.
-   - Implements the CSI node interface (`NodePublishVolume`, `NodeUnpublishVolume`) and mounts a POSIX filesystem at the pod volume path via `go-fuse`.
-   - Embeds a fast `NodeCache` supporting LRU read caching, dirty write buffering, and write-through synchronization modes (TODO: cache blobs in allocated fixed-size local scratch storage on an LRU basis; similarly, the controller should cache blobs locally).
-   - Subscribes to the controller's `WatchVolume` notification stream to proactively invalidate cached node attributes and file blocks upon remote concurrent writes.
+   - Implements the CSI node interface (`NodePublishVolume`, `NodeUnpublishVolume`) and mounts a POSIX filesystem at the pod volume path via `go-fuse` (or OverlayFS in `exclusive-local` mode).
+   - Buffers dirty file writes in memory (`NodeCache`) and caches verified content-addressed blobs on node-local scratch disk (`DiskBlobCache`, LRU-evicted).
+   - Subscribes to the controller's `WatchVolume` notification stream to proactively invalidate cached node attributes, directory entries, and file blocks upon remote mutations (and fully invalidates clean read caches on watch reconnect).
 
 3. **Metadata Change-Log & Stream Integration (`pkg/wal`, `docs/streams.md`):**
    - Serves as the write-ahead log for all filesystem mutations (file creations, writes, truncates, renames, unlinks).
@@ -347,18 +347,19 @@ Packfiles written in format version 1 (`OBJB` version byte `0x01`, with $N$ sort
 ## Mounting, Client Architecture & Caching
 
 ### 1. FUSE Filesystem Driver (`pkg/objectfs/fuse`)
-The node daemon mounts ObjectFS volumes into container pod paths using `go-fuse`. The driver maps POSIX operations to gRPC calls:
+The node daemon mounts ObjectFS volumes into container pod paths using `go-fuse`. The driver maps POSIX operations to gRPC calls against the authoritative controller, with local read caching and write buffering:
 - `Lookup` / `GetAttr` -> Retrieves inode attributes from the controller or local cache.
 - `ReadDir` / `ReadDirPlus` -> Enumerates directory contents with populated inode attributes.
-- `Read` -> Fetches byte ranges from the local cache or requests content streams from the controller.
-- `Write` / `Truncate` -> Buffers changes locally and transmits modifications to the controller.
-- `Fsync` / `Flush` -> Forces synchronization of dirty buffers to the cluster service.
+- `Read` -> Serves dirty bytes from `NodeCache`, or clean bytes from the kernel page cache, `DiskBlobCache`, or the controller.
+- `Write` -> Buffers file writes locally in `NodeCache` (coalescing contiguous dirty chunks into runs) and flushes them to the controller via `WriteFile` before conflicting controller operations, on `Flush`/`close(2)`, under dirty-cache pressure, or on `Fsync`.
+- `Flush` -> Pushes the inode's locally-buffered writes to the controller without waiting for S3/GCS blob upload durability (under `blob-durability: local` or `none`).
+- `Fsync` / `FsyncDir` -> Flushes remaining locally-buffered writes and issues a blocking controller `Fsync` durability barrier.
 
 ### 2. Local Caching & Scratch Storage (`NodeCache` & `DiskBlobCache`)
-Each node daemon and controller maintains a local cache backed by memory and dedicated scratch disk storage:
+Each node daemon and controller maintains local caching backed by memory and dedicated scratch disk storage:
 - **Persistent On-Disk Blob Cache (`DiskBlobCache`):** Verified content-addressed blobs are stored in a node-local scratch disk directory (`--cache-dir`, default `/var/cache/objectfs`, sized via `--disk-cache-size-mb`, default 10 GiB) backed by a local SQLite index (`index.db`) in WAL mode. In Kubernetes deployments, `--cache-dir` must be mounted from a node-local `hostPath` volume so cached blobs persist across daemon restarts and pod reschedules. Eviction runs on an LRU basis to enforce the disk budget. On file `Open`, chunks are prefetched in parallel in offset order ahead of reads.
-- **Read Caching:** Clean chunks are served directly from the persistent on-disk blob cache and the kernel page cache without duplicating memory.
-- **Dirty Write Buffering (`NodeCache`):** The in-memory cache holds only uncommitted dirty write buffers (`--cache-size-mb`, default 128 MB) until acknowledged by an `Fsync` RPC (#222/#245 generation protocol).
+- **Read Caching & Shortcuts:** Clean chunks are served directly from the persistent on-disk blob cache and the kernel page cache without duplicating memory. Cached inodes with `xattr_count == 0` also short-circuit `GetXAttr`/`ListXAttr` locally without a controller RPC.
+- **Dirty Write Buffering (`NodeCache`):** The in-memory cache holds uncommitted dirty write buffers (`--cache-size-mb`, default 128 MB) and serves local reads of dirty ranges. On current `main`, buffers remain marked dirty until acknowledged by an `Fsync` RPC (#222/#245 generation/epoch protocol); see [FUSE/Controller Model, Flush vs. Fsync & Durability](#5-fusecontroller-model-flush-vs-fsync--durability).
 - **Cache Invalidation & Kernel Notifications:** Subscribes to the controller's `WatchVolume` gRPC push notification stream. When another node modifies, renames, or deletes a file, the node daemon invalidates its local cache entries, file manifests, and pushes kernel invalidations via go-fuse (`InodeNotify`, `EntryNotify`, `DeleteNotify`). After a remote write, a process on another node that already has the file open sees the new size on its next `read(2)`, `stat`, or `open`; readers that use `sendfile`/`splice` on an existing descriptor keep the old EOF until one of those happens, because the kernel's splice path does not revalidate FUSE attributes (#274/#278). Reconnects invalidate all clean state, reset manifests, and sweep both `EntryNotify(parent, name)` for all tracked directory entries and `InodeNotify(ino, -1, 0)` over all kernel-held inodes. During a controller or watch-stream outage a node continues to serve cached data and names; it revalidates all of them (attributes, data, directory entries) as soon as the stream is re-established, so staleness is bounded by the outage length; a node resumes serving within a few seconds of the controller returning. Entry and attribute cache timeouts while healthy can be tuned via `--entry-timeout` and `--attr-timeout` (default 60s, e.g. in `objectfsctl mount`).
 
 ### 3. Security, TLS & Authentication
@@ -414,104 +415,139 @@ ObjectFS enforces network isolation, transport encryption, and role-based mutual
 
 `dev/tasks/fuse-start` runs the whole stack on one machine with no cloud credentials: it starts `objectfs-controller` against a `file://` object store in a temp directory and mounts a volume there with `objectfsctl mount`. On Linux it runs natively; on macOS it cross-compiles Linux binaries and runs them in a Docker container with `/dev/fuse`, opening a shell inside the container where the mount is visible. See the header of the script for the environment variables it accepts (volume ID, write mode, data directory, extra `objectfsctl mount` flags such as `--debug`).
 
-### 4. Write Staging, Pack Consolidation & Durability Contract
+### 5. FUSE/Controller Model, Flush vs. Fsync & Durability
 
-To achieve both high write throughput and optimal packing in cloud object storage, ObjectFS employs a **stage-and-sync** architecture:
+#### 1. Authoritative Controller Model & Local Read Caches
 
-1. **Client as Write Buffer, Controller as Packer:**
-   - The node daemon buffers writes in its local `NodeCache` and pushes runs of contiguous dirty chunks to the controller via `WriteFile`.
-   - `WriteFile` stages chunk bytes in controller memory and acknowledges immediately without writing to cloud object storage or committing metadata.
-   - Chunks remain **dirty** in the node daemon's cache until an `Fsync` RPC acknowledges durability.
+Start from the simple model: **all filesystem operations go to the controller**.
 
-2. **Sync and Pack Consolidation:**
-   - A sync (`Fsync` RPC) takes **every staged chunk across all files on the volume** and uploads them as consolidated packfiles using `PutBlobs` (capped at 64 MiB per pack).
-   - Only after `PutBlobs` returns successfully does the controller commit all `FileChunk` records and updated inode sizes/mtimes in a single atomic transaction and wait for WAL durability.
-   - This ensures **no logged row ever references a blob that is not durable** in cloud storage, preventing dangling references and read I/O errors after crashes.
+- The controller (`objectfs-controller`) owns the single authoritative view of every volume: `Inode`, `DirEntry`, `FileChunk`, `XAttr`, and blob references.
+- Local read caches on `objectfs-node-daemon` (`DiskBlobCache`, kernel entry/attribute/page caches, and the zero-xattr shortcut when `xattr_count == 0`) are pure read optimizations. They are kept coherent by `WatchVolume` push invalidations (`InodeNotify`, `EntryNotify`, `DeleteNotify`) and are fully invalidated on watch reconnect.
 
-3. **Consistency Contract & Modes:**
+#### 2. FUSE Local Write Buffering & the Flush-Before-Op Invariant
 
-   ObjectFS provides two consistency modes configured per StorageClass via `parameters: consistency` (StorageClass and volume-context parameters in ObjectFS follow the lowercase-hyphenated convention):
+The FUSE layer (`pkg/objectfs/fuse`) optimizes selected operations locally—specifically buffering file writes in `NodeCache`, coalescing small contiguous writes into chunk runs (up to 32 chunks / 2 MiB per `WriteFile` RPC), and serving local reads of dirty buffers.
 
-   - **Standard Mode (default, `consistency: standard`):**
-     - **On the writer's own node:** Visibility is immediate through its local cache (`NodeCache`).
-     - **Across remote nodes (what is served during concurrent writes):** Remote nodes do **not** serve a snapshot frozen at `open(2)` time. Instead, reads serve whatever state has already been synced and committed to the controller (its metadata index and object storage) as of the moment the read or cache fetch occurs. While a writer on Node 1 is actively writing, un-synced data remains buffered in Node 1's local cache or staged in controller memory; a reader on Node 2 reading the file observes the previously committed/synced version of those blocks (or pre-existing/zero data) until a sync occurs. If a sync completes on Node 1 while Node 2 has the file open, the controller commits the new chunks and broadcasts an invalidation event via `WatchVolume`, allowing subsequent reads on Node 2 to fetch the newly committed data.
-     - **Close behavior across nodes:** When an application calls `close(2)`, the kernel first delivers FUSE `Flush`. The daemon pushes dirty chunks of that file from `NodeCache` to controller staging memory (`pushDirtyChunksToStaging`, one or more `WriteFile` RPCs) and waits for the controller to acknowledge them. Close blocks for a controller round trip proportional to the file's dirty bytes that periodic sync or dirty-budget overflow has not already moved; if that push fails, `close(2)` returns an error. Then `Release` records the inode as closed and pokes the daemon's background sync goroutine, which later sends a non-blocking `Fsync` with the CLOSE trigger. `close(2)` does not wait for packfile upload or metadata commit. On remote nodes, `open(2)` does not wait. If Node 2 opens the file before the background close sync finishes uploading packs and committing metadata, it may observe the pre-close state (and may continue serving cached pages from its kernel cache).
+- **Flush-before-op invariant:** Whenever FUSE cannot guarantee an accurate local operation on a dirty inode, it **flushes that inode's locally-buffered writes to the controller first** (or discards local buffers when unlinking or overwriting a closed file). Specifically, FUSE flushes locally-buffered dirty writes:
+  - before metadata- or content-mutating controller operations (`SetAttr`, `Truncate`, `Fallocate`, `PunchHole`, `Create` with `O_TRUNC`, `Rename`, `Link`, `SetXAttr`, `RemoveXAttr`),
+  - on `Flush` / `close(2)`,
+  - under local dirty-cache pressure (`WouldDirtyOverflow`, bounded by `--cache-size-mb`, default 128 MB),
+  - on unmount (`NodeUnpublishVolume`), and
+  - before `Fsync`.
 
-   - **Close-to-Open Mode (`consistency: close-to-open`):**
-     - **Guaranteed visibility ordering:** If process $P_1$ on Node 1 writes to file $F$ and successfully completes `close(2)`, and process $P_2$ on Node 2 subsequently executes `open(2)` on $F$, $P_2$ is guaranteed to observe all modifications made by $P_1$ up to its close.
-     - **How it works mechanically:**
-       - **No pre-write registration or locks:** Nodes do not cooperatively record file locks, leases, or write intents with the controller before writing. Writes remain in the local daemon's `NodeCache` until `Flush` on close, the periodic sync (`--background-sync-interval`, default 30 s), or dirty-budget overflow (`WouldDirtyOverflow`, running a blocking volume sync including upload).
-       - **Synchronous chunk push on `close(2)`:** When an application calls `close(2)`, the kernel first delivers FUSE `Flush`. The daemon pushes every dirty chunk of that file from `NodeCache` to controller staging memory (`pushDirtyChunksToStaging`, one or more `WriteFile` RPCs) and waits for the controller to acknowledge them. Close blocks for the controller round trip proportional to the file's dirty bytes that periodic sync or dirty-budget overflow has not already moved; if that push fails, `close(2)` returns an error. Then `Release` records the inode as closed and pokes the daemon's background sync goroutine, which later sends a non-blocking `Fsync` with the CLOSE trigger. `close(2)` does not wait for packfile upload or metadata commit.
-       - **The close invariant:** Because a successful `close(2)` requires `Flush` to succeed, **by the time `close(2)` returns to the calling application, the controller holds all of the file's data not already committed by an earlier sync in its in-memory staging table** (`v.stagedFiles[inodeID]`).
-       - **Controller Open-Side Barrier:** The open barrier checks `stagedFiles[ino]` and whether a sync is in flight. It can only work because a successful close implies the file's chunks are already in controller memory:
-         - When process $P_2$ on Node 2 calls `open(2)` on file $F$, the FUSE driver issues an `Open` RPC to the controller.
-         - If file $F$ is clean (no staged chunks in controller memory and no sync currently packaging $F$), `Open` completes without barrier wait.
-         - If file $F$ has staged chunks in controller memory or an in-flight background sync is currently packaging $F$, the controller intercepts `Open`. The controller itself initiates an immediate per-inode sync (`syncInodesLocked`) for that inode, uploads the packfile to object storage, commits the metadata transaction, and waits for completion before replying to `Open`.
-         - This wait is bounded by `--open-barrier-timeout` (default 30 s). If the timeout expires or the volume's WAL stream is degraded, `Open` returns `EIO`.
-       - **Reader Cache Invalidation:** The `OpenResponse` RPC returns fresh `EntryAttr` and the committed `stream_position`. When the stream position moved, Node 2's daemon purges its local page cache (`InodeNotify(ino, 0, -1)`) and attribute cache (`InodeNotify(ino, -1, 0)`), invalidates clean cached chunks, and replies to FUSE without `FOPEN_KEEP_CACHE`, ensuring subsequent reads fetch the newly durable data.
-     - **Trade-offs Relative to Standard Mode:**
-       - The write and close paths are identical in both modes: writes buffer in `NodeCache`, and `close(2)` blocks on FUSE `Flush` pushing remaining dirty chunks to controller staging memory without waiting for cloud storage pack upload.
-       - Close-to-open adds a bounded wait on `open(2)` for files with staged or in-flight data, can fail those opens with `EIO` after `--open-barrier-timeout` or when the volume is degraded, and requires keeping the per-open controller RPC.
-       - Clean opens pay the controller `Open` RPC in both modes.
-       - When the barrier waits on `open(2)`, the latency depends on pack upload and WAL commit. Measured barrier latency (Linux amd64, Go 1.27.3, in-memory backend over bufconn):
-         - 4 KiB inline file: ~443 µs (inlined into transaction, 0 pack blobs)
-         - 16 MiB multi-chunk file: ~106.6 ms
-         Against a real cloud object store or remote WAL buffer, the barrier wait additionally includes the packfile upload and per-record WAL round trips (which can take several seconds for multi-megabyte writes committing hundreds of chunk records), scaling with the size of dirty data closed since the last sync.
-     - **Visibility, NOT Crash Durability:** Close-to-open orders **visibility across nodes, NOT crash durability**. Until the sync that close triggers (or a reader's barrier forces) has uploaded packfiles and committed metadata, data exists only in controller staging memory and the writer daemon's cache. If the controller restarts during that window, staged data is dropped; if the writer daemon is also lost, the data is lost even though `close(2)` returned success. Durability still arrives only with a committed sync, and `fsync(2)` is the only way for applications to wait for it.
-     - **Interaction with Exclusive-Local Mode:** Exclusive-local volumes (`mode: exclusive-local`) satisfy close-to-open by construction via unmount checkpoints. The `consistency` parameter is ignored on exclusive-local volumes, and misspelled or unknown values return an error.
-     - **Interaction with #174:** Issue #174 explores avoiding the per-FUSE-open `Open` RPC. Close-to-open consistency strictly requires the `Open` RPC so the controller can execute the open barrier and the node daemon can invalidate stale reader caches. Implementations must retain the `Open` RPC for close-to-open volumes, and any changes under #174 must preserve this path.
+#### 3. Flush-to-Controller Is NOT `Fsync`
 
-4. **Sync Triggers:**
+A critical architectural boundary separates **flushing local writes to the controller** from an **`Fsync` durability barrier**:
 
-| Trigger | Who | Blocks Caller? | Default |
-| :--- | :--- | :--- | :--- |
-| `fsync` / `fdatasync` | Application via `Fsync` RPC (`blocking=true`) | Yes, until pack uploaded + rows logged at WAL level | Always |
-| Close of written file (`Release`) | Node daemon triggers per-inode sync (`blocking=false, trigger=CLOSE`) | No (Flush stages chunks in controller RAM; close does not wait for cloud PUT) | On (`--sync-on-close=true`) |
-| Background timer | Node daemon, per volume (`blocking=false, trigger=PERIODIC`) | No | On (`--background-sync-interval=30s`) |
-| Client cache budget | Node daemon, when dirty bytes exceed cache | The write that overflows waits | Always (`--cache-size-mb=128`) |
+- **Controller durability invariant:** Anything sent to the controller is written **durably to the WAL stream** at the configured `wal-durability` level (for example, fsynced to the `wal-buffer` witness disk).
+- **Flush-to-controller (`WriteFile`)** pushes locally-buffered FUSE writes into the controller's authoritative state (blobs persisted per `blob-durability` + durable stream metadata rows) so subsequent controller operations see the latest data, size, and `mtime` and FUSE can mark its local buffers clean:
+  - Under **`blob-durability: object-store` (default)**, flush includes uploading blobs to S3/GCS before metadata rows reference them (no metadata row ever points to an un-uploaded blob).
+  - Under **`blob-durability: local`** (or a future `replicated` mode) and **`none`**, flush does **not** wait for S3/GCS upload; only **`Fsync`** waits for background S3/GCS uploads to finish (on `local`).
+- **`Fsync` is the end-to-end durability barrier:** Explicit `fsync(2)`, `fdatasync(2)`, `FsyncDir`, exclusive-local checkpoint replay, `CreateSnapshot`, and graceful controller shutdown (`SIGTERM`) enforce full durability. FUSE flushes any remaining locally-buffered writes to the controller, and the controller blocks until:
+  - metadata is durable at the configured `wal-durability` level, and
+  - blobs are durable in object storage (S3/GCS upload completed for `blob-durability: local` and `blob-durability: object-store`; local disk only for `blob-durability: none`).
 
-5. **Controller Coalescing Mechanism:**
-   - **Local Scratch Staging Tier:** Staged chunk payloads live on the controller's local disk under `<metadata-dir>/<volume-id>/staging/` in an open version-2 packfile scratch area rather than accumulating in controller memory. In-memory maps retain only the pack entry and the byte length.
-   - Non-blocking syncs are coalesced within a configurable window (`--sync-coalesce-window=1s`, default 1s). The controller gathers staged writes and non-blocking sync requests across the volume, then commits them in a single pack and transaction.
-   - When triggered by close (`trigger=CLOSE`), the controller coalesces close triggers for a short fixed floor window (75ms) so bursts of closes share a pack, and commits only the requested closed file's staged chunks; other staged data on the volume follows on the coalesce window. Waiters registered for other inodes are not completed by a close sync.
-   - A blocking `fsync` arriving during an active coalesce window preempts the window and flushes immediately, including all writes in the window.
-   - Non-blocking sync failures are retained by the controller and surfaced on the next blocking `fsync` for any affected inode.
-   - Controller staged bytes are bounded via `--max-staging-bytes=64MB` per volume; writes that exceed this limit are rejected until an `Fsync` commits staged data.
-   - Controller-wide unuploaded staged bytes across all volumes are bounded via `--max-local-staging-bytes=16GiB` (default 16 GiB, 0 disables). This ceiling is a soft bound: concurrent writers that each pass capacity checks when space is available can proceed simultaneously and add on top of each other, exceeding the ceiling by up to the sum of in-flight touched chunk writes (or by up to one write's touched chunks, `numChunks * chunkSize`, for sequential writes). Other staging operations such as inline data promotion or metadata operations are not covered by this check. Staging data is drained in the background once total unuploaded staged bytes cross the 75% high-water mark, syncing at most four volumes at once, largest volumes holding at least 1 MiB first, down to the 50% low-water mark with no writer blocked. If writes still reach the ceiling, incoming writes apply backpressure and wait on a condition variable while triggering coalesce syncs on every staged volume, ordered largest first, until space is available. The wait ends 500ms before the write call's deadline (or after a 30s timeout if the context has no deadline) so the reply can be delivered before the client times out with `DeadlineExceeded`. If the wait times out, the write returns `ENOSPC` and emits a rate-limited log line; if the write call is cancelled, it returns the context error without logging. Writes that individually exceed the ceiling refuse immediately with `ENOSPC`.
-   - Controller-wide uploaded pack cache bytes across all volumes are evicted by a single mechanism: the background evictor keeps the cache near a soft target via `--local-pack-cache-target-bytes` (default 1 GiB, 0 disables background eviction), evicting unreferenced uploaded packs globally least recently read first. Nothing waits on it, and the total can stay above the target while packs still have live references.
-   - On `SIGTERM`, the controller drains every volume in a loop until all staged data and metadata durability are flushed (retrying failed volumes every 1 s, with `--shutdown-timeout`, default 20s, bounding how long each drain attempt waits before logging and retrying) and only then closes and exits; it never discards staged data on its own.
+> **Transitional state on current `main`:** On current `main`, `WriteFile` still lands chunk payloads in the controller's local staging packfile (`<metadata-dir>/<volume-id>/staging/`, tracked in `v.stagedFiles`) without committing `FileChunk` metadata rows until an `Fsync` RPC runs (explicit `fsync`/`fdatasync`, close-triggered non-blocking sync, periodic background sync, or an `open(2)` barrier on `close-to-open` volumes). Accordingly, `NodeCache` keeps chunks marked dirty until acknowledged by `Fsync` (re-pushing on controller restart if the staging epoch returns `ESTALE`), and FUSE pre-op flushes on `SetAttr`, `Truncate`, `Fallocate`, `PunchHole`, dirty-cache overflow, and staging-cap `ENOSPC` drain (`pushDirtyChunksToStaging`) currently issue a blocking `Fsync` (`blocking=true`, `SYNC_TRIGGER_BEFORE_OPERATION`). Unmount (`NodeUnpublishVolume`) currently sends a non-blocking `Fsync` (`blocking=false`, `SYNC_TRIGGER_BEFORE_OPERATION`) without pushing `NodeCache` dirty buffers, while `Create` (`O_TRUNC`), `Rename`, `Link`, `SetXAttr`, and `RemoveXAttr` do not yet flush dirty local buffers beforehand. Follow-up changes eliminate controller `v.stagedFiles` staging across **all** `BlobDurability` modes—including `object-store`, which will upload per-inode directly in `WriteFile` and commit metadata immediately (matching `CreateFile`, `TruncateFile`, and `PunchHole`)—and simplify these FUSE pre-op paths so `Fsync` becomes purely the durability barrier.
 
-6. **Crash Recovery & Client Re-Push:**
-   - The open packfile is scratch: if the controller restarts before an `Fsync` completes, open packs are deleted on startup and the staging epoch is bumped as today.
-   - When the client next contacts the restarted controller for `Fsync`, it detects a staging epoch change (`ESTALE`) and automatically re-pushes its still-dirty chunks from local client cache, ensuring no data loss.
+#### 4. Durability Configuration (`blob-durability`, `metadata-durability`, `wal-durability`)
 
-7. **Durability Matrix (controller WAL permanent / witness / local):**
+Durability is configured along three orthogonal axes defined in [`proto/objectfs.proto`](../proto/objectfs.proto). StorageClass and volume-context parameters follow the lowercase-hyphenated convention.
 
-The durability of an `fsync` operation depends on the configured controller WAL stream replication level (both `--wal-dir` and `--wal-target` are required):
+##### Blob Durability (`parameters: blob-durability`)
 
-| Durability Mode | Configuration | Fsync Ack Guarantee | Failure Mode & Recovery Guarantee | Recommended Use Case |
+`BlobDurability` controls where a blob must be stored before metadata rows may reference it. It is configured per StorageClass via CSI `parameters: blob-durability` and persisted in `VolumeInfo` (conflicting re-creates fail with `AlreadyExists`). When unset, `VolumeInfo` stores `BLOB_DURABILITY_UNSPECIFIED` and the **default is `object-store`**.
+
+| Mode (`blob-durability`) | Proto Enum | Write & Metadata Commit Path | Durability Barrier (`fsync`/`fdatasync`, snapshots, `SIGTERM`) | Failure Boundary |
 | :--- | :--- | :--- | :--- | :--- |
-| **Controller WAL `permanent`** | `--wal-durability=permanent` (requires `--wal-dir` and `--wal-target`) | Blocks until chunk packfiles are uploaded to object store AND controller WAL log records are sealed and committed to permanent cloud object storage (GCS/S3). | **Disaster Safe:** Survives total cluster loss; all metadata changes are durably persisted in cloud storage alongside chunk packs. | Archival, compliance, high-value data. |
-| **Controller WAL `witness`** *(default in `k8s/objectfs.yaml`)* | `--wal-durability=witness` (requires `--wal-dir` and `--wal-target`) | Blocks until chunk packfiles are uploaded to object store AND metadata transaction is replicated and fsynced to the central `wal-buffer` witness disk. | **Crash Safe:** Survives controller pod restarts or node failovers; restarted controllers replay authoritative stream tail from `wal-buffer`. | Standard production workloads requiring low commit latency (~2–10 ms). |
-| **Controller WAL `local`** | `--wal-durability=local` (requires `--wal-dir` and `--wal-target`) | Blocks until chunk packfiles are uploaded to object store AND metadata transaction is appended and fsynced to node-local WAL segment files on host disk. | **Node-bound:** Survives controller restarts on the same node with local WAL directory intact. If the node is lost, metadata since the last snapshot is lost. | Single-node testing and scratch workloads. |
+| **`local`** | `BLOB_DURABILITY_LOCAL` | Writes blobs to a sealed packfile on controller local disk first (fsynced locally), commits metadata rows without waiting for S3/GCS, and uploads sealed packs to object storage in the background (with retry/backoff and recovery of sealed local packs on controller restart). | Waits for pending local pack uploads to finish in object storage (triggered by `Fsync` with `SYNC_TRIGGER_CLIENT_REQUEST`, `CreateSnapshot`, periodic snapshot publishing via `FlushToBackend`, and graceful controller shutdown). | If the controller node or its local disk is lost before background upload completes, un-fsynced files whose metadata rows reached the stream return **`EIO` on read** rather than zeros or stale bytes. `fsync`ed files and published snapshots are durable in object storage. |
+| **`object-store`** *(default)* | `BLOB_DURABILITY_OBJECT_STORE` | Default strict mode that uploads blobs/packs to object storage before metadata rows may reference them (target: uploads per-inode directly in `WriteFile` and commits metadata immediately without `v.stagedFiles` staging, matching `CreateFile`/`TruncateFile`/`PunchHole`). | Blobs are already durable in object storage before metadata rows reference them; `Fsync` flushes any remaining client buffers and waits for WAL durability (plus transitional controller-staged writes on current `main`). | No logged metadata row references an un-uploaded blob; survives controller node and local disk loss once metadata reaches the WAL durability level. |
+| **`none`** | `BLOB_DURABILITY_NONE` | Throwaway/ephemeral volumes that keep blobs in sealed packs on controller local disk only and never upload to object storage. Local packs are cleared on volume open and close. | Local disk + WAL only; never uploads to object storage. `CreateSnapshot` is rejected (`ErrSnapshotUnsupported`) and periodic snapshot publishing is skipped. | Blobs do not survive controller restart or node loss; intended strictly for ephemeral/scratch volumes. |
+
+On current `main`, per-inode `pendingOperations` (`pkg/objectfs/controller/pending_operations.go`, used by `SetAttr`, `TruncateFile`, `GrowFile`, and `writeFileAttempt`) serializes concurrent metadata/write operations against staged or syncing writes across all `BlobDurability` modes.
+
+##### Metadata Durability (`parameters: metadata-durability`)
+
+`MetadataDurability` controls whether individual metadata operations wait for WAL durability on the controller. It is configured per StorageClass via `parameters: metadata-durability`, falling back to controller flag `--metadata-durability` (**current shipped default on `main`: `operation`**):
+
+- **`operation` (default):** Each metadata operation waits for WAL durability at the volume's `wal-durability` level before returning. When no StorageClass parameter is specified, `VolumeInfo` stores `METADATA_DURABILITY_UNSPECIFIED` and the controller default (`--metadata-durability`) applies.
+- **`barrier` *(legacy / discouraged)*:** Skips waiting for WAL durability per controller RPC and collects WAL durability at barriers (`fsync(2)`, `fdatasync(2)`, `FsyncDir`, and graceful controller shutdown). This controller-side flag is legacy and discouraged: under the authoritative controller model, the controller should write every RPC durably to the stream, and any `barrier` / `fsync`-batching belongs on the **node** side (buffering locally until `fsync`).
+
+##### WAL Durability (`--wal-durability`)
+
+`WalDurability` controls the WAL stream replication level waited on at WAL durability barriers (both `--wal-dir` and `--wal-target` are required; controller CLI default is `local`, and `k8s/objectfs.yaml` sets `--wal-durability=witness`):
+
+| WAL Durability Level | Configuration | Fsync Ack Guarantee | Failure Mode & Recovery Guarantee | Recommended Use Case |
+| :--- | :--- | :--- | :--- | :--- |
+| **`permanent`** | `--wal-durability=permanent` (requires `--wal-dir` and `--wal-target`) | Blocks until WAL log records are sealed and committed to permanent cloud object storage (GCS/S3) AND blobs meet `blob-durability` (uploaded to object storage for `local` and `object-store`; local-only for `none`). | **Disaster Safe:** Survives total cluster loss; all metadata changes are durably persisted in cloud storage alongside chunk packs (under `blob-durability: local` or `object-store`). | Archival, compliance, high-value data. |
+| **`witness`** *(default in `k8s/objectfs.yaml`)* | `--wal-durability=witness` (requires `--wal-dir` and `--wal-target`) | Blocks until metadata transactions are replicated and fsynced to the central `wal-buffer` witness disk AND blobs meet `blob-durability` (uploaded to object storage for `local` and `object-store`; local-only for `none`). | **Crash Safe:** Survives controller pod restarts or node failovers; restarted controllers replay the authoritative stream tail from `wal-buffer`. | Standard production workloads requiring low commit latency (~2–10 ms). |
+| **`local`** *(CLI default)* | `--wal-durability=local` (requires `--wal-dir` and `--wal-target`) | Blocks until metadata transactions are appended and fsynced to node-local WAL segment files on host disk AND blobs meet `blob-durability`. | **Node-bound:** Survives controller restarts on the same node with the local WAL directory intact. If the node is lost, metadata since the last snapshot is lost. | Single-node testing and scratch workloads. |
 
 **WAL Buffer Deployment Requirement for Witness Durability:**
 When `--wal-durability=witness` is used, metadata transactions are acknowledged as soon as they are committed and fsynced to `wal-buffer` local disk. For this guarantee to survive `wal-buffer` pod restarts or rescheduling across nodes:
 - The default deployment manifest (`k8s/wal.yaml`) configures a `PersistentVolumeClaim` via `volumeClaimTemplates` for `data-dir` (using the cluster's default `StorageClass`), ensuring the volume re-attaches across pod restarts and rescheduling.
 - If using `hostPath` storage for local development instead of PVCs, `wal-buffer` **must be node-pinned** (via `nodeSelector: kubernetes.io/hostname: <node>`). Otherwise, rescheduling the pod to a different node mounts an empty directory, regressing the local witness watermark to the last object-store flush and violating witness durability.
 
-8. **Metadata Durability Modes (`parameters: metadata-durability`):**
+##### Legacy `WriteMode` (`FSYNC` / `LAZY` / `EAGER`)
 
-The metadata durability mode can be configured per StorageClass via `parameters: metadata-durability`:
+The `WriteMode` enum in [`proto/objectfs.proto`](../proto/objectfs.proto) (`FSYNC`, `LAZY`, `EAGER`) and `WriteFileRequest.write_mode` are legacy and currently ignored by both the FUSE driver (`pkg/objectfs/fuse`) and the controller (`WriteFileWithEpoch` in `pkg/objectfs/controller/volume.go`). Use `blob-durability`, `metadata-durability`, `wal-durability`, and `consistency` to configure durability and visibility behavior.
 
-- **`operation` (default):** Waits for WAL durability per operation before returning. When no parameter is specified, nothing is stored on the volume and the controller default applies (`--metadata-durability`, default `operation`).
-- **`barrier`:** Barrier mode returns before the change is durable; durability is collected by fsync and at shutdown.
+#### 5. Consistency Modes (`parameters: consistency`)
 
-### 5. Configurable Write-Through Modes
-ObjectFS supports three distinct write synchronization modes:
-1. `FSYNC`: Default mode. Writes are staged on the controller and committed to durable pack storage upon `fsync(2)` or background coalesce window sync.
-2. `LAZY`: Writes are buffered asynchronously and flushed in background batches, maximizing write throughput for scratch and temporary workloads.
-3. `EAGER`: Writes are streamed immediately to the central controller memory and change-log, providing cross-node visibility and crash resilience without waiting for object store commits.
+ObjectFS provides two cross-node visibility modes configured per StorageClass via `parameters: consistency`:
+
+- **Standard Mode (default, `consistency: standard`):**
+  - **On the writer's own node:** Visibility is immediate through its local cache (`NodeCache`).
+  - **Across remote nodes (what is served during concurrent writes):** Remote nodes do **not** serve a snapshot frozen at `open(2)` time. Instead, reads serve whatever state has already been committed to the controller as of the moment the read or cache fetch occurs. On current `main`, while a writer on Node 1 is actively writing, un-synced data remains buffered in Node 1's `NodeCache` or in controller local staging; a reader on Node 2 observes the previously committed version of those blocks (or pre-existing/zero data) until a sync commits metadata. Once committed, the controller broadcasts an invalidation event via `WatchVolume`, allowing subsequent reads on Node 2 to fetch the newly committed data.
+  - **Close behavior across nodes:** When an application calls `close(2)`, the kernel first delivers FUSE `Flush`. The daemon pushes dirty chunks of that file from `NodeCache` to the controller (`pushDirtyChunksToStaging`, one or more `WriteFile` RPCs) and waits for the controller to acknowledge them. Close blocks for a controller round trip proportional to the file's dirty bytes that periodic sync or dirty-budget overflow has not already moved; if that push fails, `close(2)` returns an error. On current `main`, `Release` then records the inode as closed and pokes the daemon's background sync goroutine, which sends a non-blocking `Fsync` with `SYNC_TRIGGER_CLOSE`; `close(2)` does not wait for packfile upload or metadata commit, and remote `open(2)` does not wait. If Node 2 opens the file before the background close sync commits metadata, it may observe the pre-close state (and may continue serving cached pages from its kernel cache).
+
+- **Close-to-Open Mode (`consistency: close-to-open`):**
+  - **Guaranteed visibility ordering:** If process $P_1$ on Node 1 writes to file $F$ and successfully completes `close(2)`, and process $P_2$ on Node 2 subsequently executes `open(2)` on $F$, $P_2$ is guaranteed to observe all modifications made by $P_1$ up to its close.
+  - **How it works mechanically (current `main`):**
+    - Note that the controller-side `openBarrier` + `Fsync(SYNC_TRIGGER_CLOSE)` machinery below exists for transitional controller-staged writes (`v.stagedFiles` on current `main`). Once `Flush` (`WriteFile`) commits directly to controller metadata across all `BlobDurability` modes, `close(2)` makes writes visible before returning without needing `openBarrier`.
+    - **No pre-write registration or locks:** Nodes do not cooperatively record file locks, leases, or write intents with the controller before writing. Writes remain in the local daemon's `NodeCache` until `Flush` on close, the periodic sync (`--background-sync-interval`, default 30 s), or dirty-budget overflow (`WouldDirtyOverflow`).
+    - **Synchronous chunk push on `close(2)`:** When an application calls `close(2)`, FUSE `Flush` pushes every dirty chunk of that file from `NodeCache` to the controller (`pushDirtyChunksToStaging`, one or more `WriteFile` RPCs) and waits for acknowledgment. If that push fails, `close(2)` returns an error. Then `Release` schedules a non-blocking `Fsync` (`SYNC_TRIGGER_CLOSE`). `close(2)` does not wait for packfile upload or metadata commit.
+    - **The close invariant:** Because a successful `close(2)` requires `Flush` to succeed, **by the time `close(2)` returns to the calling application, the controller holds all of the file's data not already committed by an earlier sync** (tracked in `v.stagedFiles[inodeID]`, backed by local staging packfiles on disk).
+    - **Controller Open-Side Barrier:** When process $P_2$ on Node 2 calls `open(2)` on file $F$, the FUSE driver issues an `Open` RPC to the controller. If $F$ is clean (no staged chunks and no sync currently packaging $F$), `Open` completes without barrier wait. If $F$ has staged chunks or an in-flight sync packaging $F$, the controller initiates an immediate per-inode sync (`syncInodesLocked`), commits the metadata transaction (and uploads the pack under `blob-durability: object-store`), and waits for completion before replying to `Open`. This wait is bounded by `--open-barrier-timeout` (default 30 s); timeout or a degraded WAL stream returns `EIO`.
+    - **Reader Cache Invalidation:** `OpenResponse` returns fresh `EntryAttr` and the committed `stream_position`. When the stream position moved, Node 2's daemon purges its local page cache (`InodeNotify(ino, 0, -1)`) and attribute cache (`InodeNotify(ino, -1, 0)`), invalidates clean cached chunks, and replies to FUSE without `FOPEN_KEEP_CACHE`, ensuring subsequent reads fetch the newly committed data.
+  - **Trade-offs Relative to Standard Mode:**
+    - The write and close paths are identical in both modes: writes buffer in `NodeCache`, and `close(2)` blocks on FUSE `Flush` pushing remaining dirty chunks to the controller without waiting for cloud storage pack upload.
+    - Close-to-open adds a bounded wait on `open(2)` for files with staged or in-flight data, can fail those opens with `EIO` after `--open-barrier-timeout` or when the volume is degraded, and requires keeping the per-open controller RPC.
+    - Clean opens pay the controller `Open` RPC in both modes.
+    - When the barrier waits on `open(2)`, latency depends on pack persistence/upload and WAL commit. Measured barrier latency (Linux amd64, Go 1.27.3, in-memory backend over bufconn, `blob-durability: object-store`):
+      - 4 KiB inline file: ~443 µs (inlined into transaction, 0 pack blobs)
+      - 16 MiB multi-chunk file: ~106.6 ms
+      Against a real cloud object store or remote WAL buffer, the barrier wait additionally includes pack upload (under `blob-durability: object-store`) and per-record WAL round trips, scaling with the size of dirty data closed since the last sync.
+  - **Visibility, NOT Crash Durability:** Close-to-open orders **visibility across nodes, NOT crash durability**. Until data reaches the configured WAL and object-store durability barriers, it is not crash-durable across controller node loss even though `close(2)` returned success. `fsync(2)` / `fdatasync(2)` is the barrier for applications to wait for durability.
+  - **Interaction with Exclusive-Local Mode:** Exclusive-local volumes (`mode: exclusive-local`) satisfy close-to-open by construction via unmount checkpoints. The `consistency` parameter is ignored on exclusive-local volumes, and misspelled or unknown values return an error.
+  - **Interaction with #174:** Issue #174 explores avoiding the per-FUSE-open `Open` RPC. Close-to-open consistency strictly requires the `Open` RPC so the controller can execute the open barrier and the node daemon can invalidate stale reader caches. Implementations must retain the `Open` RPC for close-to-open volumes, and any changes under #174 must preserve this path.
+
+#### 6. Controller Staging, Coalescing, Recovery & Graceful Shutdown (Current `main`)
+
+- **Sync Triggers on `main`:**
+
+| Trigger | Who | Blocks Caller? | Default |
+| :--- | :--- | :--- | :--- |
+| `fsync` / `fdatasync` / `FsyncDir` | Application via `Fsync` RPC (`blocking=true`, `SYNC_TRIGGER_CLIENT_REQUEST`) | Yes, until WAL durability + object-store blob upload (for `local`/`object-store`) | Always |
+| Pre-op internal sync | Node daemon before `SetAttr`/`Truncate`/`Fallocate`/`PunchHole`, or on staging-cap `ENOSPC` drain in `pushDirtyChunksToStaging` (`blocking=true`, `SYNC_TRIGGER_BEFORE_OPERATION`) | Yes (commits metadata + local pack under `local`/`none`, or object-store upload under `object-store`; does not wait for background object-store upload under `local`) | Always (transitional on `main`) |
+| Client cache budget | Node daemon, when dirty bytes exceed `NodeCache` (`WouldDirtyOverflow`; `blocking=true`, `SYNC_TRIGGER_BEFORE_OPERATION`) | Yes; the write that overflows waits (commits metadata + local pack under `local`/`none`, or object-store upload under `object-store`) | Always (`--cache-size-mb=128`) |
+| Unmount (`NodeUnpublishVolume`) | Node daemon issues `Fsync` (`blocking=false`, `SYNC_TRIGGER_BEFORE_OPERATION`) without pushing `NodeCache` dirty buffers | No (takes the controller's non-blocking coalesced sync path, or returns immediately if nothing is staged) | Always (transitional on `main`) |
+| Close of written file (`Release`) | Node daemon triggers per-inode sync (`blocking=false`, `SYNC_TRIGGER_CLOSE`) | No (`Flush` pushes chunks to controller; `close(2)` does not wait for pack upload or metadata commit) | On (`--sync-on-close=true`) |
+| Background timer | Node daemon, per volume (`blocking=false`, `SYNC_TRIGGER_PERIODIC`) | No | On (`--background-sync-interval=30s`) |
+
+- **Local Scratch Staging Tier & Pack Consolidation:** Staged chunk payloads live on the controller's local disk under `<metadata-dir>/<volume-id>/staging/` in an open version-2 packfile rather than accumulating in controller RAM; in-memory maps retain only the pack entry reference and byte length. Sync consolidates staged chunks into sealed packfiles (capped at 64 MiB per pack) and commits `FileChunk` and `Inode` updates atomically.
+- **Controller Coalescing:**
+  - Non-blocking syncs are coalesced within `--sync-coalesce-window` (default 1 s) so multiple writes and non-blocking sync requests share a single pack and metadata transaction.
+  - Close triggers (`SYNC_TRIGGER_CLOSE`) coalesce for a short fixed floor window (75 ms) so bursts of closes share a pack, committing only the requested closed inodes while other staged data follows on the volume coalesce window. Waiters registered for other inodes are not completed by a close sync.
+  - A blocking `Fsync` arriving during an active coalesce window preempts the window and flushes immediately, including all writes in the window.
+  - Non-blocking sync failures are retained by the controller and surfaced on the next blocking `Fsync` for any affected inode.
+- **Staging Budgets & Local Pack Cache Eviction:**
+  - Per-volume unuploaded staged bytes are bounded by `--max-staging-bytes` (default 64 MB); writes exceeding this limit return `ENOSPC` until a sync drains staged data.
+  - Controller-wide unuploaded staged bytes across all volumes are bounded by `--max-local-staging-bytes` (default 16 GiB, 0 disables). This ceiling is a soft bound: concurrent writers that each pass capacity checks when space is available can proceed simultaneously and add on top of each other, exceeding the ceiling by up to the sum of in-flight touched chunk writes (or by up to one write's touched chunks, `numChunks * chunkSize`, for sequential writes). Other staging operations such as inline data promotion or metadata operations are not covered by this check. Staging data is drained in the background once total unuploaded staged bytes cross the 75% high-water mark, syncing at most four volumes at once, largest volumes holding at least 1 MiB first, down to the 50% low-water mark with no writer blocked. If writes still reach the ceiling, incoming writes apply backpressure and wait on a condition variable while triggering coalesce syncs on every staged volume, ordered largest first, until space is available. The wait ends 500 ms before the write call's deadline (or after a 30 s timeout if the context has no deadline) so the reply can be delivered before the client times out with `DeadlineExceeded`. If the wait times out, the write returns `ENOSPC` and emits a rate-limited log line; if cancelled, it returns the context error without logging. Writes that individually exceed the ceiling refuse immediately with `ENOSPC`.
+  - Controller-wide uploaded pack cache bytes across all volumes are evicted by a single background evictor targeting `--local-pack-cache-target-bytes` (default 1 GiB, 0 disables), evicting unreferenced uploaded packs globally least recently read first. Nothing waits on it, and the total can remain above the target while packs still have live references.
+- **Crash Recovery & Client Re-Push:**
+  - Unsealed scratch packfiles are deleted on controller startup and the staging epoch is bumped. When a node daemon next calls `Fsync`, it detects the epoch change (`ESTALE`) and automatically re-pushes its still-dirty chunks from `NodeCache`.
+  - Sealed packfiles on `blob-durability: local` volumes are verified, registered for local reads, counted against unuploaded staging budgets, and re-queued for idempotent background upload when the volume reopens after a controller restart.
+- **Graceful Shutdown (`SIGTERM`):** On `SIGTERM`, the controller drains every volume in a loop until all staged data, pending `blob-durability: local` pack uploads, and metadata WAL durability are flushed (retrying failed volumes every 1 s, with `--shutdown-timeout`, default 20 s, bounding how long each drain attempt waits before logging and retrying) and only then closes and exits; it never discards staged data on its own.
 
 ---
 
@@ -531,9 +567,9 @@ The gRPC contract between `objectfs-node-daemon` and `objectfs-controller` is de
 | | `WatchVolume` | Server-streaming RPC pushing real-time filesystem change events to nodes. |
 | **Data Operations** | `CreateFile` | Creates a new regular file with optional initial content. |
 | | `ReadFile` | Reads byte slices or obtains direct download redirect URLs. |
-| | `WriteFile` | Writes byte slices at specified offsets with configurable write modes. |
+| | `WriteFile` | Writes byte slices at specified offsets (legacy `write_mode` field is ignored). |
 | | `TruncateFile` | Resizes a file to a specified length. |
-| | `Fsync` | Flushes uncommitted file writes to durable storage. |
+| | `Fsync` | Enforces the durability barrier: commits pending writes and waits for configured WAL durability and object-store blob uploads (for `local` and `object-store` blob durability). |
 | **Blob & Snapshot APIs**| `ListBlobs` | Enumerates available content-addressable blob SHAs. |
 | | `GetBlob` | Server-streaming download of raw or packed blob payloads. |
 | | `ListVolumes` | Discovers available volumes across the cluster. |
