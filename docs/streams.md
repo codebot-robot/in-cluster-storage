@@ -18,8 +18,8 @@ Streams supports flexible acknowledgement modes depending on application consist
 Streams enables workloads to achieve:
 - **Sub-millisecond write latency:** Workloads can write locally and achieve immediate durability against local process crashes.
 - **Resilient in-cluster durability:** Changes are asynchronously streamed over bidirectional gRPC to a central witness buffer (`wal-buffer`) that performs group commits with fsync.
-- **Cost-effective permanent retention:** The WAL buffer multiplexes multiple client streams into a shared log and periodically flushes shared log segments to object storage as immutable self-describing segments.
-- **Unified catch-up and real-time tailing:** Consumers can tail merged records in global position order seamlessly across historical object storage segments, shared log local disk segments, and live in-flight memory commits.
+- **Cost-effective permanent retention:** The WAL buffer multiplexes multiple client streams into a streamserver log and periodically flushes streamserver log segments to object storage as immutable self-describing segments.
+- **Unified catch-up and real-time tailing:** Consumers can tail merged records in global position order seamlessly across historical object storage segments, streamserver log local disk segments, and live in-flight memory commits.
 
 ---
 
@@ -30,14 +30,14 @@ The storage stack is divided into five layers:
 | # | Name | What it is | Where |
 |---|---|---|---|
 | 1 | **Object store** | S3/GCS. Durable; each write is slow and costs money. | external |
-| 2 | **Shared log** | One log per buffer process. Records from all streams are interleaved, written to local disk first, then flushed to the object store in batches. This layer does both the local buffering and the multiplexing. | `pkg/wal/buffer` |
+| 2 | **Streamserver log** | One log per buffer process. Records from all streams are interleaved, written to local disk first, then flushed to the object store in batches. This layer does both the local buffering and the multiplexing. | `pkg/wal/buffer` |
 | 3 | **Stream** | What a client sees: a named sequence of opaque records, numbered by `stream_seq`. The stream client holds an `Append` session to the stream server over gRPC and is acknowledged as records reach local disk and then the object store. Today the stream server treats a second append at a sequence number it already has as a retry, so it assumes one writer per stream; whether a stream may have one writer or several is decided by the layers above. | `pkg/wal/buffer`, `pkg/wal/client` |
 | 4 | **Structured data stream** | A convention inside the record payload: a type id plus a protobuf body, and above that the change log and snapshots. The stream server never looks inside a payload. | `pkg/sds` |
 | 5 | **Application** | The ObjectFS controller, with one metadata stream per volume. | `pkg/objectfs/controller` |
 
-Layer 3 has two ends: the **stream client** is the library in the application's process (`pkg/wal/client`), and the **stream server** is the WAL buffer process (`cmd/wal-buffer`, `pkg/wal/buffer`) that serves streams and implements the shared log. Layers 2 and 3 are distinct: the shared log is about batching and durability across multiple streams, while a stream is about ordered records identified by `stream_seq`.
+Layer 3 has two ends: the **stream client** is the library in the application's process (`pkg/wal/client`), and the **stream server** is the WAL buffer process (`cmd/wal-buffer`, `pkg/wal/buffer`) that serves streams and implements the streamserver log. Layers 2 and 3 are distinct: the streamserver log is about batching and durability across multiple streams, while a stream is about ordered records identified by `stream_seq`.
 
-The stream client keeps its own copy of its records in its **local buffer** (records are kept in memory for sending and replay, and in segment files under the directory passed to `Open`), which belongs to layer 3, not the shared log; how much to keep locally is the client's trade of durability against speed. Each acknowledgement level defines where a record is placed: `Local` is the stream client's local buffer, `Witness` is the stream server's disk (the local part of the shared log), and `Permanent` is the object store.
+The stream client keeps its own copy of its records in its **local buffer** (records are kept in memory for sending and replay, and in segment files under the directory passed to `Open`), which belongs to layer 3, not the streamserver log; how much to keep locally is the client's trade of durability against speed. Each acknowledgement level defines where a record is placed: `Local` is the stream client's local buffer, `Witness` is the stream server's disk (the local part of the streamserver log), and `Permanent` is the object store.
 
 ---
 
@@ -87,13 +87,13 @@ An object storage bucket is divided into top-level prefixes by subsystem:
 
 ```
 streams/<uuid>/...            per-stream files and snapshots
-streams/wal/segments/...      the shared log all per-stream files derive from
+streams/wal/segments/...      the streamserver log all per-stream files derive from
 blobs/                        content-addressed file data
 volumes/<pvc>/stream.id       PVC to stream pointers
 ```
 
 - `streams/<uuid>/`: Per-stream WAL files (`from<from>-to<to>.wal`) and projection snapshots (`snapshots/<format>/...`).
-- `streams/wal/segments/`: Shared log segment files (`<first_pos>-<last_pos>.wal`) committed across all streams.
+- `streams/wal/segments/`: Streamserver log segment files (`<first_pos>-<last_pos>.wal`) committed across all streams.
 - `blobs/`: Content-addressed data chunks and packfiles managed by the blob store.
 - `volumes/`: Metadata mapping PVCs / volume IDs to stream IDs.
 
@@ -109,15 +109,15 @@ volumes/<pvc>/stream.id       PVC to stream pointers
 2. **Central Buffer Service (`cmd/wal-buffer`, `pkg/wal/buffer`):**
    - Deployed as a Kubernetes `StatefulSet` or Service (`wal-buffer`).
    - Takes an exclusive advisory lock (`flock`) on its data directory, waiting a bounded time if another process holds it, to ensure only one stream server process serves from it at a time.
-   - Merges concurrent appends from multiple independent streams into a single globally ordered sequence of log records identified by a monotonic 64-bit `position` (the shared log).
-   - Uses a micro-batched **group commit loop** (`batchMaxDelay`, `batchMaxSize`) to fsync batches to the shared log on local disk (`LogSegmentStore`).
-   - Periodically packages committed records into immutable, self-describing shared log segment objects in cloud storage (`streams/wal/segments/<first_pos>-<last_pos>.wal`).
+   - Merges concurrent appends from multiple independent streams into a single globally ordered sequence of log records identified by a monotonic 64-bit `position` (the streamserver log).
+   - Uses a micro-batched **group commit loop** (`batchMaxDelay`, `batchMaxSize`) to fsync batches to the streamserver log on local disk (`LogSegmentStore`).
+   - Periodically packages committed records into immutable, self-describing streamserver log segment objects in cloud storage (`streams/wal/segments/<first_pos>-<last_pos>.wal`).
 
 3. **Unified Tail Reader (`WalBuffer.Tail`):**
    - Provides a continuous stream of merged records ordered by `position`.
    - Reads transparently across three tiers in chronological order:
      1. Flushed segment objects from object storage (`GetObject`).
-     2. Committed shared log segments from the buffer service's local disk (`LogSegmentStore.ReadFrom`).
+     2. Committed streamserver log segments from the buffer service's local disk (`LogSegmentStore.ReadFrom`).
      3. Live in-flight commits via real-time waiter notifications.
 
 ---
@@ -129,7 +129,7 @@ Streams defines three progressive durability levels:
 | Level | Watermark Name | Description | Latency Profile |
 | :--- | :--- | :--- | :--- |
 | **`Local`** | `localSeq` | Record is written and fsynced to the client node's local disk. | < 1 ms (NVMe / SSD) |
-| **`Witness`** | `witnessSeq` | Record is received by the central buffer service, assigned a global `position`, and fsynced to the shared log on the buffer's disk. | Network RTT + Group Commit Fsync (~2–10 ms) |
+| **`Witness`** | `witnessSeq` | Record is received by the central buffer service, assigned a global `position`, and fsynced to the streamserver log on the buffer's disk. | Network RTT + Group Commit Fsync (~2–10 ms) |
 | **`Permanent`** | `s3Seq` | Record is included in a sealed segment uploaded to object storage. | Typical cloud object store write latency (~200 ms – 2 s on-demand `Flush()`, or 10–60 s periodic background flush) |
 
 ### Lifecycle of an Append
@@ -144,7 +144,7 @@ Client Appends Payload
 2. Send AppendRecord over gRPC stream
        │
        ▼
-3. Server batches with other streams into shared log & fsyncs to local disk ──> Sends Ack(witnessSeq) (Mode 2)
+3. Server batches with other streams into streamserver log & fsyncs to local disk ──> Sends Ack(witnessSeq) (Mode 2)
        │
        ▼
 4. Server uploads segment to Object Storage ──> Sends Ack(s3Seq) (Mode 3)
@@ -165,7 +165,7 @@ This section states the crash-safety contract enforced by the current implementa
 
 ### Durability Guarantees vs. Failure Modes
 
-`Append` writes a `WALC` record to the client's local segment file **without calling `fsync`** and queues it for asynchronous replication. `Wait` (at `Local`, `Witness`, or `Permanent`) and `Flush` call `fsync` on the client's active local segment file (unless `WithoutFsync()` was configured for tests) before waiting on any remote watermark. `Witness` waits for `wal-buffer` to assign a global `position` and `fsync` the batch to `--data-dir` (`LogSegmentStore.AppendBatch`). `Permanent` waits for `Witness` first, then waits for `wal-buffer` to upload an immutable shared-log segment (`streams/wal/segments/<first_pos>-<last_pos>.wal`) via `PutObject`.
+`Append` writes a `WALC` record to the client's local segment file **without calling `fsync`** and queues it for asynchronous replication. `Wait` (at `Local`, `Witness`, or `Permanent`) and `Flush` call `fsync` on the client's active local segment file (unless `WithoutFsync()` was configured for tests) before waiting on any remote watermark. `Witness` waits for `wal-buffer` to assign a global `position` and `fsync` the batch to `--data-dir` (`LogSegmentStore.AppendBatch`). `Permanent` waits for `Witness` first, then waits for `wal-buffer` to upload an immutable streamserver log segment (`streams/wal/segments/<first_pos>-<last_pos>.wal`) via `PutObject`.
 
 | Acknowledgement | Client crash, local WAL dir preserved | Client crash, local WAL dir lost | `wal-buffer` `SIGKILL`, `--data-dir` preserved | `wal-buffer` `SIGKILL`, `--data-dir` lost |
 | :--- | :--- | :--- | :--- | :--- |
@@ -184,7 +184,7 @@ Additional failure-mode behavior:
   - *Flushed object-storage segments:* Read strictly without tail repair; any truncated or corrupt record fails startup or `Tail`.
 - **Object storage unavailability:**
   - *At `wal-buffer` startup:* `NewServerWithRetry` refuses to start serving until it can list `streams/wal/segments/` and read uncovered segments to establish `last_flushed_position` and stream watermarks. While the backend returns `objectstore.ErrUnavailable`, it retries with exponential backoff (`1s` doubling to `15s`); any other error fails startup immediately. The best-effort startup flush of a recovered local-only tail logs a warning on failure and lets the server start, retrying in the background flush loop.
-  - *During normal operation:* Failed shared-log flushes requeue `unflushedRecords` in order and retry every `5s` (`flushRetry`), while returning errors to explicit `Flush` RPC callers. `Append`, `Local`, and `Witness` acks continue for streams already discovered in `wal-buffer`, bounded by client `maxRetainedBytes` backpressure (default `256 MB`, since `s3Seq` stops advancing) and `wal-buffer` memory/disk capacity. `Permanent` waits block or fail until object storage recovers and a flush succeeds. `StreamStore.listings` caches each stream's remote listing for the lifetime of the `wal-buffer` process (including across idle stream eviction), so only a stream not yet successfully listed in this process calls `ListObjects` on `streams/<stream_id>/`; on `objectstore.ErrUnavailable`, `wal-buffer` refuses `Hello` with `codes.Unavailable` (1 s resend hint, which also fails `client.Open` immediately) rather than treating the stream as empty. `Tail` requests that must read historical objects from object storage fail during the outage.
+  - *During normal operation:* Failed streamserver log flushes requeue `unflushedRecords` in order and retry every `5s` (`flushRetry`), while returning errors to explicit `Flush` RPC callers. `Append`, `Local`, and `Witness` acks continue for streams already discovered in `wal-buffer`, bounded by client `maxRetainedBytes` backpressure (default `256 MB`, since `s3Seq` stops advancing) and `wal-buffer` memory/disk capacity. `Permanent` waits block or fail until object storage recovers and a flush succeeds. `StreamStore.listings` caches each stream's remote listing for the lifetime of the `wal-buffer` process (including across idle stream eviction), so only a stream not yet successfully listed in this process calls `ListObjects` on `streams/<stream_id>/`; on `objectstore.ErrUnavailable`, `wal-buffer` refuses `Hello` with `codes.Unavailable` (1 s resend hint, which also fails `client.Open` immediately) rather than treating the stream as empty. `Tail` requests that must read historical objects from object storage fail during the outage.
 
 ### Single-Writer Assumption & Current Boundaries
 
@@ -213,7 +213,7 @@ Callers can rely on the following invariants across restarts:
 - **`stream_seq` monotonicity and contiguity:** Valid sequences start at `1` (`0` is rejected with `codes.InvalidArgument`). During group commit (`planBatchLocked`), `wal-buffer` accepts a record only if `stream_seq == accepted + 1`, drops `<= accepted` as idempotent duplicates, and refuses `> accepted + 1` as a sequence gap (`codes.InvalidArgument`, terminating that session). Committed stream history is therefore strictly increasing and contiguous (`1..N`) unless explicitly trimmed.
 - **Provisional global `position` above `last_flushed_position`:** Global `position` is monotonic within a server run and fixed once `position <= last_flushed_position`. Positions `> last_flushed_position` are provisional: preserved across a `wal-buffer` restart when `--data-dir` survives, but reset to `last_flushed_position` and reassigned on replay if `--data-dir` is lost before flush. Unfiltered `Tail` (`stream_id` unset) clamps `from_position > last_flushed_position + 1` down to `last_flushed_position + 1` and reports the effective start in `resumed_from`.
 - **Deduplication expectations:** A healthy `wal-buffer` deduplicates incoming retries (`stream_seq <= witnessSeq`) before committing, and `StreamStore.Recover` processes object-storage segments before local segments (first occurrence wins). Unfiltered `Tail` consumers **must** deduplicate by `(stream_id, stream_seq)` across reconnects/restarts because position clamping and provisional position reassignment can redeliver records. Per-stream `Tail` (`stream_id` set, or `client.TailStream`) resumes by `from_stream_seq` (strictly yielding `stream_seq > from_stream_seq` in order), which is immune to global position reassignment and avoids duplicates when the caller advances `from_stream_seq`.
-- **Immutable flushed segments:** Uploaded shared-log segments (`streams/wal/segments/<first_pos>-<last_pos>.wal`) and sealed per-stream files (`streams/<uuid>/from<from>-to<to>.wal`) are written once via `PutObject` and never mutated in place. Shared-log segments are deleted by aggregated segment GC only after every record they contain is covered by uploaded sealed per-stream files. Sealed per-stream files are not deleted automatically; they are removed only via explicit `TrimStreamHistory`, which clamps deletion to `snapshotSeq` (and does nothing if `snapshotSeq == 0`).
+- **Immutable flushed segments:** Uploaded streamserver log segments (`streams/wal/segments/<first_pos>-<last_pos>.wal`) and sealed per-stream files (`streams/<uuid>/from<from>-to<to>.wal`) are written once via `PutObject` and never mutated in place. Streamserver log segments are deleted by aggregated segment GC only after every record they contain is covered by uploaded sealed per-stream files. Sealed per-stream files are not deleted automatically; they are removed only via explicit `TrimStreamHistory`, which clamps deletion to `snapshotSeq` (and does nothing if `snapshotSeq == 0`).
 
 ---
 
@@ -238,9 +238,9 @@ Stored in client node segment files (`stream-<uuid>-<firstSeq>.wal`):
 - **Checksum:** Computed over the 36-byte header (with CRC32C field zeroed during calculation) and the payload bytes using Castagnoli CRC32C.
 - **Torn Write Protection:** On startup/recovery, `ScanClientSegmentFile` detects trailing partial or corrupted records, creates a backup snapshot (`<file>.<timestamp>.recover`), and truncates the file back to the last clean record boundary.
 
-### 2. Shared Log Record Format (`WALL`)
+### 2. Streamserver Log Record Format (`WALL`)
 
-Stored in shared log local cache segments and permanent object store segments (`streams/wal/segments/<first>-<last>.wal`):
+Stored in streamserver log local cache segments and permanent object store segments (`streams/wal/segments/<first>-<last>.wal`):
 
 ```
 +---------------+--------------------+-------------------+--------------------+------------------+------------------+-------------------------+
@@ -250,7 +250,7 @@ Stored in shared log local cache segments and permanent object store segments (`
 |<------------------------------------------ Fixed 44-Byte Header ------------------------------------------------->|
 ```
 
-- **Position:** 64-bit monotonically increasing sequence number assigned globally by the buffer service in the shared log.
+- **Position:** 64-bit monotonically increasing sequence number assigned globally by the buffer service in the streamserver log.
 
 ### 3. Permanent Segment Storage & Discovery (`streams/wal/segments/`)
 
@@ -262,7 +262,7 @@ streams/wal/segments/000000000501-000000001000.wal
 ```
 
 - **Self-Describing Range:** Segment file keys use fixed-width, 12-digit zero-padded integers (`%012d-%012d.wal`). This guarantees that lexicographical key ordering matches numeric sequence position ordering across all object stores (GCS, S3, filesystem).
-- **Manifest-Free Discovery:** The buffer service and tail readers discover existing shared log segments and calculate the current durable watermarks (`last_flushed_position` and per-stream `s3_acked_stream_seq`) via object storage prefix listing (`streams/wal/segments/`) and segment record recovery.
+- **Manifest-Free Discovery:** The buffer service and tail readers discover existing streamserver log segments and calculate the current durable watermarks (`last_flushed_position` and per-stream `s3_acked_stream_seq`) via object storage prefix listing (`streams/wal/segments/`) and segment record recovery.
 - **Skew Prevention & Contention Free:** Eliminating the separate central manifest file (`streams/wal/manifest.json`) avoids dual-write consistency skew (where one file succeeds but the other fails) and removes single-object write contention/bottlenecks in cloud object storage.
 
 ---
@@ -293,10 +293,10 @@ The `wal-buffer` daemon exposes the following flags to tune archiving and cache 
 
 ### Archival Lifecycle
 
-1. **Micro-batched Group Commit:** Incoming client records are validated, assigned global monotonic sequence numbers (`position`), and appended to the shared log (`LogSegmentStore`) on local disk with `fsync`.
-2. **Segment Packaging:** When `flushBytes` accumulates or `flushInterval` elapses (or an explicit client `Flush` RPC is received), all unflushed `WALL` records are serialized into a sealed shared log segment file: `streams/wal/segments/<first_pos>-<last_pos>.wal`.
-3. **Atomic Object Put:** The sealed shared log segment is uploaded via `Backend.PutObject` to cloud object storage as a single atomic transaction. No secondary manifest file is written.
-4. **Watermark Advancement & Local Cleanup:** The buffer service advances its in-memory flushed position and stream watermarks, and cleans up local shared log segment files that are fully flushed.
+1. **Micro-batched Group Commit:** Incoming client records are validated, assigned global monotonic sequence numbers (`position`), and appended to the streamserver log (`LogSegmentStore`) on local disk with `fsync`.
+2. **Segment Packaging:** When `flushBytes` accumulates or `flushInterval` elapses (or an explicit client `Flush` RPC is received), all unflushed `WALL` records are serialized into a sealed streamserver log segment file: `streams/wal/segments/<first_pos>-<last_pos>.wal`.
+3. **Atomic Object Put:** The sealed streamserver log segment is uploaded via `Backend.PutObject` to cloud object storage as a single atomic transaction. No secondary manifest file is written.
+4. **Watermark Advancement & Local Cleanup:** The buffer service advances its in-memory flushed position and stream watermarks, and cleans up local streamserver log segment files that are fully flushed.
 5. **Client Notification & GC:** Stream clients receive `Ack(s3Seq)` updates, permitting them to safely garbage-collect local client segment files (`stream-<id>-*.wal`) whose records have been durably committed to permanent object storage.
 
 ---
@@ -316,7 +316,7 @@ The gRPC service contract is defined in [`proto/wal.proto`](../proto/wal.proto) 
 
 - **Positions above `last_flushed_position` are provisional:** In the event of a witness crash before flushing to object storage, provisional positions may be reassigned upon restart.
 - **Tail clamping:** If a `Tail` request specifies `from_position > last_flushed_position + 1`, the server clamps it to `last_flushed_position + 1` and returns the effective starting position in `resumed_from`.
-- **Consumer deduplication:** Consumers tailing the shared log must deduplicate records based on `(stream_id, stream_seq)`.
+- **Consumer deduplication:** Consumers tailing the streamserver log must deduplicate records based on `(stream_id, stream_seq)`.
 - **Per-Stream Tail & Filtering:** `TailRequest` allows filtering server-side by `stream_id` and resuming from a known sequence number `from_stream_seq` (returning records where `stream_seq > from_stream_seq`). When `stream_id` is set, the buffer filters records across all tiers (object storage segments, local disk segments, and live commits). `from_position` serves as an optional lower-bound position hint. Resuming by `stream_seq` is robust against server restarts and position reassignments because `stream_seq` is assigned by the stream client and immutable.
 - **Client Helper:** The client package (`pkg/wal/client`) provides `TailStream(ctx, target, streamID, fromSeq)` returning a Go iterator (`iter.Seq2[uint64, []byte]`) yielding `(stream_seq, payload)` pairs.
 
@@ -340,7 +340,7 @@ The gRPC service contract is defined in [`proto/wal.proto`](../proto/wal.proto) 
 - Avoids the resource and operational overhead of provisioning and managing dedicated Kafka, Pulsar, or ZooKeeper clusters for in-cluster streaming.
 
 ### 4. Distributed State Machine Replication
-- Serves as the shared log for distributed controllers, leader election state synchronization, and reproducible workflow execution logs.
+- Serves as the streamserver log for distributed controllers, leader election state synchronization, and reproducible workflow execution logs.
 
 ### 5. Structured Data Streams (SQL / OLTP / OLAP)
 - A typed payload format (varint type id + proto body, with table schemas defined in-band) turns a stream into a logical row-change log, with SQLite and Parquet snapshots as derived projections. See [`docs/structured-data-streams.md`](structured-data-streams.md).
@@ -351,7 +351,7 @@ The gRPC service contract is defined in [`proto/wal.proto`](../proto/wal.proto) 
 
 - [ ] **Package & Name Refactoring:** Rename `wal` package, proto services, CLI binaries, Docker images, and Kubernetes manifests to `streams` (e.g. `streams-buffer`, `streams-client`, `proto/streams.proto`).
 - [x] **Eliminate Manifest File:** Remove central `streams/wal/manifest.json` from object storage to avoid atomic single-object contention, race conditions, dual-write skew, and consistency bottlenecks; use self-describing segment files and object prefix listing instead.
-- [ ] **Opaque Stream Offsets (Hide Global Monotonic Positions):** Hide global shared log monotonic positions from individual stream clients. Clients should only reason about their own `stream_id` and `stream_seq`. Expose global positions only as opaque resumption tokens/cookies for consumers.
+- [ ] **Opaque Stream Offsets (Hide Global Monotonic Positions):** Hide global streamserver log monotonic positions from individual stream clients. Clients should only reason about their own `stream_id` and `stream_seq`. Expose global positions only as opaque resumption tokens/cookies for consumers.
 - [ ] **Stress & Chaos Testing:**
   - High-concurrency randomized multi-client benchmark tests to stress group commits and tail subscribers.
   - Chaos testing with simulated network partitions, abrupt client/server pod terminations (`SIGKILL`), and disk full conditions.

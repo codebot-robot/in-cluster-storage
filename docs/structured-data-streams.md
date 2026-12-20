@@ -35,12 +35,12 @@ The design is layered, each layer independent of the ones above it:
 |  Stream                                                                           |
 |     named sequence of opaque records, stream_seq, duplicate seq treated as retry  |
 +-----------------------------------------------------------------------------------+
-|  Shared log                                                                       |
+|  Streamserver log                                                                 |
 |     interleaved records from all streams, local buffering, batch flush to S3/GCS   |
 +-----------------------------------------------------------------------------------+
 ```
 
-Neither the stream nor the shared log inspects a payload. Everything above them is a client-side convention, which is also what allows payloads to be encrypted end to end (see [Encryption](#encryption)). For details on the storage layers, see [Layers in `docs/streams.md`](streams.md#layers).
+Neither the stream nor the streamserver log inspects a payload. Everything above them is a client-side convention, which is also what allows payloads to be encrypted end to end (see [Encryption](#encryption)). For details on the storage layers, see [Layers in `docs/streams.md`](streams.md#layers).
 
 ---
 

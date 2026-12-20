@@ -5,7 +5,7 @@ This repository contains three projects stacked on each other:
 ```
 agentfs                   (.agentfs/ inside mounted volumes — planned)
   └── objectfs            (file system and CSI driver — implemented, alpha)
-        └── structured-data-streams  (shared log, streams, change log, snapshots — implemented, alpha)
+        └── structured-data-streams  (streamserver log, streams, change log, snapshots — implemented, alpha)
 ```
 
 Each project builds on the one below it. Existing package and binary names (`pkg/wal`, `cmd/wal-buffer`, `pkg/sds`, `pkg/objectfs`, `cmd/objectfs-*`) are unchanged.
@@ -16,13 +16,13 @@ Each project builds on the one below it. Existing package and binary names (`pkg
 
 **Status:** Implemented (alpha; wire format v0 draft).
 
-A library and format for writing streams to an **object store** (S3 or GCS) and building typed state on top of them. It covers the first four layers in [`docs/streams.md`](docs/streams.md): the **object store**, the **shared log** (`pkg/wal/buffer`), the **stream** (the **stream client** in `pkg/wal/client` and the **stream server** in `cmd/wal-buffer`), and the **structured data stream** (record typing, the logical change log, and snapshots in `pkg/sds`, with CLI tooling in `cmd/sds`).
+A library and format for writing streams to an **object store** (S3 or GCS) and building typed state on top of them. It covers the first four layers in [`docs/streams.md`](docs/streams.md): the **object store**, the **streamserver log** (`pkg/wal/buffer`), the **stream** (the **stream client** in `pkg/wal/client` and the **stream server** in `cmd/wal-buffer`), and the **structured data stream** (record typing, the logical change log, and snapshots in `pkg/sds`, with CLI tooling in `cmd/sds`).
 
-- [`docs/streams.md`](docs/streams.md) — shared log, stream client/server, durability levels, and wire format
+- [`docs/streams.md`](docs/streams.md) — streamserver log, stream client/server, durability levels, and wire format
 - [`docs/structured-data-streams.md`](docs/structured-data-streams.md) — structured data stream design and projections
 - [`docs/sds-spec.md`](docs/sds-spec.md) — wire format specification
 - [`docs/sds-snapshot-format.md`](docs/sds-snapshot-format.md) — table snapshot format specification
-- [`docs/per-stream-files.md`](docs/per-stream-files.md) — periodic per-stream WAL files derived from the shared log
+- [`docs/per-stream-files.md`](docs/per-stream-files.md) — periodic per-stream WAL files derived from the streamserver log
 - [`site/`](site/) — website source for `structured-data-streams.com`
 
 ### 2. objectfs
