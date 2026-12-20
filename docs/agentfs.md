@@ -14,7 +14,7 @@ An earlier CSI driver in this repository was also called AgentFS and became `obj
 ```
 agentfs                   (.agentfs/ inside mounted volumes — planned)
   └── objectfs            (POSIX file system and CSI driver)
-        └── structured-data-streams  (object store, shared log, stream, structured data stream)
+        └── structured-data-streams  (object store, streamserver log, stream, structured data stream)
 ```
 
 `agentfs` does not replace the POSIX file system interface provided by `objectfs`. Instead, it adds an in-volume control and inspection surface on top of an `objectfs` volume.
@@ -39,7 +39,7 @@ A directory tree under `.agentfs/snapshots/...` where the volume's snapshots can
 
 `agentfs` will build on existing mechanisms in `structured-data-streams` and `objectfs`:
 
-- **Metadata stream (source for file history):** In `objectfs`, the controller acts as an **application** on `structured-data-streams` ([`docs/streams.md`](streams.md)). Each volume has a **structured data stream** carried by a **stream**—written by the controller's **stream client** to the **stream server** (`wal-buffer`), multiplexed into the **shared log**, and flushed to the **object store** (S3 or GCS). That metadata stream already records every change to the volume, which is what file history will be read from.
+- **Metadata stream (source for file history):** In `objectfs`, the controller acts as an **application** on `structured-data-streams` ([`docs/streams.md`](streams.md)). Each volume has a **structured data stream** carried by a **stream**—written by the controller's **stream client** to the **stream server** (`wal-buffer`), multiplexed into the **streamserver log**, and flushed to the **object store** (S3 or GCS). That metadata stream already records every change to the volume, which is what file history will be read from.
 - **Volume snapshots:** Volume snapshots exist today only through the controller's `CreateSnapshot`, `ListSnapshots`, `RestoreSnapshot`, and `DeleteSnapshot` calls (`proto/objectfs.proto`) and `objectfsctl snapshots`.
 - **Not yet built:** There is no Unix domain socket inside a mounted volume, no `.agentfs/` directory, no `.agentfs/snapshots/...` view, and no file history call today.
 
