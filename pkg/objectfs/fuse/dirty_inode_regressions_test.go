@@ -73,8 +73,7 @@ func TestCreateOTrunc_ExistingDirtyFile(t *testing.T) {
 
 	const volumeID = "vol-create-otrunc-dirty"
 	cache := NewNodeCache(16 * 1024 * 1024)
-	rawFS := NewObjectFS(client, volumeID, pb.WriteMode_FSYNC, cache)
-	rawFS.SetSyncOnClose(false)
+	rawFS := NewObjectFS(client, volumeID, cache)
 
 	stale := []byte("stale-dirty-payload")
 	inode, fileHandle := createDirtyTestFile(t, rawFS, "target.txt", stale)
@@ -116,8 +115,7 @@ func TestDeletedDirtyInodes_DiscardAndSync(t *testing.T) {
 
 	const volumeID = "vol-deleted-dirty"
 	cache := NewNodeCache(16 * 1024 * 1024)
-	rawFS := NewObjectFS(client, volumeID, pb.WriteMode_FSYNC, cache)
-	rawFS.SetSyncOnClose(false)
+	rawFS := NewObjectFS(client, volumeID, cache)
 
 	// 1. Unlink on closed dirty file discards local dirty cache.
 	unlinkedInode, unlinkedHandle := createDirtyTestFile(t, rawFS, "unlinked.txt", []byte("gone"))
@@ -159,8 +157,7 @@ func TestDeletedDirtyInodes_DiscardAndSync(t *testing.T) {
 	}
 
 	// 4. Remotely deleted dirty inode (still dirty locally) must be skipped on ENOENT
-	// across flushClosedInodes and FlushDirty without wedging survivors.
-	rawFS.SetSyncOnClose(true)
+	// during FlushDirty without wedging survivors.
 	remoteVictimInode, remoteVictimHandle := createDirtyTestFile(t, rawFS, "remote.txt", []byte("remote-gone"))
 	survivorPayload := []byte("survivor-ok")
 	survivorInode, survivorHandle := createDirtyTestFile(t, rawFS, "survivor.txt", survivorPayload)
@@ -176,9 +173,6 @@ func TestDeletedDirtyInodes_DiscardAndSync(t *testing.T) {
 		t.Fatalf("controller Unlink failed: err=%v errno=%d", err, unlinkResponse.GetError())
 	}
 
-	if err := rawFS.flushClosedInodes(t.Context()); err != nil {
-		t.Fatalf("flushClosedInodes failed: %v", err)
-	}
 	if err := rawFS.FlushDirty(t.Context()); err != nil {
 		t.Fatalf("FlushDirty failed: %v", err)
 	}

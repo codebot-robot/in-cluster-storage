@@ -173,7 +173,7 @@ func startRetryFaultController(t *testing.T) (pb.ObjectFSControllerClient, *retr
 func TestFUSERetry_MkdirSucceedsAfterUnavailable(t *testing.T) {
 	client, wrapper := startRetryFaultController(t)
 	volumeID := "vol-retry-mkdir"
-	objectFS := NewObjectFS(client, volumeID, pb.WriteMode_FSYNC, NewNodeCache(1024*1024))
+	objectFS := NewObjectFS(client, volumeID, NewNodeCache(1024*1024))
 
 	wrapper.setFailFirst("Mkdir", 1)
 
@@ -219,7 +219,7 @@ func TestFUSERetry_ReadSucceedsAfterUnavailable(t *testing.T) {
 	client, wrapper := startRetryFaultController(t)
 	volumeID := "vol-retry-read"
 	cache := NewNodeCache(1024 * 1024)
-	objectFS := NewObjectFS(client, volumeID, pb.WriteMode_FSYNC, cache)
+	objectFS := NewObjectFS(client, volumeID, cache)
 
 	var createOut fuse.CreateOut
 	if fuseStatus := objectFS.Create(nil, &fuse.CreateIn{
@@ -273,7 +273,7 @@ func TestFUSERetry_FsyncSucceedsAfterUnavailable(t *testing.T) {
 	client, wrapper := startRetryFaultController(t)
 	volumeID := "vol-retry-fsync"
 	cache := NewNodeCache(1024 * 1024)
-	objectFS := NewObjectFS(client, volumeID, pb.WriteMode_FSYNC, cache)
+	objectFS := NewObjectFS(client, volumeID, cache)
 
 	var createOut fuse.CreateOut
 	if fuseStatus := objectFS.Create(nil, &fuse.CreateIn{
@@ -319,7 +319,7 @@ func TestFUSERetry_FsyncSucceedsAfterUnavailable(t *testing.T) {
 
 func TestFUSERetry_FsyncDirSucceedsAfterUnavailable(t *testing.T) {
 	client, wrapper := startRetryFaultController(t)
-	objectFS := NewObjectFS(client, "vol-retry-fsyncdir", pb.WriteMode_FSYNC, NewNodeCache(1024*1024))
+	objectFS := NewObjectFS(client, "vol-retry-fsyncdir", NewNodeCache(1024*1024))
 
 	wrapper.setFailFirst("Fsync", 1)
 	if fuseStatus := objectFS.FsyncDir(nil, &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID}}); fuseStatus != fuse.OK {
@@ -336,7 +336,7 @@ func TestFUSERetry_DeadlineReturnsEIOOnPersistentUnavailable(t *testing.T) {
 	client, wrapper := startRetryFaultController(t)
 	volumeID := "vol-retry-deadline"
 	deadline := 150 * time.Millisecond
-	objectFS := NewObjectFSWithTimeout(client, volumeID, pb.WriteMode_FSYNC, NewNodeCache(1024*1024), deadline)
+	objectFS := NewObjectFSWithTimeout(client, volumeID, NewNodeCache(1024*1024), deadline)
 
 	// Establish the gRPC connection before enabling faults so the short
 	// deadline covers only the retry loop.
