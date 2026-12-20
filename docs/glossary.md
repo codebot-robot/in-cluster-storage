@@ -11,7 +11,7 @@ For deeper architecture and wire-format details, see [`docs/streams.md`](streams
 ### Leader / Superseded leader
 At most one active writer (for example, an `objectfs-controller` serving a volume) is the **leader** for a stream at a given **writer epoch**. When another writer claims the stream (`Hello.epoch == 0`) and receives a higher epoch from the stream server (`wal-buffer`), the previous writer is **no longer the leader** (a **superseded leader**):
 - `wal-buffer` closes its active session and refuses reconnects whose epoch does not match the stream's current accepted epoch.
-- Its stream handle transitions to a terminal refused state and cannot append, wait, or flush.
+- Its stream handle transitions to a terminal refused state and cannot append, flush, or wait on sequences that have not yet reached the requested durability watermark (waits on sequences already at or below that watermark still succeed).
 - Its local un-witnessed segments belong to an older epoch and cannot be appended to the stream.
 - A superseded `objectfs-controller` must drop its in-memory volume state and reload from authoritative stream state before serving further writes.
 

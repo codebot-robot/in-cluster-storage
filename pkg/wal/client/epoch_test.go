@@ -256,6 +256,11 @@ func assertHandleTerminallyNotLeader(t *testing.T, ctx context.Context, stream S
 		t.Fatalf("LostLeadership() = %v, want %v", lostLeadershipFromStream, notLeaderError)
 	}
 
+	if _, witnessWatermark, _ := stream.Watermarks(); witnessWatermark > 0 {
+		if waitErr := stream.Wait(ctx, witnessWatermark, Witness, false); waitErr != nil {
+			t.Fatalf("expected post-takeover Wait(%d, Witness) to succeed for already-witnessed sequence, got: %v", witnessWatermark, waitErr)
+		}
+	}
 	if waitErr := stream.Wait(ctx, waitSeq, Witness, false); !errors.Is(waitErr, ErrNotLeader) {
 		t.Fatalf("expected post-takeover Wait(%d) to fail with ErrNotLeader, got: %v", waitSeq, waitErr)
 	}
@@ -438,6 +443,9 @@ func TestReconnect_CarriesIssuedEpochAndValidatesInvariants(t *testing.T) {
 		}
 		if _, err := stream.Append(ctx, []byte("after-violation")); err == nil || !strings.Contains(err.Error(), "invariant violation") {
 			t.Fatalf("expected invariant violation error from Append, got: %v", err)
+		}
+		if err := stream.Wait(ctx, 1, Witness, false); err == nil || !strings.Contains(err.Error(), "invariant violation") {
+			t.Fatalf("expected invariant violation error from Wait on non-leadership refusal, got: %v", err)
 		}
 		if got := attempts.Load(); got != 2 {
 			t.Fatalf("expected replication loop to stop after 2 attempts, got %d", got)
@@ -703,7 +711,7 @@ func TestNotLeader_MidSessionSupersede(t *testing.T) {
 		streamB := openTestStream(t, streamID, bufferTest.DialOpts, WithClientID("shared-client"))
 		appendAndWaitWitness(t, streamB, "from-B-2")
 
-		assertHandleTerminallyNotLeader(t, ctx, streamA, streamID, 1)
+		assertHandleTerminallyNotLeader(t, ctx, streamA, streamID, 2)
 	})
 
 	t.Run("send_eof_delivers_not_leader_status", func(t *testing.T) {
@@ -732,10 +740,102 @@ func TestNotLeader_MidSessionSupersede(t *testing.T) {
 			notLeaderError = streamA.Wait(ctx, lastSeq, Witness, false)
 		}
 		assertNotLeaderError(t, notLeaderError, streamID)
-		assertHandleTerminallyNotLeader(t, ctx, streamA, streamID, lastSeq)
+		_, witnessWatermark, _ := streamA.Watermarks()
+		unwitnessedSeq := max(lastSeq, witnessWatermark+1)
+		assertHandleTerminallyNotLeader(t, ctx, streamA, streamID, unwitnessedSeq)
 
 		appendAndWaitWitness(t, streamB, "from-B-2")
 	})
+}
+
+func TestWait_AfterLostLeadership(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	harness := startRealBufferHarness(t, ctx)
+	dialerA := newCuttableDialer(harness.listener)
+
+	streamID := uuid.New()
+	streamA := openTestStream(t, streamID, dialerA.dialOptions(), WithClientID("client-A"))
+
+	// seq 1 reaches Permanent, seq 2 reaches Witness only, seq 3 is Local only.
+	const (
+		seq1 uint64 = 1
+		seq2 uint64 = 2
+	)
+	appendAndWaitWitness(t, streamA, "permanent-1")
+	if err := streamA.Flush(ctx); err != nil {
+		t.Fatalf("Flush(seq1) failed: %v", err)
+	}
+	appendAndWaitWitness(t, streamA, "witness-2")
+
+	dialerA.Cut()
+	harness.waitSessionEnded(t, ctx)
+
+	seq3, err := streamA.Append(ctx, []byte("local-3"))
+	if err != nil {
+		t.Fatalf("Append(seq3) while disconnected failed: %v", err)
+	}
+
+	harness.clock.Advance(15 * time.Second)
+	streamB := openTestStream(t, streamID, harness.dialOptions, WithClientID("client-B"))
+	appendAndWaitWitness(t, streamB, "from-B-3")
+
+	dialerA.Restore()
+	select {
+	case <-streamA.(*streamImpl).replicationDone:
+	case <-ctx.Done():
+		t.Fatalf("replication loop did not exit after losing leadership: %v", ctx.Err())
+	}
+
+	if streamA.LostLeadership() == nil {
+		t.Fatal("expected streamA.LostLeadership() != nil")
+	}
+	localWatermark, witnessWatermark, permanentWatermark := streamA.Watermarks()
+	if localWatermark != seq3 || witnessWatermark != seq2 || permanentWatermark != seq1 {
+		t.Fatalf("watermarks = (%d, %d, %d), want (%d, %d, %d)",
+			localWatermark, witnessWatermark, permanentWatermark, seq3, seq2, seq1)
+	}
+
+	for _, testCase := range []struct {
+		name          string
+		sequence      uint64
+		level         Level
+		requestFlush  bool
+		wantNotLeader bool
+	}{
+		{name: "permanent_seq_local", sequence: seq1, level: Local},
+		{name: "permanent_seq_witness", sequence: seq1, level: Witness},
+		{name: "permanent_seq_permanent", sequence: seq1, level: Permanent},
+		{name: "permanent_seq_permanent_request_flush", sequence: seq1, level: Permanent, requestFlush: true},
+		{name: "witness_seq_local", sequence: seq2, level: Local},
+		{name: "witness_seq_witness", sequence: seq2, level: Witness},
+		{name: "witness_seq_permanent_fails", sequence: seq2, level: Permanent, wantNotLeader: true},
+		{name: "local_seq_local", sequence: seq3, level: Local},
+		{name: "local_seq_witness_fails", sequence: seq3, level: Witness, wantNotLeader: true},
+		{name: "local_seq_permanent_fails", sequence: seq3, level: Permanent, wantNotLeader: true},
+		{name: "beyond_local_local_fails", sequence: seq3 + 1, level: Local, wantNotLeader: true},
+		{name: "beyond_local_witness_fails", sequence: seq3 + 1, level: Witness, wantNotLeader: true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			waitError := streamA.Wait(ctx, testCase.sequence, testCase.level, testCase.requestFlush)
+			if testCase.wantNotLeader {
+				assertNotLeaderError(t, waitError, streamID)
+			} else if waitError != nil {
+				t.Fatalf("Wait(%d, %s, requestFlush=%v) = %v, want nil",
+					testCase.sequence, testCase.level, testCase.requestFlush, waitError)
+			}
+		})
+	}
+
+	if err := streamA.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	for _, level := range []Level{Local, Witness, Permanent} {
+		if waitError := streamA.Wait(ctx, seq1, level, false); !errors.Is(waitError, ErrClosed) {
+			t.Fatalf("Wait(%d, %s) after Close = %v, want ErrClosed", seq1, level, waitError)
+		}
+	}
 }
 
 func TestEpoch_LeadershipRetainedAcrossBufferRestartAndIdleEviction(t *testing.T) {
