@@ -21,6 +21,7 @@ import (
 	"strings"
 	"testing"
 
+	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/go-logr/logr/funcr"
 	"go.opentelemetry.io/otel/attribute"
@@ -52,7 +53,10 @@ func uploadedPackBytesOnDisk(t *testing.T, volume *Volume) int64 {
 func TestControllerPackCacheBytesAccounting(t *testing.T) {
 	ctx := t.Context()
 	backend := newRecordingBackend(NewMemoryBackend())
-	server := NewTestServer(t, backend, WithServerMaxStagingBytes(64*1024*1024))
+	server := NewTestServer(t, backend,
+		WithServerMaxStagingBytes(64*1024*1024),
+		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL),
+	)
 	defer func() {
 		if closeError := server.Close(); closeError != nil {
 			t.Errorf("server.Close failed: %v", closeError)

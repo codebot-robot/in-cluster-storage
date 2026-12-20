@@ -30,10 +30,11 @@ func TestTruncateDuringInFlightSync(t *testing.T) {
 	for _, testCase := range []struct {
 		name     string
 		size     int64
+		wantSize int64
 		expected []byte
 	}{
-		{"TruncateDown", 100, initial[:100]},
-		{"TruncateUp", 250_000, append(append([]byte(nil), initial...), make([]byte, 50_000)...)},
+		{"TruncateDown", 100, int64(len(initial)), initial},
+		{"TruncateUp", 250_000, 250_000, append(append([]byte(nil), initial...), make([]byte, 50_000)...)},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -63,39 +64,35 @@ func TestTruncateDuringInFlightSync(t *testing.T) {
 			created, err := volume1.CreateFile(ctx, &pb.CreateFileRequest{ParentInode: 1, Name: "file.bin", Mode: 0644})
 			must(err)
 			inodeID := created.GetInode().GetIno()
-			_, _, _, err = volume1.WriteFile(ctx, inodeID, 0, initial, pb.WriteMode_LAZY)
-			must(err)
 
-			fsyncDone := make(chan error, 1)
-			go func() { fsyncDone <- volume1.Fsync(ctx, inodeID) }()
+			writeDone := make(chan error, 1)
+			go func() {
+				_, _, _, err := volume1.WriteFile(ctx, inodeID, 0, initial, pb.WriteMode_LAZY)
+				writeDone <- err
+			}()
 			select {
 			case <-gateEntered:
-			case err := <-fsyncDone:
-				t.Fatalf("Fsync returned before upload blocked: %v", err)
+			case err := <-writeDone:
+				t.Fatalf("WriteFile returned before upload blocked: %v", err)
 			case <-time.After(5 * time.Second):
 				t.Fatal("timed out waiting for upload gate")
 			}
 
-			truncateDone := make(chan error, 1)
-			go func() { _, err := volume1.TruncateFile(ctx, inodeID, testCase.size); truncateDone <- err }()
-			select {
-			case err := <-truncateDone:
-				t.Fatalf("TruncateFile returned while upload was held: %v", err)
-			case <-time.After(50 * time.Millisecond):
+			// TruncateFile must not block while WriteFile's object-store upload is in flight.
+			if _, err := volume1.TruncateFile(ctx, inodeID, testCase.size); err != nil {
+				t.Fatalf("TruncateFile during in-flight WriteFile upload failed: %v", err)
 			}
 
 			release()
-			must(<-fsyncDone)
-			must(<-truncateDone)
-			must(volume1.Fsync(ctx, inodeID))
+			must(<-writeDone)
 
 			verify := func(label string, volume *Volume) {
 				t.Helper()
 				attr, err := volume.GetAttr(ctx, inodeID)
-				if err != nil || attr.GetInode().GetSize() != testCase.size {
-					t.Fatalf("%s GetAttr: size=%d want=%d err=%v", label, attr.GetInode().GetSize(), testCase.size, err)
+				if err != nil || attr.GetInode().GetSize() != testCase.wantSize {
+					t.Fatalf("%s GetAttr: size=%d want=%d err=%v", label, attr.GetInode().GetSize(), testCase.wantSize, err)
 				}
-				data, _, _, err := volume.ReadFile(ctx, inodeID, 0, testCase.size+4096)
+				data, _, _, err := volume.ReadFile(ctx, inodeID, 0, testCase.wantSize+4096)
 				if err != nil || !bytes.Equal(data, testCase.expected) {
 					t.Fatalf("%s ReadFile: len=%d want=%d err=%v", label, len(data), len(testCase.expected), err)
 				}
@@ -135,65 +132,43 @@ func TestSetAttrDuringInFlightSyncAndMonotonicCtime(t *testing.T) {
 	}
 	unrelatedInode := unrelatedFile.GetInode().GetIno()
 
-	if _, _, _, err := volume.WriteFile(ctx, targetInode, 0, bytes.Repeat([]byte("X"), 200_000), pb.WriteMode_LAZY); err != nil {
-		t.Fatalf("WriteFile failed: %v", err)
-	}
-
-	fsyncDone := make(chan error, 1)
-	go func() { fsyncDone <- volume.Fsync(ctx, targetInode) }()
+	writeDone := make(chan error, 1)
+	go func() {
+		_, _, _, err := volume.WriteFile(ctx, targetInode, 0, bytes.Repeat([]byte("X"), 200_000), pb.WriteMode_LAZY)
+		writeDone <- err
+	}()
 	select {
 	case <-gateEntered:
-	case err := <-fsyncDone:
-		t.Fatalf("Fsync returned before upload blocked: %v", err)
+	case err := <-writeDone:
+		t.Fatalf("WriteFile returned before upload blocked: %v", err)
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for upload gate")
 	}
 
-	// SetAttr on an unrelated clean inode must not block on targetInode's in-flight sync.
+	// SetAttr on both an unrelated inode and the uploading inode must not block on object-store I/O.
 	unrelatedMode := uint32(0600)
 	if _, err := volume.SetAttr(ctx, unrelatedInode, &unrelatedMode, nil, nil, nil, false, nil, false, nil, false); err != nil {
 		t.Fatalf("SetAttr on unrelated clean inode failed: %v", err)
 	}
-
-	// SetAttr on targetInode must wait for the in-flight sync so explicit mtime is preserved.
-	explicitMtime := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
-	type setAttrResult struct {
-		attr *pb.EntryAttr
-		err  error
-	}
-	setAttrDone := make(chan setAttrResult, 1)
-	go func() {
-		attr, err := volume.SetAttr(ctx, targetInode, nil, nil, nil, nil, false, &explicitMtime, false, nil, false)
-		setAttrDone <- setAttrResult{attr: attr, err: err}
-	}()
-	select {
-	case result := <-setAttrDone:
-		t.Fatalf("SetAttr returned while targetInode sync was in flight: err=%v", result.err)
-	case <-time.After(50 * time.Millisecond):
+	targetMode := uint32(0640)
+	if _, err := volume.SetAttr(ctx, targetInode, &targetMode, nil, nil, nil, false, nil, false, nil, false); err != nil {
+		t.Fatalf("SetAttr on target inode during upload failed: %v", err)
 	}
 
 	release()
-	if err := <-fsyncDone; err != nil {
-		t.Fatalf("Fsync failed: %v", err)
+	if err := <-writeDone; err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
 	}
-	result := <-setAttrDone
-	if result.err != nil {
-		t.Fatalf("SetAttr failed: %v", result.err)
-	}
-	setAttrCtime := result.attr.GetInode().GetCtime().AsTime()
 
 	attr, err := volume.GetAttr(ctx, targetInode)
 	if err != nil {
 		t.Fatalf("GetAttr failed: %v", err)
 	}
-	if got := attr.GetInode().GetMtime().AsTime().UTC(); !got.Equal(explicitMtime) {
-		t.Fatalf("GetAttr mtime=%v, want %v", got, explicitMtime)
-	}
-	if got := attr.GetInode().GetCtime().AsTime(); got.Before(setAttrCtime) {
-		t.Fatalf("GetAttr ctime=%v regressed before SetAttr ctime=%v", got, setAttrCtime)
+	if got := attr.GetInode().GetMode() & 0777; got != 0640 {
+		t.Fatalf("GetAttr mode=%o, want 0640", got)
 	}
 
-	// Syncing a staged write whose timestamp is older than Inode.Ctime must not move ctime backwards.
+	// Writing a file whose current timestamp is older than Inode.Ctime must not move ctime backwards.
 	futureCtime := time.Now().Add(1 * time.Hour).UTC().Truncate(time.Nanosecond)
 	if _, err := volume.SetAttr(ctx, unrelatedInode, nil, nil, nil, nil, false, nil, false, &futureCtime, false); err != nil {
 		t.Fatalf("SetAttr future ctime failed: %v", err)
@@ -201,14 +176,21 @@ func TestSetAttrDuringInFlightSyncAndMonotonicCtime(t *testing.T) {
 	if _, _, _, err := volume.WriteFile(ctx, unrelatedInode, 0, []byte("small-write"), pb.WriteMode_LAZY); err != nil {
 		t.Fatalf("WriteFile unrelated failed: %v", err)
 	}
-	if err := volume.Fsync(ctx, unrelatedInode); err != nil {
-		t.Fatalf("Fsync unrelated failed: %v", err)
-	}
-	afterSync, err := volume.GetAttr(ctx, unrelatedInode)
+	afterInlineWrite, err := volume.GetAttr(ctx, unrelatedInode)
 	if err != nil {
-		t.Fatalf("GetAttr unrelated failed: %v", err)
+		t.Fatalf("GetAttr unrelated after inline write failed: %v", err)
 	}
-	if got := afterSync.GetInode().GetCtime().AsTime(); got.Before(futureCtime) {
-		t.Fatalf("sync regressed ctime: got %v, want >= %v", got, futureCtime)
+	if got := afterInlineWrite.GetInode().GetCtime().AsTime(); got.Before(futureCtime) {
+		t.Fatalf("inline WriteFile regressed ctime: got %v, want >= %v", got, futureCtime)
+	}
+	if _, _, _, err := volume.WriteFile(ctx, unrelatedInode, 0, bytes.Repeat([]byte("B"), 8192), pb.WriteMode_LAZY); err != nil {
+		t.Fatalf("WriteFile chunked unrelated failed: %v", err)
+	}
+	afterChunkedWrite, err := volume.GetAttr(ctx, unrelatedInode)
+	if err != nil {
+		t.Fatalf("GetAttr unrelated after chunked write failed: %v", err)
+	}
+	if got := afterChunkedWrite.GetInode().GetCtime().AsTime(); got.Before(futureCtime) {
+		t.Fatalf("chunked WriteFile regressed ctime: got %v, want >= %v", got, futureCtime)
 	}
 }

@@ -352,11 +352,11 @@ func TestLocalWriteBufferingAndSync(t *testing.T) {
 		t.Fatalf("Expected controller to have 0 bytes before sync, got: %q", string(ctrlResp.GetData()))
 	}
 
-	// Flush to staging: controller view does not change until Fsync
+	// Flush pushes dirty chunks via WriteFile, which commits directly on the controller
 	if status := rawFS.Flush(nil, &fuse.FlushIn{InHeader: fuse.InHeader{NodeId: fileID}}); status != fuse.OK {
 		t.Fatalf("Flush failed: %v", status)
 	}
-	ctrlRespStaged, err := client.ReadFile(ctx, &pb.ReadFileRequest{
+	ctrlRespFlushed, err := client.ReadFile(ctx, &pb.ReadFileRequest{
 		VolumeId: "vol-buffering",
 		Inode:    fileID,
 		Offset:   0,
@@ -365,8 +365,8 @@ func TestLocalWriteBufferingAndSync(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Controller read after flush failed: %v", err)
 	}
-	if len(ctrlRespStaged.GetData()) != 0 {
-		t.Fatalf("Expected controller to still have 0 bytes after flush before fsync, got: %q", string(ctrlRespStaged.GetData()))
+	if string(ctrlRespFlushed.GetData()) != string(localData) {
+		t.Fatalf("Expected controller to have %q immediately after flush, got: %q", string(localData), string(ctrlRespFlushed.GetData()))
 	}
 
 	// Now call Fsync on the FUSE layer
@@ -4148,9 +4148,8 @@ func testPushDirtyChunksToStagingDrainAndRetryOnInitialENOSPC(t *testing.T, gate
 	if err != nil {
 		t.Fatalf("pushDirtyChunksToStaging failed on initial ENOSPC drain-and-retry: %v", err)
 	}
-	wantEpochZero := gatePackPut
-	if (wantEpochZero && epoch != 0) || (!wantEpochZero && epoch == 0) || len(runs) == 0 || len(gens) == 0 {
-		t.Fatalf("unexpected push result: epoch=%d (wantZero=%v), runs=%v, gens=%v", epoch, wantEpochZero, runs, gens)
+	if epoch != 0 || len(runs) == 0 || len(gens) == 0 {
+		t.Fatalf("unexpected push result: epoch=%d (want 0), runs=%v, gens=%v", epoch, runs, gens)
 	}
 
 	// 4. Verify Fsync on File B succeeds
@@ -4814,7 +4813,7 @@ func TestDirtyReadSurvivesControllerRestartWhileSyncInFlight(t *testing.T) {
 	fileID := createOut.EntryOut.NodeId
 	fileContent := []byte("node1-final-content")
 
-	// 3. Write data to final.txt locally
+	// 3. Write data to final.txt locally (buffered in FUSE cache, not yet flushed to controller)
 	n, status := rawFS.Write(nil, &fuse.WriteIn{
 		InHeader: fuse.InHeader{NodeId: fileID},
 		Offset:   0,
@@ -4823,16 +4822,7 @@ func TestDirtyReadSurvivesControllerRestartWhileSyncInFlight(t *testing.T) {
 		t.Fatalf("Write failed: status=%v, n=%d", status, n)
 	}
 
-	// 4. Client pushes to staging (simulating Flush on close)
-	epoch, runs, gens, err := rawFS.pushDirtyChunksToStaging(ctx, fileID)
-	if err != nil {
-		t.Fatalf("pushDirtyChunksToStaging failed: %v", err)
-	}
-	if epoch == 0 || len(runs) == 0 || len(gens) == 0 {
-		t.Fatalf("Expected non-empty staging push")
-	}
-
-	// 5. Controller 1 crashes/stops while sync is in flight (Fsync was never completed/acked)
+	// 4. Controller 1 crashes/stops before the local dirty write is pushed/committed
 	grpcServer1.Stop()
 	_ = ctrl1.Close()
 	_ = lis1.Close()

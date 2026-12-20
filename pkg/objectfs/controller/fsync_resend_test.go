@@ -97,50 +97,45 @@ func startResendTest(t *testing.T) (*unavailablePutBackend, pb.ObjectFSControlle
 	return backend, pb.NewObjectFSControllerClient(connection)
 }
 
-func stageTestFile(t *testing.T, ctx context.Context, client pb.ObjectFSControllerClient, volumeID, name string, payload []byte) uint64 {
+func createResendTestFile(t *testing.T, ctx context.Context, client pb.ObjectFSControllerClient, volumeID, name string) uint64 {
 	t.Helper()
 
 	created, err := client.CreateFile(ctx, &pb.CreateFileRequest{VolumeId: volumeID, ParentInode: 1, Name: name, Mode: 0644})
 	if err != nil || created.GetError() != 0 {
 		t.Fatalf("CreateFile(%s) failed: err=%v errno=%d", name, err, created.GetError())
 	}
-	inodeID := created.GetAttr().GetInode().GetIno()
-	written, err := client.WriteFile(ctx, &pb.WriteFileRequest{VolumeId: volumeID, Inode: inodeID, Offset: 0, Data: payload})
-	if err != nil || written.GetError() != 0 {
-		t.Fatalf("WriteFile(%s) failed: err=%v errno=%d", name, err, written.GetError())
-	}
-	return inodeID
+	return created.GetAttr().GetInode().GetIno()
 }
 
-func TestFsync_ResendsWhileObjectStoreUnavailable(t *testing.T) {
+func TestWriteFile_ResendsWhileObjectStoreUnavailable(t *testing.T) {
 	payload := bytes.Repeat([]byte("objectfs-outage-payload-"), 512)
 
 	t.Run("PausesDuringOutageAndRecovers", func(t *testing.T) {
 		ctx := t.Context()
 		backend, client := startResendTest(t)
-		volumeID := "test-fsync-resend-recover"
-		inodeID := stageTestFile(t, ctx, client, volumeID, "data.bin", payload)
+		volumeID := "test-writefile-resend-recover"
+		inodeID := createResendTestFile(t, ctx, client, volumeID, "data.bin")
 
 		backend.unavailable.Store(true)
 
-		type fsyncOutcome struct {
-			response *pb.FsyncResponse
+		type writeOutcome struct {
+			response *pb.WriteFileResponse
 			err      error
 		}
-		fsyncDone := make(chan fsyncOutcome, 1)
+		writeDone := make(chan writeOutcome, 1)
 		go func() {
-			response, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
-				return client.Fsync(ctx, &pb.FsyncRequest{VolumeId: volumeID, Inode: inodeID, Blocking: true})
+			response, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.WriteFileResponse, error) {
+				return client.WriteFile(ctx, &pb.WriteFileRequest{VolumeId: volumeID, Inode: inodeID, Offset: 0, Data: payload})
 			})
-			fsyncDone <- fsyncOutcome{response: response, err: err}
+			writeDone <- writeOutcome{response: response, err: err}
 		}()
 
 		select {
 		case <-backend.putFailed:
-		case outcome := <-fsyncDone:
-			t.Fatalf("Fsync returned before PutObject outage: response=%v err=%v", outcome.response, outcome.err)
+		case outcome := <-writeDone:
+			t.Fatalf("WriteFile returned before PutObject outage: response=%v err=%v", outcome.response, outcome.err)
 		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for Fsync to hit PutObject during outage")
+			t.Fatal("timed out waiting for WriteFile to hit PutObject during outage")
 		}
 
 		mkdirResponse, err := client.Mkdir(ctx, &pb.MkdirRequest{VolumeId: volumeID, ParentInode: 1, Name: "during-outage", Mode: 0755})
@@ -149,20 +144,20 @@ func TestFsync_ResendsWhileObjectStoreUnavailable(t *testing.T) {
 		}
 
 		select {
-		case outcome := <-fsyncDone:
-			t.Fatalf("Fsync returned while store was still unavailable: response=%v err=%v", outcome.response, outcome.err)
+		case outcome := <-writeDone:
+			t.Fatalf("WriteFile returned while store was still unavailable: response=%v err=%v", outcome.response, outcome.err)
 		default:
 		}
 
 		backend.unavailable.Store(false)
 
 		select {
-		case outcome := <-fsyncDone:
-			if outcome.err != nil || !outcome.response.GetSuccess() || outcome.response.GetError() != 0 {
-				t.Fatalf("Fsync failed after store recovered: err=%v response=%v", outcome.err, outcome.response)
+		case outcome := <-writeDone:
+			if outcome.err != nil || outcome.response.GetError() != 0 || outcome.response.GetBytesWritten() != int64(len(payload)) {
+				t.Fatalf("WriteFile failed after store recovered: err=%v response=%v", outcome.err, outcome.response)
 			}
 		case <-time.After(10 * time.Second):
-			t.Fatal("timed out waiting for Fsync to succeed after store recovered")
+			t.Fatal("timed out waiting for WriteFile to succeed after store recovered")
 		}
 
 		readResponse, err := client.ReadFile(ctx, &pb.ReadFileRequest{VolumeId: volumeID, Inode: inodeID, Offset: 0, Size: int64(len(payload))})
@@ -177,12 +172,12 @@ func TestFsync_ResendsWhileObjectStoreUnavailable(t *testing.T) {
 	t.Run("WithoutRetryReturnsResendStatus", func(t *testing.T) {
 		ctx := t.Context()
 		backend, client := startResendTest(t)
-		volumeID := "test-fsync-resend-raw"
-		inodeID := stageTestFile(t, ctx, client, volumeID, "raw.bin", payload)
+		volumeID := "test-writefile-resend-raw"
+		inodeID := createResendTestFile(t, ctx, client, volumeID, "raw.bin")
 
 		backend.unavailable.Store(true)
 
-		response, err := client.Fsync(ctx, &pb.FsyncRequest{VolumeId: volumeID, Inode: inodeID, Blocking: true})
+		response, err := client.WriteFile(ctx, &pb.WriteFileRequest{VolumeId: volumeID, Inode: inodeID, Offset: 0, Data: payload})
 		if err == nil || response != nil {
 			t.Fatalf("expected resend gRPC status with nil response, got response=%v err=%v", response, err)
 		}
@@ -197,8 +192,8 @@ func TestFsync_ResendsWhileObjectStoreUnavailable(t *testing.T) {
 	t.Run("ReturnsAtDeadlineWhenOutagePersists", func(t *testing.T) {
 		ctx := t.Context()
 		backend, client := startResendTest(t)
-		volumeID := "test-fsync-resend-deadline"
-		inodeID := stageTestFile(t, ctx, client, volumeID, "deadline.bin", payload)
+		volumeID := "test-writefile-resend-deadline"
+		inodeID := createResendTestFile(t, ctx, client, volumeID, "deadline.bin")
 
 		backend.unavailable.Store(true)
 
@@ -207,19 +202,19 @@ func TestFsync_ResendsWhileObjectStoreUnavailable(t *testing.T) {
 		defer cancel()
 
 		start := time.Now()
-		_, err := grpcutil.Retry(deadlineCtx, func(ctx context.Context) (*pb.FsyncResponse, error) {
-			return client.Fsync(ctx, &pb.FsyncRequest{VolumeId: volumeID, Inode: inodeID, Blocking: true})
+		_, err := grpcutil.Retry(deadlineCtx, func(ctx context.Context) (*pb.WriteFileResponse, error) {
+			return client.WriteFile(ctx, &pb.WriteFileRequest{VolumeId: volumeID, Inode: inodeID, Offset: 0, Data: payload})
 		})
 		elapsed := time.Since(start)
 
 		if err == nil {
-			t.Fatal("expected Fsync to fail at deadline while store stayed unavailable")
+			t.Fatal("expected WriteFile to fail at deadline while store stayed unavailable")
 		}
 		if !errors.Is(deadlineCtx.Err(), context.DeadlineExceeded) {
 			t.Fatalf("expected context DeadlineExceeded, got %v (rpc err=%v)", deadlineCtx.Err(), err)
 		}
 		if elapsed < 450*time.Millisecond || elapsed > 950*time.Millisecond {
-			t.Fatalf("expected Fsync to return near %v deadline, elapsed %v", deadline, elapsed)
+			t.Fatalf("expected WriteFile to return near %v deadline, elapsed %v", deadline, elapsed)
 		}
 	})
 }

@@ -190,8 +190,11 @@ func TestCreateFile_ExistingRegularFile_TruncateDrainsStagedChunks(t *testing.T)
 	if err != nil || written.GetError() != 0 {
 		t.Fatalf("WriteFile: err=%v errno=%d", err, written.GetError())
 	}
-	if volume.StagedBytes() == 0 {
-		t.Fatal("expected non-zero staged bytes before CreateFile(Truncate: true)")
+	if volume.StagedBytes() != 0 {
+		t.Fatalf("expected 0 staged bytes after direct WriteFile, got %d", volume.StagedBytes())
+	}
+	if written.GetNewSize() != int64(len(stagedPayload)) {
+		t.Fatalf("WriteFile newSize = %d, want %d", written.GetNewSize(), len(stagedPayload))
 	}
 
 	response, err := server.CreateFile(ctx, &pb.CreateFileRequest{

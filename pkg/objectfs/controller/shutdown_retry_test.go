@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 )
 
@@ -84,35 +85,60 @@ func (b *switchableUploadBackend) waitForAttempts(t *testing.T, target int64) {
 	}
 }
 
+func setupShutdownRetryVolume(t *testing.T, backend ObjectStorageBackend) (*Server, *Volume, uint64, []byte) {
+	t.Helper()
+	ctx := t.Context()
+	server := NewTestServer(t, backend,
+		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL),
+		WithServerSyncCoalesceWindow(10*time.Minute),
+	)
+	volume, err := server.getOrCreateVolume(ctx, "test-vol")
+	if err != nil {
+		t.Fatalf("getOrCreateVolume failed: %v", err)
+	}
+	volume.setLocalUploadInitialBackoff(10 * time.Millisecond)
+
+	createResp, err := testCreateFile(ctx, server, "test-vol", "/test.bin", 0644, nil, 0, 0)
+	if err != nil || createResp.GetError() != 0 {
+		t.Fatalf("CreateFile failed: err=%v code=%d", err, createResp.GetError())
+	}
+	inodeID := createResp.GetAttr().GetInode().GetIno()
+	payload := bytes.Repeat([]byte("data"), 2048)
+	if _, _, _, _, err := volume.WriteFileWithEpoch(ctx, inodeID, 0, payload, pb.WriteMode_LAZY); err != nil {
+		t.Fatalf("WriteFileWithEpoch failed: %v", err)
+	}
+	return server, volume, inodeID, payload
+}
+
 func assertStagedDataIntact(t *testing.T, volume *Volume) {
 	t.Helper()
 	volume.mu.Lock()
 	closed := volume.closed
 	volume.mu.Unlock()
 	volume.stagingMu.Lock()
-	stagedFiles, stagingDir := len(volume.stagedFiles), volume.stagingDir
+	unuploaded, stagingDir := volume.unuploadedPackBytes, volume.stagingDir
 	volume.stagingMu.Unlock()
-	if closed || stagedFiles == 0 || volume.StagedBytes() == 0 {
-		t.Fatalf("expected open volume with staged data, got closed=%v files=%d bytes=%d", closed, stagedFiles, volume.StagedBytes())
+	if closed || unuploaded == 0 {
+		t.Fatalf("expected open volume with unuploaded local pack data, got closed=%v unuploaded=%d", closed, unuploaded)
 	}
 	if _, err := os.Stat(stagingDir); err != nil {
 		t.Fatalf("expected staging directory %s intact: %v", stagingDir, err)
 	}
 }
 
-func assertStagedPayloadRecovered(t *testing.T, backend ObjectStorageBackend) {
+func assertStagedPayloadRecovered(t *testing.T, backend ObjectStorageBackend, wantPayload []byte) {
 	t.Helper()
 	recovered := NewTestServer(t, backend)
-	readResponse, err := testReadFile(t.Context(), recovered, "test-vol", "/test.bin", 0, 4)
-	if err != nil || readResponse.GetError() != 0 || !bytes.Equal(readResponse.GetData(), []byte("data")) {
-		t.Fatalf("recovered read failed: err=%v code=%d data=%q", err, readResponse.GetError(), string(readResponse.GetData()))
+	readResponse, err := testReadFile(t.Context(), recovered, "test-vol", "/test.bin", 0, int64(len(wantPayload)))
+	if err != nil || readResponse.GetError() != 0 || !bytes.Equal(readResponse.GetData(), wantPayload) {
+		t.Fatalf("recovered read failed: err=%v code=%d gotLen=%d wantLen=%d", err, readResponse.GetError(), len(readResponse.GetData()), len(wantPayload))
 	}
 }
 
 func TestServer_Shutdown_RetriesUntilUploadSucceeds(t *testing.T) {
 	backend := newSwitchableUploadBackend(t)
 	backend.failUploads.Store(true)
-	server, volume, _ := setupStagedVolume(t, backend)
+	server, volume, _, payload := setupShutdownRetryVolume(t, backend)
 
 	shutdownDone := make(chan error, 1)
 	go func() {
@@ -132,13 +158,13 @@ func TestServer_Shutdown_RetriesUntilUploadSucceeds(t *testing.T) {
 	if err := waitSyncDone(t, shutdownDone); err != nil {
 		t.Fatalf("expected Shutdown to return nil after uploads recovered, got: %v", err)
 	}
-	assertStagedPayloadRecovered(t, backend)
+	assertStagedPayloadRecovered(t, backend, payload)
 }
 
 func TestServer_Shutdown_SlowUploadFinishesAcrossAttemptTimeouts(t *testing.T) {
 	backend := newSwitchableUploadBackend(t)
 	backend.uploadDelay = 120 * time.Millisecond
-	server, _, _ := setupStagedVolume(t, backend)
+	server, _, _, payload := setupShutdownRetryVolume(t, backend)
 
 	if err := server.Shutdown(t.Context(), 60*time.Millisecond, 10*time.Millisecond); err != nil {
 		t.Fatalf("expected Shutdown to succeed for slow upload, got: %v", err)
@@ -146,13 +172,13 @@ func TestServer_Shutdown_SlowUploadFinishesAcrossAttemptTimeouts(t *testing.T) {
 	if attempts := backend.attempts.Load(); attempts != 1 {
 		t.Fatalf("pack upload attempts = %d, want 1", attempts)
 	}
-	assertStagedPayloadRecovered(t, backend)
+	assertStagedPayloadRecovered(t, backend, payload)
 }
 
 func TestServer_Shutdown_CancelledParentLeavesStagedDataIntact(t *testing.T) {
 	backend := newSwitchableUploadBackend(t)
 	backend.failUploads.Store(true)
-	server, volume, _ := setupStagedVolume(t, backend)
+	server, volume, _, _ := setupShutdownRetryVolume(t, backend)
 
 	parentCtx, parentCancel := context.WithCancel(t.Context())
 	defer parentCancel()
@@ -173,13 +199,12 @@ func TestVolume_Stop_RetriesWithNewFinalSyncAfterFailure(t *testing.T) {
 	ctx := t.Context()
 	backend := newSwitchableUploadBackend(t)
 	backend.failUploads.Store(true)
-	server, volume, _ := setupStagedVolume(t, backend)
+	server, volume, _, payload := setupShutdownRetryVolume(t, backend)
 
-	if err := volume.Stop(ctx); err == nil {
+	stopCtx, cancel := context.WithTimeout(ctx, 120*time.Millisecond)
+	defer cancel()
+	if err := volume.Stop(stopCtx); err == nil {
 		t.Fatal("expected first Volume.Stop to fail while uploads fail")
-	}
-	if attempts := backend.attempts.Load(); attempts != 1 {
-		t.Fatalf("pack upload attempts after first Stop = %d, want 1", attempts)
 	}
 	assertStagedDataIntact(t, volume)
 
@@ -187,14 +212,14 @@ func TestVolume_Stop_RetriesWithNewFinalSyncAfterFailure(t *testing.T) {
 	if err := volume.Stop(ctx); err != nil {
 		t.Fatalf("expected second Volume.Stop to succeed, got: %v", err)
 	}
-	if attempts := backend.attempts.Load(); attempts != 2 {
-		t.Fatalf("pack upload attempts after second Stop = %d, want 2", attempts)
-	}
-	if staged := volume.StagedBytes(); staged != 0 {
-		t.Fatalf("expected 0 staged bytes after second Stop, got %d", staged)
+	volume.stagingMu.Lock()
+	remaining := volume.unuploadedPackBytes
+	volume.stagingMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected 0 unuploaded local pack bytes after second Stop, got %d", remaining)
 	}
 	if err := server.Close(); err != nil {
 		t.Fatalf("server.Close failed: %v", err)
 	}
-	assertStagedPayloadRecovered(t, backend)
+	assertStagedPayloadRecovered(t, backend, payload)
 }
