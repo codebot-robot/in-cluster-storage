@@ -177,7 +177,7 @@ func TestCreateFile_ExistingRegularFile_Truncate(t *testing.T) {
 func TestCreateFile_ExistingRegularFile_TruncateDrainsStagedChunks(t *testing.T) {
 	ctx := t.Context()
 	const volumeID = "test-create-existing-trunc-staged"
-	server, volume, originalInode, _ := setupExistingRegularFile(t, volumeID)
+	server, _, originalInode, _ := setupExistingRegularFile(t, volumeID)
 
 	stagedPayload := bytes.Repeat([]byte("STAGED!!"), 1024)
 	written, err := server.WriteFile(ctx, &pb.WriteFileRequest{
@@ -189,9 +189,6 @@ func TestCreateFile_ExistingRegularFile_TruncateDrainsStagedChunks(t *testing.T)
 	})
 	if err != nil || written.GetError() != 0 {
 		t.Fatalf("WriteFile: err=%v errno=%d", err, written.GetError())
-	}
-	if volume.StagedBytes() != 0 {
-		t.Fatalf("expected 0 staged bytes after direct WriteFile, got %d", volume.StagedBytes())
 	}
 	if written.GetNewSize() != int64(len(stagedPayload)) {
 		t.Fatalf("WriteFile newSize = %d, want %d", written.GetNewSize(), len(stagedPayload))
@@ -207,9 +204,8 @@ func TestCreateFile_ExistingRegularFile_TruncateDrainsStagedChunks(t *testing.T)
 	if err != nil || response.GetError() != 0 {
 		t.Fatalf("truncate CreateFile on staged file: err=%v errno=%d", err, response.GetError())
 	}
-	if response.GetAttr().GetInode().GetSize() != 0 || volume.StagedBytes() != 0 {
-		t.Fatalf("after truncate: size=%d stagedBytes=%d, want 0 and 0",
-			response.GetAttr().GetInode().GetSize(), volume.StagedBytes())
+	if response.GetAttr().GetInode().GetSize() != 0 {
+		t.Fatalf("after truncate: size=%d, want 0", response.GetAttr().GetInode().GetSize())
 	}
 
 	// A subsequent whole-volume Fsync must not resurrect pre-truncate staged chunks.

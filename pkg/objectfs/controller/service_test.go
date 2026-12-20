@@ -262,7 +262,7 @@ func volWriteFile(ctx context.Context, vol *Volume, p string, offset int64, data
 	if err != nil {
 		return 0, 0, time.Time{}, err
 	}
-	return vol.WriteFile(ctx, ino, offset, data, mode)
+	return vol.WriteFile(ctx, ino, offset, data)
 }
 
 func volTruncateFile(ctx context.Context, vol *Volume, p string, size int64) (*pb.EntryAttr, error) {
@@ -1096,7 +1096,7 @@ func TestOverlayEntryKeepsRowAsOfChange(t *testing.T) {
 
 	// 2. Mutate file size via WriteFile and sync
 	appendData := []byte(" extended content")
-	_, newSize, _, err := vol.WriteFile(ctx, ino, int64(len(initialContent)), appendData, pb.WriteMode_WRITE_MODE_UNSPECIFIED)
+	_, newSize, _, err := vol.WriteFile(ctx, ino, int64(len(initialContent)), appendData)
 	if err != nil {
 		t.Fatalf("WriteFile failed: %v", err)
 	}
@@ -5572,7 +5572,7 @@ func TestChunkFetchFailurePropagated(t *testing.T) {
 	}
 
 	// Append chunk 1 and flush
-	_, _, _, err = vol.WriteFile(ctx, ino, int64(chunkSize), chunk1Data, pb.WriteMode_LAZY)
+	_, _, _, err = vol.WriteFile(ctx, ino, int64(chunkSize), chunk1Data)
 	if err != nil {
 		t.Fatalf("WriteFile chunk 1 failed: %v", err)
 	}
@@ -5627,7 +5627,7 @@ func TestChunkFetchFailurePropagated(t *testing.T) {
 	}
 
 	patch := []byte("corrupt-overwrite")
-	_, _, _, err = vol.WriteFile(ctx, ino, int64(chunkSize)+100, patch, pb.WriteMode_LAZY)
+	_, _, _, err = vol.WriteFile(ctx, ino, int64(chunkSize)+100, patch)
 	if err == nil {
 		t.Fatalf("expected WriteFile to fail when chunk fetch fails, got nil")
 	}

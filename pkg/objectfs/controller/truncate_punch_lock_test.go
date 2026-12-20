@@ -335,7 +335,7 @@ func TestTruncateAndPunchHoleAttempts_NoMutationWhenBlobsMissing(t *testing.T) {
 		}},
 	}
 
-	snapshot := func(t *testing.T, volume *Volume, inode uint64) (int64, map[uint32]CachedChunk, map[int]stagedChunkReference, int64, time.Time) {
+	snapshot := func(t *testing.T, volume *Volume, inode uint64) (int64, map[uint32]CachedChunk) {
 		t.Helper()
 		volume.mu.Lock()
 		node, err := volume.getOrLoadInodeLocked(t.Context(), nil, inode)
@@ -348,17 +348,8 @@ func TestTruncateAndPunchHoleAttempts_NoMutationWhenBlobsMissing(t *testing.T) {
 			t.Fatalf("ensureInodeChunksLoadedLocked failed: %v", err)
 		}
 		size, chunks := node.Row.GetSize(), maps.Clone(node.Chunks)
-		volume.stagingMu.Lock()
-		var staged map[int]stagedChunkReference
-		var stagedSize int64
-		var stagedMtime time.Time
-		if file := volume.stagedFiles[inode]; file != nil {
-			staged = maps.Clone(file.chunks)
-			stagedSize, stagedMtime = file.size, file.mtime
-		}
-		volume.stagingMu.Unlock()
 		volume.mu.Unlock()
-		return size, chunks, staged, stagedSize, stagedMtime
+		return size, chunks
 	}
 
 	for _, testCase := range testCases {
@@ -370,18 +361,15 @@ func TestTruncateAndPunchHoleAttempts_NoMutationWhenBlobsMissing(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			sizeBefore, chunksBefore, stagedBefore, stagedSizeBefore, stagedMtimeBefore := snapshot(t, volume, targetInode)
+			sizeBefore, chunksBefore := snapshot(t, volume, targetInode)
 			attr, missing, err := testCase.attempt(ctx, volume, targetInode)
 			if err != nil || attr != nil || len(missing) == 0 {
 				t.Fatalf("attempt returned attr=%v missing=%v err=%v, want nil attr, non-empty missing, nil err", attr, missing, err)
 			}
 
-			sizeAfter, chunksAfter, stagedAfter, stagedSizeAfter, stagedMtimeAfter := snapshot(t, volume, targetInode)
+			sizeAfter, chunksAfter := snapshot(t, volume, targetInode)
 			if sizeAfter != sizeBefore || !maps.Equal(chunksAfter, chunksBefore) {
 				t.Fatalf("inode state mutated: size %d->%d chunks %v->%v", sizeBefore, sizeAfter, chunksBefore, chunksAfter)
-			}
-			if !maps.Equal(stagedAfter, stagedBefore) || stagedSizeAfter != stagedSizeBefore || !stagedMtimeAfter.Equal(stagedMtimeBefore) {
-				t.Fatalf("staged state mutated: chunks %v->%v size %d->%d mtime %v->%v", stagedBefore, stagedAfter, stagedSizeBefore, stagedSizeAfter, stagedMtimeBefore, stagedMtimeAfter)
 			}
 		})
 	}

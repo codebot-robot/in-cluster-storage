@@ -191,47 +191,18 @@ func TestPackCacheEviction_StopsAtTargetAndLeavesRest(t *testing.T) {
 	}
 }
 
-// TestPackCacheEviction_LiveReferencesAndNotUploadedNeverEvicted verifies that packs with live references
-// or packs that are not yet uploaded are never evicted even when cache is above target.
-func TestPackCacheEviction_LiveReferencesAndNotUploadedNeverEvicted(t *testing.T) {
+// TestPackCacheEviction_NotUploadedNeverEvicted verifies that packs that are not yet uploaded
+// are never evicted even when cache is above target.
+func TestPackCacheEviction_NotUploadedNeverEvicted(t *testing.T) {
 	clock := &testClock{now: time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)}
 	server := newLocalPackCacheTestServer(t, newRecordingBackend(NewMemoryBackend()), WithServerClock(clock))
 
-	volume, err := server.getOrCreateVolume(t.Context(), "test-evict-live-ref")
+	volume, err := server.getOrCreateVolume(t.Context(), "test-evict-not-uploaded")
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
 
 	_ = createAndUploadPack(t, server, volume, "/file1.bin", 0, 1)
-
-	volume.stagingMu.Lock()
-	volume.packs[1].liveReferences = 1
-	packSize := volume.packs[1].pack.ByteSize()
-	volume.stagingMu.Unlock()
-
-	// Target 1 byte: evictor wants to evict, but pack 1 has a live reference.
-	setLocalPackCacheTargetBytesForTest(server, 1)
-
-	server.runPackCacheEvictionPass(t.Context())
-
-	volume.stagingMu.Lock()
-	_, pack1Exists := volume.packs[1]
-	volume.stagingMu.Unlock()
-
-	if !pack1Exists {
-		t.Fatal("expected pack with live references to never be evicted")
-	}
-	if current := server.Stats().LocalPackCacheBytes; current != packSize {
-		t.Fatalf("expected pack cache bytes = %d, got %d", packSize, current)
-	}
-
-	// Release live reference and verify that unreferenced uploaded pack 1 can be evicted,
-	// while a second pack in packUploading state is never evicted.
-	setLocalPackCacheTargetBytesForTest(server, 0)
-	volume.stagingMu.Lock()
-	volume.packs[1].liveReferences = 0
-	volume.stagingMu.Unlock()
-
 	_ = createAndUploadPack(t, server, volume, "/file2.bin", 1000000, 2)
 
 	volume.stagingMu.Lock()
@@ -302,7 +273,7 @@ func TestPackCacheEviction_CloseAndShutdownDoNotDeadlockWithPendingWake(t *testi
 		_ = createAndUploadPack(t, server, volume, "/file1.bin", 0, 1)
 		_ = createAndUploadPack(t, server, volume, "/file2.bin", 1000000, 2)
 		volume.stagingMu.Lock()
-		volume.packs[2].liveReferences = 1
+		volume.packs[2].state = packLocalOnly
 		volume.stagingMu.Unlock()
 		setLocalPackCacheTargetBytesForTest(server, 1)
 
@@ -349,7 +320,7 @@ func TestPackCacheEviction_CloseAndShutdownDoNotDeadlockWithPendingWake(t *testi
 		_ = createAndUploadPack(t, server, volume, "/file1.bin", 0, 1)
 		_ = createAndUploadPack(t, server, volume, "/file2.bin", 1000000, 2)
 		volume.stagingMu.Lock()
-		volume.packs[2].liveReferences = 1
+		volume.packs[2].state = packLocalOnly
 		volume.stagingMu.Unlock()
 		setLocalPackCacheTargetBytesForTest(server, 1)
 
@@ -582,14 +553,14 @@ func TestPackCacheEviction_RecheckBeforeDelete_PackGainsLiveReferenceOrDeleted(t
 			packID: 1,
 		}
 
-		// Give the pack a live reference before its turn to be deleted.
+		// Mark the pack non-uploaded before its turn to be deleted.
 		volume.stagingMu.Lock()
-		volume.packs[1].liveReferences = 1
+		volume.packs[1].state = packUploading
 		volume.stagingMu.Unlock()
 
 		evicted, _, _ := server.evictCandidatePack(t.Context(), candidate)
 		if evicted {
-			t.Fatal("expected pack that gained live reference before deletion not to be evicted")
+			t.Fatal("expected pack that is not packUploaded before deletion not to be evicted")
 		}
 
 		volume.stagingMu.Lock()
@@ -597,10 +568,10 @@ func TestPackCacheEviction_RecheckBeforeDelete_PackGainsLiveReferenceOrDeleted(t
 		volume.stagingMu.Unlock()
 
 		if !exists {
-			t.Fatal("expected pack that gained live reference before deletion to be retained")
+			t.Fatal("expected non-uploaded pack to be retained")
 		}
-		if packInfo.liveReferences != 1 {
-			t.Fatalf("expected pack live references = 1, got %d", packInfo.liveReferences)
+		if packInfo.state != packUploading {
+			t.Fatalf("expected pack state = packUploading, got %v", packInfo.state)
 		}
 		if current := server.Stats().LocalPackCacheBytes; current != packSize {
 			t.Fatalf("expected pack cache bytes unchanged = %d, got %d", packSize, current)

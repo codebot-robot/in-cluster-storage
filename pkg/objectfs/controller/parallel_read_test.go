@@ -310,7 +310,7 @@ func TestWriteFileWithEpoch_DoesNotHoldStagingMuDuringBaseChunkGet(t *testing.T)
 	// Partial overwrite of file A chunk 0: requires fetching base chunk from backend
 	go func() {
 		patch := []byte("XXXX")
-		_, _, _, _, writeError := vol.WriteFileWithEpoch(ctx, inoA, 100, patch, pb.WriteMode_LAZY)
+		_, _, _, writeError := vol.WriteFile(ctx, inoA, 100, patch)
 		writeADone <- writeError
 	}()
 
@@ -326,7 +326,7 @@ func TestWriteFileWithEpoch_DoesNotHoldStagingMuDuringBaseChunkGet(t *testing.T)
 	writeBDone := make(chan error, 1)
 	go func() {
 		dataB := []byte("fast write to file B")
-		_, _, _, _, writeError := vol.WriteFileWithEpoch(ctx, inoB, 0, dataB, pb.WriteMode_LAZY)
+		_, _, _, writeError := vol.WriteFile(ctx, inoB, 0, dataB)
 		writeBDone <- writeError
 	}()
 

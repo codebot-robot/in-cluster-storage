@@ -468,9 +468,9 @@ func TestStageAndSync_MaxStagingBytesEnforced(t *testing.T) {
 	}
 }
 
-// TestStageAndSync_EmptyCoalesceTimerFireDoesNotDeadlock reproduces the pjdfstest churn scenario:
-// create, stage write, arm coalesce timer on release, unlink drops staged data, timer fires on empty stagedFiles.
-// Ensures executeSyncLocked leaves stagingMu unlocked so subsequent operations never deadlock.
+// TestStageAndSync_EmptyCoalesceTimerFireDoesNotDeadlock reproduces a churn scenario:
+// create, write, non-blocking fsync, unlink, and wait past the open-pack seal window,
+// ensuring subsequent create/write operations complete promptly without deadlocking on stagingMu.
 func TestStageAndSync_EmptyCoalesceTimerFireDoesNotDeadlock(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -491,16 +491,16 @@ func TestStageAndSync_EmptyCoalesceTimerFireDoesNotDeadlock(t *testing.T) {
 	}
 
 	go func() {
-		_, _ = s.Fsync(ctx, &pb.FsyncRequest{VolumeId: vol, Inode: 1, Blocking: false}) // arms the timer
+		_, _ = s.Fsync(ctx, &pb.FsyncRequest{VolumeId: vol, Inode: 1, Blocking: false})
 	}()
 
 	time.Sleep(10 * time.Millisecond)
-	_, err = testUnlink(ctx, s, vol, "/tmpfile") // drops staged data
+	_, err = testUnlink(ctx, s, vol, "/tmpfile")
 	if err != nil {
 		t.Fatalf("Unlink failed: %v", err)
 	}
 
-	time.Sleep(100 * time.Millisecond) // timer fires with empty stagedFiles
+	time.Sleep(100 * time.Millisecond)
 
 	// Subsequent operations must succeed promptly without blocking on stagingMu
 	cResp2, err := testCreateFile(ctx, s, vol, "/after", 0644, nil, 0, 0)
@@ -682,7 +682,7 @@ func TestPackObjectKeysDistinctAcrossRestart(t *testing.T) {
 
 	// Write 64 KiB of 'A' and sync
 	payload1 := bytes.Repeat([]byte("A"), 64*1024)
-	if _, _, _, _, err := volume.WriteFileWithEpoch(ctx, ino1, 0, payload1, pb.WriteMode_LAZY); err != nil {
+	if _, _, _, err := volume.WriteFile(ctx, ino1, 0, payload1); err != nil {
 		t.Fatalf("WriteFile 1 failed: %v", err)
 	}
 	fsyncResponse1, err := server.Fsync(ctx, &pb.FsyncRequest{VolumeId: volumeID, Inode: ino1, Blocking: true})
@@ -713,7 +713,7 @@ func TestPackObjectKeysDistinctAcrossRestart(t *testing.T) {
 
 	// Write 64 KiB of 'B' (identical size, different content) and sync
 	payload2 := bytes.Repeat([]byte("B"), 64*1024)
-	if _, _, _, _, err := volume.WriteFileWithEpoch(ctx, ino2, 0, payload2, pb.WriteMode_LAZY); err != nil {
+	if _, _, _, err := volume.WriteFile(ctx, ino2, 0, payload2); err != nil {
 		t.Fatalf("WriteFile 2 failed: %v", err)
 	}
 	fsyncResponse2, err := server.Fsync(ctx, &pb.FsyncRequest{VolumeId: volumeID, Inode: ino2, Blocking: true})
@@ -870,7 +870,7 @@ func TestStagingSlotSeals_RotationAndMetrics(t *testing.T) {
 	}
 	firstChunkData := append([]byte(nil), firstPackPayload[:16]...)
 
-	if _, _, _, _, err := vol.WriteFileWithEpoch(ctx, ino, 0, firstPackPayload, pb.WriteMode_LAZY); err != nil {
+	if _, _, _, err := vol.WriteFile(ctx, ino, 0, firstPackPayload); err != nil {
 		t.Fatalf("WriteFile first 1024 chunks failed: %v", err)
 	}
 
@@ -889,7 +889,7 @@ func TestStagingSlotSeals_RotationAndMetrics(t *testing.T) {
 	lastChunkData := make([]byte, 16)
 	binary.BigEndian.PutUint64(lastChunkData[0:8], 1024)
 	binary.BigEndian.PutUint64(lastChunkData[8:16], 1025)
-	if _, _, _, _, err := vol.WriteFileWithEpoch(ctx, ino, int64(1024*chunkSize), lastChunkData, pb.WriteMode_LAZY); err != nil {
+	if _, _, _, err := vol.WriteFile(ctx, ino, int64(1024*chunkSize), lastChunkData); err != nil {
 		t.Fatalf("WriteFile chunk 1024 failed: %v", err)
 	}
 
@@ -970,7 +970,7 @@ func TestCloseToOpen_MultiChunkBarrierRepro(t *testing.T) {
 	// Write 16 MiB (multi-chunk) directly on OBJECT_STORE
 	data := bytes.Repeat([]byte("X"), 16*1024*1024)
 	for chunkIndex := 0; chunkIndex < 16; chunkIndex++ {
-		if _, _, _, _, writeError := volume.WriteFileWithEpoch(ctx, inodeID, int64(chunkIndex*1024*1024), data[chunkIndex*1024*1024:(chunkIndex+1)*1024*1024], pb.WriteMode_FSYNC); writeError != nil {
+		if _, _, _, writeError := volume.WriteFile(ctx, inodeID, int64(chunkIndex*1024*1024), data[chunkIndex*1024*1024:(chunkIndex+1)*1024*1024]); writeError != nil {
 			t.Fatalf("WriteFile chunk %d failed: %v", chunkIndex, writeError)
 		}
 	}
@@ -1028,7 +1028,7 @@ func setupStagedVolume(t *testing.T, backend ObjectStorageBackend, opts ...Serve
 		t.Fatalf("CreateFile failed: %v", err)
 	}
 	inodeID := createResp.GetAttr().GetInode().GetIno()
-	if _, _, _, _, writeErr := volume.WriteFileWithEpoch(t.Context(), inodeID, 0, stagedTestPayload, pb.WriteMode_FSYNC); writeErr != nil {
+	if _, _, _, writeErr := volume.WriteFile(t.Context(), inodeID, 0, stagedTestPayload); writeErr != nil {
 		t.Fatalf("WriteFile failed: %v", writeErr)
 	}
 	return server, volume, inodeID
@@ -1045,7 +1045,7 @@ func setupParkedSync(t *testing.T) (*Volume, uint64, <-chan error, func()) {
 	_, volume, inodeID := setupStagedVolume(t, backend, WithServerSyncTimeout(50*time.Millisecond))
 	syncDone := make(chan error, 1)
 	go func() {
-		_, _, err := volume.FsyncWithEpoch(t.Context(), inodeID, true, 0, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST)
+		_, err := volume.FsyncWithTrigger(t.Context(), inodeID, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST)
 		syncDone <- err
 	}()
 
@@ -1077,7 +1077,7 @@ func TestVolume_Stop_TimesOutAndIsRetryable(t *testing.T) {
 	if stopErr := volume.Stop(stopCtx); !errors.Is(stopErr, context.DeadlineExceeded) {
 		t.Fatalf("expected context.DeadlineExceeded, got: %v", stopErr)
 	}
-	if _, _, _, _, writeErr := volume.WriteFileWithEpoch(ctx, inodeID, 0, []byte("data2"), pb.WriteMode_FSYNC); !errors.Is(writeErr, ErrVolumeStopping) {
+	if _, _, _, writeErr := volume.WriteFile(ctx, inodeID, 0, []byte("data2")); !errors.Is(writeErr, ErrVolumeStopping) {
 		t.Fatalf("expected ErrVolumeStopping on post-stop write, got: %v", writeErr)
 	}
 
@@ -1107,8 +1107,8 @@ func TestVolume_Close_WithoutStopCancelsParkedSync(t *testing.T) {
 
 	volume.stagingMu.Lock()
 	defer volume.stagingMu.Unlock()
-	if volume.coalesce.timer != nil || volume.activePack != nil || len(volume.packs) != 0 {
-		t.Fatalf("expected Close to clear staging state (timer=%v activePack=%v packs=%d)", volume.coalesce.timer, volume.activePack, len(volume.packs))
+	if volume.openPackSealTimer != nil || volume.activePack != nil || len(volume.packs) != 0 {
+		t.Fatalf("expected Close to clear staging state (timer=%v activePack=%v packs=%d)", volume.openPackSealTimer, volume.activePack, len(volume.packs))
 	}
 	unsealedMatches, err := filepath.Glob(filepath.Join(volume.stagingDir, "pack-*.pack"))
 	if err != nil || len(unsealedMatches) != 0 {
@@ -1133,9 +1133,8 @@ func TestVolume_Stop_FlushesStagedWrites(t *testing.T) {
 	}
 }
 
-func retErr(_ any, err error) error                       { return err }
-func retErr3(_ any, _ any, err error) error               { return err }
-func retErr5(_ any, _ any, _ any, _ any, err error) error { return err }
+func retErr(_ any, err error) error                { return err }
+func retErr4(_ any, _ any, _ any, err error) error { return err }
 
 func TestVolume_Stop_RejectsMutations(t *testing.T) {
 	ctx := t.Context()
@@ -1151,11 +1150,11 @@ func TestVolume_Stop_RejectsMutations(t *testing.T) {
 		"CreateFile": func() error {
 			return retErr(volume.CreateFile(ctx, &pb.CreateFileRequest{ParentInode: 1, Name: "f", Mode: 0644}))
 		},
-		"WriteFileWithEpoch": func() error { return retErr5(volume.WriteFileWithEpoch(ctx, inodeID, 0, nil, 0)) },
-		"TruncateFile":       func() error { return retErr(volume.TruncateFile(ctx, inodeID, 0)) },
-		"PunchHole":          func() error { return retErr(volume.PunchHole(ctx, inodeID, 0, 1, false)) },
-		"Unlink":             func() error { return retErr(volume.Unlink(ctx, &pb.UnlinkRequest{ParentInode: 1, Name: "test.bin"})) },
-		"Rmdir":              func() error { return retErr(volume.Rmdir(ctx, &pb.RmdirRequest{ParentInode: 1, Name: "d"})) },
+		"WriteFile":    func() error { return retErr4(volume.WriteFile(ctx, inodeID, 0, nil)) },
+		"TruncateFile": func() error { return retErr(volume.TruncateFile(ctx, inodeID, 0)) },
+		"PunchHole":    func() error { return retErr(volume.PunchHole(ctx, inodeID, 0, 1, false)) },
+		"Unlink":       func() error { return retErr(volume.Unlink(ctx, &pb.UnlinkRequest{ParentInode: 1, Name: "test.bin"})) },
+		"Rmdir":        func() error { return retErr(volume.Rmdir(ctx, &pb.RmdirRequest{ParentInode: 1, Name: "d"})) },
 		"Rename": func() error {
 			return retErr(volume.Rename(ctx, &pb.RenameRequest{OldParentInode: 1, OldName: "a", NewParentInode: 1, NewName: "b"}))
 		},
@@ -1165,10 +1164,10 @@ func TestVolume_Stop_RejectsMutations(t *testing.T) {
 		"Link": func() error {
 			return retErr(volume.Link(ctx, &pb.LinkRequest{OldInode: 1, NewParentInode: 1, NewName: "l"}))
 		},
-		"SetAttr":        func() error { return retErr(volume.SetAttr(ctx, 1, nil, nil, nil, nil, false, nil, false, nil, false)) },
-		"SetXAttr":       func() error { return volume.SetXAttr(ctx, &pb.SetXAttrRequest{Inode: 1, Name: "k"}) },
-		"RemoveXAttr":    func() error { return volume.RemoveXAttr(ctx, &pb.RemoveXAttrRequest{Inode: 1, Name: "k"}) },
-		"FsyncWithEpoch": func() error { return retErr3(volume.FsyncWithEpoch(ctx, 1, true, 0, 0)) },
+		"SetAttr":          func() error { return retErr(volume.SetAttr(ctx, 1, nil, nil, nil, nil, false, nil, false, nil, false)) },
+		"SetXAttr":         func() error { return volume.SetXAttr(ctx, &pb.SetXAttrRequest{Inode: 1, Name: "k"}) },
+		"RemoveXAttr":      func() error { return volume.RemoveXAttr(ctx, &pb.RemoveXAttrRequest{Inode: 1, Name: "k"}) },
+		"FsyncWithTrigger": func() error { return retErr(volume.FsyncWithTrigger(ctx, 1, true, 0)) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			if err := call(); !errors.Is(err, ErrVolumeStopping) {
@@ -1218,7 +1217,7 @@ func TestVolume_Stop_Guards(t *testing.T) {
 				}
 				volume.stagingMu.Lock()
 				defer volume.stagingMu.Unlock()
-				if volume.currentSync != nil || volume.stopping || volume.unuploadedPackBytes == 0 || backend.getPackCount() != 0 {
+				if volume.stopping || volume.unuploadedPackBytes == 0 || backend.getPackCount() != 0 {
 					t.Fatal("expected volume untouched after done context Stop")
 				}
 			} else if stopErr == nil {
@@ -1254,7 +1253,7 @@ func TestServer_Shutdown_ParkedUploadsTimeoutPreservesVolumes(t *testing.T) {
 			t.Fatalf("CreateFile %s failed: %v", volumeID, err)
 		}
 		inodeID := createResp.GetAttr().GetInode().GetIno()
-		if _, _, _, _, writeErr := volume.WriteFileWithEpoch(ctx, inodeID, 0, stagedTestPayload, pb.WriteMode_FSYNC); writeErr != nil {
+		if _, _, _, writeErr := volume.WriteFile(ctx, inodeID, 0, stagedTestPayload); writeErr != nil {
 			t.Fatalf("WriteFile %s failed: %v", volumeID, writeErr)
 		}
 		return volume, inodeID
@@ -1266,11 +1265,11 @@ func TestServer_Shutdown_ParkedUploadsTimeoutPreservesVolumes(t *testing.T) {
 	syncDone1 := make(chan error, 1)
 	syncDone2 := make(chan error, 1)
 	go func() {
-		_, _, err := volume1.FsyncWithEpoch(ctx, inodeID1, true, 0, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST)
+		_, err := volume1.FsyncWithTrigger(ctx, inodeID1, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST)
 		syncDone1 <- err
 	}()
 	go func() {
-		_, _, err := volume2.FsyncWithEpoch(ctx, inodeID2, true, 0, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST)
+		_, err := volume2.FsyncWithTrigger(ctx, inodeID2, true, pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST)
 		syncDone2 <- err
 	}()
 
@@ -1346,7 +1345,7 @@ func TestServer_Shutdown_FlushesStagedData(t *testing.T) {
 	inodeID := createResp.GetAttr().GetInode().GetIno()
 
 	data := bytes.Repeat([]byte("staged data flushed by Server.Shutdown "), 256)
-	if _, _, _, _, writeErr := volume.WriteFileWithEpoch(ctx, inodeID, 0, data, pb.WriteMode_FSYNC); writeErr != nil {
+	if _, _, _, writeErr := volume.WriteFile(ctx, inodeID, 0, data); writeErr != nil {
 		t.Fatalf("WriteFile failed: %v", writeErr)
 	}
 
@@ -1378,51 +1377,4 @@ func TestServer_Shutdown_FlushesStagedData(t *testing.T) {
 	if !bytes.Equal(readResp.GetData(), data) {
 		t.Fatalf("ReadFile content mismatch: got %d bytes, want %d bytes", len(readResp.GetData()), len(data))
 	}
-}
-
-func TestStageAndSync_SingleInFlightSyncRuleFailsLoudly(t *testing.T) {
-	ctx := t.Context()
-	server := NewTestServer(t, NewMemoryBackend())
-	defer func() {
-		if err := server.Close(); err != nil {
-			t.Errorf("server.Close failed: %v", err)
-		}
-	}()
-
-	volumeID := "test-single-sync-rule"
-	volume, err := server.getOrCreateVolume(t.Context(), volumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
-
-	volume.stagingMu.Lock()
-	existingOperation := &syncOperation{
-		trigger:   pb.FsyncRequest_SYNC_TRIGGER_CLOSE,
-		startTime: time.Now(),
-	}
-	volume.currentSync = existingOperation
-
-	// executeSyncLocked must be called with stagingMu held and always returns with stagingMu unlocked.
-	_, syncErr := volume.executeSyncLocked(ctx, pb.FsyncRequest_SYNC_TRIGGER_PERIODIC, false, nil)
-	if syncErr == nil {
-		t.Fatal("expected executeSyncLocked to fail when a sync is already in flight, got nil error")
-	}
-
-	expectedTriggers := []string{
-		pb.FsyncRequest_SYNC_TRIGGER_PERIODIC.String(),
-		pb.FsyncRequest_SYNC_TRIGGER_CLOSE.String(),
-	}
-	for _, expected := range expectedTriggers {
-		if !strings.Contains(syncErr.Error(), expected) {
-			t.Fatalf("expected error to name trigger %q, got: %v", expected, syncErr)
-		}
-	}
-
-	volume.stagingMu.Lock()
-	if volume.currentSync != existingOperation {
-		t.Fatalf("expected currentSync to not be overwritten, got %+v, want %+v", volume.currentSync, existingOperation)
-	}
-	// Clean up mock operation so volume can close cleanly.
-	volume.currentSync = nil
-	volume.stagingMu.Unlock()
 }

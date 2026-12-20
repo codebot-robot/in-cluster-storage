@@ -139,7 +139,7 @@ func TestSQLiteMetadataStoreOperations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateFile large.bin failed: %v", err)
 	}
-	nWritten, newSize, _, err := vol.WriteFile(ctx, chunkAttr.GetInode().GetIno(), 0, largeData, pb.WriteMode_WRITE_MODE_UNSPECIFIED)
+	nWritten, newSize, _, err := vol.WriteFile(ctx, chunkAttr.GetInode().GetIno(), 0, largeData)
 	if err != nil {
 		t.Fatalf("WriteFile failed: %v", err)
 	}
@@ -556,7 +556,7 @@ func TestSQLiteReadCacheCoherence(t *testing.T) {
 	}
 
 	// WriteFile updates cached inode size and mtime
-	_, newSize, _, err := vol.WriteFile(ctx, fAttr.GetInode().GetIno(), 100, []byte(" appended"), 0)
+	_, newSize, _, err := vol.WriteFile(ctx, fAttr.GetInode().GetIno(), 100, []byte(" appended"))
 	if err != nil {
 		t.Fatalf("WriteFile failed: %v", err)
 	}
@@ -763,7 +763,7 @@ func TestSQLiteAsyncApplierOverlayCommitAndReadsDuringLag(t *testing.T) {
 	}
 
 	// Write more data to file1
-	_, _, _, err = vol.WriteFile(ctx, fAttr1.GetInode().GetIno(), 0, []byte("updated-contents-1"), 0)
+	_, _, _, err = vol.WriteFile(ctx, fAttr1.GetInode().GetIno(), 0, []byte("updated-contents-1"))
 	if err != nil {
 		t.Fatalf("WriteFile failed: %v", err)
 	}
@@ -871,7 +871,7 @@ func TestSQLiteApplierCoalescing(t *testing.T) {
 	// Rapidly perform 30 write and truncate operations on the same inode
 	for i := 0; i < 30; i++ {
 		payload := fmt.Sprintf("iteration-%d", i)
-		_, _, _, err = vol.WriteFile(ctx, attr.GetInode().GetIno(), 0, []byte(payload), 0)
+		_, _, _, err = vol.WriteFile(ctx, attr.GetInode().GetIno(), 0, []byte(payload))
 		if err != nil {
 			t.Fatalf("WriteFile iter %d failed: %v", i, err)
 		}

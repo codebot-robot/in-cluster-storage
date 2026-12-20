@@ -121,8 +121,8 @@ func TestWALDurability_WaitsUseEffectiveLevel(t *testing.T) {
 		t.Fatalf("CreateFile: %v", err)
 	}
 	inodeID := fileAttr.GetInode().GetIno()
-	if _, _, _, _, err := volume.WriteFileWithEpoch(ctx, inodeID, 0, []byte("data"), pb.WriteMode_LAZY); err != nil {
-		t.Fatalf("WriteFileWithEpoch: %v", err)
+	if _, _, _, err := volume.WriteFile(ctx, inodeID, 0, []byte("data")); err != nil {
+		t.Fatalf("WriteFile: %v", err)
 	}
 	if err := volume.Fsync(ctx, inodeID); err != nil {
 		t.Fatalf("Fsync: %v", err)

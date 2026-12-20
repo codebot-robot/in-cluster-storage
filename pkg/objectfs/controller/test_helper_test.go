@@ -149,7 +149,7 @@ func (v *Volume) evictAllUploadedPacksForTest() {
 	if v.server == nil {
 		v.stagingMu.Lock()
 		for packID, packInfo := range v.packs {
-			if packInfo.state == packUploaded && packInfo.liveReferences <= 0 {
+			if packInfo.state == packUploaded {
 				v.deletePackLocked(context.Background(), packID)
 			}
 		}
