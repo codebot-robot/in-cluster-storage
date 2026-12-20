@@ -477,3 +477,200 @@ func TestSealedPackRecovery_FailedObjectStoreUploadNotPreserved(t *testing.T) {
 		t.Fatalf("GetBlob for failed-upload chunk code = %v, want NotFound (err=%v)", status.Code(err), err)
 	}
 }
+
+func TestUnsealedPackRecovery_LocalVolumeRecoversAndUploads(t *testing.T) {
+	ctx := t.Context()
+	const volumeID = "vol-local-unsealed-recovery"
+
+	baseBackend := NewMemoryBackend()
+	countingBackend := &blockingPackGetBackend{ObjectStorageBackend: baseBackend}
+	backend := &toggleablePackPutBackend{ObjectStorageBackend: countingBackend}
+	metadataDirectory := t.TempDir()
+
+	server1 := NewTestServer(t, backend, WithServerMetadataDir(metadataDirectory))
+	stagingDirectory := createLocalDurabilityVolume(t, ctx, server1, volumeID).stagingDir
+	if err := server1.Close(); err != nil {
+		t.Fatalf("server1.Close: %v", err)
+	}
+
+	// Plant a non-empty unsealed pack with a torn tail, an empty pack, a truncated pack, and a stray file.
+	unsealedPath := filepath.Join(stagingDirectory, "pack-0000000000000001.pack")
+	unsealedPack, err := blob.NewIncrementalPack(ctx, unsealedPath, 8)
+	if err != nil {
+		t.Fatalf("NewIncrementalPack: %v", err)
+	}
+	payload1 := makeIncompressiblePayload(8*1024, 101)
+	payload2 := bytes.Repeat([]byte("local-unsealed-compressible-"), 256)
+	entry1, err := unsealedPack.Append(ctx, payload1)
+	if err != nil {
+		t.Fatalf("Append(1): %v", err)
+	}
+	entry2, err := unsealedPack.Append(ctx, payload2)
+	if err != nil {
+		t.Fatalf("Append(2): %v", err)
+	}
+	if err := unsealedPack.Close(); err != nil {
+		t.Fatalf("unsealedPack.Close: %v", err)
+	}
+	tornFile, err := os.OpenFile(unsealedPath, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatalf("OpenFile(torn): %v", err)
+	}
+	if _, err := tornFile.Write([]byte("torn-tail-bytes")); err != nil {
+		t.Fatalf("Write(torn): %v", err)
+	}
+	if err := tornFile.Close(); err != nil {
+		t.Fatalf("Close(torn): %v", err)
+	}
+
+	emptyPath := filepath.Join(stagingDirectory, "pack-0000000000000002.pack")
+	emptyPack, err := blob.NewIncrementalPack(ctx, emptyPath, 4)
+	if err != nil {
+		t.Fatalf("NewIncrementalPack(empty): %v", err)
+	}
+	if err := emptyPack.Close(); err != nil {
+		t.Fatalf("emptyPack.Close: %v", err)
+	}
+	corruptPath := filepath.Join(stagingDirectory, "pack-0000000000000003.pack")
+	strayPath := filepath.Join(stagingDirectory, "stray.tmp")
+	for _, item := range []struct{ path, data string }{{corruptPath, "truncated"}, {strayPath, "stray"}} {
+		if err := os.WriteFile(item.path, []byte(item.data), 0644); err != nil {
+			t.Fatalf("WriteFile(%s): %v", item.path, err)
+		}
+	}
+
+	// Reopen during an object-store outage; recovered blobs must serve locally and remain queued.
+	backend.failPackPut.Store(true)
+	server2 := NewTestServer(t, backend, WithServerMetadataDir(metadataDirectory))
+	defer func() {
+		if closeErr := server2.Close(); closeErr != nil {
+			t.Errorf("server2.Close: %v", closeErr)
+		}
+	}()
+	volume2, err := server2.getOrCreateVolume(ctx, volumeID)
+	if err != nil {
+		t.Fatalf("getOrCreateVolume(server2): %v", err)
+	}
+
+	dirEntries, err := os.ReadDir(stagingDirectory)
+	if err != nil || len(dirEntries) != 1 {
+		t.Fatalf("stagingDir entries = %d (err=%v), want 1 canonical sealed pack", len(dirEntries), err)
+	}
+	if _, _, _, isCanonical := blob.ParsePackFileName(dirEntries[0].Name()); !isCanonical {
+		t.Fatalf("recovered file %q is not a canonical sealed pack filename", dirEntries[0].Name())
+	}
+	if volume2.UnuploadedPackBytes() <= 0 {
+		t.Fatalf("UnuploadedPackBytes = %d, want > 0", volume2.UnuploadedPackBytes())
+	}
+
+	packGetsBefore := countingBackend.packGetCount.Load()
+	for _, item := range []struct {
+		sha  string
+		want []byte
+	}{{entry1.SHA256Hex(), payload1}, {entry2.SHA256Hex(), payload2}} {
+		stream := &testGetBlobServer{ctx: ctx}
+		if err := server2.GetBlob(&pb.GetBlobRequest{VolumeId: volumeID, Sha256: item.sha}, stream); err != nil {
+			t.Fatalf("GetBlob(%s): %v", item.sha, err)
+		}
+		if !bytes.Equal(bytes.Join(stream.chunks, nil), item.want) {
+			t.Fatalf("GetBlob(%s) payload mismatch", item.sha)
+		}
+	}
+	if got := countingBackend.packGetCount.Load() - packGetsBefore; got != 0 {
+		t.Fatalf("backend pack GetObject calls = %d, want 0", got)
+	}
+
+	backend.failPackPut.Store(false)
+	volume2.stagingMu.Lock()
+	for _, info := range volume2.packs {
+		if info != nil && info.retryWake != nil {
+			select {
+			case info.retryWake <- struct{}{}:
+			default:
+			}
+		}
+	}
+	volume2.stagingMu.Unlock()
+	waitForLocalUploadsComplete(t, volume2)
+	if packCount := countVolumePacksInBackend(t, ctx, baseBackend, volumeID); packCount != 1 {
+		t.Fatalf("backend pack count = %d, want 1", packCount)
+	}
+}
+
+func TestOpenLocalPackPromotion_RecordsOpenedToSealedRange(t *testing.T) {
+	ctx := t.Context()
+	const volumeID = "vol-open-pack-promote-range"
+	openedAt := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	writeTime, sealedAt := openedAt.Add(3*time.Second), openedAt.Add(10*time.Second)
+
+	backend := NewMemoryBackend()
+	server := NewTestServer(t, backend, WithServerClock(&testClock{now: openedAt}))
+	defer func() {
+		if closeErr := server.Close(); closeErr != nil {
+			t.Errorf("server.Close: %v", closeErr)
+		}
+	}()
+	volume := createLocalDurabilityVolume(t, ctx, server, volumeID)
+
+	volume.stagingMu.Lock()
+	volume.nextPackID++
+	packID := volume.nextPackID
+	packPath := volume.scratchPackPath(packID)
+	openKey := "local/" + volumeID + "/" + filepath.Base(packPath)
+	pack, err := blob.NewIncrementalPack(ctx, packPath, 4)
+	if err != nil {
+		volume.stagingMu.Unlock()
+		t.Fatalf("NewIncrementalPack: %v", err)
+	}
+	volume.packs[packID] = &packInfo{pack: pack, state: packNotStarted, openKey: openKey, openedAt: openedAt}
+	volume.blobStore.RegisterOpenLocalPack(openKey, pack)
+	payload := []byte("open-pack-range-promoted-payload")
+	entry, err := pack.Append(ctx, payload)
+	if err != nil {
+		volume.stagingMu.Unlock()
+		t.Fatalf("Append: %v", err)
+	}
+	volume.blobStore.RegisterOpenPackEntry(openKey, entry)
+	volume.stagingMu.Unlock()
+
+	stream := &testGetBlobServer{ctx: ctx}
+	if err := server.GetBlob(&pb.GetBlobRequest{VolumeId: volumeID, Sha256: entry.SHA256Hex(), PackTimeUnixNano: writeTime.UnixNano()}, stream); err != nil {
+		t.Fatalf("GetBlob while open: %v", err)
+	}
+	if !bytes.Equal(bytes.Join(stream.chunks, nil), payload) {
+		t.Fatal("GetBlob while open payload mismatch")
+	}
+
+	volume.stagingMu.Lock()
+	if err := pack.Seal(ctx); err != nil {
+		volume.stagingMu.Unlock()
+		t.Fatalf("Seal: %v", err)
+	}
+	volume.packs[packID].sealedAt = sealedAt
+	volume.stagingMu.Unlock()
+	if err := volume.persistLocalPack(ctx, packID); err != nil {
+		t.Fatalf("persistLocalPack: %v", err)
+	}
+
+	volume.stagingMu.Lock()
+	sealedKey, remainingOpenKey := volume.packs[packID].key, volume.packs[packID].openKey
+	volume.startPackUploadLocked(packID, pb.BlobDurability_BLOB_DURABILITY_LOCAL)
+	volume.stagingMu.Unlock()
+	if remainingOpenKey != "" {
+		t.Fatalf("info.openKey = %q, want empty", remainingOpenKey)
+	}
+	first, last, _, ok := blob.ParsePackFileName(filepath.Base(sealedKey))
+	if !ok || first != openedAt.UnixNano() || last != sealedAt.UnixNano() {
+		t.Fatalf("promoted key %q range = [%d, %d] (ok=%v), want [%d, %d]", sealedKey, first, last, ok, openedAt.UnixNano(), sealedAt.UnixNano())
+	}
+
+	waitForLocalUploadsComplete(t, volume)
+	coldStream, err := blob.NewStore(backend, blob.DefaultLargeBlobThreshold).GetBlobByPackTime(ctx, volumeID, entry.SHA256Hex(), writeTime.UnixNano())
+	if err != nil {
+		t.Fatalf("coldStore.GetBlobByPackTime: %v", err)
+	}
+	got, readErr := io.ReadAll(coldStream)
+	if closeErr := coldStream.Close(); readErr != nil || closeErr != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("coldStore read mismatch: read=%v close=%v", readErr, closeErr)
+	}
+}
