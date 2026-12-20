@@ -4148,8 +4148,9 @@ func testPushDirtyChunksToStagingDrainAndRetryOnInitialENOSPC(t *testing.T, gate
 	if err != nil {
 		t.Fatalf("pushDirtyChunksToStaging failed on initial ENOSPC drain-and-retry: %v", err)
 	}
-	if epoch == 0 || len(runs) == 0 || len(gens) == 0 {
-		t.Fatalf("expected non-empty push result, got epoch=%d, runs=%v, gens=%v", epoch, runs, gens)
+	wantEpochZero := gatePackPut
+	if (wantEpochZero && epoch != 0) || (!wantEpochZero && epoch == 0) || len(runs) == 0 || len(gens) == 0 {
+		t.Fatalf("unexpected push result: epoch=%d (wantZero=%v), runs=%v, gens=%v", epoch, wantEpochZero, runs, gens)
 	}
 
 	// 4. Verify Fsync on File B succeeds

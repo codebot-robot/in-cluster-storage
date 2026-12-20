@@ -1480,19 +1480,22 @@ func (s *Server) ReadFile(ctx context.Context, req *pb.ReadFileRequest) (*pb.Rea
 func (s *Server) WriteFile(ctx context.Context, req *pb.WriteFileRequest) (*pb.WriteFileResponse, error) {
 	return withVolume(ctx, s, req.GetVolumeId(),
 		func(volume *Volume) (*pb.WriteFileResponse, error) {
-			bytesWritten, newSize, modTime, stagingEpoch, err := volume.WriteFileWithEpoch(ctx, req.GetInode(), req.GetOffset(), req.GetData(), req.GetWriteMode())
+			bytesWritten, newSize, modTime, stagingEpoch, streamPos, err := volume.writeFileWithEpochAndPosition(ctx, req.GetInode(), req.GetOffset(), req.GetData(), req.GetWriteMode())
 			if err != nil {
 				if rpcErr := checkRPCErr(err); rpcErr != nil {
 					return nil, rpcErr
 				}
 				return &pb.WriteFileResponse{Error: volErrToSyscall(err)}, nil
 			}
+			if streamPos == 0 {
+				streamPos = volume.Position()
+			}
 			return &pb.WriteFileResponse{
 				BytesWritten:   bytesWritten,
 				NewSize:        newSize,
 				ModTime:        timestamppb.New(modTime),
 				StagingEpoch:   stagingEpoch,
-				StreamPosition: volume.Position(),
+				StreamPosition: streamPos,
 			}, nil
 		})
 }
@@ -3026,7 +3029,7 @@ func (s *Server) triggerStagedVolumesSync() {
 
 	stagedVolumes := make([]volumeStagedBytes, 0, len(volumes))
 	for _, volume := range volumes {
-		stagedBytes := volume.StagedBytes()
+		stagedBytes := volume.drainableStagingBytes()
 		if stagedBytes > 0 {
 			stagedVolumes = append(stagedVolumes, volumeStagedBytes{
 				volume:      volume,
