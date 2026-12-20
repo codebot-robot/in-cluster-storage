@@ -189,14 +189,16 @@ func TestAggregatedSegmentGCWhenCovered(t *testing.T) {
 		t.Fatalf("expected aggregated segment %s to be deleted after both streams sealed, but still present", segPath)
 	}
 
-	// srv.flushedSegments must no longer include segPath
-	srv.mu.RLock()
-	for _, s := range srv.flushedSegments {
-		if s == segPath {
-			t.Fatalf("expected %s removed from srv.flushedSegments", segPath)
+	// srv.localStore must no longer track or retain segPath on disk.
+	segmentName := filepath.Base(segPath)
+	for _, segment := range srv.localStore.Segments() {
+		if filepath.Base(segment.Path) == segmentName {
+			t.Fatalf("expected %s removed from srv.localStore", segmentName)
 		}
 	}
-	srv.mu.RUnlock()
+	if _, err := os.Stat(filepath.Join(dataDir, "segments", segmentName)); !os.IsNotExist(err) {
+		t.Fatalf("expected local segment file %s to be deleted, stat err = %v", segmentName, err)
+	}
 }
 
 // TestTailHistoryAcrossTiersAndLocalEviction tests replaying a stream whose history

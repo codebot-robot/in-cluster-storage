@@ -340,7 +340,7 @@ type Server struct {
 	// incomingChan buffers incoming append items from client sessions for group commit batching.
 	incomingChan chan incomingItem
 
-	// mu guards global log sequencing, flushed segment tracking, and active stream state mappings.
+	// mu guards global log sequencing, flushed position tracking, and active stream state mappings.
 	mu sync.RWMutex
 
 	// lastPosition is the highest global position assigned to any committed log record. Guarded by mu.
@@ -348,9 +348,6 @@ type Server struct {
 
 	// lastFlushedPosition is the highest global position successfully flushed to object storage. Guarded by mu.
 	lastFlushedPosition uint64
-
-	// flushedSegments lists segment object paths successfully uploaded to object storage. Guarded by mu.
-	flushedSegments []string
 
 	// streams maps stream ID strings to active streamState instances. Guarded by mu.
 	streams map[string]*streamState
@@ -457,10 +454,8 @@ func NewServer(ctx context.Context, cfg ServerConfig) (server *Server, err error
 		return nil, fmt.Errorf("failed to list segments from backend: %w", err)
 	}
 
-	discoveredSegments := make([]string, len(listedSegments))
 	listedSet := make(map[string]struct{}, len(listedSegments))
-	for i, segment := range listedSegments {
-		discoveredSegments[i] = segment.key
+	for _, segment := range listedSegments {
 		listedSet[segment.key] = struct{}{}
 	}
 
@@ -568,7 +563,7 @@ func NewServer(ctx context.Context, cfg ServerConfig) (server *Server, err error
 		"nextPosition", nextPosition,
 		"lastFlushedPosition", lastFlushedPosition,
 		"localMaxPosition", localMaxPosition,
-		"segments", len(discoveredSegments),
+		"segments", len(listedSegments),
 		"streams", len(witnessWatermarks),
 	)
 
@@ -582,7 +577,6 @@ func NewServer(ctx context.Context, cfg ServerConfig) (server *Server, err error
 		holderStore:         holderStore,
 		lastPosition:        localMaxPosition,
 		lastFlushedPosition: lastFlushedPosition,
-		flushedSegments:     discoveredSegments,
 		streams:             make(map[string]*streamState),
 		streamStore:         streamStore,
 		localStore:          localStore,
@@ -2043,9 +2037,8 @@ func (s *Server) doFlush(ctx context.Context, seg wal.SegmentMeta, trigger flush
 		return fmt.Errorf("failed to upload segment %s: %w", segPath, err)
 	}
 
-	// 3. Update flushed segments list and stream watermarks
+	// 3. Update flushed position and stream watermarks
 	s.mu.Lock()
-	s.flushedSegments = append(s.flushedSegments, segPath)
 	if lastPos > s.lastFlushedPosition {
 		s.lastFlushedPosition = lastPos
 	}
@@ -2076,11 +2069,13 @@ func (s *Server) doFlush(ctx context.Context, seg wal.SegmentMeta, trigger flush
 	return nil
 }
 
-// Tail streams merged records in position order from object storage, local disk, and live incoming commits.
+var errStopTailScan = errors.New("stop tail scan")
+
+// Tail streams records in order.
 // When stream_id is set in req, Tail delegates directly to tailPerStream, streaming only that stream's
 // records from per-stream files.
 // When stream_id is unset, Tail serves as an unfiltered, position-ordered tooling and debug path
-// streaming across all aggregated segments.
+// streaming across local aggregated segment files and live incoming commits.
 func (s *Server) Tail(req *pb.TailRequest, stream pb.WalBuffer_TailServer) error {
 	ctx := stream.Context()
 
@@ -2110,13 +2105,13 @@ func (s *Server) Tail(req *pb.TailRequest, stream pb.WalBuffer_TailServer) error
 	currentPos := fromPos
 	firstSent := false
 
-	sendRecord := func(rec *wal.LogRecord) error {
-		resp := &pb.TailResponse{Record: rec.ToProto()}
+	sendRecord := func(record *wal.LogRecord) error {
+		response := &pb.TailResponse{Record: record.ToProto()}
 		if !firstSent {
-			resp.ResumedFrom = fromPos
+			response.ResumedFrom = fromPos
 			firstSent = true
 		}
-		return stream.Send(resp)
+		return stream.Send(response)
 	}
 
 	waitChan := make(chan struct{}, 10)
@@ -2130,75 +2125,41 @@ func (s *Server) Tail(req *pb.TailRequest, stream pb.WalBuffer_TailServer) error
 	}()
 
 	for {
-		// 1. Snapshot flushed segments and lastPosition under s.mu.RLock
+		// 1. Snapshot lastPosition under s.mu.RLock
 		s.mu.RLock()
-		flushedLastPos := s.lastFlushedPosition
-		segments := make([]string, len(s.flushedSegments))
-		copy(segments, s.flushedSegments)
-		serverLastPos := s.lastPosition
+		serverLastPosition := s.lastPosition
 		s.mu.RUnlock()
 
-		// 2. Read flushed segments from object storage if currentPos <= flushedLastPos
-		if currentPos <= flushedLastPos {
-			for _, segPath := range segments {
-				_, segLast, err := wal.ParseSegmentPath(segPath)
-				if err != nil {
-					continue
+		// 2. Read committed records from local LogSegmentStore up to serverLastPosition
+		if currentPos <= serverLastPosition {
+			err := s.localStore.ReadFrom(currentPos, func(record *wal.LogRecord) error {
+				if record.Position > serverLastPosition {
+					return errStopTailScan
 				}
-				if segLast < currentPos {
-					continue
-				}
-
-				records, err := ReadSegmentFromBackend(ctx, s.backend, segPath)
-				if err != nil {
-					klog.Warningf("Tail failed to read segment %s: %v", segPath, err)
-					return fmt.Errorf("failed to read flushed segment %s: %w", segPath, err)
-				}
-
-				for _, rec := range records {
-					if rec.Position >= currentPos {
-						if err := sendRecord(rec); err != nil {
-							return err
-						}
-						currentPos = rec.Position + 1
-					}
-				}
-			}
-		}
-
-		// 3. Read committed unflushed records from local LogSegmentStore
-		if currentPos <= serverLastPos {
-			err := s.localStore.ReadFrom(currentPos, func(rec *wal.LogRecord) error {
-				if rec.Position >= currentPos {
-					if err := sendRecord(rec); err != nil {
+				if record.Position >= currentPos {
+					if err := sendRecord(record); err != nil {
 						return err
 					}
-					currentPos = rec.Position + 1
+					currentPos = record.Position + 1
 				}
 				return nil
 			})
-			if err != nil {
+			if err != nil && !errors.Is(err, errStopTailScan) {
 				return err
 			}
 		}
 
-		// 4. Re-snapshot to check if a flush moved records from local disk to object storage
+		// 3. Re-snapshot to check if new records committed while reading
 		s.mu.RLock()
-		latestFlushedLastPos := s.lastFlushedPosition
-		latestServerLastPos := s.lastPosition
+		latestServerLastPosition := s.lastPosition
 		s.mu.RUnlock()
 
-		if currentPos <= latestFlushedLastPos {
-			// Flushed position advanced past currentPos; continue from object storage without blocking
+		if latestServerLastPosition > serverLastPosition && currentPos <= latestServerLastPosition {
+			// New records committed locally; continue reading without blocking
 			continue
 		}
 
-		if currentPos <= latestServerLastPos {
-			// New records committed locally; continue from local store without blocking
-			continue
-		}
-
-		// 5. Block on new commits, cancellation, or shutdown
+		// 4. Block on new commits, cancellation, or shutdown
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -2212,7 +2173,9 @@ func (s *Server) Tail(req *pb.TailRequest, stream pb.WalBuffer_TailServer) error
 func (s *Server) startupGCSegments(ctx context.Context) {
 	ctx, span := scoped.StartSpan(ctx, spanStartupGCSegments)
 	checked, deleted, err := s.streamStore.checkSegmentGC(ctx)
-	s.finishAggregatedSegmentGC(deleted, err)
+	if err != nil {
+		scoped.Log(ctx).Error(err, "aggregated segment GC failed")
+	}
 	span.SetAttributes(
 		attribute.Int64(attributeGCSegmentsChecked, int64(checked)),
 		attribute.Int64(attributeGCSegmentsDeleted, int64(len(deleted))),
@@ -2221,30 +2184,9 @@ func (s *Server) startupGCSegments(ctx context.Context) {
 }
 
 func (s *Server) checkAggregatedSegmentGC(ctx context.Context) {
-	deleted, err := s.streamStore.CheckSegmentGC(ctx)
-	s.finishAggregatedSegmentGC(deleted, err)
-}
-
-func (s *Server) finishAggregatedSegmentGC(deleted []string, err error) {
-	if err != nil {
-		klog.Warningf("Aggregated segment GC error: %v", err)
+	if _, err := s.streamStore.CheckSegmentGC(ctx); err != nil {
+		scoped.Log(ctx).Error(err, "aggregated segment GC failed")
 	}
-	if len(deleted) == 0 {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	deletedMap := make(map[string]bool)
-	for _, d := range deleted {
-		deletedMap[d] = true
-	}
-	var remaining []string
-	for _, seg := range s.flushedSegments {
-		if !deletedMap[seg] {
-			remaining = append(remaining, seg)
-		}
-	}
-	s.flushedSegments = remaining
 }
 
 // SealStreams flushes, seals, and uploads all active streams with records.
