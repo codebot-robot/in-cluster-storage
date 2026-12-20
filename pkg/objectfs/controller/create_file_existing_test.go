@@ -173,3 +173,57 @@ func TestCreateFile_ExistingRegularFile_Truncate(t *testing.T) {
 		t.Fatalf("expected empty content after truncate, got %d bytes", len(readResp.GetData()))
 	}
 }
+
+func TestCreateFile_ExistingRegularFile_TruncateDrainsStagedChunks(t *testing.T) {
+	ctx := t.Context()
+	const volumeID = "test-create-existing-trunc-staged"
+	server, volume, originalInode, _ := setupExistingRegularFile(t, volumeID)
+
+	stagedPayload := bytes.Repeat([]byte("STAGED!!"), 1024)
+	written, err := server.WriteFile(ctx, &pb.WriteFileRequest{
+		VolumeId:  volumeID,
+		Inode:     originalInode,
+		Offset:    0,
+		Data:      stagedPayload,
+		WriteMode: pb.WriteMode_FSYNC,
+	})
+	if err != nil || written.GetError() != 0 {
+		t.Fatalf("WriteFile: err=%v errno=%d", err, written.GetError())
+	}
+	if volume.StagedBytes() == 0 {
+		t.Fatal("expected non-zero staged bytes before CreateFile(Truncate: true)")
+	}
+
+	response, err := server.CreateFile(ctx, &pb.CreateFileRequest{
+		VolumeId:    volumeID,
+		ParentInode: 1,
+		Name:        "f",
+		Mode:        0644,
+		Truncate:    true,
+	})
+	if err != nil || response.GetError() != 0 {
+		t.Fatalf("truncate CreateFile on staged file: err=%v errno=%d", err, response.GetError())
+	}
+	if response.GetAttr().GetInode().GetSize() != 0 || volume.StagedBytes() != 0 {
+		t.Fatalf("after truncate: size=%d stagedBytes=%d, want 0 and 0",
+			response.GetAttr().GetInode().GetSize(), volume.StagedBytes())
+	}
+
+	// A subsequent whole-volume Fsync must not resurrect pre-truncate staged chunks.
+	synced, err := server.Fsync(ctx, &pb.FsyncRequest{VolumeId: volumeID, Inode: 1, Blocking: true})
+	if err != nil || synced.GetError() != 0 {
+		t.Fatalf("Fsync: err=%v errno=%d", err, synced.GetError())
+	}
+	readResponse, err := server.ReadFile(ctx, &pb.ReadFileRequest{
+		VolumeId: volumeID,
+		Inode:    originalInode,
+		Offset:   0,
+		Size:     8192,
+	})
+	if err != nil || readResponse.GetError() != 0 {
+		t.Fatalf("ReadFile: err=%v errno=%d", err, readResponse.GetError())
+	}
+	if len(readResponse.GetData()) != 0 {
+		t.Fatalf("expected empty content after Fsync, got %d bytes", len(readResponse.GetData()))
+	}
+}

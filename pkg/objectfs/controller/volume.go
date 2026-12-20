@@ -4480,7 +4480,64 @@ func (v *Volume) Mkdir(ctx context.Context, request *pb.MkdirRequest) (*pb.Entry
 	return attr, nil
 }
 
+type pendingInodeDataError struct {
+	inodeID uint64
+}
+
+func (e pendingInodeDataError) Error() string {
+	return errPendingInodeData.Error()
+}
+
+func (e pendingInodeDataError) Unwrap() error {
+	return errPendingInodeData
+}
+
+func (v *Volume) completePendingInodeOperation(operation *pendingOperation) {
+	if operation == nil {
+		return
+	}
+	v.stagingMu.Lock()
+	v.pending.completeLocked(operation)
+	v.stagingMu.Unlock()
+}
+
 func (v *Volume) CreateFile(ctx context.Context, request *pb.CreateFileRequest) (*pb.EntryAttr, error) {
+	if len(request.GetName()) > MaxNameLength {
+		return nil, fmt.Errorf("file name %q exceeds maximum length: %w", request.GetName(), syscall.ENAMETOOLONG)
+	}
+
+	var operation *pendingOperation
+	defer func() {
+		v.completePendingInodeOperation(operation)
+	}()
+
+	for {
+		attr, waitFn, err := v.createFileAttempt(ctx, request)
+		var pendingError pendingInodeDataError
+		if errors.As(err, &pendingError) {
+			v.completePendingInodeOperation(operation)
+			operation = nil
+			operation, err = v.beginPendingInodeOperation(ctx, pendingError.inodeID)
+			if err != nil {
+				return nil, err
+			}
+			continue
+		}
+		v.completePendingInodeOperation(operation)
+		operation = nil
+		if err != nil {
+			return nil, err
+		}
+		if waitFn != nil {
+			if err := waitFn(ctx); err != nil {
+				return nil, err
+			}
+		}
+		return attr, nil
+	}
+}
+
+func (v *Volume) createFileAttempt(ctx context.Context, request *pb.CreateFileRequest) (*pb.EntryAttr, func(context.Context) error, error) {
 	parentInodeID := request.GetParentInode()
 	name := request.GetName()
 	mode := request.GetMode()
@@ -4492,356 +4549,347 @@ func (v *Volume) CreateFile(ctx context.Context, request *pb.CreateFileRequest) 
 	exclusive := request.GetExclusive()
 	truncate := request.GetTruncate()
 
-	if len(name) > MaxNameLength {
-		return nil, fmt.Errorf("file name %q exceeds maximum length: %w", name, syscall.ENAMETOOLONG)
+	if err := v.rejectMutation(); err != nil {
+		return nil, nil, err
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	tx := v.beginTxLocked("CreateFile")
+
+	if err := v.checkBackpressureLocked(ctx); err != nil {
+		return nil, nil, err
 	}
 
-	attr, waitFn, err := func() (*pb.EntryAttr, func(context.Context) error, error) {
-		if err := v.rejectMutation(); err != nil {
-			return nil, nil, err
+	parentInodeID = v.normalizeInodeID(parentInodeID)
+	if name == "" || name == "." || name == ".." {
+		return nil, nil, fmt.Errorf("invalid file name %q: %w", name, syscall.EINVAL)
+	}
+
+	parentInode, err := v.getOrLoadInodeLocked(ctx, tx, parentInodeID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !parentInode.Row.GetIsDir() {
+		return nil, nil, fmt.Errorf("parent inode %d is not a directory: %w", parentInodeID, syscall.ENOTDIR)
+	}
+
+	existingEntry, exists, err := v.getDirEntrySQLiteLocked(ctx, tx, parentInodeID, name)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	fileType := mode & syscall.S_IFMT
+	if fileType == 0 {
+		if (mode & 0777) == 0 {
+			mode |= 0644
 		}
-		v.mu.Lock()
-		defer v.mu.Unlock()
+		mode |= syscall.S_IFREG
+		fileType = syscall.S_IFREG
+	}
 
-		tx := v.beginTxLocked("CreateFile")
+	switch fileType {
+	case syscall.S_IFREG, syscall.S_IFIFO, syscall.S_IFSOCK, syscall.S_IFCHR, syscall.S_IFBLK:
+		// valid file types
+	default:
+		return nil, nil, fmt.Errorf("unsupported file type %o: %w", fileType, syscall.EINVAL)
+	}
 
-		if err := v.checkBackpressureLocked(ctx); err != nil {
-			return nil, nil, err
+	if (parentInode.Row.GetMode() & 02000) != 0 {
+		gid = parentInode.Row.GetGid()
+	}
+
+	now := time.Now()
+	var hashStr string
+	var dataCopy []byte
+	if fileType == syscall.S_IFREG {
+		if len(initialContent) > 0 {
+			h := sha256.Sum256(initialContent)
+			hashStr = fmt.Sprintf("%x", h)
 		}
+		dataCopy = make([]byte, len(initialContent))
+		copy(dataCopy, initialContent)
+	}
 
-		parentInodeID = v.normalizeInodeID(parentInodeID)
-		if name == "" || name == "." || name == ".." {
-			return nil, nil, fmt.Errorf("invalid file name %q: %w", name, syscall.EINVAL)
+	if exists {
+		if fileType != syscall.S_IFREG && dirEntryCreatedByRequest(existingEntry, requestID, fileType) {
+			attr, err := v.toEntryAttrLocked(ctx, tx, existingEntry.GetIno(), name)
+			return attr, v.makeMetadataWaitFn(v.lastCommitSeq.Load()), err
 		}
-
-		parentInode, err := v.getOrLoadInodeLocked(ctx, tx, parentInodeID)
+		childInode, err := v.getOrLoadInodeLocked(ctx, tx, existingEntry.GetIno())
 		if err != nil {
 			return nil, nil, err
 		}
-		if !parentInode.Row.GetIsDir() {
-			return nil, nil, fmt.Errorf("parent inode %d is not a directory: %w", parentInodeID, syscall.ENOTDIR)
+		if childInode.Row.GetIsDir() {
+			return nil, nil, fmt.Errorf("cannot overwrite directory with file: %w", syscall.EISDIR)
 		}
-
-		existingEntry, exists, err := v.getDirEntrySQLiteLocked(ctx, tx, parentInodeID, name)
-		if err != nil {
+		if fileType != syscall.S_IFREG || (childInode.Row.GetMode()&syscall.S_IFMT) != syscall.S_IFREG {
+			return nil, nil, fmt.Errorf("file %q already exists: %w", name, syscall.EEXIST)
+		}
+		if exclusive {
+			if dirEntryCreatedByRequest(existingEntry, requestID, syscall.S_IFREG) {
+				// Return the existing regular file untouched (same inode,
+				// no truncation, no mode change) when this is a repeat of
+				// the exclusive create that created the directory entry.
+				// Safe because the matching request_id proves this caller
+				// created the entry and missed the first reply; any writes
+				// since are preserved and we still wait for durability.
+				scoped.Log(ctx).V(2).Info("returning existing file for repeat exclusive CreateFile",
+					"volume", v.volumeID, "parentInode", parentInodeID, "name", name, "inode", childInode.Row.GetIno())
+				return v.toEntryAttr(childInode.Row, name, childInode.RedirectURL), v.makeMetadataWaitFn(v.lastCommitSeq.Load()), nil
+			}
+			return nil, nil, fmt.Errorf("file %q already exists: %w", name, syscall.EEXIST)
+		}
+		if !truncate {
+			return v.toEntryAttr(childInode.Row, name, childInode.RedirectURL), nil, nil
+		}
+		if err := v.checkPendingClear(childInode.Row.GetIno()); err != nil {
+			if errors.Is(err, errPendingInodeData) {
+				return nil, nil, pendingInodeDataError{inodeID: childInode.Row.GetIno()}
+			}
 			return nil, nil, err
 		}
-
-		fileType := mode & syscall.S_IFMT
-		if fileType == 0 {
-			if (mode & 0777) == 0 {
-				mode |= 0644
-			}
-			mode |= syscall.S_IFREG
-			fileType = syscall.S_IFREG
+		if childInode.Data != nil {
+			errutil.CloseAndLog(childInode.Data, "inode data")
+			childInode.Data = nil
 		}
 
-		switch fileType {
-		case syscall.S_IFREG, syscall.S_IFIFO, syscall.S_IFSOCK, syscall.S_IFCHR, syscall.S_IFBLK:
-			// valid file types
-		default:
-			return nil, nil, fmt.Errorf("unsupported file type %o: %w", fileType, syscall.EINVAL)
-		}
-
-		if (parentInode.Row.GetMode() & 02000) != 0 {
-			gid = parentInode.Row.GetGid()
-		}
-
-		now := time.Now()
-		var hashStr string
-		var dataCopy []byte
-		if fileType == syscall.S_IFREG {
-			if len(initialContent) > 0 {
-				h := sha256.Sum256(initialContent)
-				hashStr = fmt.Sprintf("%x", h)
-			}
-			dataCopy = make([]byte, len(initialContent))
-			copy(dataCopy, initialContent)
-		}
-
-		if exists {
-			if fileType != syscall.S_IFREG && dirEntryCreatedByRequest(existingEntry, requestID, fileType) {
-				attr, err := v.toEntryAttrLocked(ctx, tx, existingEntry.GetIno(), name)
-				return attr, v.makeMetadataWaitFn(v.lastCommitSeq.Load()), err
-			}
-			childInode, err := v.getOrLoadInodeLocked(ctx, tx, existingEntry.GetIno())
-			if err != nil {
-				return nil, nil, err
-			}
-			if childInode.Row.GetIsDir() {
-				return nil, nil, fmt.Errorf("cannot overwrite directory with file: %w", syscall.EISDIR)
-			}
-			if fileType != syscall.S_IFREG || (childInode.Row.GetMode()&syscall.S_IFMT) != syscall.S_IFREG {
-				return nil, nil, fmt.Errorf("file %q already exists: %w", name, syscall.EEXIST)
-			}
-			if exclusive {
-				if dirEntryCreatedByRequest(existingEntry, requestID, syscall.S_IFREG) {
-					// Return the existing regular file untouched (same inode,
-					// no truncation, no mode change) when this is a repeat of
-					// the exclusive create that created the directory entry.
-					// Safe because the matching request_id proves this caller
-					// created the entry and missed the first reply; any writes
-					// since are preserved and we still wait for durability.
-					scoped.Log(ctx).V(2).Info("returning existing file for repeat exclusive CreateFile",
-						"volume", v.volumeID, "parentInode", parentInodeID, "name", name, "inode", childInode.Row.GetIno())
-					return v.toEntryAttr(childInode.Row, name, childInode.RedirectURL), v.makeMetadataWaitFn(v.lastCommitSeq.Load()), nil
-				}
-				return nil, nil, fmt.Errorf("file %q already exists: %w", name, syscall.EEXIST)
-			}
-			if !truncate {
-				return v.toEntryAttr(childInode.Row, name, childInode.RedirectURL), nil, nil
-			}
-			if childInode.Data != nil {
-				errutil.CloseAndLog(childInode.Data, "inode data")
-				childInode.Data = nil
-			}
-
-			effectiveChunkSize := childInode.Row.GetChunkSize()
+		effectiveChunkSize := childInode.Row.GetChunkSize()
+		if effectiveChunkSize == 0 {
+			effectiveChunkSize = v.chunkSize
 			if effectiveChunkSize == 0 {
-				effectiveChunkSize = v.chunkSize
-				if effectiveChunkSize == 0 {
-					effectiveChunkSize = 64 * 1024
-				}
+				effectiveChunkSize = 64 * 1024
 			}
-
-			childInode.mutate(func(row *pb.Inode) {
-				row.Size = int64(len(dataCopy))
-				row.Mtime = timestamppb.New(now)
-				row.Ctime = timestamppb.New(now)
-				row.ChunkSize = effectiveChunkSize
-				row.ContentSha256 = hashStr
-				row.Sha256 = ""
-				if len(dataCopy) <= int(v.maxInlineLen) {
-					row.ManifestSha256 = ""
-				}
-			})
-
-			parentInode.mutate(func(row *pb.Inode) {
-				row.Mtime = timestamppb.New(now)
-				row.Ctime = timestamppb.New(now)
-			})
-
-			prefixBytes, pErr := sds.EncodeKeyPrefix(&pb.FileChunk{Ino: proto.Uint64(childInode.Row.GetIno())}, 1)
-			if pErr != nil {
-				return nil, nil, fmt.Errorf("failed to encode chunk prefix for inode %d: %w", childInode.Row.GetIno(), pErr)
-			}
-			chunkMsgs, err := v.scanSQLiteRowsLocked(ctx, tx, "objectfs.v1alpha1.FileChunk", prefixBytes)
-			if err != nil {
-				return nil, nil, fmt.Errorf("failed to scan chunk rows for inode %d: %w", childInode.Row.GetIno(), err)
-			}
-
-			if len(dataCopy) <= int(v.maxInlineLen) {
-				childInode.InlineData = append([]byte(nil), dataCopy...)
-				childInode.Chunks = nil
-				childInode.DirtyChunks = nil
-
-				for _, msg := range chunkMsgs {
-					c := msg.(*pb.FileChunk)
-					if _, err := tx.Delete(ctx, &pb.FileChunk{Ino: proto.Uint64(childInode.Row.GetIno()), Index: proto.Uint32(c.GetIndex())}); err != nil {
-						return nil, nil, fmt.Errorf("failed to delete old FileChunk: %w", err)
-					}
-				}
-				if len(dataCopy) > 0 {
-					if _, err := tx.Insert(ctx, &pb.FileChunk{Ino: proto.Uint64(childInode.Row.GetIno()), Index: proto.Uint32(0), InlineData: append([]byte(nil), dataCopy...)}); err != nil {
-						return nil, nil, fmt.Errorf("failed to log inline FileChunk: %w", err)
-					}
-				}
-			} else {
-				childInode.InlineData = nil
-				childInode.Chunks = make(map[uint32]CachedChunk)
-				childInode.DirtyChunks = nil
-
-				blobsMap := make(map[string]blob.ByteStream)
-				cs := int(effectiveChunkSize)
-				numChunks := (len(dataCopy) + cs - 1) / cs
-				for i := 0; i < numChunks; i++ {
-					start := i * cs
-					end := (i + 1) * cs
-					if end > len(dataCopy) {
-						end = len(dataCopy)
-					}
-					cBytes := make([]byte, end-start)
-					copy(cBytes, dataCopy[start:end])
-					cSha := fmt.Sprintf("%x", sha256.Sum256(cBytes))
-					childInode.Chunks[uint32(i)] = CachedChunk{Sha256: cSha}
-					blobsMap[cSha] = blob.NewByteStreamFromBytes(cBytes)
-				}
-
-				packTimeUnixNano, err := v.putBlobs(ctx, blobsMap)
-				if err != nil {
-					return nil, nil, fmt.Errorf("failed to upload blobs: %w", err)
-				}
-
-				for _, msg := range chunkMsgs {
-					c := msg.(*pb.FileChunk)
-					if _, stillPresent := childInode.Chunks[c.GetIndex()]; !stillPresent {
-						if _, err := tx.Delete(ctx, &pb.FileChunk{Ino: proto.Uint64(childInode.Row.GetIno()), Index: proto.Uint32(c.GetIndex())}); err != nil {
-							return nil, nil, fmt.Errorf("failed to delete old FileChunk: %w", err)
-						}
-					}
-				}
-				for i, chunk := range childInode.Chunks {
-					if _, err := tx.Insert(ctx, &pb.FileChunk{
-						Ino:              proto.Uint64(childInode.Row.GetIno()),
-						Index:            proto.Uint32(i),
-						Sha256:           chunk.Sha256,
-						PackTimeUnixNano: packTimeUnixNano,
-					}); err != nil {
-						return nil, nil, fmt.Errorf("failed to log FileChunk: %w", err)
-					}
-				}
-			}
-
-			if _, err := tx.Update(ctx, childInode.Row); err != nil {
-				return nil, nil, fmt.Errorf("failed to log child inode update: %w", err)
-			}
-			if _, err := tx.Update(ctx, parentInode.Row); err != nil {
-				return nil, nil, fmt.Errorf("failed to log parent inode update: %w", err)
-			}
-
-			commitSeq, err := v.commitTxLocked(ctx, tx)
-			if err != nil {
-				return nil, nil, fmt.Errorf("failed to commit overwrite file transaction: %w", err)
-			}
-
-			waitFn := v.makeMetadataWaitFn(commitSeq)
-
-			attr := v.toEntryAttr(childInode.Row, name, childInode.RedirectURL)
-			v.broadcaster.Broadcast(v.volumeID, &pb.WatchVolumeResponse{
-				EventType:      pb.WatchEventType_EVENT_MODIFIED,
-				Attr:           attr,
-				Inode:          childInode.Row.GetIno(),
-				ParentInode:    parentInodeID,
-				Name:           name,
-				StreamPosition: commitSeq,
-			})
-			return attr, waitFn, nil
 		}
 
-		childInodeID := v.allocInode(tx)
+		childInode.mutate(func(row *pb.Inode) {
+			row.Size = int64(len(dataCopy))
+			row.Mtime = timestamppb.New(now)
+			row.Ctime = timestamppb.New(now)
+			row.ChunkSize = effectiveChunkSize
+			row.ContentSha256 = hashStr
+			row.Sha256 = ""
+			if len(dataCopy) <= int(v.maxInlineLen) {
+				row.ManifestSha256 = ""
+			}
+		})
 
 		parentInode.mutate(func(row *pb.Inode) {
 			row.Mtime = timestamppb.New(now)
 			row.Ctime = timestamppb.New(now)
 		})
 
-		effectiveChunkSize := v.chunkSize
-		if effectiveChunkSize == 0 {
-			effectiveChunkSize = 64 * 1024
+		prefixBytes, pErr := sds.EncodeKeyPrefix(&pb.FileChunk{Ino: proto.Uint64(childInode.Row.GetIno())}, 1)
+		if pErr != nil {
+			return nil, nil, fmt.Errorf("failed to encode chunk prefix for inode %d: %w", childInode.Row.GetIno(), pErr)
+		}
+		chunkMsgs, err := v.scanSQLiteRowsLocked(ctx, tx, "objectfs.v1alpha1.FileChunk", prefixBytes)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to scan chunk rows for inode %d: %w", childInode.Row.GetIno(), err)
 		}
 
-		childInode := &CachedInode{
-			Row: &pb.Inode{
-				Ino:           proto.Uint64(childInodeID),
-				Mode:          mode,
-				Size:          int64(len(dataCopy)),
-				Mtime:         timestamppb.New(now),
-				Atime:         timestamppb.New(now),
-				Ctime:         timestamppb.New(now),
-				Uid:           uid,
-				Gid:           gid,
-				IsDir:         false,
-				Nlink:         1,
-				ChunkSize:     effectiveChunkSize,
-				Rdev:          rdev,
-				ContentSha256: hashStr,
-				XattrCount:    proto.Uint32(0),
-			},
-		}
+		if len(dataCopy) <= int(v.maxInlineLen) {
+			childInode.InlineData = append([]byte(nil), dataCopy...)
+			childInode.Chunks = nil
+			childInode.DirtyChunks = nil
 
-		if fileType == syscall.S_IFREG {
-			if len(dataCopy) <= int(v.maxInlineLen) {
-				childInode.InlineData = append([]byte(nil), dataCopy...)
+			for _, msg := range chunkMsgs {
+				c := msg.(*pb.FileChunk)
+				if _, err := tx.Delete(ctx, &pb.FileChunk{Ino: proto.Uint64(childInode.Row.GetIno()), Index: proto.Uint32(c.GetIndex())}); err != nil {
+					return nil, nil, fmt.Errorf("failed to delete old FileChunk: %w", err)
+				}
+			}
+			if len(dataCopy) > 0 {
+				if _, err := tx.Insert(ctx, &pb.FileChunk{Ino: proto.Uint64(childInode.Row.GetIno()), Index: proto.Uint32(0), InlineData: append([]byte(nil), dataCopy...)}); err != nil {
+					return nil, nil, fmt.Errorf("failed to log inline FileChunk: %w", err)
+				}
+			}
+		} else {
+			childInode.InlineData = nil
+			childInode.Chunks = make(map[uint32]CachedChunk)
+			childInode.DirtyChunks = nil
 
-				if len(dataCopy) > 0 {
-					if _, err := tx.Insert(ctx, &pb.FileChunk{Ino: proto.Uint64(childInodeID), Index: proto.Uint32(0), InlineData: append([]byte(nil), dataCopy...)}); err != nil {
-						return nil, nil, fmt.Errorf("failed to log inline FileChunk: %w", err)
+			blobsMap := make(map[string]blob.ByteStream)
+			cs := int(effectiveChunkSize)
+			numChunks := (len(dataCopy) + cs - 1) / cs
+			for i := 0; i < numChunks; i++ {
+				start := i * cs
+				end := (i + 1) * cs
+				if end > len(dataCopy) {
+					end = len(dataCopy)
+				}
+				cBytes := make([]byte, end-start)
+				copy(cBytes, dataCopy[start:end])
+				cSha := fmt.Sprintf("%x", sha256.Sum256(cBytes))
+				childInode.Chunks[uint32(i)] = CachedChunk{Sha256: cSha}
+				blobsMap[cSha] = blob.NewByteStreamFromBytes(cBytes)
+			}
+
+			packTimeUnixNano, err := v.putBlobs(ctx, blobsMap)
+			if err != nil {
+				return nil, nil, fmt.Errorf("failed to upload blobs: %w", err)
+			}
+
+			for _, msg := range chunkMsgs {
+				c := msg.(*pb.FileChunk)
+				if _, stillPresent := childInode.Chunks[c.GetIndex()]; !stillPresent {
+					if _, err := tx.Delete(ctx, &pb.FileChunk{Ino: proto.Uint64(childInode.Row.GetIno()), Index: proto.Uint32(c.GetIndex())}); err != nil {
+						return nil, nil, fmt.Errorf("failed to delete old FileChunk: %w", err)
 					}
 				}
-			} else {
-				childInode.Chunks = make(map[uint32]CachedChunk)
-
-				blobsMap := make(map[string]blob.ByteStream)
-				cs := int(effectiveChunkSize)
-				numChunks := (len(dataCopy) + cs - 1) / cs
-				for i := 0; i < numChunks; i++ {
-					start := i * cs
-					end := (i + 1) * cs
-					if end > len(dataCopy) {
-						end = len(dataCopy)
-					}
-					cBytes := make([]byte, end-start)
-					copy(cBytes, dataCopy[start:end])
-					cSha := fmt.Sprintf("%x", sha256.Sum256(cBytes))
-					childInode.Chunks[uint32(i)] = CachedChunk{Sha256: cSha}
-					blobsMap[cSha] = blob.NewByteStreamFromBytes(cBytes)
-				}
-
-				packTimeUnixNano, err := v.putBlobs(ctx, blobsMap)
-				if err != nil {
-					return nil, nil, fmt.Errorf("failed to upload blobs: %w", err)
-				}
-
-				for i, chunk := range childInode.Chunks {
-					if _, err := tx.Insert(ctx, &pb.FileChunk{
-						Ino:              proto.Uint64(childInodeID),
-						Index:            proto.Uint32(i),
-						Sha256:           chunk.Sha256,
-						PackTimeUnixNano: packTimeUnixNano,
-					}); err != nil {
-						return nil, nil, fmt.Errorf("failed to log FileChunk: %w", err)
-					}
+			}
+			for i, chunk := range childInode.Chunks {
+				if _, err := tx.Insert(ctx, &pb.FileChunk{
+					Ino:              proto.Uint64(childInode.Row.GetIno()),
+					Index:            proto.Uint32(i),
+					Sha256:           chunk.Sha256,
+					PackTimeUnixNano: packTimeUnixNano,
+				}); err != nil {
+					return nil, nil, fmt.Errorf("failed to log FileChunk: %w", err)
 				}
 			}
 		}
 
-		if _, err := tx.Insert(ctx, childInode.Row); err != nil {
-			return nil, nil, fmt.Errorf("failed to log child inode creation: %w", err)
+		if _, err := tx.Update(ctx, childInode.Row); err != nil {
+			return nil, nil, fmt.Errorf("failed to log child inode update: %w", err)
 		}
-
-		dirEntryMsg := &pb.DirEntry{
-			ParentIno: proto.Uint64(parentInodeID),
-			Name:      proto.String(name),
-			Ino:       childInodeID,
-			IsDir:     false,
-			Mode:      mode,
-			RequestId: requestID,
-		}
-		if _, err := tx.Insert(ctx, dirEntryMsg); err != nil {
-			return nil, nil, fmt.Errorf("failed to log directory entry: %w", err)
-		}
-
 		if _, err := tx.Update(ctx, parentInode.Row); err != nil {
 			return nil, nil, fmt.Errorf("failed to log parent inode update: %w", err)
 		}
+
 		commitSeq, err := v.commitTxLocked(ctx, tx)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to commit create file transaction: %w", err)
+			return nil, nil, fmt.Errorf("failed to commit overwrite file transaction: %w", err)
 		}
 
 		waitFn := v.makeMetadataWaitFn(commitSeq)
 
-		attr := v.toEntryAttr(childInode.Row, name, "")
+		attr := v.toEntryAttr(childInode.Row, name, childInode.RedirectURL)
 		v.broadcaster.Broadcast(v.volumeID, &pb.WatchVolumeResponse{
-			EventType:      pb.WatchEventType_EVENT_CREATED,
+			EventType:      pb.WatchEventType_EVENT_MODIFIED,
 			Attr:           attr,
-			Inode:          childInodeID,
+			Inode:          childInode.Row.GetIno(),
 			ParentInode:    parentInodeID,
 			Name:           name,
 			StreamPosition: commitSeq,
 		})
-
 		return attr, waitFn, nil
-	}()
-	if err != nil {
-		return nil, err
 	}
-	if waitFn != nil {
-		if err := waitFn(ctx); err != nil {
-			return nil, err
+
+	childInodeID := v.allocInode(tx)
+
+	parentInode.mutate(func(row *pb.Inode) {
+		row.Mtime = timestamppb.New(now)
+		row.Ctime = timestamppb.New(now)
+	})
+
+	effectiveChunkSize := v.chunkSize
+	if effectiveChunkSize == 0 {
+		effectiveChunkSize = 64 * 1024
+	}
+
+	childInode := &CachedInode{
+		Row: &pb.Inode{
+			Ino:           proto.Uint64(childInodeID),
+			Mode:          mode,
+			Size:          int64(len(dataCopy)),
+			Mtime:         timestamppb.New(now),
+			Atime:         timestamppb.New(now),
+			Ctime:         timestamppb.New(now),
+			Uid:           uid,
+			Gid:           gid,
+			IsDir:         false,
+			Nlink:         1,
+			ChunkSize:     effectiveChunkSize,
+			Rdev:          rdev,
+			ContentSha256: hashStr,
+			XattrCount:    proto.Uint32(0),
+		},
+	}
+
+	if fileType == syscall.S_IFREG {
+		if len(dataCopy) <= int(v.maxInlineLen) {
+			childInode.InlineData = append([]byte(nil), dataCopy...)
+
+			if len(dataCopy) > 0 {
+				if _, err := tx.Insert(ctx, &pb.FileChunk{Ino: proto.Uint64(childInodeID), Index: proto.Uint32(0), InlineData: append([]byte(nil), dataCopy...)}); err != nil {
+					return nil, nil, fmt.Errorf("failed to log inline FileChunk: %w", err)
+				}
+			}
+		} else {
+			childInode.Chunks = make(map[uint32]CachedChunk)
+
+			blobsMap := make(map[string]blob.ByteStream)
+			cs := int(effectiveChunkSize)
+			numChunks := (len(dataCopy) + cs - 1) / cs
+			for i := 0; i < numChunks; i++ {
+				start := i * cs
+				end := (i + 1) * cs
+				if end > len(dataCopy) {
+					end = len(dataCopy)
+				}
+				cBytes := make([]byte, end-start)
+				copy(cBytes, dataCopy[start:end])
+				cSha := fmt.Sprintf("%x", sha256.Sum256(cBytes))
+				childInode.Chunks[uint32(i)] = CachedChunk{Sha256: cSha}
+				blobsMap[cSha] = blob.NewByteStreamFromBytes(cBytes)
+			}
+
+			packTimeUnixNano, err := v.putBlobs(ctx, blobsMap)
+			if err != nil {
+				return nil, nil, fmt.Errorf("failed to upload blobs: %w", err)
+			}
+
+			for i, chunk := range childInode.Chunks {
+				if _, err := tx.Insert(ctx, &pb.FileChunk{
+					Ino:              proto.Uint64(childInodeID),
+					Index:            proto.Uint32(i),
+					Sha256:           chunk.Sha256,
+					PackTimeUnixNano: packTimeUnixNano,
+				}); err != nil {
+					return nil, nil, fmt.Errorf("failed to log FileChunk: %w", err)
+				}
+			}
 		}
 	}
-	return attr, nil
+
+	if _, err := tx.Insert(ctx, childInode.Row); err != nil {
+		return nil, nil, fmt.Errorf("failed to log child inode creation: %w", err)
+	}
+
+	dirEntryMsg := &pb.DirEntry{
+		ParentIno: proto.Uint64(parentInodeID),
+		Name:      proto.String(name),
+		Ino:       childInodeID,
+		IsDir:     false,
+		Mode:      mode,
+		RequestId: requestID,
+	}
+	if _, err := tx.Insert(ctx, dirEntryMsg); err != nil {
+		return nil, nil, fmt.Errorf("failed to log directory entry: %w", err)
+	}
+
+	if _, err := tx.Update(ctx, parentInode.Row); err != nil {
+		return nil, nil, fmt.Errorf("failed to log parent inode update: %w", err)
+	}
+	commitSeq, err := v.commitTxLocked(ctx, tx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to commit create file transaction: %w", err)
+	}
+
+	waitFn := v.makeMetadataWaitFn(commitSeq)
+
+	attr := v.toEntryAttr(childInode.Row, name, "")
+	v.broadcaster.Broadcast(v.volumeID, &pb.WatchVolumeResponse{
+		EventType:      pb.WatchEventType_EVENT_CREATED,
+		Attr:           attr,
+		Inode:          childInodeID,
+		ParentInode:    parentInodeID,
+		Name:           name,
+		StreamPosition: commitSeq,
+	})
+
+	return attr, waitFn, nil
 }
 
 func (v *Volume) Symlink(ctx context.Context, request *pb.SymlinkRequest) (*pb.EntryAttr, error) {
