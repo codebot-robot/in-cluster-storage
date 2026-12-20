@@ -946,17 +946,17 @@ func TestBufferRestart_ReadsOnlyUncoveredSegments(t *testing.T) {
 		t.Fatalf("server 1 stop failed: %v", err)
 	}
 
-	// 2. Restart on the SAME dataDir: coverage.json exists, skips 8 covered segments, reads only 2 uncovered
+	// 2. Warm restart on the SAME dataDir with local segments intact: 0 backend segment GETs.
 	counting1 := &countingSegmentBackend{Backend: retBackend}
-	srv2 := runServer(t, ctx, ServerConfig{
+	srv2, stop2 := startServer(t, ctx, ServerConfig{
 		Backend:       counting1,
 		DataDir:       dataDir1,
 		FlushInterval: 10 * time.Second,
 		BatchMaxDelay: 1 * time.Millisecond,
 	})
 
-	if got := counting1.readSegmentCalls.Load(); got != 2 {
-		t.Fatalf("expected exactly 2 ReadSegmentFromBackend calls for uncovered tail on same dataDir, got %d", got)
+	if got := counting1.readSegmentCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 backend segment GetObject calls on warm restart with intact local segments, got %d", got)
 	}
 	if srv2.lastFlushedPosition != 120 {
 		t.Errorf("expected lastFlushedPosition 120, got %d", srv2.lastFlushedPosition)
@@ -1016,6 +1016,33 @@ func TestBufferRestart_ReadsOnlyUncoveredSegments(t *testing.T) {
 		if receivedSeqsB[i] != uint64(i+1) {
 			t.Fatalf("stream B seq mismatch at index %d: got %d, want %d", i, receivedSeqsB[i], i+1)
 		}
+	}
+	if err := stop2(); err != nil {
+		t.Fatalf("server 2 stop failed: %v", err)
+	}
+
+	// 2b. Restart on dataDir1 with coverage.json intact but local segments removed: downloads only 2 uncovered segments.
+	if err := os.RemoveAll(filepath.Join(dataDir1, "segments")); err != nil {
+		t.Fatalf("failed to remove local segments dir: %v", err)
+	}
+	countingUncovered := &countingSegmentBackend{Backend: retBackend}
+	srvUncovered := runServer(t, ctx, ServerConfig{
+		Backend:       countingUncovered,
+		DataDir:       dataDir1,
+		FlushInterval: 10 * time.Second,
+		BatchMaxDelay: 1 * time.Millisecond,
+	})
+	if got := countingUncovered.readSegmentCalls.Load(); got != 2 {
+		t.Fatalf("expected exactly 2 backend segment GetObject calls for uncovered tail with empty local segments, got %d", got)
+	}
+	if srvUncovered.lastFlushedPosition != 120 {
+		t.Errorf("expected lastFlushedPosition 120, got %d", srvUncovered.lastFlushedPosition)
+	}
+	if witnessSeqA, _ := streamWatermarks(t, ctx, srvUncovered, streamIDA); witnessSeqA != 100 {
+		t.Errorf("expected stream A witnessSeq 100, got %d", witnessSeqA)
+	}
+	if srvUncovered.streams[streamIDB.String()].witnessSeq != 20 {
+		t.Errorf("expected stream B witnessSeq 20, got %d", srvUncovered.streams[streamIDB.String()].witnessSeq)
 	}
 
 	// 3. Restart on a FRESH dataDir (no coverage.json exists): must read EVERY segment (all 10)
@@ -1084,10 +1111,34 @@ func TestBufferRestart_InterleavedUnsealedStreamNotSkipped(t *testing.T) {
 		t.Fatalf("server 1 stop failed: %v", err)
 	}
 
-	// Restart on the same dataDir: because Stream B has unsealed records from pos 2,
-	// covered position must be 0 and all 5 segments must be read.
+	// Restart on the same dataDir with local segments intact: 0 backend GETs and Stream B recovered.
+	warmCounting := &countingSegmentBackend{Backend: retBackend}
+	srv2, stop2 := startServer(t, ctx, ServerConfig{
+		Backend:       warmCounting,
+		DataDir:       dataDir,
+		FlushInterval: 10 * time.Second,
+		BatchMaxDelay: 1 * time.Millisecond,
+	})
+	if got := warmCounting.readSegmentCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 backend segment GetObject calls on warm restart, got %d", got)
+	}
+	if srv2.streams[streamIDB.String()] == nil {
+		t.Fatalf("stream B must be known on server 2")
+	}
+	if srv2.streams[streamIDB.String()].witnessSeq != 25 {
+		t.Errorf("expected stream B witnessSeq 25, got %d", srv2.streams[streamIDB.String()].witnessSeq)
+	}
+	if err := stop2(); err != nil {
+		t.Fatalf("server 2 stop failed: %v", err)
+	}
+
+	// Restart with local segments removed: because Stream B has unsealed records from pos 2,
+	// covered position must be 0 and all 5 segments must be downloaded.
+	if err := os.RemoveAll(filepath.Join(dataDir, "segments")); err != nil {
+		t.Fatalf("failed to remove local segments dir: %v", err)
+	}
 	counting := &countingSegmentBackend{Backend: retBackend}
-	srv2 := runServer(t, ctx, ServerConfig{
+	srv3 := runServer(t, ctx, ServerConfig{
 		Backend:       counting,
 		DataDir:       dataDir,
 		FlushInterval: 10 * time.Second,
@@ -1095,13 +1146,13 @@ func TestBufferRestart_InterleavedUnsealedStreamNotSkipped(t *testing.T) {
 	})
 
 	if got := counting.readSegmentCalls.Load(); got != 5 {
-		t.Fatalf("expected all 5 segments read when unsealed stream has interleaved records, got %d", got)
+		t.Fatalf("expected all 5 segments downloaded when unsealed stream has interleaved records, got %d", got)
 	}
-	if srv2.streams[streamIDB.String()] == nil {
-		t.Fatalf("stream B must be known on server 2")
+	if srv3.streams[streamIDB.String()] == nil {
+		t.Fatalf("stream B must be known on server 3")
 	}
-	if srv2.streams[streamIDB.String()].witnessSeq != 25 {
-		t.Errorf("expected stream B witnessSeq 25, got %d", srv2.streams[streamIDB.String()].witnessSeq)
+	if srv3.streams[streamIDB.String()].witnessSeq != 25 {
+		t.Errorf("expected stream B witnessSeq 25, got %d", srv3.streams[streamIDB.String()].witnessSeq)
 	}
 }
 
