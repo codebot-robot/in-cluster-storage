@@ -553,7 +553,8 @@ func buildDirectChunkPayloads(offset int64, data []byte, plan *directChunkWriteP
 }
 
 // putChunksToObjectStore uploads chunk payloads directly to object storage
-// via v.blobStore.PutBlobs without holding v.mu or v.stagingMu.
+// and retains the verified sealed packfile in the controller local pack cache
+// without holding v.mu or v.stagingMu across disk or network I/O.
 func (v *Volume) putChunksToObjectStore(ctx context.Context, payloads []directChunkPayload) ([]directWrittenChunk, error) {
 	if err := v.rejectMutation(); err != nil {
 		return nil, err
@@ -571,7 +572,7 @@ func (v *Volume) putChunksToObjectStore(ctx context.Context, payloads []directCh
 	var packTimeUnixNano int64
 	if v.blobStore != nil && len(blobs) > 0 {
 		packTime := v.now()
-		if err := v.blobStore.PutBlobs(ctx, v.volumeID, packTime, blobs); err != nil {
+		if err := v.putBlobsObjectStore(ctx, packTime, blobs); err != nil {
 			return nil, fmt.Errorf("failed to upload chunks: %w", err)
 		}
 		packTimeUnixNano = packTime.UnixNano()
