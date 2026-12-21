@@ -1057,9 +1057,22 @@ func TestTrimHistory_ValidAndSupersededEpoch(t *testing.T) {
 	streamB := openTestStream(t, streamID, harness.dialOptions, WithClientID("client-B"))
 	appendAndWaitWitness(t, streamB, "batch-3")
 
-	// Restoring A's network without reconnecting lets TrimHistory send A's stale epoch.
+	// Restoring A's network lets TrimHistory send A's stale epoch once gRPC exits
+	// TRANSIENT_FAILURE left behind by the cut dialer.
 	dialerA.Restore()
-	err := streamA.TrimHistory(ctx, seq2, seq2)
+	streamA.(*streamImpl).grpcConn.ResetConnectBackoff()
+	var err error
+	for {
+		err = streamA.TrimHistory(ctx, seq2, seq2)
+		if status.Code(err) != codes.Unavailable {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for TrimHistory to reach server after Restore: %v", err)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 	assertNotLeaderError(t, err, streamID)
 	if streamA.LostLeadership() == nil {
 		t.Fatal("expected streamA.LostLeadership() to be non-nil after NotLeader from TrimHistory")
