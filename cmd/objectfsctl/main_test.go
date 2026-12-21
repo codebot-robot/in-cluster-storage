@@ -758,13 +758,17 @@ func TestVolumesDescribeCommand(t *testing.T) {
 	}
 
 	// 2. Acquire hold on server
-	_, err = server.AcquireExclusive(t.Context(), &pb.AcquireExclusiveRequest{
+	acquireResponse, err := server.AcquireExclusive(t.Context(), &pb.AcquireExclusiveRequest{
 		VolumeId: volumeID,
 		NodeId:   "node-worker-1",
 		MountId:  "/var/lib/kubelet/pods/uuid-1/volumes/mount",
 	})
 	if err != nil {
 		t.Fatalf("AcquireExclusive failed: %v", err)
+	}
+	leaseID := acquireResponse.GetHold().GetLeaseId()
+	if leaseID == "" {
+		t.Fatalf("expected non-empty lease_id from AcquireExclusive")
 	}
 
 	// 3. Describe volume with active hold
@@ -778,8 +782,8 @@ func TestVolumesDescribeCommand(t *testing.T) {
 	if !strings.Contains(out, "Mount ID:     /var/lib/kubelet/pods/uuid-1/volumes/mount") {
 		t.Errorf("expected mount ID in output, got: %s", out)
 	}
-	if !strings.Contains(out, "Generation:   1") {
-		t.Errorf("expected generation in output, got: %s", out)
+	if !strings.Contains(out, "Lease ID:     "+leaseID) {
+		t.Errorf("expected lease ID %q in output, got: %s", leaseID, out)
 	}
 	if !strings.Contains(out, "Lease Expiry:") {
 		t.Errorf("expected lease expiry in output, got: %s", out)

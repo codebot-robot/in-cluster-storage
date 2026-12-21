@@ -7198,8 +7198,9 @@ func TestExclusiveHold_ControllerRestart_SurvivesViaMetaStream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AcquireExclusive server1 failed: %v", err)
 	}
-	if acquired.GetHold().GetGeneration() != 1 {
-		t.Fatalf("expected generation 1 on initial acquire, got %d", acquired.GetHold().GetGeneration())
+	leaseID1 := acquired.GetHold().GetLeaseId()
+	if leaseID1 == "" {
+		t.Fatalf("expected non-empty lease_id on initial acquire")
 	}
 
 	// Verify the same lease is visible via the in-process ObjectFSMeta server.
@@ -7210,7 +7211,7 @@ func TestExclusiveHold_ControllerRestart_SurvivesViaMetaStream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MetaServer.GetLease failed: %v", err)
 	}
-	if metaLease.GetLease().GetGeneration() != 1 || metaLease.GetLease().GetHolderNodeId() != "node-1" {
+	if metaLease.GetLease().GetLeaseId() != leaseID1 || metaLease.GetLease().GetHolderNodeId() != "node-1" {
 		t.Fatalf("unexpected meta lease: %+v", metaLease.GetLease())
 	}
 
@@ -7222,13 +7223,13 @@ func TestExclusiveHold_ControllerRestart_SurvivesViaMetaStream(t *testing.T) {
 	server2 := newServer()
 	defer func() { _ = server2.Close() }()
 
-	// Hold and generation must survive restart directly from the meta stream before any renew.
+	// Hold and lease_id must survive restart directly from the meta stream before any renew.
 	holdResponse, err := server2.GetExclusiveHold(ctx, &pb.GetExclusiveHoldRequest{VolumeId: volumeID})
 	if err != nil {
 		t.Fatalf("GetExclusiveHold on restarted server failed: %v", err)
 	}
-	if holdResponse.GetHold().GetNodeId() != "node-1" || holdResponse.GetHold().GetGeneration() != 1 {
-		t.Fatalf("expected node-1 generation 1 after restart, got: %+v", holdResponse.GetHold())
+	if holdResponse.GetHold().GetNodeId() != "node-1" || holdResponse.GetHold().GetLeaseId() != leaseID1 {
+		t.Fatalf("expected node-1 lease_id %q after restart, got: %+v", leaseID1, holdResponse.GetHold())
 	}
 
 	// Node 2 must be rejected immediately after restart.
@@ -7241,7 +7242,7 @@ func TestExclusiveHold_ControllerRestart_SurvivesViaMetaStream(t *testing.T) {
 		t.Fatalf("expected codes.Aborted for node-2 after restart, got: %v", err)
 	}
 
-	// Current holder can still renew after TTL lapse while nobody else took over, keeping generation 1.
+	// Current holder can still renew after TTL lapse while nobody else took over, keeping the same lease_id.
 	clock.Advance(11 * time.Second)
 	renewResponse, err := server2.RenewExclusive(ctx, &pb.RenewExclusiveRequest{
 		VolumeId: volumeID,
@@ -7251,11 +7252,11 @@ func TestExclusiveHold_ControllerRestart_SurvivesViaMetaStream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RenewExclusive after TTL lapse failed: %v", err)
 	}
-	if renewResponse.GetHold().GetGeneration() != 1 {
-		t.Fatalf("expected generation 1 on renew after TTL lapse, got %d", renewResponse.GetHold().GetGeneration())
+	if renewResponse.GetHold().GetLeaseId() != leaseID1 {
+		t.Fatalf("expected lease_id %q on renew after TTL lapse, got %q", leaseID1, renewResponse.GetHold().GetLeaseId())
 	}
 
-	// After expiry without renewal, node-2 takes over at generation 2 and stale node-1 renew fails.
+	// After expiry without renewal, node-2 takes over with a fresh lease_id and stale node-1 renew fails.
 	clock.Advance(11 * time.Second)
 	takeover, err := server2.AcquireExclusive(ctx, &pb.AcquireExclusiveRequest{
 		VolumeId: volumeID,
@@ -7265,8 +7266,9 @@ func TestExclusiveHold_ControllerRestart_SurvivesViaMetaStream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AcquireExclusive takeover by node-2 failed: %v", err)
 	}
-	if takeover.GetHold().GetNodeId() != "node-2" || takeover.GetHold().GetGeneration() != 2 {
-		t.Fatalf("expected node-2 generation 2 on takeover, got: %+v", takeover.GetHold())
+	leaseID2 := takeover.GetHold().GetLeaseId()
+	if takeover.GetHold().GetNodeId() != "node-2" || leaseID2 == "" || leaseID2 == leaseID1 {
+		t.Fatalf("expected node-2 with fresh lease_id distinct from %q on takeover, got: %+v", leaseID1, takeover.GetHold())
 	}
 	_, err = server2.RenewExclusive(ctx, &pb.RenewExclusiveRequest{
 		VolumeId: volumeID,

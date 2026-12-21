@@ -211,7 +211,7 @@ func exclusiveHoldFromLease(lease *pb.VolumeLease) *pb.ExclusiveHold {
 		MountId:     lease.GetHolderMountId(),
 		AcquiredAt:  lease.GetAcquiredAt(),
 		LeaseExpiry: lease.GetLeaseExpiry(),
-		Generation:  lease.GetGeneration(),
+		LeaseId:     lease.GetLeaseId(),
 	}
 }
 
@@ -274,12 +274,16 @@ func (s *Server) RenewExclusive(ctx context.Context, request *pb.RenewExclusiveR
 	if currentLease == nil {
 		return nil, status.Errorf(codes.FailedPrecondition, "no active exclusive hold for volume %s", request.GetVolumeId())
 	}
+	leaseID := request.GetLeaseId()
+	if leaseID == "" {
+		leaseID = currentLease.GetLeaseId()
+	}
 	response, err := metaController.RenewLease(ctx, &pb.RenewLeaseRequest{
 		VolumeId:      request.GetVolumeId(),
 		Name:          exclusiveLeaseName,
 		HolderNodeId:  request.GetNodeId(),
 		HolderMountId: request.GetMountId(),
-		Generation:    currentLease.GetGeneration(),
+		LeaseId:       leaseID,
 	})
 	if err != nil {
 		return nil, err
@@ -310,12 +314,16 @@ func (s *Server) ReleaseExclusive(ctx context.Context, request *pb.ReleaseExclus
 	if currentLease.GetHolderNodeId() != request.GetNodeId() || (request.GetMountId() != "" && currentLease.GetHolderMountId() != request.GetMountId()) {
 		return &pb.ReleaseExclusiveResponse{}, nil
 	}
+	leaseID := request.GetLeaseId()
+	if leaseID == "" {
+		leaseID = currentLease.GetLeaseId()
+	}
 	if _, err := metaController.ReleaseLease(ctx, &pb.ReleaseLeaseRequest{
 		VolumeId:      request.GetVolumeId(),
 		Name:          exclusiveLeaseName,
 		HolderNodeId:  currentLease.GetHolderNodeId(),
 		HolderMountId: currentLease.GetHolderMountId(),
-		Generation:    currentLease.GetGeneration(),
+		LeaseId:       leaseID,
 	}); err != nil && status.Code(err) != codes.FailedPrecondition {
 		return nil, err
 	}
