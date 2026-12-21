@@ -33,9 +33,10 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	StreamServer_Append_FullMethodName = "/wal.v1alpha1.StreamServer/Append"
-	StreamServer_Flush_FullMethodName  = "/wal.v1alpha1.StreamServer/Flush"
-	StreamServer_Tail_FullMethodName   = "/wal.v1alpha1.StreamServer/Tail"
+	StreamServer_Append_FullMethodName            = "/wal.v1alpha1.StreamServer/Append"
+	StreamServer_Flush_FullMethodName             = "/wal.v1alpha1.StreamServer/Flush"
+	StreamServer_Tail_FullMethodName              = "/wal.v1alpha1.StreamServer/Tail"
+	StreamServer_TrimStreamHistory_FullMethodName = "/wal.v1alpha1.StreamServer/TrimStreamHistory"
 )
 
 // StreamServerClient is the client API for StreamServer service.
@@ -56,6 +57,10 @@ type StreamServerClient interface {
 	// preserving the global position-ordered stream across aggregated segments. Production consumers
 	// should supply stream_id to stream directly from per-stream files.
 	Tail(ctx context.Context, in *TailRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[TailResponse], error)
+	// Delete sealed per-stream WAL files whose records are all <= min(trim_seq, snapshot_seq).
+	// Requires writer_epoch to match the stream's current writer epoch, returning
+	// FailedPrecondition with NotLeader details otherwise.
+	TrimStreamHistory(ctx context.Context, in *TrimStreamHistoryRequest, opts ...grpc.CallOption) (*TrimStreamHistoryResponse, error)
 }
 
 type streamServerClient struct {
@@ -108,6 +113,16 @@ func (c *streamServerClient) Tail(ctx context.Context, in *TailRequest, opts ...
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type StreamServer_TailClient = grpc.ServerStreamingClient[TailResponse]
 
+func (c *streamServerClient) TrimStreamHistory(ctx context.Context, in *TrimStreamHistoryRequest, opts ...grpc.CallOption) (*TrimStreamHistoryResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(TrimStreamHistoryResponse)
+	err := c.cc.Invoke(ctx, StreamServer_TrimStreamHistory_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // StreamServerServer is the server API for StreamServer service.
 // All implementations must embed UnimplementedStreamServerServer
 // for forward compatibility.
@@ -126,6 +141,10 @@ type StreamServerServer interface {
 	// preserving the global position-ordered stream across aggregated segments. Production consumers
 	// should supply stream_id to stream directly from per-stream files.
 	Tail(*TailRequest, grpc.ServerStreamingServer[TailResponse]) error
+	// Delete sealed per-stream WAL files whose records are all <= min(trim_seq, snapshot_seq).
+	// Requires writer_epoch to match the stream's current writer epoch, returning
+	// FailedPrecondition with NotLeader details otherwise.
+	TrimStreamHistory(context.Context, *TrimStreamHistoryRequest) (*TrimStreamHistoryResponse, error)
 	mustEmbedUnimplementedStreamServerServer()
 }
 
@@ -144,6 +163,9 @@ func (UnimplementedStreamServerServer) Flush(context.Context, *FlushRequest) (*F
 }
 func (UnimplementedStreamServerServer) Tail(*TailRequest, grpc.ServerStreamingServer[TailResponse]) error {
 	return status.Error(codes.Unimplemented, "method Tail not implemented")
+}
+func (UnimplementedStreamServerServer) TrimStreamHistory(context.Context, *TrimStreamHistoryRequest) (*TrimStreamHistoryResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method TrimStreamHistory not implemented")
 }
 func (UnimplementedStreamServerServer) mustEmbedUnimplementedStreamServerServer() {}
 func (UnimplementedStreamServerServer) testEmbeddedByValue()                      {}
@@ -202,6 +224,24 @@ func _StreamServer_Tail_Handler(srv interface{}, stream grpc.ServerStream) error
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type StreamServer_TailServer = grpc.ServerStreamingServer[TailResponse]
 
+func _StreamServer_TrimStreamHistory_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(TrimStreamHistoryRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(StreamServerServer).TrimStreamHistory(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: StreamServer_TrimStreamHistory_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(StreamServerServer).TrimStreamHistory(ctx, req.(*TrimStreamHistoryRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // StreamServer_ServiceDesc is the grpc.ServiceDesc for StreamServer service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -212,6 +252,10 @@ var StreamServer_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Flush",
 			Handler:    _StreamServer_Flush_Handler,
+		},
+		{
+			MethodName: "TrimStreamHistory",
+			Handler:    _StreamServer_TrimStreamHistory_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{
