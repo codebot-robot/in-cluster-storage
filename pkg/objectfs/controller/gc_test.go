@@ -1,0 +1,256 @@
+/*
+Copyright 2026 Google LLC
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"bytes"
+	"context"
+	"slices"
+	"testing"
+	"time"
+
+	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+)
+
+func writeAndSyncFileForGCTest(t *testing.T, ctx context.Context, server *Server, volume *Volume, volumeID, filePath string, data []byte) uint64 {
+	t.Helper()
+	createResponse, err := testCreateFile(ctx, server, volumeID, filePath, 0644, nil, 0, 0)
+	if err != nil || createResponse.GetError() != 0 {
+		t.Fatalf("CreateFile(%s) failed: err=%v errno=%d", filePath, err, createResponse.GetError())
+	}
+	inodeID := createResponse.GetAttr().GetInode().GetIno()
+	if _, _, _, err := volume.WriteFile(ctx, inodeID, 0, data); err != nil {
+		t.Fatalf("WriteFile(%s) failed: %v", filePath, err)
+	}
+	if err := volume.Fsync(ctx, inodeID); err != nil {
+		t.Fatalf("Fsync(%s) failed: %v", filePath, err)
+	}
+	if releaseResponse, err := server.Release(ctx, &pb.ReleaseRequest{
+		VolumeId: volumeID,
+		Inode:    inodeID,
+		Fh:       createResponse.GetFh(),
+	}); err != nil || releaseResponse.GetError() != 0 {
+		t.Fatalf("Release(%s) failed: err=%v errno=%d", filePath, err, releaseResponse.GetError())
+	}
+	return inodeID
+}
+
+func TestGarbageCollectVolume_LiveSnapshotsGraceAndErrors(t *testing.T) {
+	watcher := watchSpans(t)
+	ctx := t.Context()
+	backend := NewMemoryBackend()
+	clock := &testClock{now: time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC), step: time.Second}
+	server := NewTestServer(t, backend,
+		WithServerClock(clock),
+		WithServerCompactInterval(0),
+	)
+
+	const volumeID = "vol-gc-live"
+	volume, err := server.getOrCreateVolume(ctx, volumeID)
+	if err != nil {
+		t.Fatalf("getOrCreateVolume(%s) failed: %v", volumeID, err)
+	}
+
+	// Pack 1: file that will be unlinked without any snapshot (reclaimable).
+	deadData := bytes.Repeat([]byte("D"), 64*1024)
+	_ = writeAndSyncFileForGCTest(t, ctx, server, volume, volumeID, "/dead.bin", deadData)
+	packsAfterDead := listVolumePackKeysForTest(t, ctx, backend, volumeID)
+	if len(packsAfterDead) != 1 {
+		t.Fatalf("expected 1 pack after dead.bin, got %v", packsAfterDead)
+	}
+	deadPackKey := packsAfterDead[0]
+	if unlinkResponse, err := testUnlink(ctx, server, volumeID, "/dead.bin"); err != nil || unlinkResponse.GetError() != 0 {
+		t.Fatalf("Unlink(/dead.bin) failed: err=%v errno=%d", err, unlinkResponse.GetError())
+	}
+
+	// Pack 2: file captured in a retained snapshot, then unlinked (must be preserved).
+	snapshotData := bytes.Repeat([]byte("S"), 64*1024)
+	_ = writeAndSyncFileForGCTest(t, ctx, server, volume, volumeID, "/snap.bin", snapshotData)
+	if _, err := server.CreateSnapshot(ctx, &pb.CreateSnapshotRequest{VolumeId: volumeID, Name: "retained-snap"}); err != nil {
+		t.Fatalf("CreateSnapshot failed: %v", err)
+	}
+	if unlinkResponse, err := testUnlink(ctx, server, volumeID, "/snap.bin"); err != nil || unlinkResponse.GetError() != 0 {
+		t.Fatalf("Unlink(/snap.bin) failed: err=%v errno=%d", err, unlinkResponse.GetError())
+	}
+
+	// Pack 3: live file in current metadata index (must be preserved).
+	liveData := bytes.Repeat([]byte("L"), 64*1024)
+	liveInode := writeAndSyncFileForGCTest(t, ctx, server, volume, volumeID, "/live.bin", liveData)
+
+	// Advance clock by 20 minutes so packs 1-3 age past the 15-minute grace period,
+	// then write Pack 4 (unlinked inside the grace period, must be skipped).
+	clock.mu.Lock()
+	clock.now = clock.now.Add(20 * time.Minute)
+	clock.mu.Unlock()
+
+	recentData := bytes.Repeat([]byte("R"), 64*1024)
+	_ = writeAndSyncFileForGCTest(t, ctx, server, volume, volumeID, "/recent.bin", recentData)
+	if unlinkResponse, err := testUnlink(ctx, server, volumeID, "/recent.bin"); err != nil || unlinkResponse.GetError() != 0 {
+		t.Fatalf("Unlink(/recent.bin) failed: err=%v errno=%d", err, unlinkResponse.GetError())
+	}
+
+	allPacksBefore := listVolumePackKeysForTest(t, ctx, backend, volumeID)
+	if len(allPacksBefore) != 4 {
+		t.Fatalf("expected 4 packs before GC, got %v", allPacksBefore)
+	}
+
+	// 1. Default dry-run (apply=false, default 15m grace period) reports only deadPackKey.
+	dryResponse, err := server.GarbageCollectVolume(ctx, &pb.GarbageCollectVolumeRequest{VolumeId: volumeID})
+	if err != nil {
+		t.Fatalf("GarbageCollectVolume dry-run failed: %v", err)
+	}
+	if dryResponse.GetApplied() {
+		t.Fatalf("expected dry-run applied=false")
+	}
+	if dryResponse.GetPacksScanned() != 4 || dryResponse.GetPacksSkippedGrace() != 1 || dryResponse.GetPacksRetained() != 2 {
+		t.Fatalf("dry-run counts = scanned:%d skipped:%d retained:%d, want 4/1/2",
+			dryResponse.GetPacksScanned(), dryResponse.GetPacksSkippedGrace(), dryResponse.GetPacksRetained())
+	}
+	if !slices.Equal(dryResponse.GetCandidatePackKeys(), []string{deadPackKey}) || len(dryResponse.GetDeletedPackKeys()) != 0 {
+		t.Fatalf("dry-run packs = candidates:%v deleted:%v, want [%s] / []",
+			dryResponse.GetCandidatePackKeys(), dryResponse.GetDeletedPackKeys(), deadPackKey)
+	}
+	if dryResponse.GetReclaimableBytes() <= 0 || dryResponse.GetDeletedBytes() != 0 {
+		t.Fatalf("dry-run bytes = reclaimable:%d deleted:%d, want >0 / 0",
+			dryResponse.GetReclaimableBytes(), dryResponse.GetDeletedBytes())
+	}
+	if len(listVolumePackKeysForTest(t, ctx, backend, volumeID)) != 4 {
+		t.Fatalf("dry-run unexpectedly deleted packs")
+	}
+
+	// Verify OTel span carries scoped.VolumeID.
+	gcSpans := watcher.spansNamed(spanGarbageCollectVolume)
+	if len(gcSpans) == 0 {
+		t.Fatalf("expected %s span", spanGarbageCollectVolume)
+	}
+	volumeAttribute, ok := findSpanAttribute(gcSpans[len(gcSpans)-1].Attributes(), scoped.VolumeIDKey)
+	if !ok || volumeAttribute.AsString() != volumeID {
+		t.Fatalf("span volume attribute = (%v, %v), want %q", volumeAttribute, ok, volumeID)
+	}
+
+	// 2. Apply deletes only deadPackKey; live, snapshot-referenced, and grace-period packs survive.
+	applyResponse, err := server.GarbageCollectVolume(ctx, &pb.GarbageCollectVolumeRequest{
+		VolumeId: volumeID,
+		Apply:    true,
+	})
+	if err != nil {
+		t.Fatalf("GarbageCollectVolume apply failed: %v", err)
+	}
+	if !applyResponse.GetApplied() || !slices.Equal(applyResponse.GetDeletedPackKeys(), []string{deadPackKey}) {
+		t.Fatalf("apply response = applied:%v deleted:%v, want true / [%s]",
+			applyResponse.GetApplied(), applyResponse.GetDeletedPackKeys(), deadPackKey)
+	}
+	if applyResponse.GetDeletedBytes() != dryResponse.GetReclaimableBytes() {
+		t.Fatalf("apply deleted bytes = %d, want %d", applyResponse.GetDeletedBytes(), dryResponse.GetReclaimableBytes())
+	}
+	packsAfterApply := listVolumePackKeysForTest(t, ctx, backend, volumeID)
+	if len(packsAfterApply) != 3 || slices.Contains(packsAfterApply, deadPackKey) {
+		t.Fatalf("packs after apply = %v, expected 3 packs without %s", packsAfterApply, deadPackKey)
+	}
+
+	// Live file remains readable after GC.
+	readResponse, err := server.ReadFile(ctx, &pb.ReadFileRequest{VolumeId: volumeID, Inode: liveInode, Size: int64(len(liveData))})
+	if err != nil || readResponse.GetError() != 0 || !bytes.Equal(readResponse.GetData(), liveData) {
+		t.Fatalf("ReadFile(/live.bin) after GC failed: err=%v errno=%d len=%d", err, readResponse.GetError(), len(readResponse.GetData()))
+	}
+
+	// 3. Corrupting a retained snapshot must fail GC safely without deleting any remaining packs.
+	snapshotPrefix := "streams/" + volume.StreamID().String() + "/snapshots/"
+	var snapshotKey string
+	for entry, listErr := range backend.ListObjects(ctx, "", snapshotPrefix) {
+		if listErr != nil {
+			t.Fatalf("ListObjects(%s) failed: %v", snapshotPrefix, listErr)
+		}
+		snapshotKey = entry.Key
+	}
+	if snapshotKey == "" {
+		t.Fatalf("expected retained snapshot object under %s", snapshotPrefix)
+	}
+	if err := backend.DeleteObject(ctx, "", snapshotKey); err != nil {
+		t.Fatalf("DeleteObject(%s) failed: %v", snapshotKey, err)
+	}
+	if _, err := server.GarbageCollectVolume(ctx, &pb.GarbageCollectVolumeRequest{
+		VolumeId:           volumeID,
+		Apply:              true,
+		GracePeriodSeconds: proto.Int64(0),
+	}); err == nil {
+		t.Fatalf("expected GarbageCollectVolume to fail when retained snapshot is missing")
+	}
+	if len(listVolumePackKeysForTest(t, ctx, backend, volumeID)) != 3 {
+		t.Fatalf("expected failed GC not to delete any packs")
+	}
+}
+
+func TestGarbageCollectVolume_SoftDeletedVolume(t *testing.T) {
+	ctx := t.Context()
+	backend := NewMemoryBackend()
+	clock := &testClock{now: time.Date(2026, 12, 21, 14, 0, 0, 0, time.UTC), step: time.Second}
+	server := NewTestServer(t, backend,
+		WithServerClock(clock),
+		WithServerCompactInterval(0),
+	)
+
+	const volumeID = "vol-gc-deleted"
+	volume, err := server.getOrCreateVolume(ctx, volumeID)
+	if err != nil {
+		t.Fatalf("getOrCreateVolume(%s) failed: %v", volumeID, err)
+	}
+	_ = writeAndSyncFileForGCTest(t, ctx, server, volume, volumeID, "/data.bin", bytes.Repeat([]byte("X"), 64*1024))
+	if len(listVolumePackKeysForTest(t, ctx, backend, volumeID)) != 1 {
+		t.Fatalf("expected 1 pack before soft delete")
+	}
+
+	if _, err := server.DeleteVolume(ctx, &pb.DeleteVolumeRequest{VolumeId: volumeID}); err != nil {
+		t.Fatalf("DeleteVolume failed: %v", err)
+	}
+
+	// Within grace period: soft-deleted volume must not be reclaimed yet.
+	if _, err := server.GarbageCollectVolume(ctx, &pb.GarbageCollectVolumeRequest{
+		VolumeId:           volumeID,
+		Apply:              true,
+		GracePeriodSeconds: proto.Int64(900),
+	}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("expected FailedPrecondition within grace period, got %v", err)
+	}
+	if len(listVolumePackKeysForTest(t, ctx, backend, volumeID)) != 1 {
+		t.Fatalf("pack was deleted before grace period elapsed")
+	}
+
+	// Advance clock past grace period: all packs under packs/<volumeID>/ are reclaimed.
+	clock.mu.Lock()
+	clock.now = clock.now.Add(20 * time.Minute)
+	clock.mu.Unlock()
+
+	response, err := server.GarbageCollectVolume(ctx, &pb.GarbageCollectVolumeRequest{
+		VolumeId:           volumeID,
+		Apply:              true,
+		GracePeriodSeconds: proto.Int64(900),
+	})
+	if err != nil {
+		t.Fatalf("GarbageCollectVolume on soft-deleted volume failed: %v", err)
+	}
+	if len(response.GetDeletedPackKeys()) != 1 || response.GetDeletedBytes() <= 0 {
+		t.Fatalf("expected 1 deleted pack with positive bytes, got keys=%v bytes=%d", response.GetDeletedPackKeys(), response.GetDeletedBytes())
+	}
+	if remaining := listVolumePackKeysForTest(t, ctx, backend, volumeID); len(remaining) != 0 {
+		t.Fatalf("expected 0 remaining packs, got %v", remaining)
+	}
+}

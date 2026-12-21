@@ -371,15 +371,16 @@ func TestAuthMethodClassificationDriftGuard(t *testing.T) {
 		pb.ObjectFSController_ListBlobs_FullMethodName: RoleNode,
 
 		// Admin-only operations
-		pb.ObjectFSController_ListVolumes_FullMethodName:     RoleAdmin,
-		pb.ObjectFSController_ListSnapshots_FullMethodName:   RoleAdmin,
-		pb.ObjectFSController_CreateSnapshot_FullMethodName:  RoleAdmin,
-		pb.ObjectFSController_RestoreSnapshot_FullMethodName: RoleAdmin,
-		pb.ObjectFSController_DeleteSnapshot_FullMethodName:  RoleAdmin,
-		pb.ObjectFSController_Checkpoint_FullMethodName:      RoleAdmin,
-		pb.ObjectFSController_RepairVolume_FullMethodName:    RoleAdmin,
-		pb.ObjectFSController_DeleteVolume_FullMethodName:    RoleAdmin,
-		pb.ObjectFSController_CompactPacks_FullMethodName:    RoleAdmin,
+		pb.ObjectFSController_ListVolumes_FullMethodName:          RoleAdmin,
+		pb.ObjectFSController_ListSnapshots_FullMethodName:        RoleAdmin,
+		pb.ObjectFSController_CreateSnapshot_FullMethodName:       RoleAdmin,
+		pb.ObjectFSController_RestoreSnapshot_FullMethodName:      RoleAdmin,
+		pb.ObjectFSController_DeleteSnapshot_FullMethodName:       RoleAdmin,
+		pb.ObjectFSController_Checkpoint_FullMethodName:           RoleAdmin,
+		pb.ObjectFSController_RepairVolume_FullMethodName:         RoleAdmin,
+		pb.ObjectFSController_DeleteVolume_FullMethodName:         RoleAdmin,
+		pb.ObjectFSController_CompactPacks_FullMethodName:         RoleAdmin,
+		pb.ObjectFSController_GarbageCollectVolume_FullMethodName: RoleAdmin,
 
 		// Volume meta resolution and lease operations (node-allowed)
 		pb.ObjectFSMeta_ResolveVolume_FullMethodName: RoleNode,
