@@ -394,8 +394,9 @@ func writeGarbageCollectSummary(output io.Writer, response *pb.GarbageCollectVol
 		totalBytes = response.GetDeletedBytes()
 	}
 	if _, err := fmt.Fprintf(output,
-		"Mode:              %s\nPacks scanned:     %d\nPacks skipped:     %d (grace period)\nPacks retained:    %d\n%-18s %d\n%-18s %d\n",
+		"Mode:              %s\nPacks scanned:     %d\nPacks skipped:     %d (grace period)\nPacks retained:    %d\nRewritten packs:   %d\n%-18s %d\n%-18s %d\n",
 		mode, response.GetPacksScanned(), response.GetPacksSkippedGrace(), response.GetPacksRetained(),
+		response.GetRewrittenPacks(),
 		label+":", len(packKeys), bytesLabel+":", totalBytes,
 	); err != nil {
 		return fmt.Errorf("failed writing to output: %w", err)

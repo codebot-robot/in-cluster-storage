@@ -1195,6 +1195,7 @@ func TestVolumesGCCommand(t *testing.T) {
 		PacksScanned:      3,
 		PacksSkippedGrace: 1,
 		PacksRetained:     1,
+		RewrittenPacks:    1,
 		CandidatePackKeys: []string{"packs/cli-gc-vol/1-1-dead.pack"},
 		ReclaimableBytes:  4096,
 	})
@@ -1206,7 +1207,7 @@ func TestVolumesGCCommand(t *testing.T) {
 	if dryRequest == nil || dryRequest.GetVolumeId() != volumeID || dryRequest.GetApply() || dryRequest.GetGracePeriodSeconds() != 900 {
 		t.Fatalf("unexpected dry-run request: %+v", dryRequest)
 	}
-	if !strings.Contains(dryOutput, "Mode:              dry-run") || !strings.Contains(dryOutput, "Candidate packs:   1") || !strings.Contains(dryOutput, "Reclaimable bytes: 4096") {
+	if !strings.Contains(dryOutput, "Mode:              dry-run") || !strings.Contains(dryOutput, "Rewritten packs:   1") || !strings.Contains(dryOutput, "Candidate packs:   1") || !strings.Contains(dryOutput, "Reclaimable bytes: 4096") {
 		t.Fatalf("unexpected dry-run output:\n%s", dryOutput)
 	}
 
@@ -1216,6 +1217,7 @@ func TestVolumesGCCommand(t *testing.T) {
 		PacksScanned:      3,
 		PacksSkippedGrace: 0,
 		PacksRetained:     1,
+		RewrittenPacks:    1,
 		CandidatePackKeys: []string{"packs/cli-gc-vol/1-1-dead.pack"},
 		DeletedPackKeys:   []string{"packs/cli-gc-vol/1-1-dead.pack"},
 		ReclaimableBytes:  4096,
@@ -1229,7 +1231,7 @@ func TestVolumesGCCommand(t *testing.T) {
 	if !applyRequest.GetApply() || applyRequest.GetGracePeriodSeconds() != 300 {
 		t.Fatalf("unexpected apply request: %+v", applyRequest)
 	}
-	if !strings.Contains(applyOutput, "Mode:              apply") || !strings.Contains(applyOutput, "Deleted packs:     1") || !strings.Contains(applyOutput, "Deleted bytes:     4096") {
+	if !strings.Contains(applyOutput, "Mode:              apply") || !strings.Contains(applyOutput, "Rewritten packs:   1") || !strings.Contains(applyOutput, "Deleted packs:     1") || !strings.Contains(applyOutput, "Deleted bytes:     4096") {
 		t.Fatalf("unexpected apply output:\n%s", applyOutput)
 	}
 
