@@ -310,9 +310,7 @@ func (v *Volume) ensureOpenLocalPackLocked(ctx context.Context, isLocalDurabilit
 	v.packs[packID] = info
 	v.activePack = pack
 	v.activePackID = packID
-	if v.blobStore != nil {
-		v.blobStore.RegisterOpenLocalPack(openKey, pack)
-	}
+	v.blobStore.RegisterOpenLocalPack(openKey, pack)
 	return info, nil
 }
 
@@ -350,7 +348,7 @@ func (v *Volume) appendChunksToOpenLocalPack(ctx context.Context, payloads []dir
 		if appendTime.After(info.lastAppendAt) {
 			info.lastAppendAt = appendTime
 		}
-		if v.blobStore != nil && info.openKey != "" {
+		if info.openKey != "" {
 			v.blobStore.RegisterOpenPackEntry(info.openKey, entry)
 		}
 		if isLocalDurability {
@@ -570,7 +568,7 @@ func (v *Volume) putChunksToObjectStore(ctx context.Context, payloads []directCh
 	}
 
 	var packTimeUnixNano int64
-	if v.blobStore != nil && len(blobs) > 0 {
+	if len(blobs) > 0 {
 		packTime := v.now()
 		if err := v.putBlobsObjectStore(ctx, packTime, blobs); err != nil {
 			return nil, fmt.Errorf("failed to upload chunks: %w", err)
