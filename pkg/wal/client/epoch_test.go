@@ -89,12 +89,13 @@ func (d *cuttableDialer) Restore() {
 	d.mu.Unlock()
 }
 
-// customBufferServer lets unit tests control Append, Tail, and Flush RPCs directly.
+// customBufferServer lets unit tests control Append, Tail, Flush, and TrimStreamHistory RPCs directly.
 type customBufferServer struct {
 	pb.UnimplementedStreamServerServer
 	appendFunc func(pb.StreamServer_AppendServer) error
 	tailFunc   func(*pb.TailRequest, pb.StreamServer_TailServer) error
 	flushFunc  func(context.Context, *pb.FlushRequest) (*pb.FlushResponse, error)
+	trimFunc   func(context.Context, *pb.TrimStreamHistoryRequest) (*pb.TrimStreamHistoryResponse, error)
 }
 
 func (s *customBufferServer) Append(stream pb.StreamServer_AppendServer) error {
@@ -113,6 +114,13 @@ func (s *customBufferServer) Flush(ctx context.Context, req *pb.FlushRequest) (*
 		return s.flushFunc(ctx, req)
 	}
 	return nil, status.Error(codes.Unimplemented, "method Flush not implemented")
+}
+
+func (s *customBufferServer) TrimStreamHistory(ctx context.Context, request *pb.TrimStreamHistoryRequest) (*pb.TrimStreamHistoryResponse, error) {
+	if s.trimFunc != nil {
+		return s.trimFunc(ctx, request)
+	}
+	return nil, status.Error(codes.Unimplemented, "method TrimStreamHistory not implemented")
 }
 
 func serveCustomBuffer(t *testing.T, server *customBufferServer) (*bufconn.Listener, []grpc.DialOption) {
@@ -197,6 +205,7 @@ func startRealBufferHarness(t *testing.T, ctx context.Context, extraOptions ...s
 		},
 		tailFunc:  bufferTest.Server.Tail,
 		flushFunc: bufferTest.Server.Flush,
+		trimFunc:  bufferTest.Server.TrimStreamHistory,
 	})
 	return harness
 }
@@ -1010,4 +1019,49 @@ func TestEpoch_DroppedHelloAckBehavesCleanly(t *testing.T) {
 			t.Fatalf("stream payloads = %v, want [from-A-1 from-B-2]", payloads)
 		}
 	})
+}
+
+func TestTrimHistory_ValidAndSupersededEpoch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	harness := startRealBufferHarness(t, ctx)
+	dialerA := newCuttableDialer(harness.listener)
+	streamID := uuid.New()
+
+	streamA := openTestStream(t, streamID, dialerA.dialOptions(), WithClientID("client-A"))
+	appendAndWaitWitness(t, streamA, "batch-1")
+	seq1, _, _ := streamA.Watermarks()
+	if err := harness.bufferTest.Server.SealStream(ctx, streamID); err != nil {
+		t.Fatalf("SealStream(1) failed: %v", err)
+	}
+	appendAndWaitWitness(t, streamA, "batch-2")
+	seq2, _, _ := streamA.Watermarks()
+	if err := harness.bufferTest.Server.SealStream(ctx, streamID); err != nil {
+		t.Fatalf("SealStream(2) failed: %v", err)
+	}
+
+	// Active leader trims through seq1; sealed batch-1 is removed while batch-2 remains.
+	if err := streamA.TrimHistory(ctx, seq1, seq1); err != nil {
+		t.Fatalf("streamA.TrimHistory(%d) failed: %v", seq1, err)
+	}
+	payloads := readStreamPayloads(t, ctx, "passthrough://bufnet", harness.dialOptions, streamID, 1)
+	if len(payloads) != 1 || payloads[0] != "batch-2" {
+		t.Fatalf("remaining payloads after trim = %v, want [batch-2]", payloads)
+	}
+
+	// Partition A and let B take over with a higher epoch.
+	dialerA.Cut()
+	harness.waitSessionEnded(t, ctx)
+	harness.clock.Advance(15 * time.Second)
+	streamB := openTestStream(t, streamID, harness.dialOptions, WithClientID("client-B"))
+	appendAndWaitWitness(t, streamB, "batch-3")
+
+	// Restoring A's network without reconnecting lets TrimHistory send A's stale epoch.
+	dialerA.Restore()
+	err := streamA.TrimHistory(ctx, seq2, seq2)
+	assertNotLeaderError(t, err, streamID)
+	if streamA.LostLeadership() == nil {
+		t.Fatal("expected streamA.LostLeadership() to be non-nil after NotLeader from TrimHistory")
+	}
 }

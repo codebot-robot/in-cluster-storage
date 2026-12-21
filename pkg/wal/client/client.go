@@ -162,6 +162,9 @@ type Stream interface {
 	ReplicationLevel() Level
 	// Tail returns an iterator yielding (stream_seq, payload) pairs from the remote buffer service starting after fromSeq.
 	Tail(ctx context.Context, fromSeq uint64) (iter.Seq2[uint64, []byte], error)
+	// TrimHistory asks the stream server to delete sealed per-stream WAL files whose records
+	// are all <= min(trimSeq, snapshotSeq), authenticated by this handle's current writer epoch.
+	TrimHistory(ctx context.Context, trimSeq, snapshotSeq uint64) error
 	// Degraded returns any fatal, unrecoverable stream error encountered by the stream.
 	Degraded() *DegradedError
 	// LostLeadership returns the NotLeaderError if this stream handle has lost leadership to a newer writer epoch, or nil otherwise.
@@ -1682,6 +1685,46 @@ func (s *streamImpl) cleanupS3AckedLocked(ctx context.Context, s3AckedSeq uint64
 // Tail returns an iterator yielding (stream_seq, payload) pairs from the remote buffer service starting after fromSeq.
 func (s *streamImpl) Tail(ctx context.Context, fromSeq uint64) (iter.Seq2[uint64, []byte], error) {
 	return TailStream(ctx, s.target, s.streamID, fromSeq, WithGRPCClient(s.grpcClient), WithDialOptions(s.opts.dialOpts...))
+}
+
+// TrimHistory asks the stream server to delete sealed per-stream WAL files whose records
+// are all <= min(trimSeq, snapshotSeq), authenticated by this handle's current writer epoch.
+func (s *streamImpl) TrimHistory(ctx context.Context, trimSeq, snapshotSeq uint64) error {
+	s.mu.RLock()
+	if err := s.unusableErrorLocked(); err != nil {
+		s.mu.RUnlock()
+		return err
+	}
+	var writerEpoch uint64
+	if ready, ok := s.state.(stateReady); ok {
+		writerEpoch = ready.epoch
+	}
+	s.mu.RUnlock()
+
+	if trimSeq == 0 || snapshotSeq == 0 {
+		return nil
+	}
+	if s.grpcClient == nil {
+		return ErrDurabilityUnavailable
+	}
+	if writerEpoch == 0 {
+		return errors.New("walclient: stream has no confirmed writer epoch")
+	}
+
+	_, err := s.grpcClient.TrimStreamHistory(ctx, &pb.TrimStreamHistoryRequest{
+		StreamId:    s.streamID[:],
+		TrimSeq:     trimSeq,
+		SnapshotSeq: snapshotSeq,
+		WriterEpoch: writerEpoch,
+	})
+	if err != nil {
+		if notLeaderError, ok := notLeaderErrorFromStatus(err); ok {
+			s.failRefused(notLeaderError)
+			return notLeaderError
+		}
+		return err
+	}
+	return nil
 }
 
 // TailStream tails records belonging to a specific stream starting after fromSeq (stream_seq > fromSeq).
