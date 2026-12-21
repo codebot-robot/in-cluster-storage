@@ -1240,6 +1240,36 @@ func withVolume[Response any](ctx context.Context, s *Server, volumeID string,
 	return body(volume)
 }
 
+// withVolumeMutation validates leaseID against the volume's exclusive lease
+// in the in-process meta.Controller before resolving the volume and running body.
+func withVolumeMutation[Response any](ctx context.Context, server *Server, volumeID, leaseID string,
+	body func(volume *Volume) (Response, error)) (Response, error) {
+	if volumeID == "" {
+		var zero Response
+		return zero, status.Error(codes.InvalidArgument, "volume_id is required")
+	}
+	if !isValidVolumeID(volumeID) {
+		var zero Response
+		return zero, status.Errorf(codes.InvalidArgument, "invalid volume ID %q (must match [A-Za-z0-9._-] and not be '.' or '..')", volumeID)
+	}
+	metaController, err := server.getMetaController(ctx)
+	if err != nil {
+		var zero Response
+		return zero, err
+	}
+	var response Response
+	err = metaController.WithExclusiveLeaseCheck(ctx, volumeID, leaseID, func() error {
+		var bodyErr error
+		response, bodyErr = withVolume(ctx, server, volumeID, body)
+		return bodyErr
+	})
+	if err != nil {
+		var zero Response
+		return zero, err
+	}
+	return response, nil
+}
+
 // RestoreSnapshot restores the volume filesystem state to a specific snapshot in-place.
 // The restore operation is logged to the stream and published as a fresh snapshot,
 // making it durable across controller restarts and rebuilds.
@@ -1297,7 +1327,7 @@ func (s *Server) GetAttr(ctx context.Context, req *pb.GetAttrRequest) (*pb.GetAt
 }
 
 func (s *Server) SetAttr(ctx context.Context, req *pb.SetAttrRequest) (*pb.SetAttrResponse, error) {
-	return withVolume(ctx, s, req.GetVolumeId(),
+	return withVolumeMutation(ctx, s, req.GetVolumeId(), req.GetLeaseId(),
 		func(volume *Volume) (*pb.SetAttrResponse, error) {
 			if req.Size != nil {
 				if _, err := volume.TruncateFile(ctx, req.GetInode(), req.GetSize()); err != nil {
@@ -1356,7 +1386,7 @@ func (s *Server) ReadDir(ctx context.Context, req *pb.ReadDirRequest) (*pb.ReadD
 }
 
 func (s *Server) Mkdir(ctx context.Context, req *pb.MkdirRequest) (*pb.MkdirResponse, error) {
-	return withVolume(ctx, s, req.GetVolumeId(),
+	return withVolumeMutation(ctx, s, req.GetVolumeId(), req.GetLeaseId(),
 		func(volume *Volume) (*pb.MkdirResponse, error) {
 			attr, err := volume.Mkdir(ctx, req)
 			if err != nil {
@@ -1370,7 +1400,7 @@ func (s *Server) Mkdir(ctx context.Context, req *pb.MkdirRequest) (*pb.MkdirResp
 }
 
 func (s *Server) CreateFile(ctx context.Context, req *pb.CreateFileRequest) (*pb.CreateFileResponse, error) {
-	return withVolume(ctx, s, req.GetVolumeId(),
+	return withVolumeMutation(ctx, s, req.GetVolumeId(), req.GetLeaseId(),
 		func(volume *Volume) (*pb.CreateFileResponse, error) {
 			attr, err := volume.CreateFile(ctx, req)
 			if err != nil {
@@ -1409,7 +1439,7 @@ func (s *Server) ReadFile(ctx context.Context, req *pb.ReadFileRequest) (*pb.Rea
 }
 
 func (s *Server) WriteFile(ctx context.Context, req *pb.WriteFileRequest) (*pb.WriteFileResponse, error) {
-	return withVolume(ctx, s, req.GetVolumeId(),
+	return withVolumeMutation(ctx, s, req.GetVolumeId(), req.GetLeaseId(),
 		func(volume *Volume) (*pb.WriteFileResponse, error) {
 			bytesWritten, newSize, modTime, streamPos, err := volume.writeFileWithPosition(ctx, req.GetInode(), req.GetOffset(), req.GetData())
 			if err != nil {
@@ -1431,7 +1461,7 @@ func (s *Server) WriteFile(ctx context.Context, req *pb.WriteFileRequest) (*pb.W
 }
 
 func (s *Server) TruncateFile(ctx context.Context, req *pb.TruncateFileRequest) (*pb.TruncateFileResponse, error) {
-	return withVolume(ctx, s, req.GetVolumeId(),
+	return withVolumeMutation(ctx, s, req.GetVolumeId(), req.GetLeaseId(),
 		func(volume *Volume) (*pb.TruncateFileResponse, error) {
 			var (
 				attr *pb.EntryAttr
@@ -1453,7 +1483,7 @@ func (s *Server) TruncateFile(ctx context.Context, req *pb.TruncateFileRequest) 
 }
 
 func (s *Server) PunchHole(ctx context.Context, req *pb.PunchHoleRequest) (*pb.PunchHoleResponse, error) {
-	return withVolume(ctx, s, req.GetVolumeId(),
+	return withVolumeMutation(ctx, s, req.GetVolumeId(), req.GetLeaseId(),
 		func(volume *Volume) (*pb.PunchHoleResponse, error) {
 			attr, err := volume.PunchHole(ctx, req.GetInode(), req.GetOffset(), req.GetLength(), req.GetKeepSize())
 			if err != nil {
@@ -1467,7 +1497,7 @@ func (s *Server) PunchHole(ctx context.Context, req *pb.PunchHoleRequest) (*pb.P
 }
 
 func (s *Server) Unlink(ctx context.Context, req *pb.UnlinkRequest) (*pb.UnlinkResponse, error) {
-	return withVolume(ctx, s, req.GetVolumeId(),
+	return withVolumeMutation(ctx, s, req.GetVolumeId(), req.GetLeaseId(),
 		func(volume *Volume) (*pb.UnlinkResponse, error) {
 			pos, err := volume.Unlink(ctx, req)
 			if err != nil {
@@ -1481,7 +1511,7 @@ func (s *Server) Unlink(ctx context.Context, req *pb.UnlinkRequest) (*pb.UnlinkR
 }
 
 func (s *Server) Rmdir(ctx context.Context, req *pb.RmdirRequest) (*pb.RmdirResponse, error) {
-	return withVolume(ctx, s, req.GetVolumeId(),
+	return withVolumeMutation(ctx, s, req.GetVolumeId(), req.GetLeaseId(),
 		func(volume *Volume) (*pb.RmdirResponse, error) {
 			pos, err := volume.Rmdir(ctx, req)
 			if err != nil {
@@ -1495,7 +1525,7 @@ func (s *Server) Rmdir(ctx context.Context, req *pb.RmdirRequest) (*pb.RmdirResp
 }
 
 func (s *Server) Rename(ctx context.Context, req *pb.RenameRequest) (*pb.RenameResponse, error) {
-	return withVolume(ctx, s, req.GetVolumeId(),
+	return withVolumeMutation(ctx, s, req.GetVolumeId(), req.GetLeaseId(),
 		func(volume *Volume) (*pb.RenameResponse, error) {
 			attr, err := volume.Rename(ctx, req)
 			if err != nil {
@@ -1509,7 +1539,7 @@ func (s *Server) Rename(ctx context.Context, req *pb.RenameRequest) (*pb.RenameR
 }
 
 func (s *Server) Fsync(ctx context.Context, req *pb.FsyncRequest) (*pb.FsyncResponse, error) {
-	return withVolume(ctx, s, req.GetVolumeId(),
+	return withVolumeMutation(ctx, s, req.GetVolumeId(), req.GetLeaseId(),
 		func(volume *Volume) (*pb.FsyncResponse, error) {
 			pos, err := volume.FsyncWithTrigger(ctx, req.GetInode(), req.GetBlocking(), req.GetTrigger())
 			if err != nil {
@@ -1523,7 +1553,7 @@ func (s *Server) Fsync(ctx context.Context, req *pb.FsyncRequest) (*pb.FsyncResp
 }
 
 func (s *Server) Symlink(ctx context.Context, req *pb.SymlinkRequest) (*pb.SymlinkResponse, error) {
-	return withVolume(ctx, s, req.GetVolumeId(),
+	return withVolumeMutation(ctx, s, req.GetVolumeId(), req.GetLeaseId(),
 		func(volume *Volume) (*pb.SymlinkResponse, error) {
 			attr, err := volume.Symlink(ctx, req)
 			if err != nil {
@@ -1548,7 +1578,7 @@ func (s *Server) Readlink(ctx context.Context, req *pb.ReadlinkRequest) (*pb.Rea
 }
 
 func (s *Server) Link(ctx context.Context, req *pb.LinkRequest) (*pb.LinkResponse, error) {
-	return withVolume(ctx, s, req.GetVolumeId(),
+	return withVolumeMutation(ctx, s, req.GetVolumeId(), req.GetLeaseId(),
 		func(volume *Volume) (*pb.LinkResponse, error) {
 			attr, err := volume.Link(ctx, req)
 			if err != nil {
@@ -1594,7 +1624,7 @@ func (s *Server) GetXAttr(ctx context.Context, req *pb.GetXAttrRequest) (*pb.Get
 }
 
 func (s *Server) SetXAttr(ctx context.Context, req *pb.SetXAttrRequest) (*pb.SetXAttrResponse, error) {
-	return withVolume(ctx, s, req.GetVolumeId(),
+	return withVolumeMutation(ctx, s, req.GetVolumeId(), req.GetLeaseId(),
 		func(volume *Volume) (*pb.SetXAttrResponse, error) {
 			if err := volume.SetXAttr(ctx, req); err != nil {
 				if rpcErr := checkRPCErr(err); rpcErr != nil {
@@ -1618,7 +1648,7 @@ func (s *Server) ListXAttr(ctx context.Context, req *pb.ListXAttrRequest) (*pb.L
 }
 
 func (s *Server) RemoveXAttr(ctx context.Context, req *pb.RemoveXAttrRequest) (*pb.RemoveXAttrResponse, error) {
-	return withVolume(ctx, s, req.GetVolumeId(),
+	return withVolumeMutation(ctx, s, req.GetVolumeId(), req.GetLeaseId(),
 		func(volume *Volume) (*pb.RemoveXAttrResponse, error) {
 			if err := volume.RemoveXAttr(ctx, req); err != nil {
 				if rpcErr := checkRPCErr(err); rpcErr != nil {

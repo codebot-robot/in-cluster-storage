@@ -263,11 +263,12 @@ func TestExclusiveLocal_RetriesUnavailable(t *testing.T) {
 		t.Fatalf("write upper file: %v", err)
 	}
 
-	if _, err := client.AcquireExclusive(ctx, &pb.AcquireExclusiveRequest{
+	acquired, err := client.AcquireExclusive(ctx, &pb.AcquireExclusiveRequest{
 		VolumeId: volumeID,
 		NodeId:   "node-1",
 		MountId:  targetPath,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("AcquireExclusive failed: %v", err)
 	}
 
@@ -291,6 +292,7 @@ func TestExclusiveLocal_RetriesUnavailable(t *testing.T) {
 		mode:      "exclusive-local",
 		volumeDir: volumeDir,
 		mountID:   targetPath,
+		leaseID:   acquired.GetHold().GetLeaseId(),
 	}
 
 	if _, err := driver.unpublishExclusiveLocal(ctx, &csi.NodeUnpublishVolumeRequest{

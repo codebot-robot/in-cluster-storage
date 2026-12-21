@@ -33,6 +33,7 @@ import (
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller/controllertest"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -65,7 +66,12 @@ func leaseLostStatusError(t *testing.T, detail *pb.LeaseLost) error {
 
 func newLeaseLostHarness(t *testing.T, inject func(method, leaseID string) *pb.LeaseLost) *leaseLostHarness {
 	t.Helper()
-	harness := &leaseLostHarness{server: controllertest.NewTestServer(controller.NewMemoryBackend())}
+	return newLeaseLostHarnessWithOptions(t, inject, nil)
+}
+
+func newLeaseLostHarnessWithOptions(t *testing.T, inject func(method, leaseID string) *pb.LeaseLost, serverOptions []controller.ServerOption) *leaseLostHarness {
+	t.Helper()
+	harness := &leaseLostHarness{server: controllertest.NewTestServer(controller.NewMemoryBackend(), serverOptions...)}
 	listener := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
 	pb.RegisterObjectFSControllerServer(grpcServer, harness.server)
@@ -360,8 +366,15 @@ func TestPublishExclusiveLocal_LeftoverRecoveryOrderingAndGuards(t *testing.T) {
 	}
 
 	t.Run("commits under old lease ID and releases before AcquireExclusive", func(t *testing.T) {
-		const volumeID, previousMountID, previousLeaseID = "vol-leftover-order", "/old/mount", "lease-prev"
+		const volumeID, previousMountID = "vol-leftover-order", "/old/mount"
 		harness := newLeaseLostHarness(t, nil)
+		acquiredPrevious, err := harness.server.AcquireExclusive(t.Context(), &pb.AcquireExclusiveRequest{
+			VolumeId: volumeID, NodeId: "node-1", MountId: previousMountID,
+		})
+		if err != nil {
+			t.Fatalf("AcquireExclusive setup: %v", err)
+		}
+		previousLeaseID := acquiredPrevious.GetHold().GetLeaseId()
 		harness.setupVolume(t, volumeID, "leftover.txt", "old-session", &mountMetadata{
 			Mode: "exclusive-local", VolumeID: volumeID, TargetPath: previousMountID, LeaseID: previousLeaseID,
 		})
@@ -469,5 +482,118 @@ func TestReadoptExclusiveLocalMounts_RenewsPersistedLeaseAndSkipsLeaseLost(t *te
 				t.Fatalf("expected RenewExclusive(lease=%q) without AcquireExclusive", persistedLeaseID)
 			}
 		})
+	}
+}
+
+func TestExclusiveLocal_LeaseLostStopsCheckpointsAndKeepsUpperAside(t *testing.T) {
+	ctx := t.Context()
+	clock := streamservertest.NewFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+	harness := newLeaseLostHarnessWithOptions(t, nil, []controller.ServerOption{
+		controller.WithExclusiveLeaseTTL(10 * time.Second),
+		controller.WithServerClock(clock),
+	})
+	harness.driver.nodeID = "node-a"
+
+	const volumeID = "vol-e2e-lease-lost"
+	targetA := filepath.Join(t.TempDir(), "target-a")
+
+	// Node A acquires a lease and stages uncommitted local writes in upper/.
+	acquiredA, err := harness.client.AcquireExclusive(ctx, &pb.AcquireExclusiveRequest{
+		VolumeId: volumeID, NodeId: "node-a", MountId: targetA,
+	})
+	leaseA := acquiredA.GetHold().GetLeaseId()
+	if err != nil || leaseA == "" {
+		t.Fatalf("Node A AcquireExclusive: resp=%+v err=%v", acquiredA, err)
+	}
+	volumeDirA := harness.setupVolume(t, volumeID, "only-a.txt", "uncommitted-from-a", &mountMetadata{
+		Mode: "exclusive-local", VolumeID: volumeID, TargetPath: targetA, LeaseID: leaseA,
+	})
+	if err := os.WriteFile(filepath.Join(volumeDirA, "upper", "shared.txt"), []byte("stale-from-node-a"), 0644); err != nil {
+		t.Fatalf("write upper shared.txt: %v", err)
+	}
+
+	// Lease expires; Node B takes over with a fresh lease_id and writes shared.txt on the controller.
+	clock.Advance(11 * time.Second)
+	acquiredB, err := harness.client.AcquireExclusive(ctx, &pb.AcquireExclusiveRequest{
+		VolumeId: volumeID, NodeId: "node-b", MountId: "/mnt/node-b",
+	})
+	leaseB := acquiredB.GetHold().GetLeaseId()
+	if err != nil || leaseB == "" || leaseB == leaseA {
+		t.Fatalf("Node B AcquireExclusive: resp=%+v err=%v", acquiredB, err)
+	}
+	createdB, err := harness.client.CreateFile(ctx, &pb.CreateFileRequest{
+		VolumeId: volumeID, ParentInode: 1, Name: "shared.txt", Mode: 0644,
+		InitialContent: []byte("authoritative-from-node-b"), NoHandle: true, LeaseId: leaseB,
+	})
+	if err != nil || createdB.GetError() != 0 {
+		t.Fatalf("Node B CreateFile: resp=%+v err=%v", createdB, err)
+	}
+
+	// Node A's checkpoint loop receives real controller LeaseLost and cancels both sync and renew loops.
+	syncCtx, syncCancel := context.WithCancel(ctx)
+	defer syncCancel()
+	renewCtx, renewCancel := context.WithCancel(ctx)
+	defer renewCancel()
+	var syncWg, renewWg sync.WaitGroup
+	harness.driver.startExclusiveLocalSync(syncCtx, syncCancel, &syncWg, renewCtx, renewCancel, &renewWg, harness.client, volumeID, volumeDirA, targetA, 25*time.Millisecond, leaseA)
+	waitLoopsStopped(t, &syncWg, &renewWg, syncCtx, renewCtx)
+
+	// Node A unpublishes: real controller LeaseLost sets aside upper/ to *.lost-* and preserves Node B's state.
+	mountInfoA := &activeMount{
+		volumeID: volumeID, mode: "exclusive-local", volumeDir: volumeDirA, mountID: targetA,
+		leaseID: leaseA, cancelFunc: syncCancel, syncWg: &syncWg, renewCancel: renewCancel, renewWg: &renewWg,
+	}
+	if _, err := harness.driver.unpublishExclusiveLocal(ctx, &csi.NodeUnpublishVolumeRequest{
+		VolumeId: volumeID, TargetPath: targetA,
+	}, volumeID, volumeDirA, mountInfoA); err != nil {
+		t.Fatalf("Node A unpublishExclusiveLocal: %v", err)
+	}
+	assertNodeASetAsideAndNodeBIntact(ctx, t, harness, volumeID, volumeDirA, createdB.GetAttr().GetInode().GetIno(), leaseB)
+}
+
+func waitLoopsStopped(t *testing.T, syncWg, renewWg *sync.WaitGroup, syncCtx, renewCtx context.Context) {
+	t.Helper()
+	waitDone := make(chan struct{})
+	go func() {
+		syncWg.Wait()
+		renewWg.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Node A checkpoint and renew loops to stop on real LeaseLost")
+	}
+	if syncCtx.Err() == nil || renewCtx.Err() == nil {
+		t.Fatalf("expected syncCtx and renewCtx canceled after LeaseLost, got sync=%v renew=%v", syncCtx.Err(), renewCtx.Err())
+	}
+}
+
+func assertNodeASetAsideAndNodeBIntact(ctx context.Context, t *testing.T, harness *leaseLostHarness, volumeID, volumeDirA string, sharedInode uint64, leaseB string) {
+	t.Helper()
+	if _, err := os.Stat(volumeDirA); !os.IsNotExist(err) {
+		t.Fatalf("expected original volumeDirA moved aside, stat err=%v", err)
+	}
+	setAsideDirs := harness.setAsideDirs(t, volumeID)
+	if len(setAsideDirs) != 1 {
+		t.Fatalf("expected 1 set-aside dir for %s, got %v", volumeID, setAsideDirs)
+	}
+	preserved, err := os.ReadFile(filepath.Join(setAsideDirs[0], "upper", "only-a.txt"))
+	if err != nil || string(preserved) != "uncommitted-from-a" {
+		t.Fatalf("set-aside upper/only-a.txt = (%q, %v), want %q", string(preserved), err, "uncommitted-from-a")
+	}
+	holdResponse, err := harness.client.GetExclusiveHold(ctx, &pb.GetExclusiveHoldRequest{VolumeId: volumeID})
+	if err != nil || holdResponse.GetHold().GetNodeId() != "node-b" || holdResponse.GetHold().GetLeaseId() != leaseB {
+		t.Fatalf("expected Node B lease (%q) intact, got resp=%+v err=%v", leaseB, holdResponse, err)
+	}
+	readResponse, err := harness.client.ReadFile(ctx, &pb.ReadFileRequest{
+		VolumeId: volumeID, Inode: sharedInode, Offset: 0, Size: 128,
+	})
+	if err != nil || readResponse.GetError() != 0 || string(readResponse.GetData()) != "authoritative-from-node-b" {
+		t.Fatalf("Node B shared.txt corrupted: data=%q errno=%d err=%v", string(readResponse.GetData()), readResponse.GetError(), err)
+	}
+	lookupA, err := harness.client.Lookup(ctx, &pb.LookupRequest{VolumeId: volumeID, ParentInode: 1, Name: "only-a.txt"})
+	if err != nil || lookupA.GetError() != int32(syscall.ENOENT) {
+		t.Fatalf("expected Node A only-a.txt absent (ENOENT), got resp=%+v err=%v", lookupA, err)
 	}
 }

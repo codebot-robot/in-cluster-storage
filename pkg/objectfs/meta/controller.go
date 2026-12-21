@@ -41,6 +41,9 @@ const (
 	// to any active lease replayed from the meta stream.
 	DefaultLeaseTTL = 30 * time.Second
 
+	// ExclusiveLeaseName is the lease name used for exclusive-local volume holds.
+	ExclusiveLeaseName = "exclusive"
+
 	volumeInfoTableName       = "objectfs.v1alpha1.VolumeInfo"
 	volumeLeaseTableName      = "objectfs.v1alpha1.VolumeLease"
 	volumeAssignmentTableName = "objectfs.v1alpha1.VolumeAssignment"
@@ -89,6 +92,9 @@ type leaseKey struct {
 type Controller struct {
 	pb.UnimplementedObjectFSMetaServer
 
+	leaseLocksMu sync.Mutex
+	leaseLocks   map[string]*sync.RWMutex
+
 	mu            sync.Mutex
 	stream        walclient.Stream
 	writer        *sds.Writer
@@ -128,6 +134,7 @@ func New(ctx context.Context, config Config) (*Controller, error) {
 	}
 
 	controller := &Controller{
+		leaseLocks:    make(map[string]*sync.RWMutex),
 		stream:        config.Stream,
 		writer:        writer,
 		store:         store,
@@ -512,6 +519,75 @@ func (c *Controller) ResolveVolume(ctx context.Context, request *pb.ResolveVolum
 	return &pb.ResolveVolumeResponse{Volume: proto.CloneOf(volumeInfo), Assignment: proto.CloneOf(assignment)}, nil
 }
 
+func (c *Controller) leaseLock(volumeID string) *sync.RWMutex {
+	c.leaseLocksMu.Lock()
+	defer c.leaseLocksMu.Unlock()
+	lock, ok := c.leaseLocks[volumeID]
+	if !ok {
+		lock = &sync.RWMutex{}
+		c.leaseLocks[volumeID] = lock
+	}
+	return lock
+}
+
+func leaseLostStatus(volumeID, presentedLeaseID, currentLeaseID, holderNodeID, message string) error {
+	statusObject := status.New(codes.FailedPrecondition, message)
+	statusWithDetails, err := statusObject.WithDetails(&pb.LeaseLost{
+		VolumeId:         volumeID,
+		PresentedLeaseId: presentedLeaseID,
+		CurrentLeaseId:   currentLeaseID,
+		HolderNodeId:     holderNodeID,
+	})
+	if err != nil {
+		return status.Errorf(codes.Internal, "failed to attach LeaseLost detail to status: %v", err)
+	}
+	return statusWithDetails.Err()
+}
+
+// WithExclusiveLeaseCheck validates presentedLeaseID against the volume's exclusive lease
+// while holding the volume's shared lease lock, then invokes action with that shared lock
+// still held so no exclusive lease acquire/takeover or release can complete concurrently.
+func (c *Controller) WithExclusiveLeaseCheck(ctx context.Context, volumeID, presentedLeaseID string, action func() error) error {
+	if err := ctx.Err(); err != nil {
+		return status.FromContextError(err).Err()
+	}
+	if err := c.checkLeadership(); err != nil {
+		return err
+	}
+	if volumeID == "" {
+		return status.Error(codes.InvalidArgument, "volume_id is required")
+	}
+
+	volumeLock := c.leaseLock(volumeID)
+	volumeLock.RLock()
+	defer volumeLock.RUnlock()
+
+	c.mu.Lock()
+	if err := c.checkLeadership(); err != nil {
+		c.mu.Unlock()
+		return err
+	}
+	existing := getRow[*pb.VolumeLease](c.store, volumeLeaseTableName, pb.VolumeLeaseKey(volumeID, ExclusiveLeaseName))
+	if existing != nil {
+		if presentedLeaseID != existing.GetLeaseId() {
+			currentLeaseID := existing.GetLeaseId()
+			holderNodeID := existing.GetHolderNodeId()
+			c.mu.Unlock()
+			return leaseLostStatus(volumeID, presentedLeaseID, currentLeaseID, holderNodeID,
+				fmt.Sprintf("exclusive lease on volume %q is held by node %q with lease_id %q, got %q",
+					volumeID, holderNodeID, currentLeaseID, presentedLeaseID))
+		}
+	} else if presentedLeaseID != "" {
+		c.mu.Unlock()
+		return leaseLostStatus(volumeID, presentedLeaseID, "", "",
+			fmt.Sprintf("exclusive lease on volume %q is not active, got lease_id %q",
+				volumeID, presentedLeaseID))
+	}
+	c.mu.Unlock()
+
+	return action()
+}
+
 // AcquireLease acquires a named volume lease, generating and persisting a fresh opaque lease_id
 // on initial acquire, re-acquire after release, or takeover after expiry. Re-acquire by the active
 // holder extends TTL in memory while preserving its existing lease_id.
@@ -521,6 +597,11 @@ func (c *Controller) AcquireLease(ctx context.Context, request *pb.AcquireLeaseR
 	}
 	if err := validateLeaseIdentity(request.GetVolumeId(), request.GetName(), request.GetHolderNodeId(), request.GetHolderMountId()); err != nil {
 		return nil, err
+	}
+	if request.GetName() == ExclusiveLeaseName {
+		volumeLock := c.leaseLock(request.GetVolumeId())
+		volumeLock.Lock()
+		defer volumeLock.Unlock()
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -581,34 +662,17 @@ func (c *Controller) RenewLease(ctx context.Context, request *pb.RenewLeaseReque
 	existing := getRow[*pb.VolumeLease](c.store, volumeLeaseTableName, pb.VolumeLeaseKey(key.volumeID, key.name))
 	now := c.clock.Now()
 	if existing == nil {
-		return nil, status.Errorf(codes.FailedPrecondition, "lease %q on volume %q is not active", key.name, key.volumeID)
+		return nil, leaseLostStatus(key.volumeID, request.GetLeaseId(), "", "",
+			fmt.Sprintf("lease %q on volume %q is not active", key.name, key.volumeID))
 	}
 	if existing.GetHolderNodeId() != request.GetHolderNodeId() || existing.GetHolderMountId() != request.GetHolderMountId() || existing.GetLeaseId() != request.GetLeaseId() {
-		return nil, status.Errorf(codes.FailedPrecondition, "lease %q on volume %q is held by node %q (mount %q) with lease_id %q",
-			key.name, key.volumeID, existing.GetHolderNodeId(), existing.GetHolderMountId(), existing.GetLeaseId())
+		return nil, leaseLostStatus(key.volumeID, request.GetLeaseId(), existing.GetLeaseId(), existing.GetHolderNodeId(),
+			fmt.Sprintf("lease %q on volume %q is held by node %q (mount %q) with lease_id %q",
+				key.name, key.volumeID, existing.GetHolderNodeId(), existing.GetHolderMountId(), existing.GetLeaseId()))
 	}
 	newExpiry := now.Add(c.leaseTTL)
 	c.leaseExpiries[key] = newExpiry
 	return &pb.RenewLeaseResponse{Lease: cloneLeaseWithExpiry(existing, newExpiry)}, nil
-}
-
-// CurrentLease returns the current lease row for (volumeID, name), even if its in-memory
-// TTL has lapsed, or nil if no lease exists.
-func (c *Controller) CurrentLease(volumeID, name string) (*pb.VolumeLease, error) {
-	if err := c.checkLeadership(); err != nil {
-		return nil, err
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if err := c.checkLeadership(); err != nil {
-		return nil, err
-	}
-	key := leaseKey{volumeID: volumeID, name: name}
-	existing := getRow[*pb.VolumeLease](c.store, volumeLeaseTableName, pb.VolumeLeaseKey(volumeID, name))
-	if existing == nil {
-		return nil, nil
-	}
-	return cloneLeaseWithExpiry(existing, c.leaseExpiries[key]), nil
 }
 
 // ReleaseLease durably deletes a lease row when held by the caller with the matching lease_id.
@@ -622,6 +686,11 @@ func (c *Controller) ReleaseLease(ctx context.Context, request *pb.ReleaseLeaseR
 	if request.GetLeaseId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "lease_id is required")
 	}
+	if request.GetName() == ExclusiveLeaseName {
+		volumeLock := c.leaseLock(request.GetVolumeId())
+		volumeLock.Lock()
+		defer volumeLock.Unlock()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := c.checkLeadership(); err != nil {
@@ -631,8 +700,13 @@ func (c *Controller) ReleaseLease(ctx context.Context, request *pb.ReleaseLeaseR
 	key := leaseKey{volumeID: request.GetVolumeId(), name: request.GetName()}
 	leaseKeyBytes := pb.VolumeLeaseKey(key.volumeID, key.name)
 	existing := getRow[*pb.VolumeLease](c.store, volumeLeaseTableName, leaseKeyBytes)
-	if existing == nil || existing.GetHolderNodeId() != request.GetHolderNodeId() || existing.GetHolderMountId() != request.GetHolderMountId() || existing.GetLeaseId() != request.GetLeaseId() {
-		return nil, status.Errorf(codes.FailedPrecondition, "lease %q on volume %q does not match holder or lease_id", key.name, key.volumeID)
+	if existing == nil {
+		return nil, leaseLostStatus(key.volumeID, request.GetLeaseId(), "", "",
+			fmt.Sprintf("lease %q on volume %q is not active", key.name, key.volumeID))
+	}
+	if existing.GetHolderNodeId() != request.GetHolderNodeId() || existing.GetHolderMountId() != request.GetHolderMountId() || existing.GetLeaseId() != request.GetLeaseId() {
+		return nil, leaseLostStatus(key.volumeID, request.GetLeaseId(), existing.GetLeaseId(), existing.GetHolderNodeId(),
+			fmt.Sprintf("lease %q on volume %q does not match holder or lease_id", key.name, key.volumeID))
 	}
 	sequence, err := c.writer.Delete(ctx, &pb.VolumeLease{VolumeId: key.volumeID, Name: key.name})
 	if err != nil {

@@ -7011,10 +7011,12 @@ func TestExclusiveHold_AcquireRenewRelease(t *testing.T) {
 	}
 
 	// 4. Renew hold by node-1
+	leaseID := acqResp.GetHold().GetLeaseId()
 	renewResp, err := server.RenewExclusive(ctx, &pb.RenewExclusiveRequest{
 		VolumeId: volumeID,
 		NodeId:   "node-1",
 		MountId:  "/mnt/target1",
+		LeaseId:  leaseID,
 	})
 	if err != nil {
 		t.Fatalf("RenewExclusive failed: %v", err)
@@ -7037,6 +7039,7 @@ func TestExclusiveHold_AcquireRenewRelease(t *testing.T) {
 		VolumeId: volumeID,
 		NodeId:   "node-1",
 		MountId:  "/mnt/target1",
+		LeaseId:  leaseID,
 	})
 	if err != nil {
 		t.Fatalf("ReleaseExclusive failed: %v", err)
@@ -7061,7 +7064,7 @@ func TestExclusiveHold_ConflictRejection(t *testing.T) {
 	volumeID := "test-conflict-vol"
 
 	// Node 1 acquires hold
-	_, err := server.AcquireExclusive(ctx, &pb.AcquireExclusiveRequest{
+	acqResp1, err := server.AcquireExclusive(ctx, &pb.AcquireExclusiveRequest{
 		VolumeId: volumeID,
 		NodeId:   "node-1",
 		MountId:  "/mnt/target1",
@@ -7092,6 +7095,7 @@ func TestExclusiveHold_ConflictRejection(t *testing.T) {
 		VolumeId: volumeID,
 		NodeId:   "node-2",
 		MountId:  "/mnt/target2",
+		LeaseId:  acqResp1.GetHold().GetLeaseId(),
 	})
 	if err == nil {
 		t.Fatalf("Expected RenewExclusive by node-2 to fail")
@@ -7106,6 +7110,7 @@ func TestExclusiveHold_ConflictRejection(t *testing.T) {
 		VolumeId: volumeID,
 		NodeId:   "node-1",
 		MountId:  "/mnt/target1",
+		LeaseId:  acqResp1.GetHold().GetLeaseId(),
 	})
 	if err != nil {
 		t.Fatalf("ReleaseExclusive failed: %v", err)
@@ -7248,6 +7253,7 @@ func TestExclusiveHold_ControllerRestart_SurvivesViaMetaStream(t *testing.T) {
 		VolumeId: volumeID,
 		NodeId:   "node-1",
 		MountId:  "/mnt/target1",
+		LeaseId:  leaseID1,
 	})
 	if err != nil {
 		t.Fatalf("RenewExclusive after TTL lapse failed: %v", err)
@@ -7274,6 +7280,7 @@ func TestExclusiveHold_ControllerRestart_SurvivesViaMetaStream(t *testing.T) {
 		VolumeId: volumeID,
 		NodeId:   "node-1",
 		MountId:  "/mnt/target1",
+		LeaseId:  leaseID1,
 	})
 	if status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("expected FailedPrecondition for stale node-1 renew after takeover, got: %v", err)

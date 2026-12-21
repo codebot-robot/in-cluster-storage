@@ -1423,7 +1423,7 @@ func TestUnpublishExclusiveLocal_ReleasesHoldAfterFinalCheckpoint(t *testing.T) 
 	_ = os.MkdirAll(upperDir, 0755)
 
 	// Acquire hold initially on controller
-	_, err = server.AcquireExclusive(ctx, &pb.AcquireExclusiveRequest{
+	acquired, err := server.AcquireExclusive(ctx, &pb.AcquireExclusiveRequest{
 		VolumeId: volumeID,
 		NodeId:   "node-1",
 		MountId:  mountID,
@@ -1451,6 +1451,7 @@ func TestUnpublishExclusiveLocal_ReleasesHoldAfterFinalCheckpoint(t *testing.T) 
 		mode:      "exclusive-local",
 		volumeDir: volumeDir,
 		mountID:   mountID,
+		leaseID:   acquired.GetHold().GetLeaseId(),
 	}
 
 	// Unpublish volume
@@ -1512,7 +1513,7 @@ func TestUnpublishExclusiveLocal_ReplayFailurePreservesHoldUntilRetrySucceeds(t 
 	}
 
 	// 1. Acquire hold initially on controller
-	_, err = server.AcquireExclusive(ctx, &pb.AcquireExclusiveRequest{
+	acquired, err := server.AcquireExclusive(ctx, &pb.AcquireExclusiveRequest{
 		VolumeId: volumeID,
 		NodeId:   "node-1",
 		MountId:  mountID,
@@ -1520,6 +1521,7 @@ func TestUnpublishExclusiveLocal_ReplayFailurePreservesHoldUntilRetrySucceeds(t 
 	if err != nil {
 		t.Fatalf("AcquireExclusive failed: %v", err)
 	}
+	leaseID := acquired.GetHold().GetLeaseId()
 
 	driver := &objectFSDriver{
 		nodeID:   "node-1",
@@ -1537,13 +1539,14 @@ func TestUnpublishExclusiveLocal_ReplayFailurePreservesHoldUntilRetrySucceeds(t 
 	defer renewCancel()
 
 	// Start background renew ticker
-	driver.startExclusiveLocalSync(syncCtx, syncCancel, &syncWg, renewCtx, renewCancel, &renewWg, client, volumeID, volumeDir, mountID, 0, "")
+	driver.startExclusiveLocalSync(syncCtx, syncCancel, &syncWg, renewCtx, renewCancel, &renewWg, client, volumeID, volumeDir, mountID, 0, leaseID)
 
 	mountInfo := &activeMount{
 		volumeID:    volumeID,
 		mode:        "exclusive-local",
 		volumeDir:   volumeDir,
 		mountID:     mountID,
+		leaseID:     leaseID,
 		cancelFunc:  syncCancel,
 		syncWg:      &syncWg,
 		renewCancel: renewCancel,

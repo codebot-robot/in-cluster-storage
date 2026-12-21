@@ -30,7 +30,7 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-const exclusiveLeaseName = "exclusive"
+const exclusiveLeaseName = meta.ExclusiveLeaseName
 
 func (s *Server) dropLostLeadershipMetaLocked(ctx context.Context) error {
 	log := scoped.Log(ctx)
@@ -267,23 +267,12 @@ func (s *Server) RenewExclusive(ctx context.Context, request *pb.RenewExclusiveR
 	if err != nil {
 		return nil, err
 	}
-	currentLease, err := metaController.CurrentLease(request.GetVolumeId(), exclusiveLeaseName)
-	if err != nil {
-		return nil, err
-	}
-	if currentLease == nil {
-		return nil, status.Errorf(codes.FailedPrecondition, "no active exclusive hold for volume %s", request.GetVolumeId())
-	}
-	leaseID := request.GetLeaseId()
-	if leaseID == "" {
-		leaseID = currentLease.GetLeaseId()
-	}
 	response, err := metaController.RenewLease(ctx, &pb.RenewLeaseRequest{
 		VolumeId:      request.GetVolumeId(),
 		Name:          exclusiveLeaseName,
 		HolderNodeId:  request.GetNodeId(),
 		HolderMountId: request.GetMountId(),
-		LeaseId:       leaseID,
+		LeaseId:       request.GetLeaseId(),
 	})
 	if err != nil {
 		return nil, err
@@ -296,35 +285,27 @@ func (s *Server) ReleaseExclusive(ctx context.Context, request *pb.ReleaseExclus
 	if request.GetVolumeId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
 	}
+	if !isValidVolumeID(request.GetVolumeId()) {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid volume ID %q", request.GetVolumeId())
+	}
 	if request.GetNodeId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "node_id is required")
+	}
+	if request.GetMountId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "mount_id is required")
 	}
 
 	metaController, err := s.getMetaController(ctx)
 	if err != nil {
 		return nil, err
 	}
-	currentLease, err := metaController.CurrentLease(request.GetVolumeId(), exclusiveLeaseName)
-	if err != nil {
-		return nil, err
-	}
-	if currentLease == nil {
-		return &pb.ReleaseExclusiveResponse{}, nil
-	}
-	if currentLease.GetHolderNodeId() != request.GetNodeId() || (request.GetMountId() != "" && currentLease.GetHolderMountId() != request.GetMountId()) {
-		return &pb.ReleaseExclusiveResponse{}, nil
-	}
-	leaseID := request.GetLeaseId()
-	if leaseID == "" {
-		leaseID = currentLease.GetLeaseId()
-	}
 	if _, err := metaController.ReleaseLease(ctx, &pb.ReleaseLeaseRequest{
 		VolumeId:      request.GetVolumeId(),
 		Name:          exclusiveLeaseName,
-		HolderNodeId:  currentLease.GetHolderNodeId(),
-		HolderMountId: currentLease.GetHolderMountId(),
-		LeaseId:       leaseID,
-	}); err != nil && status.Code(err) != codes.FailedPrecondition {
+		HolderNodeId:  request.GetNodeId(),
+		HolderMountId: request.GetMountId(),
+		LeaseId:       request.GetLeaseId(),
+	}); err != nil {
 		return nil, err
 	}
 	return &pb.ReleaseExclusiveResponse{}, nil

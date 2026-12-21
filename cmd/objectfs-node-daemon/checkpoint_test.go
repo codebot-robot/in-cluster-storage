@@ -989,12 +989,23 @@ func TestReplayOperations_LeaseID(t *testing.T) {
 	client, recorder := newLeaseIDTestClient(t)
 
 	const volumeID = "test-replay-lease-id"
-	const wantLeaseID = "lease-test-uuid-42"
 	if _, err := client.CreateFile(ctx, &pb.CreateFileRequest{VolumeId: volumeID, ParentInode: 1, Name: "to_unlink.txt", Mode: 0644, NoHandle: true}); err != nil {
 		t.Fatalf("seed to_unlink.txt: %v", err)
 	}
 	if _, err := client.Mkdir(ctx, &pb.MkdirRequest{VolumeId: volumeID, ParentInode: 1, Name: "to_rmdir", Mode: 0755}); err != nil {
 		t.Fatalf("seed to_rmdir: %v", err)
+	}
+	acquired, err := client.AcquireExclusive(ctx, &pb.AcquireExclusiveRequest{
+		VolumeId: volumeID,
+		NodeId:   "node-1",
+		MountId:  "/mnt/replay-lease-id",
+	})
+	if err != nil {
+		t.Fatalf("AcquireExclusive: %v", err)
+	}
+	wantLeaseID := acquired.GetHold().GetLeaseId()
+	if wantLeaseID == "" {
+		t.Fatalf("expected non-empty lease_id from AcquireExclusive")
 	}
 	recorder.reset()
 
