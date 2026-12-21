@@ -33,15 +33,15 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	WalBuffer_Append_FullMethodName = "/wal.v1alpha1.WalBuffer/Append"
-	WalBuffer_Flush_FullMethodName  = "/wal.v1alpha1.WalBuffer/Flush"
-	WalBuffer_Tail_FullMethodName   = "/wal.v1alpha1.WalBuffer/Tail"
+	StreamServer_Append_FullMethodName = "/wal.v1alpha1.StreamServer/Append"
+	StreamServer_Flush_FullMethodName  = "/wal.v1alpha1.StreamServer/Flush"
+	StreamServer_Tail_FullMethodName   = "/wal.v1alpha1.StreamServer/Tail"
 )
 
-// WalBufferClient is the client API for WalBuffer service.
+// StreamServerClient is the client API for StreamServer service.
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
-type WalBufferClient interface {
+type StreamServerClient interface {
 	// One bidi stream per client stream. First message must be Hello.
 	Append(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[AppendRequest, AppendResponse], error)
 	// Force a flush to permanent object storage now. Returns once the segment is durable.
@@ -58,17 +58,17 @@ type WalBufferClient interface {
 	Tail(ctx context.Context, in *TailRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[TailResponse], error)
 }
 
-type walBufferClient struct {
+type streamServerClient struct {
 	cc grpc.ClientConnInterface
 }
 
-func NewWalBufferClient(cc grpc.ClientConnInterface) WalBufferClient {
-	return &walBufferClient{cc}
+func NewStreamServerClient(cc grpc.ClientConnInterface) StreamServerClient {
+	return &streamServerClient{cc}
 }
 
-func (c *walBufferClient) Append(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[AppendRequest, AppendResponse], error) {
+func (c *streamServerClient) Append(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[AppendRequest, AppendResponse], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &WalBuffer_ServiceDesc.Streams[0], WalBuffer_Append_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &StreamServer_ServiceDesc.Streams[0], StreamServer_Append_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -77,21 +77,21 @@ func (c *walBufferClient) Append(ctx context.Context, opts ...grpc.CallOption) (
 }
 
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type WalBuffer_AppendClient = grpc.BidiStreamingClient[AppendRequest, AppendResponse]
+type StreamServer_AppendClient = grpc.BidiStreamingClient[AppendRequest, AppendResponse]
 
-func (c *walBufferClient) Flush(ctx context.Context, in *FlushRequest, opts ...grpc.CallOption) (*FlushResponse, error) {
+func (c *streamServerClient) Flush(ctx context.Context, in *FlushRequest, opts ...grpc.CallOption) (*FlushResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(FlushResponse)
-	err := c.cc.Invoke(ctx, WalBuffer_Flush_FullMethodName, in, out, cOpts...)
+	err := c.cc.Invoke(ctx, StreamServer_Flush_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
 	return out, nil
 }
 
-func (c *walBufferClient) Tail(ctx context.Context, in *TailRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[TailResponse], error) {
+func (c *streamServerClient) Tail(ctx context.Context, in *TailRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[TailResponse], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &WalBuffer_ServiceDesc.Streams[1], WalBuffer_Tail_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &StreamServer_ServiceDesc.Streams[1], StreamServer_Tail_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -106,12 +106,12 @@ func (c *walBufferClient) Tail(ctx context.Context, in *TailRequest, opts ...grp
 }
 
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type WalBuffer_TailClient = grpc.ServerStreamingClient[TailResponse]
+type StreamServer_TailClient = grpc.ServerStreamingClient[TailResponse]
 
-// WalBufferServer is the server API for WalBuffer service.
-// All implementations must embed UnimplementedWalBufferServer
+// StreamServerServer is the server API for StreamServer service.
+// All implementations must embed UnimplementedStreamServerServer
 // for forward compatibility.
-type WalBufferServer interface {
+type StreamServerServer interface {
 	// One bidi stream per client stream. First message must be Hello.
 	Append(grpc.BidiStreamingServer[AppendRequest, AppendResponse]) error
 	// Force a flush to permanent object storage now. Returns once the segment is durable.
@@ -126,104 +126,104 @@ type WalBufferServer interface {
 	// preserving the global position-ordered stream across aggregated segments. Production consumers
 	// should supply stream_id to stream directly from per-stream files.
 	Tail(*TailRequest, grpc.ServerStreamingServer[TailResponse]) error
-	mustEmbedUnimplementedWalBufferServer()
+	mustEmbedUnimplementedStreamServerServer()
 }
 
-// UnimplementedWalBufferServer must be embedded to have
+// UnimplementedStreamServerServer must be embedded to have
 // forward compatible implementations.
 //
 // NOTE: this should be embedded by value instead of pointer to avoid a nil
 // pointer dereference when methods are called.
-type UnimplementedWalBufferServer struct{}
+type UnimplementedStreamServerServer struct{}
 
-func (UnimplementedWalBufferServer) Append(grpc.BidiStreamingServer[AppendRequest, AppendResponse]) error {
+func (UnimplementedStreamServerServer) Append(grpc.BidiStreamingServer[AppendRequest, AppendResponse]) error {
 	return status.Error(codes.Unimplemented, "method Append not implemented")
 }
-func (UnimplementedWalBufferServer) Flush(context.Context, *FlushRequest) (*FlushResponse, error) {
+func (UnimplementedStreamServerServer) Flush(context.Context, *FlushRequest) (*FlushResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Flush not implemented")
 }
-func (UnimplementedWalBufferServer) Tail(*TailRequest, grpc.ServerStreamingServer[TailResponse]) error {
+func (UnimplementedStreamServerServer) Tail(*TailRequest, grpc.ServerStreamingServer[TailResponse]) error {
 	return status.Error(codes.Unimplemented, "method Tail not implemented")
 }
-func (UnimplementedWalBufferServer) mustEmbedUnimplementedWalBufferServer() {}
-func (UnimplementedWalBufferServer) testEmbeddedByValue()                   {}
+func (UnimplementedStreamServerServer) mustEmbedUnimplementedStreamServerServer() {}
+func (UnimplementedStreamServerServer) testEmbeddedByValue()                      {}
 
-// UnsafeWalBufferServer may be embedded to opt out of forward compatibility for this service.
-// Use of this interface is not recommended, as added methods to WalBufferServer will
+// UnsafeStreamServerServer may be embedded to opt out of forward compatibility for this service.
+// Use of this interface is not recommended, as added methods to StreamServerServer will
 // result in compilation errors.
-type UnsafeWalBufferServer interface {
-	mustEmbedUnimplementedWalBufferServer()
+type UnsafeStreamServerServer interface {
+	mustEmbedUnimplementedStreamServerServer()
 }
 
-func RegisterWalBufferServer(s grpc.ServiceRegistrar, srv WalBufferServer) {
-	// If the following call panics, it indicates UnimplementedWalBufferServer was
+func RegisterStreamServerServer(s grpc.ServiceRegistrar, srv StreamServerServer) {
+	// If the following call panics, it indicates UnimplementedStreamServerServer was
 	// embedded by pointer and is nil.  This will cause panics if an
 	// unimplemented method is ever invoked, so we test this at initialization
 	// time to prevent it from happening at runtime later due to I/O.
 	if t, ok := srv.(interface{ testEmbeddedByValue() }); ok {
 		t.testEmbeddedByValue()
 	}
-	s.RegisterService(&WalBuffer_ServiceDesc, srv)
+	s.RegisterService(&StreamServer_ServiceDesc, srv)
 }
 
-func _WalBuffer_Append_Handler(srv interface{}, stream grpc.ServerStream) error {
-	return srv.(WalBufferServer).Append(&grpc.GenericServerStream[AppendRequest, AppendResponse]{ServerStream: stream})
+func _StreamServer_Append_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(StreamServerServer).Append(&grpc.GenericServerStream[AppendRequest, AppendResponse]{ServerStream: stream})
 }
 
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type WalBuffer_AppendServer = grpc.BidiStreamingServer[AppendRequest, AppendResponse]
+type StreamServer_AppendServer = grpc.BidiStreamingServer[AppendRequest, AppendResponse]
 
-func _WalBuffer_Flush_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+func _StreamServer_Flush_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(FlushRequest)
 	if err := dec(in); err != nil {
 		return nil, err
 	}
 	if interceptor == nil {
-		return srv.(WalBufferServer).Flush(ctx, in)
+		return srv.(StreamServerServer).Flush(ctx, in)
 	}
 	info := &grpc.UnaryServerInfo{
 		Server:     srv,
-		FullMethod: WalBuffer_Flush_FullMethodName,
+		FullMethod: StreamServer_Flush_FullMethodName,
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(WalBufferServer).Flush(ctx, req.(*FlushRequest))
+		return srv.(StreamServerServer).Flush(ctx, req.(*FlushRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
 
-func _WalBuffer_Tail_Handler(srv interface{}, stream grpc.ServerStream) error {
+func _StreamServer_Tail_Handler(srv interface{}, stream grpc.ServerStream) error {
 	m := new(TailRequest)
 	if err := stream.RecvMsg(m); err != nil {
 		return err
 	}
-	return srv.(WalBufferServer).Tail(m, &grpc.GenericServerStream[TailRequest, TailResponse]{ServerStream: stream})
+	return srv.(StreamServerServer).Tail(m, &grpc.GenericServerStream[TailRequest, TailResponse]{ServerStream: stream})
 }
 
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type WalBuffer_TailServer = grpc.ServerStreamingServer[TailResponse]
+type StreamServer_TailServer = grpc.ServerStreamingServer[TailResponse]
 
-// WalBuffer_ServiceDesc is the grpc.ServiceDesc for WalBuffer service.
+// StreamServer_ServiceDesc is the grpc.ServiceDesc for StreamServer service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
-var WalBuffer_ServiceDesc = grpc.ServiceDesc{
-	ServiceName: "wal.v1alpha1.WalBuffer",
-	HandlerType: (*WalBufferServer)(nil),
+var StreamServer_ServiceDesc = grpc.ServiceDesc{
+	ServiceName: "wal.v1alpha1.StreamServer",
+	HandlerType: (*StreamServerServer)(nil),
 	Methods: []grpc.MethodDesc{
 		{
 			MethodName: "Flush",
-			Handler:    _WalBuffer_Flush_Handler,
+			Handler:    _StreamServer_Flush_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{
 		{
 			StreamName:    "Append",
-			Handler:       _WalBuffer_Append_Handler,
+			Handler:       _StreamServer_Append_Handler,
 			ServerStreams: true,
 			ClientStreams: true,
 		},
 		{
 			StreamName:    "Tail",
-			Handler:       _WalBuffer_Tail_Handler,
+			Handler:       _StreamServer_Tail_Handler,
 			ServerStreams: true,
 		},
 	},
