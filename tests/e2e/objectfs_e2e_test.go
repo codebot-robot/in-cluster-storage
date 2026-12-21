@@ -1540,8 +1540,8 @@ func setupObjectFSMultiNodeCluster(t *testing.T) (*Harness, string, string) {
 
 		gitRoot := initH.GetGitRoot()
 
-		// Deploy FakeS3
-		fakes3Manifest := `
+		// Deploy FakeS3 pinned to node1 alongside wal-buffer and objectfs-controller
+		fakes3Manifest := fmt.Sprintf(`
 apiVersion: v1
 kind: Service
 metadata:
@@ -1569,13 +1569,15 @@ spec:
       labels:
         app: fakes3
     spec:
+      nodeSelector:
+        kubernetes.io/hostname: %s
       containers:
         - name: fakes3
           image: fakes3
           args: ["--listen=0.0.0.0:9000", "--buckets=objectfs-bucket", "--quiet"]
           ports:
             - containerPort: 9000
-`
+`, sharedMultiNode1)
 
 		s3BackendURL := "s3://objectfs-bucket?endpoint=http://fakes3:9000&region=us-east-1&s3ForcePathStyle=true"
 
@@ -1663,7 +1665,7 @@ spec:
 			return
 		}
 
-		adminPodYaml := `
+		adminPodYaml := fmt.Sprintf(`
 apiVersion: v1
 kind: Pod
 metadata:
@@ -1672,6 +1674,8 @@ metadata:
   labels:
     app: objectfs-admin
 spec:
+  nodeSelector:
+    kubernetes.io/hostname: %s
   containers:
     - name: client
       image: images.local/objectfs-controller:e2e
@@ -1692,7 +1696,7 @@ spec:
             path: tls.crt
           - key: ca.crt
             path: trust/ca.crt
-`
+`, sharedMultiNode1)
 		initH.KubectlApplyContent("objectfs-admin-pod", adminPodYaml)
 		if err := initH.WaitForPodReady("objectfs-admin-pod", "default", 2*time.Minute); err != nil {
 			sharedMultiNodeErr = fmt.Errorf("objectfs-admin-pod failed to start: %w", err)
@@ -4081,7 +4085,22 @@ func TestObjectFSExclusiveLocalDaemonKillE2E(t *testing.T) {
 	podBName := "exclusive-daemonkill-pod-b"
 
 	t.Cleanup(func() {
-		// Restore daemonset nodeSelector and wait for rollout to restore on both nodes before returning
+		// Delete Pod B first while node1 is healthy so it detaches cleanly.
+		deletePodBounded(t, h, podAName, "default", 30*time.Second)
+		deletePodBounded(t, h, podBName, "default", 3*time.Minute)
+
+		// Restore node2 (restart kubelet, remove out-of-service taint, wait Ready) before restoring DaemonSet.
+		if err := exec.Command("docker", "exec", node2, "systemctl", "start", "kubelet").Run(); err != nil {
+			t.Logf("Cleanup: failed to restart kubelet on %s: %v", node2, err)
+		}
+		if err := exec.Command("kubectl", "taint", "node", node2, "node.kubernetes.io/out-of-service:NoExecute-").Run(); err != nil {
+			t.Logf("Cleanup: failed to remove out-of-service taint from %s: %v", node2, err)
+		}
+		if err := exec.Command("kubectl", "wait", "--for=condition=Ready", "node/"+node2, "--timeout=2m").Run(); err != nil {
+			t.Errorf("Cleanup: node %s failed to become Ready: %v", node2, err)
+		}
+
+		// Restore daemonset nodeSelector and wait for rollout to restore on both nodes before returning.
 		if err := exec.Command("kubectl", "patch", "daemonset", "objectfs-node-daemon", "-n", "default", "-p", `{"spec":{"template":{"spec":{"nodeSelector":null}}}}`).Run(); err != nil {
 			t.Logf("Cleanup: failed to unpatch daemonset nodeSelector: %v", err)
 		}
@@ -4090,8 +4109,6 @@ func TestObjectFSExclusiveLocalDaemonKillE2E(t *testing.T) {
 			h.DumpDiagnosticLogs(t)
 			t.Logf("Node Daemon Logs:\n%s\n", h.GetPodLogs("app=objectfs-node-daemon", "default"))
 		}
-		deletePodBounded(t, h, podAName, "default", 3*time.Minute)
-		deletePodBounded(t, h, podBName, "default", 3*time.Minute)
 		h.DeletePVC(fmt.Sprintf("%s-pvc", volumeID), "default")
 		if t.Failed() {
 			h.DumpDiagnosticLogs(t)
@@ -4116,7 +4133,7 @@ spec:
 `, volumeID)
 	h.KubectlApplyContent("exclusive-daemonkill-pvc", pvcYaml)
 
-	// Step 1: Deploy Pod A on Node 1 in exclusive-local mode
+	// Step 1: Deploy Pod A on Node 2 (workload node) in exclusive-local mode
 	podAYaml := fmt.Sprintf(`
 apiVersion: v1
 kind: Pod
@@ -4136,14 +4153,14 @@ spec:
     - name: data
       persistentVolumeClaim:
         claimName: %s-pvc
-`, podAName, node1, volumeID)
+`, podAName, node2, volumeID)
 
-	t.Logf("Starting Pod A on Node 1 (%s)", node1)
+	t.Logf("Starting Pod A on Node 2 (%s)", node2)
 	h.KubectlApplyContent(podAName, podAYaml)
 	if err := h.WaitForPodReady(podAName, "default", 3*time.Minute); err != nil {
 		t.Fatalf("Pod A failed to start: %v", err)
 	}
-	t.Logf("Pod A is ready on Node 1")
+	t.Logf("Pod A is ready on Node 2")
 
 	// Pod A writes a file to be checkpointed
 	t.Logf("Pod A writing checkpointed file")
@@ -4168,36 +4185,45 @@ spec:
 		t.Fatalf("Failed to write post-checkpoint file in Pod A: %v", err)
 	}
 
-	// Step 2: Kill node daemon on Node 1 (restrict DaemonSet to Node 2)
-	t.Logf("Killing node daemon pod on Node 1 by restricting DaemonSet to Node 2 (%s)", node2)
+	// Step 2: Kill node daemon on Node 2 (restrict DaemonSet to Node 1) and simulate
+	// non-graceful node shutdown so Kubernetes attachdetach-controller detaches Node 2's
+	// VolumeAttachment via ControllerUnpublishVolume while Node 2's exclusive lease is still live.
+	t.Logf("Killing node daemon pod on Node 2 by restricting DaemonSet to Node 1 (%s)", node1)
 	h.RunCommand("kubectl", "patch", "daemonset", "objectfs-node-daemon", "-n", "default", "-p",
-		fmt.Sprintf(`{"spec":{"template":{"spec":{"nodeSelector":{"kubernetes.io/hostname":"%s"}}}}}`, node2))
+		fmt.Sprintf(`{"spec":{"template":{"spec":{"nodeSelector":{"kubernetes.io/hostname":"%s"}}}}}`, node1))
 
-	// Wait for daemon pod on Node 1 to terminate
-	t.Logf("Waiting for node daemon pod on Node 1 to terminate")
+	// Wait for daemon pod on Node 2 to terminate
+	t.Logf("Waiting for node daemon pod on Node 2 to terminate")
 	waitDeadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(waitDeadline) {
 		out, _ := exec.Command("kubectl", "get", "pods", "-n", "default", "-l", "app=objectfs-node-daemon",
-			"--field-selector", fmt.Sprintf("spec.nodeName=%s", node1), "--no-headers").CombinedOutput()
+			"--field-selector", fmt.Sprintf("spec.nodeName=%s", node2), "--no-headers").CombinedOutput()
 		if strings.TrimSpace(string(out)) == "" {
 			break
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
-	t.Logf("Node daemon on Node 1 terminated")
+	t.Logf("Node daemon on Node 2 terminated")
 
-	// Force-delete Pod A on Node 1
-	t.Logf("Force-deleting Pod A on Node 1 (--force --grace-period=0)")
+	// Stop kubelet on Node 2, mark Node 2 NotReady, and apply Kubernetes out-of-service taint
+	// (KEP-2268 Non-Graceful Node Shutdown) to trigger immediate VolumeAttachment force-detach.
+	t.Logf("Simulating non-graceful node shutdown on Node 2 (%s)", node2)
+	h.RunCommand("docker", "exec", node2, "systemctl", "stop", "kubelet")
+	markNodeNotReady(t, h, node2)
+	h.RunCommand("kubectl", "taint", "node", node2, "node.kubernetes.io/out-of-service=nodeshutdown:NoExecute", "--overwrite")
+
+	// Force-delete Pod A on Node 2
+	t.Logf("Force-deleting Pod A on Node 2 (--force --grace-period=0)")
 	h.RunCommand("kubectl", "delete", "pod", podAName, "-n", "default", "--force", "--grace-period=0", "--wait=false")
 
-	// Inspect hold via objectfsctl volumes describe: hold is still recorded for Node 1
+	// Inspect hold via objectfsctl volumes describe: hold is still recorded for Node 2
 	if descOut, descErr := exec.Command("kubectl", "exec", "objectfs-controller-0", "-n", "default", "-c", "objectfs-controller", "--",
 		"objectfsctl", "--server", "localhost:50051", "volumes", "describe", actualVolumeID).CombinedOutput(); descErr == nil {
 		t.Logf("objectfsctl volumes describe output after daemon kill:\n%s", string(descOut))
 	}
 
-	// Step 3: Deploy Pod B on Node 2 in exclusive-local mode
-	// Pod B publish is held off while Node 1 lease is live, admitted after 30s lease expiry
+	// Step 3: Deploy Pod B on Node 1 in exclusive-local mode
+	// Pod B attach/publish is held off while Node 2 exclusive lease is live, admitted after 30s lease expiry
 	podBYaml := fmt.Sprintf(`
 apiVersion: v1
 kind: Pod
@@ -4217,9 +4243,9 @@ spec:
     - name: data
       persistentVolumeClaim:
         claimName: %s-pvc
-`, podBName, node2, volumeID)
+`, podBName, node1, volumeID)
 
-	t.Logf("Deploying Pod B on Node 2 (%s), expecting admission after lease expiry", node2)
+	t.Logf("Deploying Pod B on Node 1 (%s), expecting admission after lease expiry", node1)
 	startTime := time.Now()
 	h.KubectlApplyContent(podBName, podBYaml)
 	if err := h.WaitForPodReady(podBName, "default", 3*time.Minute); err != nil {
@@ -4243,6 +4269,28 @@ spec:
 		t.Fatalf("post_checkpoint.txt unexpectedly exists: writes after last checkpoint must be lost on node daemon death")
 	}
 	t.Logf("Pod B confirmed post_checkpoint.txt does not exist (contract verified: uncheckpointed data lost on node death)!")
+}
+
+// markNodeNotReady patches the Ready condition on nodeName to False so attachdetach-controller
+// recognizes the node as unhealthy immediately instead of waiting for node-monitor-grace-period.
+func markNodeNotReady(t *testing.T, h *Harness, nodeName string) {
+	t.Helper()
+	output, err := exec.Command("kubectl", "get", "node", nodeName, "-o", "jsonpath={.status.conditions[*].type}").CombinedOutput()
+	if err != nil {
+		t.Fatalf("failed to list status conditions for node %s: %v (%s)", nodeName, err, string(output))
+	}
+	readyIndex := -1
+	for i, conditionType := range strings.Fields(string(output)) {
+		if conditionType == "Ready" {
+			readyIndex = i
+			break
+		}
+	}
+	if readyIndex < 0 {
+		t.Fatalf("Ready condition not found on node %s (conditions: %s)", nodeName, string(output))
+	}
+	patch := fmt.Sprintf(`[{"op":"replace","path":"/status/conditions/%d/status","value":"False"}]`, readyIndex)
+	h.RunCommand("kubectl", "patch", "node", nodeName, "--subresource=status", "--type=json", "-p", patch)
 }
 
 func TestObjectFSExclusiveLocalXAttrE2E(t *testing.T) {

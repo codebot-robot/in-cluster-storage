@@ -17,7 +17,7 @@ kind: CSIDriver
 metadata:
   name: objectfs.labs.gke.io
 spec:
-  attachRequired: false
+  attachRequired: true
   podInfoOnMount: true
   volumeLifecycleModes:
     - Ephemeral
@@ -353,7 +353,10 @@ rules:
     verbs: ["get", "list", "watch"]
   - apiGroups: ["storage.k8s.io"]
     resources: ["volumeattachments"]
-    verbs: ["get", "list", "watch"]
+    verbs: ["get", "list", "watch", "patch", "update"]
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["volumeattachments/status"]
+    verbs: ["patch"]
 
 ---
 
@@ -421,6 +424,17 @@ spec:
             - "--csi-address=$(ADDRESS)"
             - "--feature-gates=Topology=false"
             - "--extra-create-metadata"
+          env:
+            - name: ADDRESS
+              value: /csi/csi.sock
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
+        - name: csi-attacher
+          image: registry.k8s.io/sig-storage/csi-attacher:v4.8.0
+          args:
+            - "--v=5"
+            - "--csi-address=$(ADDRESS)"
           env:
             - name: ADDRESS
               value: /csi/csi.sock

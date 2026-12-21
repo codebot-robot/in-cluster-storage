@@ -200,7 +200,7 @@ func (h *Harness) DumpDiagnosticLogs(t *testing.T) {
 		ctrlPods = []string{"objectfs-controller-0"}
 	}
 	for _, pod := range ctrlPods {
-		for _, container := range []string{"objectfs-controller", "csi-provisioner"} {
+		for _, container := range []string{"objectfs-controller", "csi-provisioner", "csi-attacher"} {
 			if logs := h.getContainerLogs(pod, container, "default", false); logs != "" {
 				t.Logf("ObjectFS Controller (%s / %s) Logs:\n%s\n", pod, container, logs)
 			}
