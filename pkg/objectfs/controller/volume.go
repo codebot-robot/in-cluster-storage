@@ -3546,6 +3546,15 @@ func (v *Volume) createFileAttempt(ctx context.Context, request *pb.CreateFileRe
 	if err := v.rejectMutation(); err != nil {
 		return nil, nil, err
 	}
+	if len(initialContent) > 0 {
+		var releaseDEK func()
+		var dekErr error
+		ctx, releaseDEK, dekErr = v.preparePackDEK(ctx)
+		if dekErr != nil {
+			return nil, nil, dekErr
+		}
+		defer releaseDEK()
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
@@ -4690,6 +4699,13 @@ func (v *Volume) uploadPackFile(ctx context.Context, packID uint64, blobDurabili
 	pack := prepared.pack
 	packStream := blob.NewByteStreamFromFile(prepared.file, pack.ByteSize(), false)
 
+	putContext, releaseDEK, dekErr := v.preparePackDEK(putContext)
+	if dekErr != nil {
+		errutil.CloseAndLog(packStream, "failed pack stream")
+		return prepared.packKey, fmt.Errorf("failed to resolve encryption key for pack %s: %w", prepared.packKey, dekErr)
+	}
+	defer releaseDEK()
+
 	uploadStartTime := time.Now()
 	if err := v.blobStore.UploadPackFile(putContext, prepared.packKey, packStream); err != nil {
 		errutil.CloseAndLog(packStream, "failed pack stream")
@@ -5209,6 +5225,11 @@ func (v *Volume) truncateFileAttempt(ctx context.Context, inodeID uint64, size i
 	if err := v.rejectMutation(); err != nil {
 		return nil, nil, err
 	}
+	ctx, releaseDEK, dekErr := v.preparePackDEK(ctx)
+	if dekErr != nil {
+		return nil, nil, dekErr
+	}
+	defer releaseDEK()
 	var missing []chunkBlobRequest
 	attr, waitFn, err := func() (*pb.EntryAttr, func(context.Context) error, error) {
 		v.mu.Lock()
@@ -5440,6 +5461,11 @@ func (v *Volume) punchHoleAttempt(ctx context.Context, inodeID uint64, offset, l
 	if err := v.rejectMutation(); err != nil {
 		return nil, nil, err
 	}
+	ctx, releaseDEK, dekErr := v.preparePackDEK(ctx)
+	if dekErr != nil {
+		return nil, nil, dekErr
+	}
+	defer releaseDEK()
 	var missing []chunkBlobRequest
 	attr, waitFn, err := func() (*pb.EntryAttr, func(context.Context) error, error) {
 		v.mu.Lock()
@@ -8058,20 +8084,29 @@ func (v *Volume) InitFromSnapshot(ctx context.Context, sourceVolumeID string, so
 		return err
 	}
 
-	if err := v.copySnapshotBlobsLocked(ctx, restoredIndex, sourceVolumeID); err != nil {
-		copyErr := fmt.Errorf("failed to copy snapshot blobs: %w", err)
-		if closeErr := restoredIndex.Close(); closeErr != nil {
-			return errors.Join(copyErr, fmt.Errorf("close restored index: %w", closeErr))
-		}
-		return copyErr
-	}
-
 	if err := clearClonedEncryptionKeys(ctx, restoredIndex); err != nil {
 		clearErr := fmt.Errorf("failed to clear inherited encryption keys: %w", err)
 		if closeErr := restoredIndex.Close(); closeErr != nil {
 			return errors.Join(clearErr, fmt.Errorf("close restored index: %w", closeErr))
 		}
 		return clearErr
+	}
+
+	cloneCtx, releaseDEK, err := v.seedInitialDEKLocked(ctx, restoredIndex)
+	if err != nil {
+		if closeErr := restoredIndex.Close(); closeErr != nil {
+			return errors.Join(err, fmt.Errorf("close restored index: %w", closeErr))
+		}
+		return err
+	}
+	defer releaseDEK()
+
+	if err := v.copySnapshotBlobsLocked(cloneCtx, restoredIndex, sourceVolumeID); err != nil {
+		copyErr := fmt.Errorf("failed to copy snapshot blobs: %w", err)
+		if closeErr := restoredIndex.Close(); closeErr != nil {
+			return errors.Join(copyErr, fmt.Errorf("close restored index: %w", closeErr))
+		}
+		return copyErr
 	}
 
 	if err := v.initMetadataViewLocked(ctx, restoredIndex); err != nil {

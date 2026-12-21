@@ -697,6 +697,48 @@ Artefacts in ObjectFS are categorized as either **Derived** or **Only Copy**:
 
 ---
 
+## Client-Side Encryption at Rest
+
+ObjectFS supports optional client-side AEAD encryption of all untrusted object-storage artefacts (`streams/`, `snapshots/`, and `packs/`) and WAL records replicated through `streamserver`. Encryption is enabled on `objectfs-controller` by passing `--encryption-key-file=<path>`. When `--encryption-key-file` is omitted, volumes operate in plaintext mode with no encryption overhead.
+
+### Key File Format (`--encryption-key-file`)
+
+`--encryption-key-file` points to a JSON file containing a Key Encryption Key (KEK) ring of 256-bit (32-byte) base64-encoded keys and the ID of the active primary key used to wrap newly created volume and metadata keys:
+
+```json
+{
+  "primary_key_id": "kek-2026-q4",
+  "keys": {
+    "kek-2026-q3": "<base64-encoded 32-byte key>",
+    "kek-2026-q4": "<base64-encoded 32-byte key>"
+  }
+}
+```
+
+- `objectfs-controller` validates the key file at startup and fails fast if the file is missing, unreadable, contains unknown JSON fields, has keys whose decoded length is not 32 bytes, or references an unknown `primary_key_id`.
+- Mount the file from a Kubernetes `Secret` (or external secret manager) with `0600` permissions; never commit key files to source control.
+
+### Three-Tier Key Hierarchy
+
+1. **KEK (Key Encryption Key):** Loaded from `--encryption-key-file`. Wraps the cluster metadata key (`K_meta`) and each volume's independent 256-bit volume key (`K_vol`, persisted wrapped on `VolumeInfo`).
+2. **Per-Volume Key (`K_vol`) & Metadata Key (`K_meta`):**
+   - **WAL streams (`streams/`):** Derive per-stream keys via HKDF-SHA256 (`K_stream` from `K_vol`, and the meta WAL key from `K_meta`) and encrypt each WAL record independently with XChaCha20-Poly1305 authenticated with `(stream_id, sequence, epoch)` AAD. `streamserver` only ever sees opaque ciphertext.
+   - **SDS snapshots (`snapshots/`):** Stream-encrypted with seekable 64 KiB-chunk AES-256-GCM (`OFEC` header) using `K_vol` (volume snapshots) or `K_meta` (cluster meta snapshots) bound to the logical object key as AAD.
+3. **Per-Volume Rotating DEKs (`EncryptionKey` table):**
+   - **Packfiles (`packs/<volume>/`):** Stream-encrypted on upload with seekable 64 KiB-chunk AES-256-GCM (`OFEC` header) under the volume's current active DEK, wrapped under `K_vol` in the volume's `EncryptionKey` SDS table.
+   - Reads fetch only the 64-byte header (cached per pack) and the covering 64 KiB chunk(s) via ranged `GetObject` calls without buffering whole packfiles in memory.
+   - Cloned volumes (`CreateVolumeFromSnapshot`) generate their own fresh `K_vol` and DEK and re-encrypt copied blobs so clones remain cryptographically isolated from their source volume.
+
+### KEK and DEK Rotation
+
+- **KEK rotation:** Add a new 32-byte key under a new key ID in `"keys"`, update `"primary_key_id"` to the new key ID, and restart `objectfs-controller`. Keep previous KEK IDs in `"keys"` as long as any existing `K_meta` or `VolumeInfo` wrapped under those IDs remains in the bucket. Newly created volumes are automatically wrapped under the new primary KEK.
+- **DEK rotation:** Each encrypted volume automatically rotates its active packfile DEK after 24 hours or 1 GiB of encrypted pack bytes written (persisting the new wrapped DEK in its `EncryptionKey` table before use). Pack compaction (`CompactPacks`) and partial-pack garbage collection (`GarbageCollectVolume`) read each input pack using its header `key_id` and write the output pack using the volume's current active DEK, naturally migrating older packs onto fresh DEKs over time.
+
+> **WARNING — Losing the KEK Makes the Bucket Permanently Unreadable:**
+> All encryption happens strictly client-side in `objectfs-controller`, and ObjectFS stores no plaintext backup of the KEK anywhere in object storage or `streamserver`. If the KEK material in `--encryption-key-file` is lost or destroyed, all encrypted WAL streams, SDS snapshots, and packfiles in the bucket become **permanently unreadable and unrecoverable**. Back up and manage KEKs with the same durability and access controls as your most critical production credentials.
+
+---
+
 ## Roadmap & Next Steps (TODOs)
 
 The following items represent the planned roadmap and architectural evolution for ObjectFS:
