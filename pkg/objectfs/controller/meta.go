@@ -21,9 +21,12 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/meta"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
 	"google.golang.org/grpc/codes"
@@ -100,6 +103,7 @@ func (s *Server) getMetaController(ctx context.Context) (*meta.Controller, error
 
 	metaController, err := meta.New(ctx, meta.Config{
 		Stream:   stream,
+		Backend:  s.backend,
 		LeaseTTL: s.exclusiveLeaseTTL,
 		Clock:    s.clock,
 	})
@@ -110,12 +114,28 @@ func (s *Server) getMetaController(ctx context.Context) (*meta.Controller, error
 		if ctx.Err() != nil {
 			return nil, status.FromContextError(ctx.Err()).Err()
 		}
+		if errors.Is(err, objectstore.ErrUnavailable) {
+			return nil, fmt.Errorf("%w: %w", grpcutil.ResendStatus("object store unavailable", time.Second), err)
+		}
 		return nil, status.Errorf(codes.Unavailable, "initialize meta controller: %v", err)
 	}
 
 	s.metaStream = stream
 	s.metaController = metaController
 	return metaController, nil
+}
+
+func (s *Server) snapshotMetaController(ctx context.Context) error {
+	s.metaMu.Lock()
+	metaController := s.metaController
+	closed := s.metaClosed
+	s.metaMu.Unlock()
+
+	if closed || metaController == nil {
+		return nil
+	}
+	_, _, err := metaController.Snapshot(ctx)
+	return err
 }
 
 func (s *Server) closeMetaController() error {
