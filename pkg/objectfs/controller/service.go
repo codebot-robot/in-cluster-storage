@@ -2051,17 +2051,17 @@ func (s *Server) findVolume(ctx context.Context, volumeID string) (*Volume, erro
 		}
 		return s.getOrCreateVolume(ctx, volumeID)
 	}
-	found := false
-	for _, err := range s.backend.ListObjects(ctx, "", fmt.Sprintf("volumes/%s/", volumeID)) {
-		if err != nil {
-			return nil, status.Errorf(codes.Internal, "failed to check volume in backend: %v", err)
+	metaController, err := s.getMetaController(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := metaController.GetVolume(ctx, &pb.GetVolumeRequest{VolumeId: volumeID}); err != nil {
+		if status.Code(err) == codes.NotFound {
+			return nil, status.Errorf(codes.NotFound, "volume %s not found", volumeID)
 		}
-		found = true
+		return nil, err
 	}
-	if found {
-		return s.getOrCreateVolume(ctx, volumeID)
-	}
-	return nil, status.Errorf(codes.NotFound, "volume %s not found", volumeID)
+	return s.getOrCreateVolume(ctx, volumeID)
 }
 
 func (s *Server) DeleteSnapshot(ctx context.Context, request *pb.DeleteSnapshotRequest) (*pb.DeleteSnapshotResponse, error) {

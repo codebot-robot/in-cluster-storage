@@ -109,6 +109,13 @@ func TestVolumeUsesMetaStreamIDAndOmitsStreamIDMarker(t *testing.T) {
 	}
 
 	server2 := startServer()
+	if _, err := server2.DeleteSnapshot(ctx, &pb.DeleteSnapshotRequest{
+		VolumeId:     volumeID,
+		SnapshotName: "nonexistent-snapshot",
+	}); err != nil {
+		t.Fatalf("DeleteSnapshot on unloaded volume after restart failed: %v", err)
+	}
+
 	recovered, err := server2.getOrCreateVolume(ctx, volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume after restart failed: %v", err)
