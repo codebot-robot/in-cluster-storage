@@ -699,6 +699,9 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) (*Server, err
 	if s.metadata.dir != "" {
 		s.blobStore.SetPackTableCacheDirectory(filepath.Join(s.metadata.dir, "_pack-tables"))
 	}
+	if s.keyProvider != nil {
+		s.blobStore.SetPackKeyResolver(serverPackKeyResolver{server: s})
+	}
 	if s.wal.client != nil {
 		// Existing WAL client provided by test constructor
 	} else if s.wal.target != "" {
@@ -2278,6 +2281,13 @@ func (s *Server) GetBlob(req *pb.GetBlobRequest, stream pb.ObjectFSController_Ge
 	}
 
 	ctx := stream.Context()
+	if volumeID != "" && s.keyProvider != nil {
+		_, release, err := s.borrowVolume(ctx, volumeID)
+		if err != nil {
+			return volInitError(err)
+		}
+		defer release()
+	}
 	blobStream, err := s.blobStore.GetBlobByPackTime(ctx, volumeID, digest, req.GetPackTimeUnixNano())
 	if err != nil {
 		if errors.Is(err, blob.ErrNotFound) {

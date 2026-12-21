@@ -126,18 +126,25 @@ func (s *Server) garbageCollectVolume(ctx context.Context, volumeID string, appl
 	// Capture the grace-period reference timestamp before scanning metadata so any
 	// pack sealed during live or snapshot scanning is always spared.
 	scanStart := s.now()
-	liveBlobs, err := s.collectVolumeLiveBlobs(ctx, volumeID, volumeInfo, streamID, gracePeriod, scanStart)
+	gcCtx, liveBlobs, releaseVolume, err := s.collectVolumeLiveBlobs(ctx, volumeID, volumeInfo, streamID, gracePeriod, scanStart)
 	if err != nil {
 		return nil, 0, err
 	}
+	defer releaseVolume()
 
-	result, err := s.blobStore.GarbageCollectPacks(ctx, blob.GarbageCollectPacksOptions{
+	rewriteThreshold := blob.DefaultGarbageCollectRewriteThreshold
+	if volumeInfo.GetDeletedAt() != nil {
+		// Soft-deleted volumes have no live WAL to persist a newly rotated DEK.
+		rewriteThreshold = 0
+	}
+
+	result, err := s.blobStore.GarbageCollectPacks(gcCtx, blob.GarbageCollectPacksOptions{
 		VolumeID:          volumeID,
 		LiveBlobs:         liveBlobs,
 		GracePeriod:       gracePeriod,
 		Now:               scanStart,
 		DryRun:            !apply,
-		RewriteThreshold:  blob.DefaultGarbageCollectRewriteThreshold,
+		RewriteThreshold:  rewriteThreshold,
 		DeleteGracePeriod: s.compactDeleteGracePeriod,
 	})
 	if err != nil {
@@ -170,38 +177,45 @@ func (s *Server) garbageCollectVolume(ctx context.Context, volumeID string, appl
 	}, len(liveBlobs), nil
 }
 
-func (s *Server) collectVolumeLiveBlobs(ctx context.Context, volumeID string, volumeInfo *pb.VolumeInfo, streamID uuid.UUID, gracePeriod time.Duration, scanStart time.Time) (map[[32]byte]struct{}, error) {
+func (s *Server) collectVolumeLiveBlobs(ctx context.Context, volumeID string, volumeInfo *pb.VolumeInfo, streamID uuid.UUID, gracePeriod time.Duration, scanStart time.Time) (context.Context, map[[32]byte]struct{}, func(), error) {
 	liveBlobs := make(map[[32]byte]struct{})
 	if deletedAt := volumeInfo.GetDeletedAt(); deletedAt != nil {
 		if scanStart.Sub(deletedAt.AsTime()) < gracePeriod {
-			return nil, status.Errorf(codes.FailedPrecondition, "deleted volume %s is still within grace period", volumeID)
+			return ctx, nil, nil, status.Errorf(codes.FailedPrecondition, "deleted volume %s is still within grace period", volumeID)
 		}
 		snapshotBackend := s.backend
 		volumeKey, encrypted, err := meta.UnwrapVolumeKey(s.keyProvider, volumeInfo)
 		if err != nil {
-			return nil, garbageCollectError(volumeID, err)
+			return ctx, nil, nil, garbageCollectError(volumeID, err)
 		}
+		var snapshotDEKs map[string][aead.KeySize]byte
 		if encrypted {
 			defer clear(volumeKey[:])
+			snapshotDEKs = make(map[string][aead.KeySize]byte)
 			snapshotBackend = sds.NewEncryptedSnapshotBackend(s.backend, volumeSnapshotKeyID, func() ([aead.KeySize]byte, error) {
 				return volumeKey, nil
 			})
 		}
 		snapshots, err := s.listRetainedSnapshots(ctx, volumeID, streamID)
 		if err != nil {
-			return nil, garbageCollectError(volumeID, err)
+			return ctx, nil, nil, garbageCollectError(volumeID, err)
 		}
-		if err := s.scanRetainedSnapshots(ctx, streamID, snapshotBackend, snapshots, liveBlobs); err != nil {
-			return nil, garbageCollectError(volumeID, err)
+		if err := s.scanRetainedSnapshots(ctx, streamID, snapshotBackend, snapshots, liveBlobs, volumeKey, snapshotDEKs); err != nil {
+			clearDEKMap(snapshotDEKs)
+			return ctx, nil, nil, garbageCollectError(volumeID, err)
 		}
-		return liveBlobs, nil
+		if len(liveBlobs) > 0 && len(snapshotDEKs) > 0 {
+			pinnedCtx, clearDEKs := withPinnedReadDEKs(ctx, volumeID, snapshotDEKs)
+			return pinnedCtx, liveBlobs, clearDEKs, nil
+		}
+		clearDEKMap(snapshotDEKs)
+		return ctx, liveBlobs, func() {}, nil
 	}
 
 	volume, release, err := s.borrowVolume(ctx, volumeID)
 	if err != nil {
-		return nil, volInitError(err)
+		return ctx, nil, nil, volInitError(err)
 	}
-	defer release()
 
 	liveStreamID := volume.StreamID()
 	snapshots, err := func() (map[string]string, error) {
@@ -216,12 +230,14 @@ func (s *Server) collectVolumeLiveBlobs(ctx context.Context, volumeID string, vo
 		return s.listRetainedSnapshots(ctx, volumeID, liveStreamID)
 	}()
 	if err != nil {
-		return nil, garbageCollectError(volumeID, err)
+		release()
+		return ctx, nil, nil, garbageCollectError(volumeID, err)
 	}
-	if err := s.scanRetainedSnapshots(ctx, liveStreamID, volume.snapshotBackend(), snapshots, liveBlobs); err != nil {
-		return nil, garbageCollectError(volumeID, err)
+	if err := s.scanRetainedSnapshots(ctx, liveStreamID, volume.snapshotBackend(), snapshots, liveBlobs, [aead.KeySize]byte{}, nil); err != nil {
+		release()
+		return ctx, nil, nil, garbageCollectError(volumeID, err)
 	}
-	return liveBlobs, nil
+	return ctx, liveBlobs, release, nil
 }
 
 func resolveGarbageCollectGracePeriod(request *pb.GarbageCollectVolumeRequest) (time.Duration, error) {
@@ -317,9 +333,9 @@ func (s *Server) listRetainedSnapshots(ctx context.Context, volumeID string, str
 	return snapshots, nil
 }
 
-func (s *Server) scanRetainedSnapshots(ctx context.Context, streamID uuid.UUID, snapshotBackend ObjectStorageBackend, snapshots map[string]string, liveBlobs map[[32]byte]struct{}) error {
+func (s *Server) scanRetainedSnapshots(ctx context.Context, streamID uuid.UUID, snapshotBackend ObjectStorageBackend, snapshots map[string]string, liveBlobs map[[32]byte]struct{}, volumeKey [aead.KeySize]byte, snapshotDEKs map[string][aead.KeySize]byte) error {
 	for _, location := range slices.Sorted(maps.Keys(snapshots)) {
-		if err := s.scanSnapshotBlobs(ctx, streamID.String(), snapshotBackend, location, snapshots[location], liveBlobs); err != nil {
+		if err := s.scanSnapshotBlobs(ctx, streamID.String(), snapshotBackend, location, snapshots[location], liveBlobs, volumeKey, snapshotDEKs); err != nil {
 			return err
 		}
 	}
@@ -334,7 +350,7 @@ func snapshotFormatFromKey(location string) string {
 	return ""
 }
 
-func (s *Server) scanSnapshotBlobs(ctx context.Context, streamID string, snapshotBackend ObjectStorageBackend, location, format string, liveBlobs map[[32]byte]struct{}) error {
+func (s *Server) scanSnapshotBlobs(ctx context.Context, streamID string, snapshotBackend ObjectStorageBackend, location, format string, liveBlobs map[[32]byte]struct{}, volumeKey [aead.KeySize]byte, snapshotDEKs map[string][aead.KeySize]byte) error {
 	factory, err := sds.GetIndexFactory(format)
 	if err != nil {
 		return fmt.Errorf("resolve index factory for snapshot %q (format %q): %w", location, format, err)
@@ -355,7 +371,36 @@ func (s *Server) scanSnapshotBlobs(ctx context.Context, streamID string, snapsho
 	}
 	defer errutil.CloseAndLog(restoredIndex, "restored gc snapshot index")
 
-	return collectBlobsFromScanner(ctx, restoredIndex, restoredIndex.Registry(), liveBlobs)
+	if err := collectBlobsFromScanner(ctx, restoredIndex, restoredIndex.Registry(), liveBlobs); err != nil {
+		return err
+	}
+	if snapshotDEKs != nil {
+		return collectSnapshotDEKs(ctx, restoredIndex, restoredIndex.Registry(), volumeKey, snapshotDEKs)
+	}
+	return nil
+}
+
+func collectSnapshotDEKs(ctx context.Context, scanner blobRowScanner, registry *record.Registry, volumeKey [aead.KeySize]byte, snapshotDEKs map[string][aead.KeySize]byte) error {
+	if registry != nil {
+		if _, _, ok := registry.LookupByName(EncryptionKeyTypeName); !ok {
+			return nil
+		}
+	}
+	for message, err := range scanner.Scan(ctx, EncryptionKeyTypeName, nil) {
+		if err != nil {
+			return fmt.Errorf("scan %s: %w", EncryptionKeyTypeName, err)
+		}
+		keyRow, ok := message.(*pb.EncryptionKey)
+		if !ok {
+			return fmt.Errorf("unexpected %s row type %T", EncryptionKeyTypeName, message)
+		}
+		dek, err := unwrapDEK(volumeKey, keyRow.GetKeyId(), keyRow.GetWrappedDek())
+		if err != nil {
+			return err
+		}
+		snapshotDEKs[keyRow.GetKeyId()] = dek
+	}
+	return nil
 }
 
 func collectBlobsFromScanner(ctx context.Context, scanner blobRowScanner, registry *record.Registry, liveBlobs map[[32]byte]struct{}) error {

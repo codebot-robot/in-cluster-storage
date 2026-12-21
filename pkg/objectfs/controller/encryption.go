@@ -27,6 +27,7 @@ import (
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/crypto/aead"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
@@ -457,4 +458,176 @@ func unwrapDEK(volumeKey [aead.KeySize]byte, keyID string, wrapped []byte) ([aea
 	}
 	copy(dek[:], opened)
 	return dek, nil
+}
+
+type pinnedPackDEKContextKey struct{}
+
+type pinnedPackDEK struct {
+	volumeID string
+	keyID    string
+	dek      [aead.KeySize]byte
+}
+
+func withPinnedPackDEK(ctx context.Context, volumeID, keyID string, dek [aead.KeySize]byte) (context.Context, func()) {
+	pinned := &pinnedPackDEK{
+		volumeID: volumeID,
+		keyID:    keyID,
+		dek:      dek,
+	}
+	return context.WithValue(ctx, pinnedPackDEKContextKey{}, pinned), func() {
+		clear(pinned.dek[:])
+	}
+}
+
+func pinnedPackDEKFromContext(ctx context.Context, volumeID string) (string, [aead.KeySize]byte, bool) {
+	pinned, ok := ctx.Value(pinnedPackDEKContextKey{}).(*pinnedPackDEK)
+	if !ok || pinned == nil || pinned.volumeID != volumeID {
+		return "", [aead.KeySize]byte{}, false
+	}
+	return pinned.keyID, pinned.dek, true
+}
+
+type pinnedReadDEKsContextKey struct{}
+
+type pinnedReadDEKs struct {
+	volumeID string
+	keys     map[string][aead.KeySize]byte
+}
+
+func clearDEKMap(keys map[string][aead.KeySize]byte) {
+	for keyID, dek := range keys {
+		clear(dek[:])
+		keys[keyID] = dek
+		delete(keys, keyID)
+	}
+}
+
+func withPinnedReadDEKs(ctx context.Context, volumeID string, keys map[string][aead.KeySize]byte) (context.Context, func()) {
+	pinned := &pinnedReadDEKs{volumeID: volumeID, keys: keys}
+	return context.WithValue(ctx, pinnedReadDEKsContextKey{}, pinned), func() {
+		clearDEKMap(pinned.keys)
+	}
+}
+
+func pinnedReadDEKFromContext(ctx context.Context, volumeID, keyID string) ([aead.KeySize]byte, bool) {
+	pinned, ok := ctx.Value(pinnedReadDEKsContextKey{}).(*pinnedReadDEKs)
+	if !ok || pinned == nil || pinned.volumeID != volumeID {
+		return [aead.KeySize]byte{}, false
+	}
+	dek, found := pinned.keys[keyID]
+	return dek, found
+}
+
+// preparePackDEK resolves the volume's active DEK outside v.mu and pins it on ctx
+// so pack uploads performed while holding v.mu (CreateFile, TruncateFile, PunchHole)
+// or during startup recovery never re-enter v.mu.
+func (v *Volume) preparePackDEK(ctx context.Context) (context.Context, func(), error) {
+	if v.keyRing == nil {
+		return ctx, func() {}, nil
+	}
+	keyID, dek, err := v.ActiveDEK(ctx)
+	if err != nil {
+		return ctx, func() {}, err
+	}
+	defer clear(dek[:])
+	if keyID == "" {
+		return ctx, func() {}, nil
+	}
+	pinnedCtx, release := withPinnedPackDEK(ctx, v.volumeID, keyID, dek)
+	return pinnedCtx, release, nil
+}
+
+// seedInitialDEKLocked creates a fresh DEK for a cloned volume inside restoredIndex
+// before InitFromSnapshot copies blobs into the clone's pack prefix. Requires v.mu held.
+func (v *Volume) seedInitialDEKLocked(ctx context.Context, restoredIndex sds.LocalIndex) (context.Context, func(), error) {
+	if v.keyRing == nil {
+		return ctx, func() {}, nil
+	}
+	volumeKey, err := v.keyRing.copyVolumeKey()
+	if err != nil {
+		return ctx, func() {}, err
+	}
+	defer clear(volumeKey[:])
+
+	var dek [aead.KeySize]byte
+	if _, err := rand.Read(dek[:]); err != nil {
+		return ctx, func() {}, fmt.Errorf("generate cloned volume data encryption key: %w", err)
+	}
+	defer clear(dek[:])
+
+	keyID, err := newEncryptionKeyID(1)
+	if err != nil {
+		return ctx, func() {}, err
+	}
+	wrappedDEK, err := aead.SealRecord(volumeKey, dekWrapKeyVersion, []byte(dekWrapAADPrefix+keyID), dek[:])
+	if err != nil {
+		return ctx, func() {}, fmt.Errorf("wrap cloned volume data encryption key %q: %w", keyID, err)
+	}
+
+	createdAt := v.encryptionNow().UTC()
+	change, err := buildClonedIndexChange(restoredIndex.Registry(), EncryptionKeyTypeName, sds.OpCreate, &pb.EncryptionKey{
+		KeyId:      keyID,
+		WrappedDek: wrappedDEK,
+		CreatedAt:  timestamppb.New(createdAt),
+	})
+	if err != nil {
+		return ctx, func() {}, fmt.Errorf("build cloned encryption key change: %w", err)
+	}
+	if err := restoredIndex.ApplyBatch(ctx, []sds.Change{change}); err != nil {
+		return ctx, func() {}, fmt.Errorf("apply cloned encryption key %q: %w", keyID, err)
+	}
+
+	v.keyRing.mu.Lock()
+	if v.keyRing.closed {
+		v.keyRing.mu.Unlock()
+		return ctx, func() {}, errVolumeKeyRingClosed
+	}
+	v.keyRing.loaded = true
+	v.keyRing.activeKeyID = keyID
+	v.keyRing.activeDEK = dek
+	v.keyRing.activeCreatedAt = createdAt
+	v.keyRing.activeBytes = 0
+	v.keyRing.nextSequence = 2
+	v.keyRing.deks[keyID] = dek
+	v.keyRing.mu.Unlock()
+
+	pinnedCtx, release := withPinnedPackDEK(ctx, v.volumeID, keyID, dek)
+	return pinnedCtx, release, nil
+}
+
+type serverPackKeyResolver struct {
+	server *Server
+}
+
+func (r serverPackKeyResolver) ActiveDEK(ctx context.Context, volumeID string) (string, [aead.KeySize]byte, error) {
+	if keyID, dek, ok := pinnedPackDEKFromContext(ctx, volumeID); ok {
+		return keyID, dek, nil
+	}
+	volume, release, loaded := r.server.borrowLoadedVolume(volumeID, false)
+	if !loaded {
+		return "", [aead.KeySize]byte{}, fmt.Errorf("volume %s: %w", volumeID, blob.ErrKeyUnavailable)
+	}
+	defer release()
+	return volume.ActiveDEK(ctx)
+}
+
+func (r serverPackKeyResolver) ResolveDEK(ctx context.Context, volumeID, keyID string) ([aead.KeySize]byte, error) {
+	if dek, ok := pinnedReadDEKFromContext(ctx, volumeID, keyID); ok {
+		return dek, nil
+	}
+	volume, release, loaded := r.server.borrowLoadedVolume(volumeID, false)
+	if !loaded {
+		return [aead.KeySize]byte{}, fmt.Errorf("volume %s: %w", volumeID, blob.ErrKeyUnavailable)
+	}
+	defer release()
+	return volume.ResolveDEK(ctx, keyID)
+}
+
+func (r serverPackKeyResolver) RecordDEKBytes(volumeID string, written int64) {
+	volume, release, loaded := r.server.borrowLoadedVolume(volumeID, false)
+	if !loaded {
+		return
+	}
+	defer release()
+	volume.RecordDEKBytes(written)
 }

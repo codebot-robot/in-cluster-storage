@@ -143,6 +143,9 @@ func (s *Store) listSortedVolumePacks(ctx context.Context, volumeID string) ([]c
 			return nil, fmt.Errorf("list packs for volume %s: %w", volumeID, err)
 		}
 		if parsedVolume, item, ok := parsePackKey(object.Key); ok && parsedVolume == volumeID {
+			s.mu.Lock()
+			s.recordPackSizeLocked(object.Key, object.Size)
+			s.mu.Unlock()
 			packs = append(packs, compactCandidate{packRange: item, size: object.Size, lastModified: object.LastModified})
 		}
 	}
@@ -199,6 +202,12 @@ func (s *Store) garbageCollectPacks(ctx context.Context, options GarbageCollectP
 		result.PacksScanned++
 		if pack.last > cutoffUnixNano {
 			result.PacksSkippedGrace++
+			continue
+		}
+		if len(options.LiveBlobs) == 0 {
+			if err := s.deleteUnreferencedPack(ctx, pack, options.DryRun, deletedKeys, &result); err != nil {
+				return result, err
+			}
 			continue
 		}
 
@@ -307,7 +316,8 @@ func (s *Store) rewritePartiallyDeadPack(
 	deletedKeys map[string]bool,
 	result *GarbageCollectPacksResult,
 ) error {
-	estimatedReclaimed := max(int64(0), pack.size-estimateV2PackSize(liveEntries))
+	packLogicalSize := s.logicalPackSize(ctx, pack.key, pack.size)
+	estimatedReclaimed := max(int64(0), packLogicalSize-estimateV2PackSize(liveEntries))
 	if options.DryRun {
 		result.RewrittenPacks++
 		result.CandidatePackKeys = append(result.CandidatePackKeys, pack.key)
@@ -320,7 +330,7 @@ func (s *Store) rewritePartiallyDeadPack(
 	if err != nil {
 		return fmt.Errorf("rewrite pack %s: %w", pack.key, err)
 	}
-	netReclaimed := max(int64(0), pack.size-writtenPack.bytesWritten)
+	netReclaimed := max(int64(0), packLogicalSize-writtenPack.bytesWritten)
 	result.RewrittenPacks++
 	result.CandidatePackKeys = append(result.CandidatePackKeys, pack.key)
 	result.ReclaimableBytes += netReclaimed

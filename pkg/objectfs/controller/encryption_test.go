@@ -16,7 +16,13 @@ package controller
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -29,6 +35,7 @@ import (
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
 	"github.com/google/uuid"
+	"google.golang.org/protobuf/proto"
 )
 
 func makeTestEncryptionKEK(seed byte) [aead.KeySize]byte {
@@ -537,4 +544,275 @@ func testEncryptedWALStreamsAndSnapshots(t *testing.T, indexFormat string) {
 	if _, err := newServer(t, wrongProvider).Lookup(ctx, lookupRequest); err == nil {
 		t.Fatalf("Lookup with wrong KEK succeeded, want error")
 	}
+}
+
+func writeTestEncryptionKeyFile(t *testing.T, path, primaryKeyID string, keys map[string][aead.KeySize]byte) aead.KeyProvider {
+	t.Helper()
+	encoded := make(map[string]string, len(keys))
+	for keyID, rawKey := range keys {
+		encoded[keyID] = base64.StdEncoding.EncodeToString(rawKey[:])
+	}
+	payload, err := json.Marshal(map[string]any{"primary_key_id": primaryKeyID, "keys": encoded})
+	if err != nil {
+		t.Fatalf("marshal encryption key file: %v", err)
+	}
+	if err := os.WriteFile(path, payload, 0600); err != nil {
+		t.Fatalf("write encryption key file %s: %v", path, err)
+	}
+	provider, err := aead.LoadFileKeyProvider(path)
+	if err != nil {
+		t.Fatalf("LoadFileKeyProvider(%s): %v", path, err)
+	}
+	return provider
+}
+
+func makeLargeSecretPayload(marker string, size int) []byte {
+	output := make([]byte, size)
+	for offset := 0; offset < size; offset += len(marker) {
+		copy(output[offset:], marker)
+	}
+	return output
+}
+
+func assertAllBackendObjectsEncrypted(t *testing.T, backend ObjectStorageBackend, sentinels [][]byte) {
+	t.Helper()
+	var streamCount, snapshotCount, packCount int
+	for entry, err := range backend.ListObjects(t.Context(), "", "") {
+		if err != nil {
+			t.Fatalf("ListObjects(%q): %v", entry.Key, err)
+		}
+		var raw bytes.Buffer
+		if _, err := backend.GetObject(t.Context(), "", entry.Key, 0, 0, &raw); err != nil {
+			t.Fatalf("GetObject(%q): %v", entry.Key, err)
+		}
+		rawBytes := raw.Bytes()
+		for _, sentinel := range sentinels {
+			if bytes.Contains(rawBytes, sentinel) {
+				t.Fatalf("backend object %q leaked plaintext sentinel %q", entry.Key, sentinel)
+			}
+		}
+		switch {
+		case strings.HasPrefix(entry.Key, "packs/"):
+			packCount++
+			if !bytes.HasPrefix(rawBytes, []byte("OFEC")) {
+				t.Fatalf("pack object %q missing OFEC header", entry.Key)
+			}
+		case strings.HasPrefix(entry.Key, "streams/") && strings.Contains(entry.Key, "/snapshots/"):
+			snapshotCount++
+			if !bytes.HasPrefix(rawBytes, []byte("OFEC")) {
+				t.Fatalf("snapshot object %q missing OFEC header", entry.Key)
+			}
+		case strings.HasPrefix(entry.Key, "streams/"):
+			streamCount++
+		}
+	}
+	if streamCount == 0 || snapshotCount == 0 || packCount == 0 {
+		t.Fatalf("expected objects in all three tiers, got streams=%d snapshots=%d packs=%d", streamCount, snapshotCount, packCount)
+	}
+}
+
+func TestEndToEndEncryption_ZeroPlaintextAcrossAllBackendObjects(t *testing.T) {
+	ctx := t.Context()
+	backend := NewMemoryBackend()
+	bufferTest, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
+	clock := streamservertest.NewFakeClock(time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC))
+
+	keyDirectory := t.TempDir()
+	kekV1 := makeTestEncryptionKEK(0x21)
+	kekV2 := makeTestEncryptionKEK(0x67)
+	providerV1 := writeTestEncryptionKeyFile(t, filepath.Join(keyDirectory, "kek-v1.json"), "kek-v1", map[string][aead.KeySize]byte{"kek-v1": kekV1})
+	providerV2 := writeTestEncryptionKeyFile(t, filepath.Join(keyDirectory, "kek-v2.json"), "kek-v2", map[string][aead.KeySize]byte{"kek-v1": kekV1, "kek-v2": kekV2})
+
+	newServer := func(t *testing.T, provider aead.KeyProvider) *Server {
+		t.Helper()
+		return NewTestServer(t, backend,
+			WithServerWAL(t.TempDir(), bufferTest.Target, walclient.Witness),
+			WithServerWALClient(bufferTest.Client),
+			WithServerWALDialOptions(bufferTest.DialOpts...),
+			WithServerMetadataDir(t.TempDir()),
+			WithServerClock(clock),
+			WithServerCompactInterval(0),
+			WithServerKeyProvider(provider),
+		)
+	}
+
+	const (
+		volumeID      = "vol-e2e-enc"
+		cloneVolumeID = "vol-e2e-clone"
+		snapshotName  = "snap-e2e-enc"
+		fileAlpha     = "secret-alpha-filename.txt"
+		fileBeta      = "secret-beta-filename.txt"
+		fileGamma     = "secret-gamma-filename.txt"
+		fileDelta     = "secret-delta-filename.txt"
+	)
+	contentAlpha := makeLargeSecretPayload("ALPHA-TOP-SECRET-CONTENT-9911|", 70*1024)
+	contentBeta := makeLargeSecretPayload("BETA-TOP-SECRET-CONTENT-8822|", 70*1024)
+	contentGamma := makeLargeSecretPayload("GAMMA-TOP-SECRET-CONTENT-7733|", 70*1024)
+	contentDelta := makeLargeSecretPayload("DELTA-TOP-SECRET-CONTENT-6644|", 70*1024)
+	sentinels := [][]byte{
+		[]byte(fileAlpha), []byte(fileBeta), []byte(fileGamma), []byte(fileDelta),
+		[]byte("ALPHA-TOP-SECRET-CONTENT-9911"), []byte("BETA-TOP-SECRET-CONTENT-8822"),
+		[]byte("GAMMA-TOP-SECRET-CONTENT-7733"), []byte("DELTA-TOP-SECRET-CONTENT-6644"),
+	}
+
+	server1 := newServer(t, providerV1)
+	if _, err := server1.getOrCreateVolume(ctx, volumeID); err != nil {
+		t.Fatalf("getOrCreateVolume(%s): %v", volumeID, err)
+	}
+
+	// Write >64 KiB files via CreateFile (under v.mu), WriteFile, and TruncateFile (under v.mu).
+	if createResponse, err := server1.CreateFile(ctx, &pb.CreateFileRequest{
+		VolumeId: volumeID, ParentInode: 1, Name: fileAlpha, Mode: 0644, InitialContent: contentAlpha,
+	}); err != nil || createResponse.GetError() != 0 {
+		t.Fatalf("CreateFile(%s): err=%v code=%d", fileAlpha, err, createResponse.GetError())
+	}
+	clock.Advance(time.Second)
+	betaInode := createAndWriteFile(t, ctx, server1, volumeID, fileBeta, contentBeta)
+	truncatedBetaLength := int64(68 * 1024)
+	if truncateResponse, err := server1.TruncateFile(ctx, &pb.TruncateFileRequest{
+		VolumeId: volumeID, Inode: betaInode, Size: truncatedBetaLength,
+	}); err != nil || truncateResponse.GetError() != 0 {
+		t.Fatalf("TruncateFile(%s): err=%v code=%d", fileBeta, err, truncateResponse.GetError())
+	}
+	wantBeta := contentBeta[:truncatedBetaLength]
+
+	// Snapshot volume and meta, rotate DEK (>24h), write gamma+delta, compact across DEKs, then GC gamma.
+	if _, err := server1.CreateSnapshot(ctx, &pb.CreateSnapshotRequest{VolumeId: volumeID, Name: snapshotName}); err != nil {
+		t.Fatalf("CreateSnapshot: %v", err)
+	}
+	metaController, err := server1.getMetaController(ctx)
+	if err != nil {
+		t.Fatalf("getMetaController: %v", err)
+	}
+	if _, _, err := metaController.Snapshot(ctx); err != nil {
+		t.Fatalf("metaController.Snapshot: %v", err)
+	}
+
+	clock.Advance(25 * time.Hour)
+	_ = createAndWriteFile(t, ctx, server1, volumeID, fileGamma, contentGamma)
+	clock.Advance(time.Second)
+	deltaInode := createAndWriteFile(t, ctx, server1, volumeID, fileDelta, contentDelta)
+
+	compactResponse, err := server1.CompactPacks(ctx, &pb.CompactPacksRequest{
+		VolumeId: volumeID, MaxInputPackBytes: 1024 * 1024, TargetPackBytes: 4 * 1024 * 1024,
+	})
+	if err != nil || compactResponse.GetOutputPackKey() == "" || len(compactResponse.GetInputPackKeys()) < 2 {
+		t.Fatalf("CompactPacks = (%+v, %v)", compactResponse, err)
+	}
+	var compactedRaw bytes.Buffer
+	if _, err := backend.GetObject(ctx, "", compactResponse.GetOutputPackKey(), 0, 0, &compactedRaw); err != nil {
+		t.Fatalf("GetObject(compacted pack): %v", err)
+	}
+	compactedHeader, err := aead.ParseHeader(compactedRaw.Bytes()[:aead.HeaderSize])
+	if err != nil || !strings.HasPrefix(compactedHeader.KeyID, "dek-00000002-") {
+		t.Fatalf("compacted pack header = (%+v, %v), want dek-00000002-*", compactedHeader, err)
+	}
+
+	if unlinkResponse, err := server1.Unlink(ctx, &pb.UnlinkRequest{VolumeId: volumeID, ParentInode: 1, Name: fileGamma}); err != nil || unlinkResponse.GetError() != 0 {
+		t.Fatalf("Unlink(%s): err=%v code=%d", fileGamma, err, unlinkResponse.GetError())
+	}
+	clock.Advance(time.Hour)
+	garbageCollectResponse, err := server1.GarbageCollectVolume(ctx, &pb.GarbageCollectVolumeRequest{
+		VolumeId: volumeID, Apply: true, GracePeriodSeconds: proto.Int64(60),
+	})
+	if err != nil || garbageCollectResponse.GetPacksScanned() == 0 {
+		t.Fatalf("GarbageCollectVolume = (%+v, %v)", garbageCollectResponse, err)
+	}
+
+	// Clone from snapshot (re-encrypts under clone's own DEK) and write an extra unreferenced pack on the clone.
+	if err := server1.CreateVolumeFromSnapshot(ctx, cloneVolumeID, volumeID, snapshotName); err != nil {
+		t.Fatalf("CreateVolumeFromSnapshot: %v", err)
+	}
+	clock.Advance(time.Second)
+	_ = createAndWriteFile(t, ctx, server1, cloneVolumeID, "clone-unreferenced.txt", makeLargeSecretPayload("CLONE-TEMP|", 70*1024))
+
+	if err := server1.Close(); err != nil {
+		t.Fatalf("server1.Close: %v", err)
+	}
+	if _, err := bufferTest.Client.Flush(ctx, &walpb.FlushRequest{}); err != nil {
+		t.Fatalf("streamserver Flush: %v", err)
+	}
+	assertAllBackendObjectsEncrypted(t, backend, sentinels)
+
+	// Cold restart with rotated KEK file (kek-v2 primary, kek-v1 retained).
+	server2 := newServer(t, providerV2)
+	defer func() {
+		if err := server2.Close(); err != nil {
+			t.Errorf("server2.Close: %v", err)
+		}
+	}()
+
+	verifyFile := func(volume, name string, want []byte) {
+		t.Helper()
+		lookup, err := server2.Lookup(ctx, &pb.LookupRequest{VolumeId: volume, ParentInode: 1, Name: name})
+		if err != nil || lookup.GetError() != 0 {
+			t.Fatalf("Lookup(%s/%s): err=%v code=%d", volume, name, err, lookup.GetError())
+		}
+		readResponse, err := server2.ReadFile(ctx, &pb.ReadFileRequest{
+			VolumeId: volume, Inode: lookup.GetAttr().GetInode().GetIno(), Offset: 0, Size: int64(len(want) + 1024),
+		})
+		if err != nil || readResponse.GetError() != 0 || !bytes.Equal(readResponse.GetData(), want) {
+			t.Fatalf("ReadFile(%s/%s): err=%v code=%d len=%d want=%d", volume, name, err, readResponse.GetError(), len(readResponse.GetData()), len(want))
+		}
+	}
+	verifyFile(volumeID, fileAlpha, contentAlpha)
+	verifyFile(volumeID, fileBeta, wantBeta)
+	verifyFile(volumeID, fileDelta, contentDelta)
+	verifyFile(cloneVolumeID, fileAlpha, contentAlpha)
+	verifyFile(cloneVolumeID, fileBeta, wantBeta)
+
+	// Cold GetBlob RPC with VolumeId succeeds for encrypted packs.
+	manifestResponse, err := server2.GetManifest(ctx, &pb.GetManifestRequest{VolumeId: volumeID, Inode: deltaInode})
+	if err != nil || manifestResponse.GetError() != 0 || len(manifestResponse.GetChunkSha256()) == 0 {
+		t.Fatalf("GetManifest(%s): err=%v code=%d", fileDelta, err, manifestResponse.GetError())
+	}
+	blobStream := &testGetBlobServer{ctx: ctx}
+	if err := server2.GetBlob(&pb.GetBlobRequest{
+		VolumeId:         volumeID,
+		Sha256:           manifestResponse.GetChunkSha256()[0],
+		PackTimeUnixNano: manifestResponse.GetChunkPackTimeUnixNano()[0],
+	}, blobStream); err != nil {
+		t.Fatalf("GetBlob(%s): %v", fileDelta, err)
+	}
+	if sum := sha256.Sum256(bytes.Join(blobStream.chunks, nil)); !bytes.Equal(sum[:], manifestResponse.GetChunkSha256()[0]) {
+		t.Fatal("GetBlob chunk checksum mismatch")
+	}
+
+	// Soft-delete cloneVolumeID (which still has its retained initial snapshot) and run GC on a
+	// cold controller where cloneVolumeID is NOT loaded: retained pack must survive, unreferenced pack must be deleted.
+	if _, err := server2.DeleteVolume(ctx, &pb.DeleteVolumeRequest{VolumeId: cloneVolumeID}); err != nil {
+		t.Fatalf("DeleteVolume(%s): %v", cloneVolumeID, err)
+	}
+	if err := server2.Close(); err != nil {
+		t.Fatalf("server2.Close: %v", err)
+	}
+	server3 := newServer(t, providerV2)
+	defer func() {
+		if err := server3.Close(); err != nil {
+			t.Errorf("server3.Close: %v", err)
+		}
+	}()
+	clock.Advance(time.Hour)
+	deletedWithSnapshotGC, err := server3.GarbageCollectVolume(ctx, &pb.GarbageCollectVolumeRequest{
+		VolumeId: cloneVolumeID, Apply: true, GracePeriodSeconds: proto.Int64(60),
+	})
+	if err != nil {
+		t.Fatalf("GarbageCollectVolume(soft-deleted with snapshot): %v", err)
+	}
+	if deletedWithSnapshotGC.GetPacksRetained() == 0 || len(deletedWithSnapshotGC.GetDeletedPackKeys()) == 0 || deletedWithSnapshotGC.GetRewrittenPacks() != 0 {
+		t.Fatalf("soft-deleted GC with retained snapshot = %+v, want retained>=1 deleted>=1 rewritten=0", deletedWithSnapshotGC)
+	}
+}
+
+func createAndWriteFile(t *testing.T, ctx context.Context, server *Server, volumeID, name string, data []byte) uint64 {
+	t.Helper()
+	createResponse, err := server.CreateFile(ctx, &pb.CreateFileRequest{VolumeId: volumeID, ParentInode: 1, Name: name, Mode: 0644})
+	if err != nil || createResponse.GetError() != 0 {
+		t.Fatalf("CreateFile(%s): err=%v code=%d", name, err, createResponse.GetError())
+	}
+	inode := createResponse.GetAttr().GetInode().GetIno()
+	if writeResponse, err := server.WriteFile(ctx, &pb.WriteFileRequest{VolumeId: volumeID, Inode: inode, Offset: 0, Data: data}); err != nil || writeResponse.GetError() != 0 {
+		t.Fatalf("WriteFile(%s): err=%v code=%d", name, err, writeResponse.GetError())
+	}
+	return inode
 }
