@@ -62,6 +62,13 @@ type CompactPacksOptions struct {
 	// input packs are deleted from the backend. Zero deletes inputs immediately
 	// after verification; negative values return ErrInvalidCompactOptions.
 	DeleteGracePeriod time.Duration
+	// LiveBlobs, when non-nil, enables liveness filtering during compaction:
+	// for input packs whose upper pack-time bound is at or before LiveCutoff,
+	// only blobs present in LiveBlobs are copied into the output pack. Packs
+	// newer than LiveCutoff preserve all blobs so in-flight writes are never
+	// dropped. LiveCutoff must be non-zero when LiveBlobs is non-nil.
+	LiveBlobs  map[[32]byte]struct{}
+	LiveCutoff time.Time
 }
 
 // CompactPacksResult summarizes a completed pack compaction pass.
@@ -130,6 +137,9 @@ func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (
 	if options.DeleteGracePeriod < 0 {
 		return CompactPacksResult{}, 0, fmt.Errorf("%w: delete grace period (%v) must be non-negative", ErrInvalidCompactOptions, options.DeleteGracePeriod)
 	}
+	if options.LiveBlobs != nil && options.LiveCutoff.IsZero() {
+		return CompactPacksResult{}, 0, fmt.Errorf("%w: live cutoff must be non-zero when live blobs are provided", ErrInvalidCompactOptions)
+	}
 	unlock, lockError := s.lockVolumeCompaction(ctx, options.VolumeID)
 	if lockError != nil {
 		return CompactPacksResult{}, 0, lockError
@@ -176,7 +186,7 @@ func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (
 		return packFile, nil
 	}
 
-	packs, err := s.deleteCoveredPacks(ctx, packs, options.DeleteGracePeriod, loadTable)
+	packs, err := s.deleteCoveredPacks(ctx, packs, options.DeleteGracePeriod, options.LiveBlobs, options.LiveCutoff, loadTable)
 	if err != nil {
 		return result, 0, err
 	}
@@ -187,7 +197,7 @@ func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (
 
 	var inputs []compactInputPack
 	var firstTime, lastTime int64
-	written := make(map[[32]byte]bool)
+	hasBlobs := false
 	for _, candidate := range run {
 		packFile, loadErr := loadTable(candidate.key)
 		if loadErr != nil {
@@ -197,10 +207,10 @@ func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (
 			continue
 		}
 
-		entries := append([]BlobEntry(nil), packFile.Entries...)
+		entries := filterCompactEntries(packFile.Entries, candidate.last, options.LiveBlobs, options.LiveCutoff)
 		sort.Slice(entries, func(i, j int) bool { return entries[i].DataOffset < entries[j].DataOffset })
-		for _, entry := range entries {
-			written[entry.SHA256] = false
+		if len(entries) > 0 {
+			hasBlobs = true
 		}
 		if len(inputs) == 0 || candidate.first < firstTime {
 			firstTime = candidate.first
@@ -211,80 +221,124 @@ func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (
 		inputs = append(inputs, compactInputPack{key: candidate.key, entries: entries})
 		result.InputPackKeys = append(result.InputPackKeys, candidate.key)
 	}
-	if len(inputs) < 2 || len(written) == 0 {
+	if len(inputs) < 2 || !hasBlobs {
 		return CompactPacksResult{BytesRead: result.BytesRead}, candidateCount, nil
 	}
 
-	tempPackFile, err := tempfile.Create("", "objectfs-pack-compact-*")
+	writtenPack, err := s.writeCompactedPack(ctx, options.VolumeID, firstTime, lastTime, inputs)
+	result.BytesRead += writtenPack.bytesRead
 	if err != nil {
-		return result, candidateCount, fmt.Errorf("create temp packfile: %w", err)
-	}
-	defer tempPackFile.CloseAndLog(ctx)
-
-	outputPack, err := NewIncrementalPackFromFile(tempPackFile.File, uint32(len(written)))
-	if err != nil {
-		return result, candidateCount, fmt.Errorf("initialize output pack: %w", err)
+		return result, candidateCount, err
 	}
 
-	for _, input := range inputs {
-		bytesRead, copyErr := s.copyInputPack(ctx, input, outputPack, written)
-		result.BytesRead += bytesRead
-		if copyErr != nil {
-			return result, candidateCount, copyErr
-		}
-	}
-	if err := outputPack.seal(ctx, false); err != nil {
-		return result, candidateCount, fmt.Errorf("seal output pack: %w", err)
-	}
-	if _, err := tempPackFile.Seek(0, io.SeekStart); err != nil {
-		return result, candidateCount, fmt.Errorf("seek sealed packfile: %w", err)
-	}
-	packHasher := sha256.New()
-	bytesWritten, err := io.Copy(packHasher, tempPackFile.File)
-	if err != nil {
-		return result, candidateCount, fmt.Errorf("hash sealed packfile: %w", err)
-	}
-	if _, err := tempPackFile.Seek(0, io.SeekStart); err != nil {
-		return result, candidateCount, fmt.Errorf("rewind sealed packfile: %w", err)
-	}
+	result.OutputPackKey = writtenPack.key
+	result.BlobsCopied = writtenPack.blobsCopied
+	result.BytesWritten = writtenPack.bytesWritten
 
-	outputPackKey := PackKey(options.VolumeID, time.Unix(0, firstTime), time.Unix(0, lastTime), hex.EncodeToString(packHasher.Sum(nil)))
-	packStream := NewByteStreamFromReadSeekCloser(tempPackFile, bytesWritten)
-	if _, err := s.backend.PutObject(ctx, "", outputPackKey, packStream); err != nil {
-		return result, candidateCount, fmt.Errorf("write output packfile %s: %w", outputPackKey, err)
-	}
-	if err := packStream.Close(); err != nil {
-		return result, candidateCount, fmt.Errorf("close packfile stream %s: %w", outputPackKey, err)
-	}
-
-	verifiedOutput, rawOutputTable, err := s.loadPackTable(ctx, outputPackKey)
-	if err != nil {
-		return result, candidateCount, fmt.Errorf("verify output pack table %s: %w", outputPackKey, err)
-	}
-	result.BytesRead += int64(len(rawOutputTable))
-	for _, input := range inputs {
-		if !packCoversEntries(verifiedOutput, input.entries) {
-			return result, candidateCount, fmt.Errorf("output pack %s missing entries from input %s", outputPackKey, input.key)
-		}
-	}
-
-	result.OutputPackKey = outputPackKey
-	result.BlobsCopied = int64(outputPack.Count())
-	result.BytesWritten = bytesWritten
-
-	s.replacePacksInMemory(outputPackKey, verifiedOutput, result.InputPackKeys)
+	s.replacePacksInMemory(writtenPack.key, writtenPack.packFile, result.InputPackKeys)
 	if options.DeleteGracePeriod == 0 {
 		for _, input := range inputs {
-			if input.key == outputPackKey {
+			if input.key == writtenPack.key {
 				continue
 			}
 			if err := s.backend.DeleteObject(ctx, "", input.key); err != nil {
 				return result, candidateCount, fmt.Errorf("delete input pack %s: %w", input.key, err)
 			}
-			s.removePackIndex(input.key)
+			s.evictDeletedPack(ctx, input.key)
 		}
 	}
 	return result, candidateCount, nil
+}
+
+type writtenPackResult struct {
+	key          string
+	packFile     *PackFile
+	blobsCopied  int64
+	bytesRead    int64
+	bytesWritten int64
+}
+
+func (s *Store) writeCompactedPack(ctx context.Context, volumeID string, firstTime, lastTime int64, inputs []compactInputPack) (writtenPackResult, error) {
+	unique := make(map[[32]byte]struct{})
+	for _, input := range inputs {
+		for _, entry := range input.entries {
+			unique[entry.SHA256] = struct{}{}
+		}
+	}
+
+	tempPackFile, err := tempfile.Create("", "objectfs-pack-compact-*")
+	if err != nil {
+		return writtenPackResult{}, fmt.Errorf("create temp packfile: %w", err)
+	}
+	defer tempPackFile.CloseAndLog(ctx)
+
+	outputPack, err := NewIncrementalPackFromFile(tempPackFile.File, uint32(len(unique)))
+	if err != nil {
+		return writtenPackResult{}, fmt.Errorf("initialize output pack: %w", err)
+	}
+
+	var result writtenPackResult
+	written := make(map[[32]byte]bool, len(unique))
+	for _, input := range inputs {
+		bytesRead, copyErr := s.copyInputPack(ctx, input, outputPack, written)
+		result.bytesRead += bytesRead
+		if copyErr != nil {
+			return result, copyErr
+		}
+	}
+	if err := outputPack.seal(ctx, false); err != nil {
+		return result, fmt.Errorf("seal output pack: %w", err)
+	}
+	if _, err := tempPackFile.Seek(0, io.SeekStart); err != nil {
+		return result, fmt.Errorf("seek sealed packfile: %w", err)
+	}
+	packHasher := sha256.New()
+	bytesWritten, err := io.Copy(packHasher, tempPackFile.File)
+	if err != nil {
+		return result, fmt.Errorf("hash sealed packfile: %w", err)
+	}
+	if _, err := tempPackFile.Seek(0, io.SeekStart); err != nil {
+		return result, fmt.Errorf("rewind sealed packfile: %w", err)
+	}
+
+	outputPackKey := PackKey(volumeID, time.Unix(0, firstTime), time.Unix(0, lastTime), hex.EncodeToString(packHasher.Sum(nil)))
+	packStream := NewByteStreamFromReadSeekCloser(tempPackFile, bytesWritten)
+	if _, err := s.backend.PutObject(ctx, "", outputPackKey, packStream); err != nil {
+		return result, fmt.Errorf("write output packfile %s: %w", outputPackKey, err)
+	}
+	if err := packStream.Close(); err != nil {
+		return result, fmt.Errorf("close packfile stream %s: %w", outputPackKey, err)
+	}
+
+	verifiedOutput, rawOutputTable, err := s.loadPackTable(ctx, outputPackKey)
+	if err != nil {
+		return result, fmt.Errorf("verify output pack table %s: %w", outputPackKey, err)
+	}
+	result.bytesRead += int64(len(rawOutputTable))
+	for _, input := range inputs {
+		if !packCoversEntries(verifiedOutput, input.entries) {
+			return result, fmt.Errorf("output pack %s missing entries from input %s", outputPackKey, input.key)
+		}
+	}
+
+	result.key = outputPackKey
+	result.packFile = verifiedOutput
+	result.blobsCopied = int64(outputPack.Count())
+	result.bytesWritten = bytesWritten
+	return result, nil
+}
+
+func filterCompactEntries(entries []BlobEntry, packLastUnixNano int64, liveBlobs map[[32]byte]struct{}, liveCutoff time.Time) []BlobEntry {
+	if liveBlobs == nil || packLastUnixNano > liveCutoff.UnixNano() {
+		return append([]BlobEntry(nil), entries...)
+	}
+	kept := make([]BlobEntry, 0, len(entries))
+	for _, entry := range entries {
+		if _, live := liveBlobs[entry.SHA256]; live {
+			kept = append(kept, entry)
+		}
+	}
+	return kept
 }
 
 func (s *Store) lockVolumeCompaction(ctx context.Context, volumeID string) (func(), error) {
@@ -347,32 +401,29 @@ type activeCover struct {
 	deferred bool
 }
 
-func (s *Store) deleteCoveredPacks(ctx context.Context, packs []compactCandidate, deleteGracePeriod time.Duration, loadTable func(string) (*PackFile, error)) ([]compactCandidate, error) {
+type packCoverageDecision struct {
+	covered          bool
+	readyToDelete    bool
+	routingCoverKey  string
+	routingCoverFile *PackFile
+}
+
+func (s *Store) deleteCoveredPacks(
+	ctx context.Context,
+	packs []compactCandidate,
+	deleteGracePeriod time.Duration,
+	liveBlobs map[[32]byte]struct{},
+	liveCutoff time.Time,
+	loadTable func(string) (*PackFile, error),
+) ([]compactCandidate, error) {
 	now := s.now()
 	surviving := make([]compactCandidate, 0, len(packs))
 	var active []activeCover
-	for i, pack := range packs {
-		keptActive := active[:0]
+	for packIndex, pack := range packs {
 		var containing []activeCover
-		for _, entry := range active {
-			cover := packs[entry.index]
-			if cover.last >= pack.first {
-				keptActive = append(keptActive, entry)
-				if cover.last >= pack.last {
-					// Skip equal-range deferred covers so equal-range packs cannot form a coverage cycle.
-					if entry.deferred && cover.first == pack.first && cover.last == pack.last {
-						continue
-					}
-					containing = append(containing, entry)
-				}
-			}
-		}
-		active = keptActive
-		for j := i + 1; j < len(packs) && packs[j].first == pack.first && packs[j].last == pack.last; j++ {
-			containing = append(containing, activeCover{index: j})
-		}
+		active, containing = collectContainingCovers(packs, active, packIndex)
 
-		covered := false
+		var decision packCoverageDecision
 		deleted := false
 		if len(containing) > 0 {
 			packFile, err := loadTable(pack.key)
@@ -380,52 +431,121 @@ func (s *Store) deleteCoveredPacks(ctx context.Context, packs []compactCandidate
 				return nil, err
 			}
 			if packFile.Version == VersionV2 {
-				var routingCoverKey string
-				var routingCoverFile *PackFile
-				routingIsSurviving := false
-				readyToDelete := false
-				for _, entry := range containing {
-					cover := packs[entry.index]
-					coverFile, err := loadTable(cover.key)
-					if err != nil {
-						return nil, err
-					}
-					if !packCoversEntries(coverFile, packFile.Entries) {
-						continue
-					}
-					covered = true
-					if routingCoverKey == "" || (!entry.deferred && !routingIsSurviving) {
-						routingCoverKey = cover.key
-						routingCoverFile = coverFile
-						routingIsSurviving = !entry.deferred
-					}
-					if coverReadyForDelete(now, cover.lastModified, deleteGracePeriod) {
-						readyToDelete = true
-					}
-					if readyToDelete && routingIsSurviving {
-						break
-					}
+				decision, err = evaluatePackCoverage(
+					packs, pack, packFile, containing, now, deleteGracePeriod, liveBlobs, liveCutoff, loadTable,
+				)
+				if err != nil {
+					return nil, err
 				}
-				if covered {
-					s.replacePacksInMemory(routingCoverKey, routingCoverFile, []string{pack.key})
-					if readyToDelete {
+				if decision.covered {
+					s.replacePacksInMemory(decision.routingCoverKey, decision.routingCoverFile, []string{pack.key})
+					if decision.readyToDelete {
 						if err := s.backend.DeleteObject(ctx, "", pack.key); err != nil {
 							return nil, fmt.Errorf("delete covered pack %s: %w", pack.key, err)
 						}
-						s.removePackIndex(pack.key)
+						s.evictDeletedPack(ctx, pack.key)
 						deleted = true
 					}
 				}
 			}
 		}
-		if !covered {
+		if !decision.covered {
 			surviving = append(surviving, pack)
-			active = append(active, activeCover{index: i})
+			active = append(active, activeCover{index: packIndex})
 		} else if !deleted {
-			active = append(active, activeCover{index: i, deferred: true})
+			active = append(active, activeCover{index: packIndex, deferred: true})
 		}
 	}
 	return surviving, nil
+}
+
+func collectContainingCovers(packs []compactCandidate, active []activeCover, packIndex int) ([]activeCover, []activeCover) {
+	pack := packs[packIndex]
+	keptActive := active[:0]
+	var containing []activeCover
+	for _, entry := range active {
+		cover := packs[entry.index]
+		if cover.last < pack.first {
+			continue
+		}
+		keptActive = append(keptActive, entry)
+		if cover.last >= pack.last {
+			// Skip equal-range deferred covers so equal-range packs cannot form a coverage cycle.
+			if entry.deferred && cover.first == pack.first && cover.last == pack.last {
+				continue
+			}
+			containing = append(containing, entry)
+		}
+	}
+	for successorIndex := packIndex + 1; successorIndex < len(packs) && packs[successorIndex].first == pack.first && packs[successorIndex].last == pack.last; successorIndex++ {
+		containing = append(containing, activeCover{index: successorIndex})
+	}
+	return keptActive, containing
+}
+
+func evaluatePackCoverage(
+	packs []compactCandidate,
+	pack compactCandidate,
+	packFile *PackFile,
+	containing []activeCover,
+	now time.Time,
+	deleteGracePeriod time.Duration,
+	liveBlobs map[[32]byte]struct{},
+	liveCutoff time.Time,
+	loadTable func(string) (*PackFile, error),
+) (packCoverageDecision, error) {
+	livenessFiltered := liveBlobs != nil && pack.last <= liveCutoff.UnixNano()
+	requiredEntries := filterCompactEntries(packFile.Entries, pack.last, liveBlobs, liveCutoff)
+	packDeadCount := len(packFile.Entries) - len(requiredEntries)
+
+	var decision packCoverageDecision
+	routingIsSurviving := false
+	for _, entry := range containing {
+		cover := packs[entry.index]
+		coverFile, err := loadTable(cover.key)
+		if err != nil {
+			return packCoverageDecision{}, err
+		}
+		if cover.first == pack.first && cover.last == pack.last {
+			if livenessFiltered {
+				coverRequired := filterCompactEntries(coverFile.Entries, cover.last, liveBlobs, liveCutoff)
+				if len(coverFile.Entries)-len(coverRequired) > packDeadCount {
+					continue
+				}
+			} else if len(coverFile.Entries) > len(packFile.Entries) {
+				// Never let a larger un-rewritten pack cover or delete a smaller GC-rewritten pack.
+				continue
+			} else if len(coverFile.Entries) < len(packFile.Entries) {
+				// Without liveBlobs, defer an older pack superseded by a smaller equal-range
+				// rewrite without deleting it so background compaction does not re-merge its dead blobs.
+				if packCoversEntries(packFile, coverFile.Entries) {
+					decision.covered = true
+					if decision.routingCoverKey == "" || (!entry.deferred && !routingIsSurviving) {
+						decision.routingCoverKey = cover.key
+						decision.routingCoverFile = coverFile
+						routingIsSurviving = !entry.deferred
+					}
+				}
+				continue
+			}
+		}
+		if !packCoversEntries(coverFile, requiredEntries) {
+			continue
+		}
+		decision.covered = true
+		if decision.routingCoverKey == "" || (!entry.deferred && !routingIsSurviving) {
+			decision.routingCoverKey = cover.key
+			decision.routingCoverFile = coverFile
+			routingIsSurviving = !entry.deferred
+		}
+		if coverReadyForDelete(now, cover.lastModified, deleteGracePeriod) {
+			decision.readyToDelete = true
+		}
+		if decision.readyToDelete && routingIsSurviving {
+			break
+		}
+	}
+	return decision, nil
 }
 
 // replacePacksInMemory routes in-memory lookups from removedKeys to coverKey.
@@ -444,12 +564,6 @@ func (s *Store) replacePacksInMemory(coverKey string, coverPack *PackFile, remov
 	}
 	s.recordPackRangeLocked(coverKey)
 	s.indexPackLocked(coverKey, coverPack.Version, coverPack.Entries)
-}
-
-func (s *Store) removePackIndex(packKey string) {
-	s.mu.Lock()
-	delete(s.packIndexes, packKey)
-	s.mu.Unlock()
 }
 
 func selectCompactRun(packs []compactCandidate, maxInputPackBytes, targetPackBytes int64) ([]compactCandidate, int64) {

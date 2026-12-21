@@ -68,6 +68,7 @@ func TestCompactPacks(t *testing.T) {
 		{VolumeID: volumeID, MaxInputPackBytes: 1, TargetPackBytes: math.MaxUint32},
 		{VolumeID: volumeID, MaxInputPackBytes: 1 << 31, TargetPackBytes: (1 << 31) + 1},
 		{VolumeID: volumeID, MaxInputPackBytes: 1024, TargetPackBytes: 2048, DeleteGracePeriod: -time.Second},
+		{VolumeID: volumeID, MaxInputPackBytes: 1024, TargetPackBytes: 2048, LiveBlobs: map[[32]byte]struct{}{}},
 	} {
 		if _, err := store.CompactPacks(ctx, invalid); !errors.Is(err, ErrInvalidCompactOptions) {
 			t.Fatalf("CompactPacks(%+v) error = %v, want ErrInvalidCompactOptions", invalid, err)
@@ -470,5 +471,125 @@ func TestCompactPacks_SerializesPerVolume(t *testing.T) {
 	second := <-secondDone
 	if second.err != nil || second.result.OutputPackKey != "" {
 		t.Fatalf("second CompactPacks = (%+v, %v), want no-op without error", second.result, second.err)
+	}
+}
+
+func TestCompactPacks_LiveBlobsFiltering(t *testing.T) {
+	ctx := t.Context()
+	baseTime := time.Date(2026, 12, 21, 13, 0, 0, 0, time.UTC)
+	clock := &testManualClock{now: baseTime}
+	backend := newTestMemoryBackend()
+	backend.clock = clock
+	store := NewStore(backend, DefaultLargeBlobThreshold)
+	store.SetClock(clock)
+
+	const volumeID = "vol-live-filter"
+	const deleteGracePeriod = 15 * time.Minute
+	at := func(seconds int) time.Time { return baseTime.Add(time.Duration(seconds) * time.Second) }
+
+	liveOldA := []byte("live-old-alpha")
+	deadOldA := []byte("dead-old-alpha")
+	liveOldB := []byte("live-old-bravo")
+	deadOldB := []byte("dead-old-bravo")
+	inflightNew := []byte("inflight-after-cutoff")
+
+	oldPack1 := putCompactTestPack(t, backend, PackKey(volumeID, at(1), at(1), "old1"), DefaultPackSlots, baseTime, liveOldA, deadOldA)
+	oldPack2 := putCompactTestPack(t, backend, PackKey(volumeID, at(2), at(2), "old2"), DefaultPackSlots, baseTime, deadOldB, liveOldB)
+	newPack3 := putCompactTestPack(t, backend, PackKey(volumeID, at(5), at(5), "new3"), DefaultPackSlots, baseTime, inflightNew)
+	if err := store.RefreshIndexes(ctx); err != nil {
+		t.Fatalf("RefreshIndexes: %v", err)
+	}
+
+	liveBlobs := map[[32]byte]struct{}{
+		sha256.Sum256(liveOldA): {},
+		sha256.Sum256(liveOldB): {},
+	}
+	options := CompactPacksOptions{
+		VolumeID:          volumeID,
+		MaxInputPackBytes: 100 * 1024,
+		TargetPackBytes:   1024 * 1024,
+		DeleteGracePeriod: deleteGracePeriod,
+		LiveBlobs:         liveBlobs,
+		LiveCutoff:        at(2),
+	}
+
+	result, err := store.CompactPacks(ctx, options)
+	if err != nil {
+		t.Fatalf("CompactPacks with LiveBlobs: %v", err)
+	}
+	if result.OutputPackKey == "" || result.BlobsCopied != 3 {
+		t.Fatalf("CompactPacks result = %+v, want non-empty output with 3 blobs copied", result)
+	}
+
+	outputTable, _, err := store.loadPackTable(ctx, result.OutputPackKey)
+	if err != nil {
+		t.Fatalf("loadPackTable(%s): %v", result.OutputPackKey, err)
+	}
+	if _, found := outputTable.Lookup(sha256.Sum256(deadOldA)); found {
+		t.Fatalf("dead blob deadOldA was copied into compacted pack %s", result.OutputPackKey)
+	}
+	if _, found := outputTable.Lookup(sha256.Sum256(deadOldB)); found {
+		t.Fatalf("dead blob deadOldB was copied into compacted pack %s", result.OutputPackKey)
+	}
+	for _, kept := range [][]byte{liveOldA, liveOldB, inflightNew} {
+		if _, found := outputTable.Lookup(sha256.Sum256(kept)); !found {
+			t.Fatalf("expected blob %q missing from compacted pack %s", kept, result.OutputPackKey)
+		}
+	}
+
+	hasObject := func(key string) bool {
+		backend.mu.RLock()
+		defer backend.mu.RUnlock()
+		_, ok := backend.objects[key]
+		return ok
+	}
+
+	// Before DeleteGracePeriod elapses, covered inputs (including packs whose dead blobs
+	// were dropped) remain in backend and are not re-compacted.
+	clock.now = baseTime.Add(deleteGracePeriod - time.Second)
+	if second, err := store.CompactPacks(ctx, options); err != nil || second.OutputPackKey != "" {
+		t.Fatalf("CompactPacks before grace period = (%+v, %v), want no-op", second, err)
+	}
+	for _, key := range []string{oldPack1, oldPack2, newPack3, result.OutputPackKey} {
+		if !hasObject(key) {
+			t.Fatalf("pack %s missing before DeleteGracePeriod elapsed", key)
+		}
+	}
+
+	// Once DeleteGracePeriod elapses, deleteCoveredPacks removes all three covered inputs
+	// even though dead blobs were dropped from oldPack1 and oldPack2.
+	clock.now = baseTime.Add(deleteGracePeriod)
+	if third, err := store.CompactPacks(ctx, options); err != nil || third.OutputPackKey != "" {
+		t.Fatalf("CompactPacks after grace period = (%+v, %v), want cleanup only", third, err)
+	}
+	for _, key := range []string{oldPack1, oldPack2, newPack3} {
+		if hasObject(key) {
+			t.Fatalf("covered input pack %s still exists after DeleteGracePeriod", key)
+		}
+	}
+	if !hasObject(result.OutputPackKey) {
+		t.Fatalf("output pack %s missing after cleanup", result.OutputPackKey)
+	}
+
+	coldStore := NewStore(backend, DefaultLargeBlobThreshold)
+	for _, expected := range []struct {
+		payload  []byte
+		packTime time.Time
+	}{
+		{liveOldA, at(1)},
+		{liveOldB, at(2)},
+		{inflightNew, at(5)},
+	} {
+		stream, err := coldStore.GetBlobByPackTime(ctx, volumeID, sha256.Sum256(expected.payload), expected.packTime.UnixNano())
+		if err != nil {
+			t.Fatalf("cold GetBlobByPackTime(%q): %v", expected.payload, err)
+		}
+		got, readErr := io.ReadAll(stream)
+		if closeErr := stream.Close(); readErr != nil || closeErr != nil || !bytes.Equal(got, expected.payload) {
+			t.Fatalf("cold read %q failed: read=%v close=%v got=%q", expected.payload, readErr, closeErr, got)
+		}
+	}
+	if _, err := coldStore.GetBlobByPackTime(ctx, volumeID, sha256.Sum256(deadOldA), at(1).UnixNano()); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("dead blob deadOldA error = %v, want ErrNotFound", err)
 	}
 }
