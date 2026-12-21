@@ -396,7 +396,7 @@ ObjectFS enforces network isolation, transport encryption, and role-based mutual
      - `objectfs-controller-server` (`sa/objectfs-controller`, mounted at `/etc/objectfs/certs/server` on controller)
      - `objectfs-node-daemon-client` (`sa/objectfs-node-daemon`, mounted at `/etc/objectfs/certs/client` on node daemon; never mounts server key)
      - `objectfs-admin-client` (`sa/objectfs-admin`, mounted at `/etc/objectfs/certs/client` on admin pods; never mounted on the controller)
-     - `wal-buffer-server` (`sa/wal-buffer`, for WAL buffer mTLS)
+     - `streamserver-server` (`sa/streamserver`, for streamserver mTLS)
    - On initial deployment, node daemon pods may briefly log `secret "objectfs-node-daemon-client" not found` while the init Job completes; this is transient and resolves automatically once the Job creates the Secrets.
    - The controller logs a warning at startup and daily when within 30 days of leaf expiration.
    - **Rotation Procedure:** Re-running the `certsigner` Job updates the Secrets in place with new leaf certificates and a new CA, while carrying forward the previous CA certificate into the single `trust/ca.crt` trust bundle (carrying current and previous CA). This CA trust overlap allows controller and node daemons to verify both old and new certificates during the kubelet volume sync window without interruption or restart (no restart needed). Preserving this trust overlap is required for restart-free rotation:
@@ -441,7 +441,7 @@ The FUSE layer (`pkg/objectfs/fuse`) optimizes selected operations locally—spe
 
 A critical architectural boundary separates **flushing local writes to the controller** from an **`Fsync` durability barrier**:
 
-- **Controller durability invariant:** Anything sent to the controller is written **durably to the WAL stream** at the configured `wal-durability` level (for example, fsynced to the `wal-buffer` witness disk).
+- **Controller durability invariant:** Anything sent to the controller is written **durably to the WAL stream** at the configured `wal-durability` level (for example, fsynced to the `streamserver` witness disk).
 - **Flush-to-controller (`WriteFile`)** pushes locally-buffered FUSE writes into the controller's authoritative state (blobs persisted per `blob-durability` + durable stream metadata rows) so subsequent controller operations see the latest data, size, and `mtime` and FUSE can mark its local buffers clean:
   - Under **`blob-durability: object-store` (default)**, flush includes uploading blobs to S3/GCS before metadata rows reference them (no metadata row ever points to an un-uploaded blob).
   - Under **`blob-durability: local`** (or a future `replicated` mode) and **`none`**, flush does **not** wait for S3/GCS upload; only **`Fsync`** waits for background S3/GCS uploads to finish (on `local`).
@@ -477,13 +477,13 @@ Durability is configured along three orthogonal axes defined in [`proto/objectfs
 | WAL Durability Level | Configuration | Fsync Ack Guarantee | Failure Mode & Recovery Guarantee | Recommended Use Case |
 | :--- | :--- | :--- | :--- | :--- |
 | **`permanent`** | `--wal-durability=permanent` (requires `--wal-dir` and `--wal-target`) | Blocks until WAL log records are sealed and committed to permanent cloud object storage (GCS/S3) AND blobs meet `blob-durability` (uploaded to object storage for `local` and `object-store`; local-only for `none`). | **Disaster Safe:** Survives total cluster loss; all metadata changes are durably persisted in cloud storage alongside chunk packs (under `blob-durability: local` or `object-store`). | Archival, compliance, high-value data. |
-| **`witness`** *(default in `k8s/objectfs.yaml`)* | `--wal-durability=witness` (requires `--wal-dir` and `--wal-target`) | Blocks until metadata transactions are replicated and fsynced to the central `wal-buffer` witness disk AND blobs meet `blob-durability` (uploaded to object storage for `local` and `object-store`; local-only for `none`). | **Crash Safe:** Survives controller pod restarts or node failovers; restarted controllers replay the authoritative stream tail from `wal-buffer`. | Standard production workloads requiring low commit latency (~2–10 ms). |
+| **`witness`** *(default in `k8s/objectfs.yaml`)* | `--wal-durability=witness` (requires `--wal-dir` and `--wal-target`) | Blocks until metadata transactions are replicated and fsynced to the central `streamserver` witness disk AND blobs meet `blob-durability` (uploaded to object storage for `local` and `object-store`; local-only for `none`). | **Crash Safe:** Survives controller pod restarts or node failovers; restarted controllers replay the authoritative stream tail from `streamserver`. | Standard production workloads requiring low commit latency (~2–10 ms). |
 | **`local`** *(CLI default)* | `--wal-durability=local` (requires `--wal-dir` and `--wal-target`) | Blocks until metadata transactions are appended and fsynced to node-local WAL segment files on host disk AND blobs meet `blob-durability`. | **Node-bound:** Survives controller restarts on the same node with the local WAL directory intact. If the node is lost, metadata since the last snapshot is lost. | Single-node testing and scratch workloads. |
 
 **WAL Buffer Deployment Requirement for Witness Durability:**
-When `--wal-durability=witness` is used, metadata transactions are acknowledged as soon as they are committed and fsynced to `wal-buffer` local disk. For this guarantee to survive `wal-buffer` pod restarts or rescheduling across nodes:
+When `--wal-durability=witness` is used, metadata transactions are acknowledged as soon as they are committed and fsynced to `streamserver` local disk. For this guarantee to survive `streamserver` pod restarts or rescheduling across nodes:
 - The default deployment manifest (`k8s/wal.yaml`) configures a `PersistentVolumeClaim` via `volumeClaimTemplates` for `data-dir` (using the cluster's default `StorageClass`), ensuring the volume re-attaches across pod restarts and rescheduling.
-- If using `hostPath` storage for local development instead of PVCs, `wal-buffer` **must be node-pinned** (via `nodeSelector: kubernetes.io/hostname: <node>`). Otherwise, rescheduling the pod to a different node mounts an empty directory, regressing the local witness watermark to the last object-store flush and violating witness durability.
+- If using `hostPath` storage for local development instead of PVCs, `streamserver` **must be node-pinned** (via `nodeSelector: kubernetes.io/hostname: <node>`). Otherwise, rescheduling the pod to a different node mounts an empty directory, regressing the local witness watermark to the last object-store flush and violating witness durability.
 
 #### 5. Consistency Modes (`parameters: consistency`)
 

@@ -72,7 +72,7 @@ ObjectFS separates metadata management from object payload storage, composed of 
    - Serves standard FUSE mounts via a high-performance user-space client (`go-fuse`) with local node caching and push-based cache invalidation.
    - Manages kernel-native `exclusive-local` OverlayFS mounts with eager materialisation and automated checkpointing.
 
-3. **WAL Buffer (`wal-buffer`)**
+3. **Streamserver (`streamserver`)**
    - Central append-only streaming buffer providing sub-millisecond durable logging for metadata mutations before they are batched to cloud object storage.
 
 ---

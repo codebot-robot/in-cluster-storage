@@ -311,9 +311,9 @@ spec:
 		}
 
 		initH.ApDeploy(t, map[string]string{
-			"fakes3":     fakes3Manifest,
-			"objectfs":   objectfsManifest,
-			"wal-buffer": walManifest,
+			"fakes3":       fakes3Manifest,
+			"objectfs":     objectfsManifest,
+			"streamserver": walManifest,
 		})
 
 		if err := initH.WaitForDeployment("fakes3", "default", 2*time.Minute); err != nil {
@@ -323,8 +323,8 @@ spec:
 
 		initH.RunCommand("kubectl", "wait", "--for=condition=complete", "job/objectfs-certsigner", "-n", "default", "--timeout=60s")
 
-		if err := initH.WaitForStatefulSet("wal-buffer", "default", 2*time.Minute); err != nil {
-			sharedSingleNodeErr = fmt.Errorf("wal-buffer failed to start: %w", err)
+		if err := initH.WaitForStatefulSet("streamserver", "default", 2*time.Minute); err != nil {
+			sharedSingleNodeErr = fmt.Errorf("streamserver failed to start: %w", err)
 			return
 		}
 		if err := initH.WaitForStatefulSet("objectfs-controller", "default", 2*time.Minute); err != nil {
@@ -385,8 +385,8 @@ spec:
 	h.TrackNamespace("default")
 
 	// Ensure system statefulsets are back and healthy before the test begins
-	if err := h.WaitForStatefulSet("wal-buffer", "default", 2*time.Minute); err != nil {
-		t.Fatalf("WAL buffer not ready: %v", err)
+	if err := h.WaitForStatefulSet("streamserver", "default", 2*time.Minute); err != nil {
+		t.Fatalf("StreamServer not ready: %v", err)
 	}
 	if err := h.WaitForStatefulSet("objectfs-controller", "default", 2*time.Minute); err != nil {
 		t.Fatalf("ObjectFS controller not ready: %v", err)
@@ -656,12 +656,12 @@ spec:
 	if netpolErr == nil {
 		t.Fatalf("expected NetworkPolicy to drop traffic from unlabelled pod, but command succeeded: %s", netpolOut)
 	}
-	walNetpolOut, walNetpolErr := h.RunInPod(unauthPod, "default", "timeout", "5", "bash", "-c", "exec 3<>/dev/tcp/wal-buffer-client/50051")
+	walNetpolOut, walNetpolErr := h.RunInPod(unauthPod, "default", "timeout", "5", "bash", "-c", "exec 3<>/dev/tcp/streamserver-client/50051")
 	if walNetpolErr == nil {
-		t.Fatalf("expected wal-buffer NetworkPolicy to drop traffic from unlabelled pod, but TCP connection succeeded: %s", walNetpolOut)
+		t.Fatalf("expected streamserver NetworkPolicy to drop traffic from unlabelled pod, but TCP connection succeeded: %s", walNetpolOut)
 	}
 	h.DeletePod(unauthPod, "default")
-	t.Logf("NetworkPolicy correctly blocked unlabelled pod from objectfs-controller (%v) and wal-buffer (%v)", netpolErr, walNetpolErr)
+	t.Logf("NetworkPolicy correctly blocked unlabelled pod from objectfs-controller (%v) and streamserver (%v)", netpolErr, walNetpolErr)
 
 	// Step 5: Live reload for certificate rotation without restart
 	controllerRestartsCmd := exec.Command("kubectl", "get", "pod", "objectfs-controller-0", "-n", "default", "-o", "jsonpath={.status.containerStatuses[0].restartCount}")
@@ -671,10 +671,10 @@ spec:
 	}
 	controllerRestartsBefore := string(controllerRestartsBeforeOut)
 
-	walBufferRestartsCmd := exec.Command("kubectl", "get", "pod", "wal-buffer-0", "-n", "default", "-o", "jsonpath={.status.containerStatuses[0].restartCount}")
+	walBufferRestartsCmd := exec.Command("kubectl", "get", "pod", "streamserver-0", "-n", "default", "-o", "jsonpath={.status.containerStatuses[0].restartCount}")
 	walBufferRestartsBeforeOut, err := walBufferRestartsCmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("failed to get wal-buffer restart count: %v (%s)", err, walBufferRestartsBeforeOut)
+		t.Fatalf("failed to get streamserver restart count: %v (%s)", err, walBufferRestartsBeforeOut)
 	}
 	walBufferRestartsBefore := string(walBufferRestartsBeforeOut)
 
@@ -797,13 +797,13 @@ spec:
 		t.Fatalf("controller restarted during rotation (before: %s, after: %s)", controllerRestartsBefore, string(controllerRestartsAfterOut))
 	}
 
-	walBufferRestartsAfterCmd := exec.Command("kubectl", "get", "pod", "wal-buffer-0", "-n", "default", "-o", "jsonpath={.status.containerStatuses[0].restartCount}")
+	walBufferRestartsAfterCmd := exec.Command("kubectl", "get", "pod", "streamserver-0", "-n", "default", "-o", "jsonpath={.status.containerStatuses[0].restartCount}")
 	walBufferRestartsAfterOut, err := walBufferRestartsAfterCmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("failed to get wal-buffer restart count after rotation: %v (%s)", err, walBufferRestartsAfterOut)
+		t.Fatalf("failed to get streamserver restart count after rotation: %v (%s)", err, walBufferRestartsAfterOut)
 	}
 	if strings.TrimSpace(walBufferRestartsBefore) != strings.TrimSpace(string(walBufferRestartsAfterOut)) {
-		t.Fatalf("wal-buffer restarted during rotation (before: %s, after: %s)", walBufferRestartsBefore, string(walBufferRestartsAfterOut))
+		t.Fatalf("streamserver restarted during rotation (before: %s, after: %s)", walBufferRestartsBefore, string(walBufferRestartsAfterOut))
 	}
 }
 
@@ -1471,7 +1471,7 @@ func isSharedClusterSystemPod(p string) bool {
 	systemPrefixes := []string{
 		"fakes3",
 		"objectfs-controller",
-		"wal-buffer",
+		"streamserver",
 		"objectfs-node-daemon",
 		"objectfs-fuse-holder",
 		"objectfs-admin-pod",
@@ -1613,8 +1613,8 @@ spec:
 		}
 		walManifest := string(b)
 		walManifest = strings.ReplaceAll(walManifest, "namespace: kube-objectfs-system", "namespace: default")
-		walNodeSelectorNode1 := fmt.Sprintf("nodeSelector:\n        kubernetes.io/hostname: %s\n      tolerations:\n        - key: \"node-role.kubernetes.io/control-plane\"\n          operator: \"Exists\"\n          effect: \"NoSchedule\"\n      serviceAccountName: wal-buffer", sharedMultiNode1)
-		walManifest = strings.ReplaceAll(walManifest, "serviceAccountName: wal-buffer", walNodeSelectorNode1)
+		walNodeSelectorNode1 := fmt.Sprintf("nodeSelector:\n        kubernetes.io/hostname: %s\n      tolerations:\n        - key: \"node-role.kubernetes.io/control-plane\"\n          operator: \"Exists\"\n          effect: \"NoSchedule\"\n      serviceAccountName: streamserver", sharedMultiNode1)
+		walManifest = strings.ReplaceAll(walManifest, "serviceAccountName: streamserver", walNodeSelectorNode1)
 
 		awsEnvWAL := `env:
             - name: AWS_ACCESS_KEY_ID
@@ -1634,9 +1634,9 @@ spec:
 		}
 
 		initH.ApDeploy(t, map[string]string{
-			"fakes3":     fakes3Manifest,
-			"objectfs":   objectfsManifest,
-			"wal-buffer": walManifest,
+			"fakes3":       fakes3Manifest,
+			"objectfs":     objectfsManifest,
+			"streamserver": walManifest,
 		})
 
 		if err := initH.WaitForDeployment("fakes3", "default", 2*time.Minute); err != nil {
@@ -1646,8 +1646,8 @@ spec:
 
 		initH.RunCommand("kubectl", "wait", "--for=condition=complete", "job/objectfs-certsigner", "-n", "default", "--timeout=60s")
 
-		if err := initH.WaitForStatefulSet("wal-buffer", "default", 2*time.Minute); err != nil {
-			sharedMultiNodeErr = fmt.Errorf("wal-buffer failed to start: %w", err)
+		if err := initH.WaitForStatefulSet("streamserver", "default", 2*time.Minute); err != nil {
+			sharedMultiNodeErr = fmt.Errorf("streamserver failed to start: %w", err)
 			return
 		}
 		if err := initH.WaitForStatefulSet("objectfs-controller", "default", 2*time.Minute); err != nil {
@@ -1722,7 +1722,7 @@ spec:
 		t.Logf("Warning: failed to query pvcs in default: %v", err)
 	} else {
 		for _, pvc := range strings.Fields(string(outPVC)) {
-			if strings.HasPrefix(pvc, "data-dir-wal-buffer") {
+			if strings.HasPrefix(pvc, "data-dir-streamserver") {
 				continue
 			}
 			if err := exec.Command("kubectl", "delete", "pvc", pvc, "-n", "default", "--ignore-not-found").Run(); err != nil {
@@ -1736,8 +1736,8 @@ spec:
 	h.RunCommand("kubectl", "patch", "statefulset", "objectfs-controller", "-n", "default", "-p", patchNode1JSON)
 
 	// Ensure system statefulsets are back and healthy before the test begins
-	if err := h.WaitForStatefulSet("wal-buffer", "default", 2*time.Minute); err != nil {
-		t.Fatalf("WAL buffer not ready: %v", err)
+	if err := h.WaitForStatefulSet("streamserver", "default", 2*time.Minute); err != nil {
+		t.Fatalf("StreamServer not ready: %v", err)
 	}
 	if err := h.WaitForStatefulSet("objectfs-controller", "default", 2*time.Minute); err != nil {
 		t.Fatalf("ObjectFS Controller not ready on %s: %v", node1, err)
@@ -3185,14 +3185,14 @@ echo "$hash3" > /tmp/manifest/waldir_nested.txt.sha
 	sessionsBeforeKill := countControllerReplicationSessions(h)
 	streamCount := countDistinctControllerReplicationStreams(h)
 
-	t.Logf("Force-killing wal-buffer-0 pod (testing witness-acknowledged durability across buffer restart, observed streams: %d)", streamCount)
-	h.RunCommand("kubectl", "delete", "pod", "wal-buffer-0", "-n", "default", "--force", "--grace-period=0")
-	if err := h.WaitForStatefulSet("wal-buffer", "default", 2*time.Minute); err != nil {
-		t.Fatalf("wal-buffer failed to restart: %v", err)
+	t.Logf("Force-killing streamserver-0 pod (testing witness-acknowledged durability across streamserver restart, observed streams: %d)", streamCount)
+	h.RunCommand("kubectl", "delete", "pod", "streamserver-0", "-n", "default", "--force", "--grace-period=0")
+	if err := h.WaitForStatefulSet("streamserver", "default", 2*time.Minute); err != nil {
+		t.Fatalf("streamserver failed to restart: %v", err)
 	}
 	waitForControllerReplicationSessionIncrease(t, h, sessionsBeforeKill, streamCount, 30*time.Second)
 
-	t.Logf("Verifying initial files persist after wal-buffer restart")
+	t.Logf("Verifying initial files persist after streamserver restart")
 	for _, check := range []struct {
 		path         string
 		manifestName string
@@ -3256,10 +3256,10 @@ echo $? > /tmp/wal_workload.status
 	time.Sleep(1 * time.Second)
 	sessionsBeforeMidKill := countControllerReplicationSessions(h)
 	streamCount = countDistinctControllerReplicationStreams(h)
-	t.Logf("Force-killing wal-buffer-0 mid-workload (observed streams: %d)", streamCount)
-	h.RunCommand("kubectl", "delete", "pod", "wal-buffer-0", "-n", "default", "--force", "--grace-period=0")
-	if err := h.WaitForStatefulSet("wal-buffer", "default", 2*time.Minute); err != nil {
-		t.Fatalf("wal-buffer failed to restart mid-workload: %v", err)
+	t.Logf("Force-killing streamserver-0 mid-workload (observed streams: %d)", streamCount)
+	h.RunCommand("kubectl", "delete", "pod", "streamserver-0", "-n", "default", "--force", "--grace-period=0")
+	if err := h.WaitForStatefulSet("streamserver", "default", 2*time.Minute); err != nil {
+		t.Fatalf("streamserver failed to restart mid-workload: %v", err)
 	}
 	waitForControllerReplicationSessionIncrease(t, h, sessionsBeforeMidKill, streamCount, 30*time.Second)
 
@@ -3283,8 +3283,8 @@ echo $? > /tmp/wal_workload.status
 		}
 		t.Logf("Node Daemon Logs:\n%s\n", h.GetPodLogs("app=objectfs-node-daemon", "default"))
 		t.Logf("Controller Logs:\n%s\n", h.GetPodLogsByName("objectfs-controller-0", "default"))
-		if walLogs := h.getContainerLogs("wal-buffer-0", "wal-buffer", "default", false); walLogs != "" {
-			t.Logf("WAL Buffer Logs:\n%s\n", walLogs)
+		if walLogs := h.getContainerLogs("streamserver-0", "streamserver", "default", false); walLogs != "" {
+			t.Logf("StreamServer Logs:\n%s\n", walLogs)
 		}
 		t.Fatalf("WAL mid-workload did not complete within 3 minutes. Logs:\n%s", wLogs)
 	}
@@ -3421,10 +3421,10 @@ echo 0 > /tmp/inflight.status
 	sessionsBeforeKill := countControllerReplicationSessions(h)
 	streamCount := countDistinctControllerReplicationStreams(h)
 
-	t.Logf("Force-killing wal-buffer-0 while mutations are in flight (observed streams: %d)", streamCount)
-	h.RunCommand("kubectl", "delete", "pod", "wal-buffer-0", "-n", "default", "--force", "--grace-period=0")
-	if err := h.WaitForStatefulSet("wal-buffer", "default", 2*time.Minute); err != nil {
-		t.Fatalf("wal-buffer failed to restart: %v", err)
+	t.Logf("Force-killing streamserver-0 while mutations are in flight (observed streams: %d)", streamCount)
+	h.RunCommand("kubectl", "delete", "pod", "streamserver-0", "-n", "default", "--force", "--grace-period=0")
+	if err := h.WaitForStatefulSet("streamserver", "default", 2*time.Minute); err != nil {
+		t.Fatalf("streamserver failed to restart: %v", err)
 	}
 	readyTime := time.Now()
 	waitForControllerReplicationSessionIncrease(t, h, sessionsBeforeKill, streamCount, 30*time.Second)
@@ -3447,10 +3447,10 @@ echo 0 > /tmp/inflight.status
 		wLogs, _ := h.RunInPod(writerPodName, "default", "cat", "/tmp/inflight.log")
 		t.Logf("Node Daemon Logs:\n%s\n", h.GetPodLogs("app=objectfs-node-daemon", "default"))
 		t.Logf("Controller Logs:\n%s\n", h.GetPodLogsByName("objectfs-controller-0", "default"))
-		if walLogs := h.getContainerLogs("wal-buffer-0", "wal-buffer", "default", false); walLogs != "" {
-			t.Logf("WAL Buffer Logs:\n%s\n", walLogs)
+		if walLogs := h.getContainerLogs("streamserver-0", "streamserver", "default", false); walLogs != "" {
+			t.Logf("StreamServer Logs:\n%s\n", walLogs)
 		}
-		t.Fatalf("In-flight fsyncs did not complete within 15s of wal-buffer readiness. Logs:\n%s", wLogs)
+		t.Fatalf("In-flight fsyncs did not complete within 15s of streamserver readiness. Logs:\n%s", wLogs)
 	}
 
 	if exitCodeStr != "0" {
@@ -3510,8 +3510,8 @@ func runInPodWithTimeout(t *testing.T, h *Harness, podName, namespace string, ti
 		}
 		t.Logf("Node Daemon Logs:\n%s\n", h.GetPodLogs("app=objectfs-node-daemon", namespace))
 		t.Logf("Controller Logs:\n%s\n", h.GetPodLogsByName("objectfs-controller-0", namespace))
-		if walLogs := h.getContainerLogs("wal-buffer-0", "wal-buffer", namespace, false); walLogs != "" {
-			t.Logf("WAL Buffer Logs:\n%s\n", walLogs)
+		if walLogs := h.getContainerLogs("streamserver-0", "streamserver", namespace, false); walLogs != "" {
+			t.Logf("StreamServer Logs:\n%s\n", walLogs)
 		}
 		t.Fatalf("Command %v timed out after %v in pod %s", cmd, timeout, podName)
 		return "", fmt.Errorf("command timed out in pod %s", podName)
@@ -3543,8 +3543,8 @@ func deletePodBounded(t *testing.T, h *Harness, podName, namespace string, timeo
 	}
 	t.Logf("Node Daemon Logs:\n%s\n", h.GetPodLogs("app=objectfs-node-daemon", namespace))
 	t.Logf("Controller Logs:\n%s\n", h.GetPodLogsByName("objectfs-controller-0", namespace))
-	if walLogs := h.getContainerLogs("wal-buffer-0", "wal-buffer", namespace, false); walLogs != "" {
-		t.Logf("WAL Buffer Logs:\n%s\n", walLogs)
+	if walLogs := h.getContainerLogs("streamserver-0", "streamserver", namespace, false); walLogs != "" {
+		t.Logf("StreamServer Logs:\n%s\n", walLogs)
 	}
 	t.Fatalf("Timed out waiting %v for pod %s to be deleted", timeout, podName)
 }

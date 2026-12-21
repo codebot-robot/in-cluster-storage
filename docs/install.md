@@ -4,13 +4,13 @@
 
 This guide describes how to deploy **ObjectFS** in Kubernetes clusters with persistent cloud object storage (Google Cloud Storage or Amazon S3), a central Write-Ahead Log (WAL) buffer, and local `hostPath` caching.
 
-> **Important:** The `objectfs-controller` and `wal-buffer` pods will not start (they exit with a clear error) until you set the `backend` field in the `objectfs-config` ConfigMap.
+> **Important:** The `objectfs-controller` and `streamserver` pods will not start (they exit with a clear error) until you set the `backend` field in the `objectfs-config` ConfigMap.
 
 ---
 
 ## Architecture Overview
 
-ObjectFS is self-contained: because it acts as the cluster's storage provider, it does **not** depend on a pre-existing StorageClass or PVCs for its own control-plane storage. Local state on nodes is treated as an acceleration cache backed by `hostPath` volumes (`/var/lib/objectfs/...`). Authoritative state lives in cloud object storage and the central `wal-buffer`.
+ObjectFS is self-contained: because it acts as the cluster's storage provider, it does **not** depend on a pre-existing StorageClass or PVCs for its own control-plane storage. Local state on nodes is treated as an acceleration cache backed by `hostPath` volumes (`/var/lib/objectfs/...`). Authoritative state lives in cloud object storage and the central `streamserver`.
 
 ```
 +-----------------------------------------------------------------------------------------+
@@ -27,11 +27,11 @@ ObjectFS is self-contained: because it acts as the cluster's storage provider, i
 |                                                                  │ WAL Replication      |
 |                                                                  v                      |
 |                                              +---------------------------------------+  |
-|                                              |              wal-buffer               |  |
+|                                              |             streamserver              |  |
 |                                              |      (StatefulSet, 1 replica)         |  |
 |                                              | - Central in-memory WAL buffer        |  |
 |                                              | - hostPath: /var/lib/objectfs/        |  |
-|                                              |   wal-buffer (segments cache)         |  |
+|                                              |   streamserver (segments cache)       |  |
 |                                              +---------------------------------------+  |
 |                                                                  │                      |
 +------------------------------------------------------------------|----------------------+
@@ -50,7 +50,7 @@ ObjectFS is self-contained: because it acts as the cluster's storage provider, i
 
 1. **`objectfs-node-daemon` (`DaemonSet`):** Runs on every node, mounting volumes via FUSE (`go-fuse`) and caching read/write data blocks.
 2. **`objectfs-controller` (`StatefulSet`):** Central metadata server storing SQLite database files (`/var/lib/objectfs/controller/metadata/<volID>/metadata.sqlite`) and local WAL segment cache (`/var/lib/objectfs/controller/wal`). On startup, the controller replays local WAL segments and restores published snapshots from object storage. If the controller moves to a new node without local WAL history, it loads published metadata snapshots from cloud object storage; uncommitted remote WAL tailing across node moves will be completed in [#185](https://github.com/gke-labs/in-cluster-storage/issues/185).
-3. **`wal-buffer` (`StatefulSet`):** Central high-throughput stream buffer service with local caching on `hostPath` (`/var/lib/objectfs/wal-buffer`) and background flushing to cloud object storage. Runs as a single replica (or 1 replica per node).
+3. **`streamserver` (`StatefulSet`):** Central high-throughput stream buffer service with local caching on `hostPath` (`/var/lib/objectfs/streamserver`) and background flushing to cloud object storage. Runs as a single replica (or 1 replica per node).
 4. **Cloud Object Storage Backend:** Google Cloud Storage (`gs://...`) or Amazon S3 / S3-compatible store (`s3://...`). New packfiles are written as `packs/<volume>/<time>-<time>-<hash>.pack` (zero-padded Unix-nanosecond seal timestamp and content SHA-256); older packs written under `blobs/` are still read when indexing the store.
 
 ---
@@ -93,7 +93,7 @@ gcloud storage buckets add-iam-policy-binding "gs://${BUCKET_NAME}" \
 ```
 
 #### Step 3: Bind GSA to Kubernetes Service Accounts
-Bind the Google Service Account to both `objectfs-controller` and `wal-buffer` Kubernetes ServiceAccounts:
+Bind the Google Service Account to both `objectfs-controller` and `streamserver` Kubernetes ServiceAccounts:
 ```bash
 gcloud iam service-accounts add-iam-policy-binding "${GSA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com" \
   --project="${PROJECT_ID}" \
@@ -103,7 +103,7 @@ gcloud iam service-accounts add-iam-policy-binding "${GSA_NAME}@${PROJECT_ID}.ia
 gcloud iam service-accounts add-iam-policy-binding "${GSA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com" \
   --project="${PROJECT_ID}" \
   --role="roles/iam.workloadIdentityUser" \
-  --member="serviceAccount:${PROJECT_ID}.svc.id.goog[${NAMESPACE}/wal-buffer]"
+  --member="serviceAccount:${PROJECT_ID}.svc.id.goog[${NAMESPACE}/streamserver]"
 ```
 
 #### Step 4: Annotate Kubernetes ServiceAccounts
@@ -120,7 +120,7 @@ metadata:
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: wal-buffer
+  name: streamserver
   namespace: kube-objectfs-system
   annotations:
     iam.gke.io/gcp-service-account: objectfs-storage-sa@your-gcp-project-id.iam.gserviceaccount.com
@@ -185,7 +185,7 @@ Because the controller's local disk is a node `hostPath` cache, durability must 
 | Durability Level | Acknowledgement Point | Failure Mode & Recovery Guarantee | Recommended Use Case |
 | :--- | :--- | :--- | :--- |
 | `local` | Acknowledged after appending to the controller node's local hostPath disk. | **Node-bound:** If the controller pod moves to another node before flushing, local-only writes are inaccessible until the controller lands back on the original node. | Single-node testing and non-critical scratch workloads. |
-| `witness` *(Default)* | Acknowledged after synchronous replication to the remote `wal-buffer` service. | **Crash Safe:** Survives controller restarts on the same node with local WAL cache intact. When the controller starts on a new node without local WAL history, recovery relies on published object storage snapshots; remote stream catch-up across node moves is tracked in [#185](https://github.com/gke-labs/in-cluster-storage/issues/185). | Standard production workloads requiring sub-millisecond latency and multi-pod crash safety. |
+| `witness` *(Default)* | Acknowledged after synchronous replication to the remote `streamserver` service. | **Crash Safe:** Survives controller restarts on the same node with local WAL cache intact. When the controller starts on a new node without local WAL history, recovery relies on published object storage snapshots; remote stream catch-up across node moves is tracked in [#185](https://github.com/gke-labs/in-cluster-storage/issues/185). | Standard production workloads requiring sub-millisecond latency and multi-pod crash safety. |
 | `permanent` | Acknowledged after flushing and committing WAL segments to cloud object storage (GCS/S3). | **Disaster Safe:** Survives total cluster loss; all data is durably written to cloud object storage. | High-value data, archive outputs, and financial/audit logs. |
 
 ### Write Modes & Synchronization Guarantees
@@ -270,7 +270,7 @@ kubectl wait --for=condition=Ready pod/objectfs-controller-0 -n kube-objectfs-sy
 ```
 
 ### Step 4: Verify Data Read-Back
-Launch a reader Pod to verify that the SQLite metadata index and WAL segments were restored from object storage and `wal-buffer`:
+Launch a reader Pod to verify that the SQLite metadata index and WAL segments were restored from object storage and `streamserver`:
 
 ```yaml
 apiVersion: v1

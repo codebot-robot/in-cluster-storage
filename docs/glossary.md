@@ -9,8 +9,8 @@ For deeper architecture and wire-format details, see [`docs/streams.md`](streams
 ## Stream & Leadership Terms
 
 ### Leader / Superseded leader
-At most one active writer (for example, an `objectfs-controller` serving a volume) is the **leader** for a stream at a given **writer epoch**. When another writer claims the stream (`Hello.epoch == 0`) and receives a higher epoch from the stream server (`wal-buffer`), the previous writer is **no longer the leader** (a **superseded leader**):
-- `wal-buffer` closes its active session and refuses reconnects whose epoch does not match the stream's current accepted epoch.
+At most one active writer (for example, an `objectfs-controller` serving a volume) is the **leader** for a stream at a given **writer epoch**. When another writer claims the stream (`Hello.epoch == 0`) and receives a higher epoch from the stream server (`streamserver`), the previous writer is **no longer the leader** (a **superseded leader**):
+- `streamserver` closes its active session and refuses reconnects whose epoch does not match the stream's current accepted epoch.
 - Its stream handle transitions to a terminal refused state and cannot append, flush, or wait on sequences that have not yet reached the requested durability watermark (waits on sequences already at or below that watermark still succeed).
 - Its local un-witnessed segments belong to an older epoch and cannot be appended to the stream.
 - A superseded `objectfs-controller` must drop its in-memory volume state and reload from authoritative stream state before serving further writes.
@@ -21,24 +21,24 @@ At most one active writer (for example, an `objectfs-controller` serving a volum
 A named, append-only sequence of opaque byte records identified by a stream UUID (`stream_id`) and numbered by monotonically increasing per-stream sequence numbers (`stream_seq`), defined in `proto/wal.proto` and implemented across `pkg/wal/client` and `pkg/wal/streamserver`. In ObjectFS, each volume has one metadata stream.
 
 ### Streamserver log
-The single multiplexed write-ahead log maintained by a `wal-buffer` process (`pkg/wal/streamserver`). Records from all streams are interleaved into one globally ordered sequence numbered by a monotonic 64-bit `position`, written in micro-batched group commits to an active local file under `<data-dir>/segments/`, and rolled on flush into immutable closed `<first_pos>-<last_pos>.wal` files uploaded byte-identically to object storage (`streams/wal/segments/<first_pos>-<last_pos>.wal`).
+The single multiplexed write-ahead log maintained by a `streamserver` process (`pkg/wal/streamserver`). Records from all streams are interleaved into one globally ordered sequence numbered by a monotonic 64-bit `position`, written in micro-batched group commits to an active local file under `<data-dir>/segments/`, and rolled on flush into immutable closed `<first_pos>-<last_pos>.wal` files uploaded byte-identically to object storage (`streams/wal/segments/<first_pos>-<last_pos>.wal`).
 
-### Stream server (`wal-buffer`)
+### Stream server (`streamserver`)
 The central buffer service (`cmd/streamserver`, `pkg/wal/streamserver`) implementing the `wal.v1alpha1.StreamServer` gRPC service (`Append`, `Flush`, `Tail`). It manages stream leadership and writer epochs, writes records to the streamserver log on its witness disk, flushes streamserver log segments to object storage, and serves `Tail` readers across object storage, local disk, and live commits.
 
 ### Stream client (`pkg/wal/client`)
-The client library embedded in a writer process (such as `objectfs-controller`). It appends records to local segment files, tracks `local`, `witness`, and `permanent` watermarks (`Watermarks()`), maintains the bidirectional `Append` session to `wal-buffer`, replays unacknowledged records across reconnects, and exposes `Tail` for reading authoritative stream history.
+The client library embedded in a writer process (such as `objectfs-controller`). It appends records to local segment files, tracks `local`, `witness`, and `permanent` watermarks (`Watermarks()`), maintains the bidirectional `Append` session to `streamserver`, replays unacknowledged records across reconnects, and exposes `Tail` for reading authoritative stream history.
 
 ### Writer epoch
-A monotonically increasing `uint64` issued and persisted per stream by `wal-buffer` (`Hello.epoch` / `HelloAck.epoch` in `proto/wal.proto`, persisted in `pkg/wal/streamserver/writer_lock.go`). A fresh claim sends `epoch == 0`, causing `wal-buffer` to advance the stream's epoch (incrementing the persisted value, or seeding from `now.UnixNano()` when none was persisted so a wiped data directory cannot collide with earlier epochs). Reconnects on an existing handle present that issued epoch to confirm leadership; any mismatch is refused terminally.
+A monotonically increasing `uint64` issued and persisted per stream by `streamserver` (`Hello.epoch` / `HelloAck.epoch` in `proto/wal.proto`, persisted in `pkg/wal/streamserver/writer_lock.go`). A fresh claim sends `epoch == 0`, causing `streamserver` to advance the stream's epoch (incrementing the persisted value, or seeding from `now.UnixNano()` when none was persisted so a wiped data directory cannot collide with earlier epochs). Reconnects on an existing handle present that issued epoch to confirm leadership; any mismatch is refused terminally.
 
 ### Witness watermark (`witnessSeq`)
-The highest per-stream `stream_seq` committed and fsynced to local disk on `wal-buffer` (`witness_acked_stream_seq` in `HelloAck` and `Ack`). It defines the authoritative head for **witness** durability. Alongside it, the stream client tracks `localSeq` (fsynced to the writer's own local segments) and `s3Seq` (flushed to object storage).
+The highest per-stream `stream_seq` committed and fsynced to local disk on `streamserver` (`witness_acked_stream_seq` in `HelloAck` and `Ack`). It defines the authoritative head for **witness** durability. Alongside it, the stream client tracks `localSeq` (fsynced to the writer's own local segments) and `s3Seq` (flushed to object storage).
 
 ### Flushed watermark (`s3Seq` / `last_flushed_position`)
 The durable object-storage boundary, tracked at two granularities:
 - **Per-stream (`s3Seq`):** the highest `stream_seq` flushed to permanent object storage (`s3_acked_stream_seq` in `HelloAck` and `Ack`), after which the stream client may garbage-collect older local segments (`DeleteSegmentsBeforeS3Ack`).
-- **Streamserver log global (`last_flushed_position`):** the highest global streamserver log `position` flushed to permanent object storage (`Server.LastFlushedPosition()` in `pkg/wal/streamserver`). Streamserver log positions above `last_flushed_position` are provisional and may be reassigned across a `wal-buffer` restart, so `StreamServer.Tail` clamps requests above it back to `last_flushed_position + 1`.
+- **Streamserver log global (`last_flushed_position`):** the highest global streamserver log `position` flushed to permanent object storage (`Server.LastFlushedPosition()` in `pkg/wal/streamserver`). Streamserver log positions above `last_flushed_position` are provisional and may be reassigned across a `streamserver` restart, so `StreamServer.Tail` clamps requests above it back to `last_flushed_position + 1`.
 
 ### Local segments
 On-disk WAL segment files stored locally before object-storage flush and cleanup:
@@ -80,7 +80,7 @@ The central cluster service (`cmd/objectfs-controller`, `pkg/objectfs/controller
 The per-node `DaemonSet` (`cmd/objectfs-node-daemon`, `pkg/objectfs/fuse`) implementing the Kubernetes CSI node service (`NodePublishVolume`, `NodeUnpublishVolume`). It serves standard FUSE mounts (receiving `/dev/fuse` descriptors from `objectfs-fuse-holder`) backed by local read/write caches (`NodeCache`, `DiskBlobCache`) and `WatchVolume` invalidations, and manages `exclusive-local` OverlayFS mounts and checkpoints.
 
 ### Flush
-Pushing locally buffered dirty writes from the node daemon's `NodeCache` to `objectfs-controller` via `WriteFile` RPCs—for example on FUSE `Flush` during `close(2)`, before conflicting controller metadata mutations (`SetAttr`, `Truncate`, `Fallocate`, `Rename`, `Link`, `SetXAttr`, `RemoveXAttr`), under dirty-cache pressure, or on unmount. `WriteFile` commits the updated `FileChunk` and `Inode` metadata rows directly on the controller (persisting blobs per `blob-durability`), allowing `NodeCache` to mark the flushed chunks clean immediately. **Flush is distinct from `fsync`:** it commits data to the controller without issuing an `Fsync` durability barrier (so under `blob-durability: local` or `none`, it does not wait for background object-storage pack uploads). *(In `pkg/wal`, `StreamServer.Flush` / `Stream.Flush` is a separate WAL operation that asks `wal-buffer` to flush the streamserver log to permanent object storage.)*
+Pushing locally buffered dirty writes from the node daemon's `NodeCache` to `objectfs-controller` via `WriteFile` RPCs—for example on FUSE `Flush` during `close(2)`, before conflicting controller metadata mutations (`SetAttr`, `Truncate`, `Fallocate`, `Rename`, `Link`, `SetXAttr`, `RemoveXAttr`), under dirty-cache pressure, or on unmount. `WriteFile` commits the updated `FileChunk` and `Inode` metadata rows directly on the controller (persisting blobs per `blob-durability`), allowing `NodeCache` to mark the flushed chunks clean immediately. **Flush is distinct from `fsync`:** it commits data to the controller without issuing an `Fsync` durability barrier (so under `blob-durability: local` or `none`, it does not wait for background object-storage pack uploads). *(In `pkg/wal`, `StreamServer.Flush` / `Stream.Flush` is a separate WAL operation that asks `streamserver` to flush the streamserver log to permanent object storage.)*
 
 ### Fsync
 An explicit durability barrier (`fsync(2)` / `fdatasync(2)` issuing a blocking `Fsync` RPC with `SYNC_TRIGGER_CLIENT_REQUEST`, or `FsyncDir` for a directory/volume barrier). FUSE flushes any remaining locally buffered dirty writes via `WriteFile`, and the controller seals any open local pack, waits until the volume's WAL sequence reaches its configured **WAL durability** level, and waits for pending `blob-durability: local` pack uploads to finish in object storage.
@@ -99,8 +99,8 @@ Per-volume policy (`MetadataDurability` in `proto/objectfs.proto`, StorageClass 
 ### WAL durability
 The replication acknowledgement level (`WalDurability` in `proto/objectfs.proto`, `DurabilityLevel` in `proto/wal.proto`, controller `--wal-durability`) required before a WAL write is considered durable:
 - **`local`**: appended and fsynced to the writer's local WAL segment files on host disk (`localSeq`).
-- **`witness`** *(default in `k8s/objectfs.yaml`)*: replicated to `wal-buffer` and fsynced to the streamserver log on disk (`witnessSeq`).
-- **`permanent`**: flushed by `wal-buffer` into an immutable streamserver log segment in permanent cloud object storage (`s3Seq`).
+- **`witness`** *(default in `k8s/objectfs.yaml`)*: replicated to `streamserver` and fsynced to the streamserver log on disk (`witnessSeq`).
+- **`permanent`**: flushed by `streamserver` into an immutable streamserver log segment in permanent cloud object storage (`s3Seq`).
 
 ### Packfile / Loose blob
 The two Git-inspired content-addressed blob storage formats (`pkg/objectfs/blob`, `OBJB` binary format) keyed by SHA-256 digest:
