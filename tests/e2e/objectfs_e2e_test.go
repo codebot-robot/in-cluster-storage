@@ -656,8 +656,12 @@ spec:
 	if netpolErr == nil {
 		t.Fatalf("expected NetworkPolicy to drop traffic from unlabelled pod, but command succeeded: %s", netpolOut)
 	}
+	walNetpolOut, walNetpolErr := h.RunInPod(unauthPod, "default", "timeout", "5", "bash", "-c", "exec 3<>/dev/tcp/wal-buffer-client/50051")
+	if walNetpolErr == nil {
+		t.Fatalf("expected wal-buffer NetworkPolicy to drop traffic from unlabelled pod, but TCP connection succeeded: %s", walNetpolOut)
+	}
 	h.DeletePod(unauthPod, "default")
-	t.Logf("NetworkPolicy correctly blocked unlabelled pod at network level: %v (%s)", netpolErr, strings.TrimSpace(netpolOut))
+	t.Logf("NetworkPolicy correctly blocked unlabelled pod from objectfs-controller (%v) and wal-buffer (%v)", netpolErr, walNetpolErr)
 
 	// Step 5: Live reload for certificate rotation without restart
 	controllerRestartsCmd := exec.Command("kubectl", "get", "pod", "objectfs-controller-0", "-n", "default", "-o", "jsonpath={.status.containerStatuses[0].restartCount}")
@@ -666,6 +670,13 @@ spec:
 		t.Fatalf("failed to get controller restart count: %v (%s)", err, controllerRestartsBeforeOut)
 	}
 	controllerRestartsBefore := string(controllerRestartsBeforeOut)
+
+	walBufferRestartsCmd := exec.Command("kubectl", "get", "pod", "wal-buffer-0", "-n", "default", "-o", "jsonpath={.status.containerStatuses[0].restartCount}")
+	walBufferRestartsBeforeOut, err := walBufferRestartsCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("failed to get wal-buffer restart count: %v (%s)", err, walBufferRestartsBeforeOut)
+	}
+	walBufferRestartsBefore := string(walBufferRestartsBeforeOut)
 
 	origAdminCert, err := h.RunInPod("objectfs-admin-pod", "default", "cat", "/etc/objectfs/certs/client/tls.crt")
 	if err != nil {
@@ -784,6 +795,15 @@ spec:
 	}
 	if strings.TrimSpace(controllerRestartsBefore) != strings.TrimSpace(string(controllerRestartsAfterOut)) {
 		t.Fatalf("controller restarted during rotation (before: %s, after: %s)", controllerRestartsBefore, string(controllerRestartsAfterOut))
+	}
+
+	walBufferRestartsAfterCmd := exec.Command("kubectl", "get", "pod", "wal-buffer-0", "-n", "default", "-o", "jsonpath={.status.containerStatuses[0].restartCount}")
+	walBufferRestartsAfterOut, err := walBufferRestartsAfterCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("failed to get wal-buffer restart count after rotation: %v (%s)", err, walBufferRestartsAfterOut)
+	}
+	if strings.TrimSpace(walBufferRestartsBefore) != strings.TrimSpace(string(walBufferRestartsAfterOut)) {
+		t.Fatalf("wal-buffer restarted during rotation (before: %s, after: %s)", walBufferRestartsBefore, string(walBufferRestartsAfterOut))
 	}
 }
 
