@@ -19,7 +19,7 @@ Streams enables workloads to achieve:
 - **Sub-millisecond write latency:** Workloads can write locally and achieve immediate durability against local process crashes.
 - **Resilient in-cluster durability:** Changes are asynchronously streamed over bidirectional gRPC to a central witness buffer (`wal-buffer`) that performs group commits with fsync.
 - **Cost-effective permanent retention:** The WAL buffer multiplexes multiple client streams into a streamserver log and periodically flushes streamserver log segments to object storage as immutable self-describing segments.
-- **Unified catch-up and real-time tailing:** Consumers can tail merged records in global position order seamlessly across historical object storage segments, streamserver log local disk segments, and live in-flight memory commits.
+- **Unified catch-up and real-time tailing:** Consumers can tail per-stream records seamlessly across historical object storage files, local disk files, and live commits, or tail merged streamserver log records in global position order from local segment files and live commits.
 
 ---
 
@@ -114,11 +114,8 @@ volumes/<pvc>/stream.id       PVC to stream pointers
    - Periodically packages committed records into immutable, self-describing streamserver log segment objects in cloud storage (`streams/wal/segments/<first_pos>-<last_pos>.wal`).
 
 3. **Unified Tail Reader (`WalBuffer.Tail`):**
-   - Provides a continuous stream of merged records ordered by `position`.
-   - Reads transparently across three tiers in chronological order:
-     1. Flushed segment objects from object storage (`GetObject`).
-     2. Committed streamserver log segments from the buffer service's local disk (`LogSegmentStore.ReadFrom`).
-     3. Live in-flight commits via real-time waiter notifications.
+   - When `stream_id` is set, delegates to per-stream tailing across remote sealed per-stream objects, local per-stream files, and live commits.
+   - When `stream_id` is unset, provides a continuous stream of merged records ordered by `position` directly from local streamserver log segment files (`LogSegmentStore.ReadFrom`, covering both flushed `<first>-<last>.wal` and active `log-<first>.wal` files) and live commits via real-time waiter notifications.
 
 ---
 
@@ -181,10 +178,10 @@ Additional failure-mode behavior:
 - **Torn trailing writes on disk:**
   - *Client segments (`stream-<id>-*.wal`):* On open, `NewClientSegmentStore` scans every segment file. If a trailing record is truncated, fails magic/length checks, or fails its CRC32C checksum, it copies the file to `<file>.<unix-nano>.recover`, truncates to the last valid record boundary, and `fsync`s. Empty or 0-record files are removed. A torn or invalid 16-byte `OFWL` segment header is **not** auto-repaired and causes `Open` to fail.
   - *Buffer local segments (`<data-dir>/segments/`):* On startup, `NewLogSegmentStore` repairs torn trailing writes **only in the newest un-rolled** `log-*.wal` file (truncated/corrupt trailing record -> `.recover` backup, truncate, and `fsync`; torn `OFWL` header -> `.recover` backup and remove; 0-record file -> remove) and renames non-empty un-rolled files to closed `<first>-<last>.wal` files. Closed `<first>-<last>.wal` files and older un-rolled files are opened read-only without repair, so corruption or truncation fails `wal-buffer` startup instead of silently dropping committed history.
-  - *Flushed object-storage segments:* Read strictly without tail repair; any truncated or corrupt record fails startup or `Tail`.
+  - *Flushed object-storage segments:* Read strictly without tail repair; any truncated or corrupt record fails startup (aggregated segments) or per-stream `Tail` (sealed per-stream objects).
 - **Object storage unavailability:**
   - *At `wal-buffer` startup:* `NewServerWithRetry` refuses to start serving until it can list `streams/wal/segments/` and read uncovered segments to establish `last_flushed_position` and stream watermarks. While the backend returns `objectstore.ErrUnavailable`, it retries with exponential backoff (`1s` doubling to `15s`); any other error fails startup immediately. The best-effort startup flush of a recovered local-only tail logs a warning on failure and lets the server start, retrying in the background flush loop.
-  - *During normal operation:* On flush, `wal-buffer` rolls the active append file into a closed `<first>-<last>.wal` file and uploads its bytes directly. Failed uploads keep that closed file queued and retry the same object name and bytes every `5s` (`flushRetry`), while returning errors to explicit `Flush` RPC callers; new commits accumulate in the next active file. `Append`, `Local`, and `Witness` acks continue for streams already discovered in `wal-buffer`, bounded by client `maxRetainedBytes` backpressure (default `256 MB`, since `s3Seq` stops advancing) and `wal-buffer` disk capacity. `Permanent` waits block or fail until object storage recovers and a flush succeeds. `StreamStore.listings` caches each stream's remote listing for the lifetime of the `wal-buffer` process (including across idle stream eviction), so only a stream not yet successfully listed in this process calls `ListObjects` on `streams/<stream_id>/`; on `objectstore.ErrUnavailable`, `wal-buffer` refuses `Hello` with `codes.Unavailable` (1 s resend hint, which also fails `client.Open` immediately) rather than treating the stream as empty. `Tail` requests that must read historical objects from object storage fail during the outage.
+  - *During normal operation:* On flush, `wal-buffer` rolls the active append file into a closed `<first>-<last>.wal` file and uploads its bytes directly. Failed uploads keep that closed file queued and retry the same object name and bytes every `5s` (`flushRetry`), while returning errors to explicit `Flush` RPC callers; new commits accumulate in the next active file. `Append`, `Local`, and `Witness` acks continue for streams already discovered in `wal-buffer`, bounded by client `maxRetainedBytes` backpressure (default `256 MB`, since `s3Seq` stops advancing) and `wal-buffer` disk capacity. `Permanent` waits block or fail until object storage recovers and a flush succeeds. `StreamStore.listings` caches each stream's remote listing for the lifetime of the `wal-buffer` process (including across idle stream eviction), so only a stream not yet successfully listed in this process calls `ListObjects` on `streams/<stream_id>/`; on `objectstore.ErrUnavailable`, `wal-buffer` refuses `Hello` with `codes.Unavailable` (1 s resend hint, which also fails `client.Open` immediately) rather than treating the stream as empty. Per-stream `Tail` requests that must read evicted historical objects from object storage fail during the outage.
 
 ### Single-Writer Assumption & Current Boundaries
 

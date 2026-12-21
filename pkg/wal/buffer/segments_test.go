@@ -985,3 +985,90 @@ func TestStartupRecovery_DeletesCoveredLocalSegmentsWithoutDownloading(t *testin
 		t.Fatalf("watermarks = (witness=%d, flushed=%d), want (6, 6)", witnessSeq, flushedSeq)
 	}
 }
+
+type countingGetBackend struct {
+	objectstore.Backend
+	getCalls atomic.Int64
+}
+
+func (b *countingGetBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) (objectstore.ObjectVersion, error) {
+	b.getCalls.Add(1)
+	return b.Backend.GetObject(ctx, volumeID, key, offset, length, writer)
+}
+
+func TestUnfilteredTail_ReadsLocalSegmentsOnly(t *testing.T) {
+	ctx := t.Context()
+	backend := &countingGetBackend{Backend: inmemorystorage.New()}
+	server, address, cleanup := startTestServer(t, backend, t.TempDir())
+	defer cleanup()
+
+	connection, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer func() {
+		if err := connection.Close(); err != nil {
+			t.Errorf("close connection failed: %v", err)
+		}
+	}()
+	client := pb.NewWalBufferClient(connection)
+
+	streamID := uuid.New()
+	for sequence := uint64(1); sequence <= 3; sequence++ {
+		appendDirectRecord(t, server, streamID, sequence, fmt.Appendf(nil, "record-%d", sequence))
+	}
+	if _, err := server.Flush(ctx, &pb.FlushRequest{}); err != nil {
+		t.Fatalf("first Flush failed: %v", err)
+	}
+	for sequence := uint64(4); sequence <= 6; sequence++ {
+		appendDirectRecord(t, server, streamID, sequence, fmt.Appendf(nil, "record-%d", sequence))
+	}
+	if _, err := server.Flush(ctx, &pb.FlushRequest{}); err != nil {
+		t.Fatalf("second Flush failed: %v", err)
+	}
+	for sequence := uint64(7); sequence <= 8; sequence++ {
+		appendDirectRecord(t, server, streamID, sequence, fmt.Appendf(nil, "record-%d", sequence))
+	}
+
+	tailCtx, cancelTail := context.WithCancel(ctx)
+	defer cancelTail()
+
+	tailStream, err := client.Tail(tailCtx, &pb.TailRequest{FromPosition: 1})
+	if err != nil {
+		t.Fatalf("Tail failed: %v", err)
+	}
+
+	for wantPosition := uint64(1); wantPosition <= 8; wantPosition++ {
+		response, err := tailStream.Recv()
+		if err != nil {
+			t.Fatalf("Tail Recv at position %d failed: %v", wantPosition, err)
+		}
+		if wantPosition == 1 && response.GetResumedFrom() != 1 {
+			t.Fatalf("ResumedFrom = %d, want 1", response.GetResumedFrom())
+		}
+		record := response.GetRecord()
+		if record.GetPosition() != wantPosition || string(record.GetPayload()) != fmt.Sprintf("record-%d", wantPosition) {
+			t.Fatalf("got record (position=%d, payload=%q), want (%d, %q)",
+				record.GetPosition(), string(record.GetPayload()), wantPosition, fmt.Sprintf("record-%d", wantPosition))
+		}
+	}
+
+	for sequence := uint64(9); sequence <= 10; sequence++ {
+		appendDirectRecord(t, server, streamID, sequence, fmt.Appendf(nil, "record-%d", sequence))
+	}
+	for wantPosition := uint64(9); wantPosition <= 10; wantPosition++ {
+		response, err := tailStream.Recv()
+		if err != nil {
+			t.Fatalf("live Tail Recv at position %d failed: %v", wantPosition, err)
+		}
+		record := response.GetRecord()
+		if record.GetPosition() != wantPosition || string(record.GetPayload()) != fmt.Sprintf("record-%d", wantPosition) {
+			t.Fatalf("got live record (position=%d, payload=%q), want (%d, %q)",
+				record.GetPosition(), string(record.GetPayload()), wantPosition, fmt.Sprintf("record-%d", wantPosition))
+		}
+	}
+
+	if got := backend.getCalls.Load(); got != 0 {
+		t.Fatalf("backend GetObject count = %d, want 0", got)
+	}
+}
