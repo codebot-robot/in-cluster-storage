@@ -19,11 +19,14 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path"
 	"slices"
 	"sync"
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	sdsv1 "github.com/gke-labs/in-cluster-storage/pkg/api/sds/v1"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds/memtable"
@@ -78,6 +81,7 @@ func (realClock) Now() time.Time { return time.Now() }
 type Config struct {
 	Stream            walclient.Stream
 	StreamID          uuid.UUID
+	Backend           objectstore.Backend
 	LeaseTTL          time.Duration
 	Clock             Clock
 	ControllerStarter ControllerStarter
@@ -95,8 +99,12 @@ type Controller struct {
 	leaseLocksMu sync.Mutex
 	leaseLocks   map[string]*sync.RWMutex
 
+	snapshotMu           sync.Mutex
+	lastSnapshotPosition uint64
+
 	mu            sync.Mutex
 	stream        walclient.Stream
+	backend       objectstore.Backend
 	writer        *sds.Writer
 	store         *memtable.MemStore
 	leaseTTL      time.Duration
@@ -108,8 +116,8 @@ type Controller struct {
 
 var _ pb.ObjectFSMetaServer = (*Controller)(nil)
 
-// New creates a Volume Meta Controller, replays the meta stream into MemStore,
-// and rebuilds live in-memory lease expiries.
+// New creates a Volume Meta Controller, restores the latest snapshot when configured,
+// replays remaining meta stream records into MemStore, and rebuilds live in-memory lease expiries.
 func New(ctx context.Context, config Config) (*Controller, error) {
 	if config.Stream == nil {
 		return nil, fmt.Errorf("meta controller requires a non-nil WAL stream")
@@ -127,22 +135,27 @@ func New(ctx context.Context, config Config) (*Controller, error) {
 		clock = realClock{}
 	}
 
-	store := memtable.New(memtable.WithStreamID(streamID.String()))
-	writer, replayedSequence, err := replayAndInitWriter(ctx, config.Stream, store)
+	store, snapshotPosition, err := restoreLatestSnapshot(ctx, config.Stream, config.Backend, streamID)
+	if err != nil {
+		return nil, err
+	}
+	writer, replayedSequence, err := replayAndInitWriter(ctx, config.Stream, store, snapshotPosition)
 	if err != nil {
 		return nil, err
 	}
 
 	controller := &Controller{
-		leaseLocks:    make(map[string]*sync.RWMutex),
-		stream:        config.Stream,
-		writer:        writer,
-		store:         store,
-		leaseTTL:      leaseTTL,
-		clock:         clock,
-		starter:       config.ControllerStarter,
-		controllers:   make(map[string]VolumeControllerInfo),
-		leaseExpiries: make(map[leaseKey]time.Time),
+		leaseLocks:           make(map[string]*sync.RWMutex),
+		lastSnapshotPosition: snapshotPosition,
+		stream:               config.Stream,
+		backend:              config.Backend,
+		writer:               writer,
+		store:                store,
+		leaseTTL:             leaseTTL,
+		clock:                clock,
+		starter:              config.ControllerStarter,
+		controllers:          make(map[string]VolumeControllerInfo),
+		leaseExpiries:        make(map[leaseKey]time.Time),
 	}
 
 	startupExpiry := clock.Now().Add(leaseTTL)
@@ -155,12 +168,82 @@ func New(ctx context.Context, config Config) (*Controller, error) {
 
 	scoped.Log(ctx).Info("started volume meta controller",
 		"stream", streamID,
+		"snapshotPosition", snapshotPosition,
 		"replayedSequence", replayedSequence,
 		"volumes", store.Count(volumeInfoTableName),
 		"assignments", store.Count(volumeAssignmentTableName),
 		"activeLeases", len(controller.leaseExpiries),
 	)
 	return controller, nil
+}
+
+func restoreLatestSnapshot(ctx context.Context, stream walclient.Stream, backend objectstore.Backend, streamID uuid.UUID) (*memtable.MemStore, uint64, error) {
+	localHead, witnessHead, _ := stream.Watermarks()
+	maxSnapshotPosition := witnessHead
+	if maxSnapshotPosition == 0 && stream.ReplicationLevel() < walclient.Witness {
+		maxSnapshotPosition = localHead
+	}
+	if backend != nil && maxSnapshotPosition > 0 {
+		snapshotKey, _, err := memtable.FindLatestSnapshot(ctx, backend, streamID.String(), maxSnapshotPosition)
+		if err != nil && !errors.Is(err, memtable.ErrSnapshotNotFound) {
+			return nil, 0, fmt.Errorf("find latest meta snapshot: %w", err)
+		}
+		if snapshotKey != "" {
+			store, position, err := memtable.RestoreSnapshotKey(ctx, backend, streamID.String(), snapshotKey, "")
+			if err != nil {
+				return nil, 0, fmt.Errorf("restore meta snapshot %q: %w", snapshotKey, err)
+			}
+			return store, position, nil
+		}
+	}
+	return memtable.New(memtable.WithStreamID(streamID.String())), 0, nil
+}
+
+// Snapshot publishes a MemStore snapshot to the configured object store backend
+// and appends a SnapshotPointer record to the meta stream. It is a no-op when
+// no backend is configured or no mutations have occurred since the last snapshot.
+func (c *Controller) Snapshot(ctx context.Context) (string, uint64, error) {
+	if err := c.checkLeadership(); err != nil {
+		return "", 0, err
+	}
+	if c.backend == nil {
+		return "", 0, nil
+	}
+
+	c.snapshotMu.Lock()
+	defer c.snapshotMu.Unlock()
+	if err := c.checkLeadership(); err != nil {
+		return "", 0, err
+	}
+	if c.store.Position() <= c.lastSnapshotPosition {
+		return "", 0, nil
+	}
+
+	location, position, err := c.store.PublishSnapshot(ctx, c.backend)
+	if err != nil {
+		return "", 0, fmt.Errorf("publish meta snapshot: %w", err)
+	}
+	if err := c.checkLeadership(); err != nil {
+		return "", 0, err
+	}
+	pointer := &sdsv1.SnapshotPointer{
+		Position:  position,
+		Format:    (&memtable.Factory{}).Format(),
+		Location:  location,
+		Name:      path.Base(location),
+		CreatedAt: timestamppb.New(c.clock.Now().UTC()),
+	}
+	if _, err := c.writer.AppendSnapshotPointer(ctx, pointer); err != nil {
+		return "", 0, c.writeError("appending meta snapshot pointer", err)
+	}
+	c.lastSnapshotPosition = position
+
+	scoped.Log(ctx).Info("published meta snapshot",
+		"stream", c.store.StreamID(),
+		"location", location,
+		"position", position,
+	)
+	return location, position, nil
 }
 
 // LostLeadership reports whether this controller has been superseded as leader of the meta stream.
@@ -185,10 +268,16 @@ func (c *Controller) writeError(action string, err error) error {
 	return status.Errorf(codes.Internal, "%s: %v", action, err)
 }
 
-func replayAndInitWriter(ctx context.Context, stream walclient.Stream, store *memtable.MemStore) (*sds.Writer, uint64, error) {
-	changeReader := sds.NewChangeReader()
+func replayAndInitWriter(ctx context.Context, stream walclient.Stream, store *memtable.MemStore, snapshotPosition uint64) (*sds.Writer, uint64, error) {
+	registry := record.NewRegistry()
+	if store.Registry() != nil {
+		if err := registry.Import(store.Registry().Export()); err != nil {
+			return nil, 0, fmt.Errorf("import restored meta registry: %w", err)
+		}
+	}
+	changeReader := sds.NewChangeReader(record.WithDecoderRegistry(registry))
 	_, witnessHead, _ := stream.Watermarks()
-	var highestSequence uint64
+	highestSequence := snapshotPosition
 
 	applyPayload := func(sequence uint64, payload []byte) error {
 		if sequence <= highestSequence {
@@ -205,8 +294,8 @@ func replayAndInitWriter(ctx context.Context, stream walclient.Stream, store *me
 		return nil
 	}
 
-	if witnessHead > 0 {
-		tailIterator, err := stream.Tail(ctx, 0)
+	if witnessHead > highestSequence {
+		tailIterator, err := stream.Tail(ctx, highestSequence)
 		if err != nil {
 			return nil, 0, fmt.Errorf("tail meta stream: %w", err)
 		}

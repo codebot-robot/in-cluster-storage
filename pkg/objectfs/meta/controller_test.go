@@ -17,6 +17,7 @@ package meta
 import (
 	"context"
 	"fmt"
+	"iter"
 	"slices"
 	"sync"
 	"testing"
@@ -24,6 +25,7 @@ import (
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	walpb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/inmemorystorage"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
 	"github.com/google/uuid"
@@ -93,6 +95,21 @@ func (c *partitionableWalClient) Restore() {
 	c.mu.Unlock()
 }
 
+func openMetaStream(ctx context.Context, t *testing.T, serverTest *streamservertest.BufferTest, grpcClient walpb.WalBufferClient) walclient.Stream {
+	t.Helper()
+	stream, err := walclient.Open(
+		ctx, t.TempDir(), MetaStreamID, serverTest.Target,
+		walclient.WithGRPCClient(grpcClient),
+		walclient.WithDialOptions(serverTest.DialOpts...),
+		walclient.WithoutFsync(),
+		walclient.WithClientID(uuid.NewString()),
+	)
+	if err != nil {
+		t.Fatalf("walclient.Open: %v", err)
+	}
+	return stream
+}
+
 func openMetaControllerWithClient(
 	ctx context.Context,
 	t *testing.T,
@@ -103,19 +120,7 @@ func openMetaControllerWithClient(
 	leaseTTL time.Duration,
 ) (*Controller, func()) {
 	t.Helper()
-	stream, err := walclient.Open(
-		ctx,
-		t.TempDir(),
-		MetaStreamID,
-		serverTest.Target,
-		walclient.WithGRPCClient(grpcClient),
-		walclient.WithDialOptions(serverTest.DialOpts...),
-		walclient.WithoutFsync(),
-		walclient.WithClientID(uuid.NewString()),
-	)
-	if err != nil {
-		t.Fatalf("walclient.Open: %v", err)
-	}
+	stream := openMetaStream(ctx, t, serverTest, grpcClient)
 	controller, err := New(ctx, Config{
 		Stream:            stream,
 		LeaseTTL:          leaseTTL,
@@ -720,6 +725,8 @@ func TestLostLeadershipRejectsStaleCalls(t *testing.T) {
 		LeaseId:       "lease-1",
 	})
 	assertStatusCode(t, err, codes.Unavailable)
+	_, _, err = controllerA.Snapshot(ctx)
+	assertStatusCode(t, err, codes.Unavailable)
 }
 
 func TestUpdateVolume(t *testing.T) {
@@ -922,4 +929,128 @@ func TestWithExclusiveLeaseCheck_SerializesTakeoverAgainstInFlightMutation(t *te
 	if leaseID2 := <-takeoverDone; leaseID2 == "" || leaseID2 == leaseID1 {
 		t.Fatalf("expected fresh takeover lease_id distinct from %q, got %q", leaseID1, leaseID2)
 	}
+}
+
+type tailTrackingStream struct {
+	walclient.Stream
+	tailCalls         int
+	tailFromSequence  uint64
+	replayedSequences []uint64
+}
+
+func (s *tailTrackingStream) Tail(ctx context.Context, fromSequence uint64) (iter.Seq2[uint64, []byte], error) {
+	s.tailCalls++
+	s.tailFromSequence = fromSequence
+	upstream, err := s.Stream.Tail(ctx, fromSequence)
+	if err != nil {
+		return nil, err
+	}
+	return func(yield func(uint64, []byte) bool) {
+		for sequence, payload := range upstream {
+			s.replayedSequences = append(s.replayedSequences, sequence)
+			if !yield(sequence, payload) {
+				return
+			}
+		}
+	}, nil
+}
+
+func TestSnapshotAndRestoreReplaysOnlyPostSnapshotRecords(t *testing.T) {
+	ctx := t.Context()
+	backend := inmemorystorage.New()
+	serverTest, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
+	clock := streamservertest.NewFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+
+	assertNoOp := func(label string, controller *Controller) {
+		t.Helper()
+		if location, position, err := controller.Snapshot(ctx); err != nil || location != "" || position != 0 {
+			t.Fatalf("%s Snapshot = (%q, %d, %v), want (\"\", 0, nil)", label, location, position, err)
+		}
+	}
+	must := func(label string, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", label, err)
+		}
+	}
+	registration := &pb.RegisterVolumeControllerRequest{
+		ControllerId: "controller-1", Endpoint: "10.0.0.1:50051", NodeId: "node-1", MaxVolumes: 4,
+	}
+
+	nilBackendController, closeNil := openMetaController(ctx, t, serverTest, clock, nil, 0)
+	assertNoOp("nil-backend", nilBackendController)
+	closeNil()
+
+	stream1 := openMetaStream(ctx, t, serverTest, serverTest.Client)
+	controller1, err := New(ctx, Config{Stream: stream1, Backend: backend, Clock: clock})
+	if err != nil {
+		if closeErr := stream1.Close(); closeErr != nil {
+			t.Errorf("stream1.Close: %v", closeErr)
+		}
+		t.Fatalf("meta.New(1): %v", err)
+	}
+	assertNoOp("empty", controller1)
+
+	_, err = controller1.CreateVolume(ctx, &pb.CreateVolumeRequest{VolumeId: "vol-1"})
+	must("CreateVolume vol-1", err)
+	_, err = controller1.CreateVolume(ctx, &pb.CreateVolumeRequest{VolumeId: "vol-2"})
+	must("CreateVolume vol-2", err)
+	_, err = controller1.RegisterVolumeController(ctx, registration)
+	must("RegisterVolumeController", err)
+	_, err = controller1.ResolveVolume(ctx, &pb.ResolveVolumeRequest{VolumeId: "vol-1"})
+	must("ResolveVolume vol-1", err)
+	lease1, err := controller1.AcquireLease(ctx, &pb.AcquireLeaseRequest{
+		VolumeId: "vol-1", Name: ExclusiveLeaseName, HolderNodeId: "node-1", HolderMountId: "mount-1",
+	})
+	must("AcquireLease vol-1", err)
+
+	location1, snapshotPosition1, err := controller1.Snapshot(ctx)
+	if err != nil || location1 == "" || snapshotPosition1 == 0 {
+		t.Fatalf("Snapshot(1) = (%q, %d, %v), want non-empty location and position > 0", location1, snapshotPosition1, err)
+	}
+	assertNoOp("unchanged", controller1)
+
+	_, err = controller1.CreateVolume(ctx, &pb.CreateVolumeRequest{VolumeId: "vol-3"})
+	must("CreateVolume vol-3", err)
+	_, err = controller1.DeleteVolume(ctx, &pb.MetaDeleteVolumeRequest{VolumeId: "vol-2"})
+	must("DeleteVolume vol-2", err)
+	_, err = controller1.ResolveVolume(ctx, &pb.ResolveVolumeRequest{VolumeId: "vol-3"})
+	must("ResolveVolume vol-3", err)
+	lease3, err := controller1.AcquireLease(ctx, &pb.AcquireLeaseRequest{
+		VolumeId: "vol-3", Name: ExclusiveLeaseName, HolderNodeId: "node-3", HolderMountId: "mount-3",
+	})
+	must("AcquireLease vol-3", err)
+	must("stream1.Close", stream1.Close())
+
+	trackedStream := &tailTrackingStream{Stream: openMetaStream(ctx, t, serverTest, serverTest.Client)}
+	t.Cleanup(func() { must("trackedStream.Close", trackedStream.Close()) })
+	controller2, err := New(ctx, Config{Stream: trackedStream, Backend: backend, Clock: clock})
+	must("meta.New(2)", err)
+	if trackedStream.tailCalls != 1 || trackedStream.tailFromSequence != snapshotPosition1 ||
+		len(trackedStream.replayedSequences) == 0 || trackedStream.replayedSequences[0] != snapshotPosition1+1 {
+		t.Fatalf("Tail = calls:%d from:%d seqs:%v, want 1 call from %d starting at %d",
+			trackedStream.tailCalls, trackedStream.tailFromSequence, trackedStream.replayedSequences, snapshotPosition1, snapshotPosition1+1)
+	}
+
+	_, err = controller2.RegisterVolumeController(ctx, registration)
+	must("restarted RegisterVolumeController", err)
+	_, err = controller2.GetVolume(ctx, &pb.GetVolumeRequest{VolumeId: "vol-2"})
+	assertStatusCode(t, err, codes.NotFound)
+	for volumeID, wantLease := range map[string]*pb.VolumeLease{"vol-1": lease1.GetLease(), "vol-3": lease3.GetLease()} {
+		_, err = controller2.GetVolume(ctx, &pb.GetVolumeRequest{VolumeId: volumeID})
+		must("GetVolume "+volumeID, err)
+		resolved, resolveErr := controller2.ResolveVolume(ctx, &pb.ResolveVolumeRequest{VolumeId: volumeID})
+		if resolveErr != nil || resolved.GetAssignment().GetControllerId() != "controller-1" {
+			t.Fatalf("ResolveVolume(%s) = %+v, err=%v", volumeID, resolved, resolveErr)
+		}
+		gotLease, leaseErr := controller2.GetLease(ctx, &pb.GetLeaseRequest{VolumeId: volumeID, Name: ExclusiveLeaseName})
+		if leaseErr != nil || gotLease.GetLease().GetLeaseId() != wantLease.GetLeaseId() || gotLease.GetLease().GetHolderNodeId() != wantLease.GetHolderNodeId() {
+			t.Fatalf("GetLease(%s) = %+v, err=%v, want %+v", volumeID, gotLease, leaseErr, wantLease)
+		}
+	}
+
+	if location2, snapshotPosition2, err := controller2.Snapshot(ctx); err != nil || location2 == "" || snapshotPosition2 <= snapshotPosition1 {
+		t.Fatalf("Snapshot(2) = (%q, %d, %v), want position > %d", location2, snapshotPosition2, err, snapshotPosition1)
+	}
+	assertNoOp("second Snapshot(2)", controller2)
 }

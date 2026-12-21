@@ -1089,6 +1089,9 @@ func (s *Server) FlushAll(ctx context.Context) error {
 			firstErr = err
 		}
 	}
+	if err := s.snapshotMetaController(ctx); err != nil && firstErr == nil {
+		firstErr = err
+	}
 	return firstErr
 }
 
