@@ -420,81 +420,10 @@ func resolveApCommand() (string, []string) {
 	return apPath, nil
 }
 
-const externalSnapshotterCRDRelativePath = "tests/e2e/testdata/external-snapshotter-v8.7.1-crds.yaml"
-
-const externalSnapshotterControllerManifest = `apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: snapshot-controller
-  namespace: kube-system
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: snapshot-controller-runner
-rules:
-  - apiGroups: [""]
-    resources: ["persistentvolumes"]
-    verbs: ["get", "list", "watch"]
-  - apiGroups: [""]
-    resources: ["persistentvolumeclaims"]
-    verbs: ["get", "list", "watch", "update"]
-  - apiGroups: [""]
-    resources: ["events"]
-    verbs: ["list", "watch", "create", "update", "patch"]
-  - apiGroups: ["snapshot.storage.k8s.io"]
-    resources: ["volumesnapshotclasses"]
-    verbs: ["get", "list", "watch"]
-  - apiGroups: ["snapshot.storage.k8s.io"]
-    resources: ["volumesnapshotcontents"]
-    verbs: ["create", "get", "list", "watch", "update", "delete", "patch"]
-  - apiGroups: ["snapshot.storage.k8s.io"]
-    resources: ["volumesnapshotcontents/status"]
-    verbs: ["patch"]
-  - apiGroups: ["snapshot.storage.k8s.io"]
-    resources: ["volumesnapshots"]
-    verbs: ["create", "get", "list", "watch", "update", "patch", "delete"]
-  - apiGroups: ["snapshot.storage.k8s.io"]
-    resources: ["volumesnapshots/status"]
-    verbs: ["update", "patch"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-  name: snapshot-controller-role
-subjects:
-  - kind: ServiceAccount
-    name: snapshot-controller
-    namespace: kube-system
-roleRef:
-  kind: ClusterRole
-  name: snapshot-controller-runner
-  apiGroup: rbac.authorization.k8s.io
----
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: snapshot-controller
-  namespace: kube-system
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      app.kubernetes.io/name: snapshot-controller
-  template:
-    metadata:
-      labels:
-        app.kubernetes.io/name: snapshot-controller
-    spec:
-      serviceAccountName: snapshot-controller
-      containers:
-        - name: snapshot-controller
-          image: registry.k8s.io/sig-storage/snapshot-controller:v8.7.1
-          args:
-            - "--v=5"
-            - "--leader-election=false"
-          imagePullPolicy: IfNotPresent
-`
+const (
+	externalSnapshotterCRDRelativePath        = "tests/e2e/testdata/external-snapshotter-v8.7.1-crds.yaml"
+	externalSnapshotterControllerRelativePath = "tests/e2e/testdata/external-snapshotter-v8.7.1-controller.yaml"
+)
 
 func (h *Harness) ensureVolumeSnapshotSupport(t *testing.T) {
 	t.Helper()
@@ -511,7 +440,11 @@ func (h *Harness) ensureVolumeSnapshotSupport(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VolumeSnapshot CRDs did not become established: %v\nOutput: %s", err, string(output))
 	}
-	h.KubectlApplyContent("snapshot-controller", externalSnapshotterControllerManifest)
+	controllerPath := filepath.Join(h.GetGitRoot(), externalSnapshotterControllerRelativePath)
+	output, err = exec.Command("kubectl", "apply", "-f", controllerPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("failed to apply snapshot-controller from %s: %v\nOutput: %s", controllerPath, err, string(output))
+	}
 	if err := h.WaitForDeployment("snapshot-controller", "kube-system", 2*time.Minute); err != nil {
 		t.Fatalf("snapshot-controller deployment failed to become ready: %v", err)
 	}
