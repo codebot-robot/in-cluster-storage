@@ -243,6 +243,7 @@ const (
 	spanVolumeOpen           = "objectfs.volume.open"
 	spanVolumeOpenCatalogue  = "objectfs.volume.open.catalogue"
 	spanVolumeOpenStream     = "objectfs.volume.open.stream"
+	spanVolumeEvictIdle      = "objectfs.volume.evict_idle"
 	spanPackCacheEvictorPass = "objectfs.controller.pack_cache_evictor.pass"
 	spanListVolumes          = "objectfs.controller.list_volumes"
 	spanCompactPacks         = "objectfs.controller.compact_packs"
@@ -280,13 +281,19 @@ const (
 	// DefaultCompactTargetPackBytes is the default target size of a compacted
 	// output pack produced by background compaction.
 	DefaultCompactTargetPackBytes int64 = 64 << 20
+
+	// DefaultVolumeIdleTimeout is the default idle duration after which a loaded
+	// volume with no active watchers, leases, restores, or unsynced writes is
+	// stopped and evicted from Server.volumes.
+	DefaultVolumeIdleTimeout = 30 * time.Minute
 )
 
 // volumeState tracks a volume's lifecycle in Server.volumes under Server.mu.
 // A loaded, idle volume has done == nil and volume != nil. While an open,
-// reload, snapshot initialization, or lost-leadership drop is in flight, done
-// is a non-nil channel closed when the transition finishes; once closed, the
-// entry is never mutated again and is replaced or removed from Server.volumes.
+// reload, snapshot initialization, lost-leadership drop, or idle eviction is in
+// flight, done is a non-nil channel closed when the transition finishes; once
+// closed, the entry is never mutated again and is replaced or removed from
+// Server.volumes.
 type volumeState struct {
 	volume       *Volume
 	done         chan struct{}
@@ -323,6 +330,8 @@ type Server struct {
 	compactInterval time.Duration
 	// compactDeleteGracePeriod sets the minimum age of a covering pack before compaction deletes covered input packs (0 deletes immediately).
 	compactDeleteGracePeriod time.Duration
+	// volumeIdleTimeout sets how long an idle volume remains loaded before background eviction (0 disables).
+	volumeIdleTimeout time.Duration
 	// acceptUnversioned configures whether unversioned segments, streams, and snapshots are accepted.
 	acceptUnversioned bool
 	// defaultBlobDurability configures the default blob durability level for volumes whose catalogue info leaves it unspecified.
@@ -334,7 +343,7 @@ type Server struct {
 	// evictor coordinates background eviction of uploaded packs in the local cache across volumes.
 	evictor packCacheEvictor
 
-	// background owns the server's background Runnables (evictor, indexRefresh, compactPacks).
+	// background owns the server's background Runnables (evictor, indexRefresh, compactPacks, idleVolumeEvictor).
 	background lifecycle.Group
 
 	flushTicker *time.Ticker
@@ -563,6 +572,17 @@ func WithServerCompactDeleteGracePeriod(duration time.Duration) ServerOption {
 	}
 }
 
+// WithServerVolumeIdleTimeout configures how long an idle volume remains loaded
+// in Server.volumes before background eviction stops and unloads it (0 disables).
+func WithServerVolumeIdleTimeout(timeout time.Duration) ServerOption {
+	return func(s *Server) {
+		if timeout < 0 {
+			timeout = 0
+		}
+		s.volumeIdleTimeout = timeout
+	}
+}
+
 // WithServerAcceptUnversioned configures whether unversioned segments, streams, and snapshots are accepted.
 func WithServerAcceptUnversioned(accept bool) ServerOption {
 	return func(s *Server) {
@@ -633,6 +653,7 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) (*Server, err
 		syncTimeout:              10 * time.Minute,
 		compactInterval:          DefaultCompactInterval,
 		compactDeleteGracePeriod: DefaultCompactDeleteGracePeriod,
+		volumeIdleTimeout:        DefaultVolumeIdleTimeout,
 		wal: serverWAL{
 			defaultDurability: walclient.Local,
 			trimHistory:       true,
@@ -658,6 +679,9 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) (*Server, err
 	}
 	if s.compactInterval > 0 {
 		s.background.Add("compactPacks", lifecycle.RunnableFunc(s.compactPacksLoop))
+	}
+	if s.volumeIdleTimeout > 0 {
+		s.background.Add("idleVolumeEvictor", lifecycle.RunnableFunc(s.evictIdleVolumes))
 	}
 	if s.clock != nil {
 		s.blobStore.SetClock(s.clock)
@@ -882,16 +906,6 @@ func (s *Server) dropLostLeadershipVolume(ctx context.Context, volumeID string, 
 	return nil
 }
 
-func (s *Server) loadedVolume(volumeID string) (*Volume, bool) {
-	s.mu.RLock()
-	var volume *Volume
-	if state := s.volumes[volumeID]; state != nil && state.done == nil {
-		volume = state.volume
-	}
-	s.mu.RUnlock()
-	return volume, volume != nil
-}
-
 func (s *Server) loadedVolumes() []*Volume {
 	s.mu.RLock()
 	volumes := make([]*Volume, 0, len(s.volumes))
@@ -979,30 +993,56 @@ func (s *Server) openOrReloadVolume(ctx context.Context, volumeID string, state 
 	volume, err = s.openVolume(ctx, volumeID)
 }
 
-func (s *Server) getOrCreateVolume(ctx context.Context, volumeID string) (*Volume, error) {
+func (s *Server) now() time.Time {
+	if s.clock != nil {
+		return s.clock.Now()
+	}
+	return time.Now()
+}
+
+func (s *Server) borrowLoadedVolume(volumeID string, touchAccess bool) (*Volume, func(), bool) {
+	s.mu.RLock()
+	var volume *Volume
+	if state := s.volumes[volumeID]; state != nil && state.done == nil && state.volume != nil {
+		volume = state.volume
+		volume.activeUses.Add(1)
+		if touchAccess {
+			volume.touchLastAccess()
+		}
+	}
+	s.mu.RUnlock()
+	if volume == nil {
+		return nil, nil, false
+	}
+	return volume, func() { volume.releaseUse(touchAccess) }, true
+}
+
+func (s *Server) borrowVolume(ctx context.Context, volumeID string) (*Volume, func(), error) {
 	if !isValidVolumeID(volumeID) {
-		return nil, status.Errorf(codes.InvalidArgument, "invalid volume ID %q (must match [A-Za-z0-9._-] and not be '.' or '..')", volumeID)
+		return nil, nil, status.Errorf(codes.InvalidArgument, "invalid volume ID %q (must match [A-Za-z0-9._-] and not be '.' or '..')", volumeID)
 	}
 
 	s.mu.RLock()
 	if s.closed {
 		s.mu.RUnlock()
-		return nil, status.Error(codes.Unavailable, "server is closed")
+		return nil, nil, status.Error(codes.Unavailable, "server is closed")
 	}
 	var volume *Volume
-	if state := s.volumes[volumeID]; state != nil && state.done == nil {
+	if state := s.volumes[volumeID]; state != nil && state.done == nil && state.volume != nil && state.volume.LostLeadership() == nil {
 		volume = state.volume
+		volume.activeUses.Add(1)
+		volume.touchLastAccess()
 	}
 	s.mu.RUnlock()
-	if volume != nil && volume.LostLeadership() == nil {
-		return volume, nil
+	if volume != nil {
+		return volume, func() { volume.releaseUse(true) }, nil
 	}
 
 	for {
 		s.mu.Lock()
 		if s.closed {
 			s.mu.Unlock()
-			return nil, status.Error(codes.Unavailable, "server is closed")
+			return nil, nil, status.Error(codes.Unavailable, "server is closed")
 		}
 		state := s.volumes[volumeID]
 		if state == nil || state.done == nil {
@@ -1012,14 +1052,16 @@ func (s *Server) getOrCreateVolume(ctx context.Context, volumeID string) (*Volum
 				lostLeadershipError = state.volume.LostLeadership()
 				if lostLeadershipError == nil {
 					loaded := state.volume
+					loaded.activeUses.Add(1)
+					loaded.touchLastAccess()
 					s.mu.Unlock()
-					return loaded, nil
+					return loaded, func() { loaded.releaseUse(true) }, nil
 				}
 				lostVolume = state.volume
 			}
 			if err := ctx.Err(); err != nil {
 				s.mu.Unlock()
-				return nil, status.FromContextError(err).Err()
+				return nil, nil, status.FromContextError(err).Err()
 			}
 			state = s.startTransitionLocked(volumeID, false)
 			s.mu.Unlock()
@@ -1034,15 +1076,22 @@ func (s *Server) getOrCreateVolume(ctx context.Context, volumeID string) (*Volum
 				if state.retryWaiters {
 					continue
 				}
-				return nil, state.err
+				return nil, nil, state.err
 			}
-			if state.volume != nil {
-				return state.volume, nil
-			}
+			// Loop to pin the volume under s.mu while state.done == nil.
 		case <-ctx.Done():
-			return nil, status.FromContextError(ctx.Err()).Err()
+			return nil, nil, status.FromContextError(ctx.Err()).Err()
 		}
 	}
+}
+
+func (s *Server) getOrCreateVolume(ctx context.Context, volumeID string) (*Volume, error) {
+	volume, release, err := s.borrowVolume(ctx, volumeID)
+	if err != nil {
+		return nil, err
+	}
+	release()
+	return volume, nil
 }
 
 // Start starts background loops tied to ctx lifecycle. Callers must call Server.Start
@@ -1111,16 +1160,13 @@ func (s *Server) servedVolumeIDs() []string {
 	return volumeIDs
 }
 
-func (s *Server) isVolumeCompactable(volumeID string) bool {
-	volume, ok := s.loadedVolume(volumeID)
-	if !ok {
-		return false
-	}
-	return volume.BlobDurability() != pb.BlobDurability_BLOB_DURABILITY_NONE && volume.LostLeadership() == nil
-}
-
 func (s *Server) compactVolumePacks(ctx context.Context, volumeID string) {
-	if !s.isVolumeCompactable(volumeID) {
+	volume, release, ok := s.borrowLoadedVolume(volumeID, false)
+	if !ok {
+		return
+	}
+	defer release()
+	if volume.BlobDurability() == pb.BlobDurability_BLOB_DURABILITY_NONE || volume.LostLeadership() != nil {
 		return
 	}
 
@@ -1394,8 +1440,14 @@ func (s *Server) Shutdown(ctx context.Context, attemptTimeout, retryInterval tim
 
 func (s *Server) FlushAll(ctx context.Context) error {
 	var firstErr error
-	for _, v := range s.loadedVolumes() {
-		if err := v.FlushToBackend(ctx); err != nil && firstErr == nil {
+	for _, volumeID := range s.servedVolumeIDs() {
+		volume, release, ok := s.borrowLoadedVolume(volumeID, false)
+		if !ok {
+			continue
+		}
+		err := volume.FlushToBackend(ctx)
+		release()
+		if err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -1486,10 +1538,11 @@ func (s *Server) CreateVolumeFromSnapshot(ctx context.Context, newVolumeID, sour
 		return status.Error(codes.InvalidArgument, "snapshot_name is required")
 	}
 
-	sourceVolume, err := s.getOrCreateVolume(ctx, sourceVolumeID)
+	sourceVolume, releaseSource, err := s.borrowVolume(ctx, sourceVolumeID)
 	if err != nil {
 		return volInitError(err)
 	}
+	defer releaseSource()
 
 	targetPointer, err := sourceVolume.LookupSnapshot(ctx, snapshotName)
 	if err != nil {
@@ -1570,11 +1623,12 @@ func withVolume[Response any](ctx context.Context, s *Server, volumeID string,
 		var zero Response
 		return zero, status.Error(codes.InvalidArgument, "volume_id is required")
 	}
-	volume, err := s.getOrCreateVolume(ctx, volumeID)
+	volume, release, err := s.borrowVolume(ctx, volumeID)
 	if err != nil {
 		var zero Response
 		return zero, volInitError(err)
 	}
+	defer release()
 	return body(volume)
 }
 
@@ -2016,10 +2070,15 @@ func (s *Server) WatchVolume(req *pb.WatchVolumeRequest, stream pb.ObjectFSContr
 
 	// The volume is now always loaded so the initial bookmark can carry its position,
 	// whereas previously it was loaded only when a consistency mode was sent.
-	volume, err := s.getOrCreateVolume(stream.Context(), req.GetVolumeId())
+	volume, releaseVolume, err := s.borrowVolume(stream.Context(), req.GetVolumeId())
 	if err != nil {
 		return volInitError(err)
 	}
+	defer func() {
+		if releaseVolume != nil {
+			releaseVolume()
+		}
+	}()
 
 	if req.GetConsistencyMode() != pb.ConsistencyMode_CONSISTENCY_MODE_UNSPECIFIED {
 		currentMode := volume.StoredConsistencyMode()
@@ -2047,6 +2106,8 @@ func (s *Server) WatchVolume(req *pb.WatchVolumeRequest, stream pb.ObjectFSContr
 		EventType:      pb.WatchEventType_EVENT_BOOKMARK,
 		StreamPosition: volume.Position(),
 	}
+	releaseVolume()
+	releaseVolume = nil
 	if err := stream.Send(bookmark); err != nil {
 		return fmt.Errorf("failed to send bookmark: %w", err)
 	}
@@ -2120,9 +2181,11 @@ func (s *Server) CompactPacks(ctx context.Context, request *pb.CompactPacksReque
 	if !isValidVolumeID(volumeID) {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid volume ID %q (must match [A-Za-z0-9._-] and not be '.' or '..')", volumeID)
 	}
-	if _, served := s.loadedVolume(volumeID); !served {
+	_, release, served := s.borrowLoadedVolume(volumeID, true)
+	if !served {
 		return nil, status.Errorf(codes.FailedPrecondition, "volume %s is not served by this controller", volumeID)
 	}
+	defer release()
 
 	result, err := s.blobStore.CompactPacks(ctx, blob.CompactPacksOptions{
 		VolumeID:          volumeID,
@@ -2416,24 +2479,25 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *pb.CreateSnapshotReque
 		})
 }
 
-func (s *Server) findVolume(ctx context.Context, volumeID string) (*Volume, error) {
-	if volume, exists := s.loadedVolume(volumeID); exists {
+func (s *Server) findVolume(ctx context.Context, volumeID string) (*Volume, func(), error) {
+	if volume, release, exists := s.borrowLoadedVolume(volumeID, true); exists {
 		if volume.LostLeadership() == nil {
-			return volume, nil
+			return volume, release, nil
 		}
-		return s.getOrCreateVolume(ctx, volumeID)
+		release()
+		return s.borrowVolume(ctx, volumeID)
 	}
 	metaController, err := s.getMetaController(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if _, err := metaController.GetVolume(ctx, &pb.GetVolumeRequest{VolumeId: volumeID}); err != nil {
 		if status.Code(err) == codes.NotFound {
-			return nil, status.Errorf(codes.NotFound, "volume %s not found", volumeID)
+			return nil, nil, status.Errorf(codes.NotFound, "volume %s not found", volumeID)
 		}
-		return nil, err
+		return nil, nil, err
 	}
-	return s.getOrCreateVolume(ctx, volumeID)
+	return s.borrowVolume(ctx, volumeID)
 }
 
 func (s *Server) DeleteSnapshot(ctx context.Context, request *pb.DeleteSnapshotRequest) (*pb.DeleteSnapshotResponse, error) {
@@ -2447,10 +2511,11 @@ func (s *Server) DeleteSnapshot(ctx context.Context, request *pb.DeleteSnapshotR
 		return nil, status.Errorf(codes.InvalidArgument, "invalid volume ID %q", request.GetVolumeId())
 	}
 
-	volume, err := s.findVolume(ctx, request.GetVolumeId())
+	volume, release, err := s.findVolume(ctx, request.GetVolumeId())
 	if err != nil {
 		return nil, err
 	}
+	defer release()
 	if err := volume.DeleteSnapshot(ctx, request.GetSnapshotName()); err != nil {
 		if errors.Is(err, ErrNewestSnapshot) {
 			return nil, status.Errorf(codes.FailedPrecondition, "cannot delete newest snapshot %s", request.GetSnapshotName())
@@ -2788,10 +2853,11 @@ func (s *Server) RepairVolume(ctx context.Context, req *pb.RepairVolumeRequest) 
 		return nil, status.Errorf(codes.InvalidArgument, "invalid volume ID %q", volumeID)
 	}
 
-	vol, ok := s.loadedVolume(volumeID)
+	vol, release, ok := s.borrowLoadedVolume(volumeID, true)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "volume %s not found", volumeID)
 	}
+	defer release()
 
 	if deg := vol.Degraded(); deg == nil && !req.GetForce() {
 		return nil, status.Errorf(codes.FailedPrecondition, "volume %s is not degraded (use --force to repair anyway)", volumeID)

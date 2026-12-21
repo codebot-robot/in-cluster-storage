@@ -97,6 +97,7 @@ type Options struct {
 	ShutdownTimeout           time.Duration
 	CompactInterval           time.Duration
 	CompactDeleteGracePeriod  time.Duration
+	VolumeIdleTimeout         time.Duration
 	AcceptUnversionedSegments bool
 	TrimWALHistory            bool
 }
@@ -123,6 +124,7 @@ func NewOptions() *Options {
 		ShutdownTimeout:           20 * time.Second,
 		CompactInterval:           controller.DefaultCompactInterval,
 		CompactDeleteGracePeriod:  controller.DefaultCompactDeleteGracePeriod,
+		VolumeIdleTimeout:         controller.DefaultVolumeIdleTimeout,
 		TrimWALHistory:            true,
 	}
 }
@@ -185,6 +187,7 @@ func (o *Options) AddFlags(flagSet *flag.FlagSet) {
 	flagSet.DurationVar(&o.ShutdownTimeout, "shutdown-timeout", o.ShutdownTimeout, "Timeout for each volume drain attempt during controller shutdown before logging and retrying")
 	flagSet.DurationVar(&o.CompactInterval, "compact-interval", o.CompactInterval, "Interval between background pack compaction passes across served volumes (0 disables)")
 	flagSet.DurationVar(&o.CompactDeleteGracePeriod, "compact-delete-grace-period", o.CompactDeleteGracePeriod, "Minimum age of a covering pack before compaction deletes covered input packs (0 deletes immediately)")
+	flagSet.DurationVar(&o.VolumeIdleTimeout, "volume-idle-timeout", o.VolumeIdleTimeout, "How long an idle volume remains loaded before background eviction (0 disables)")
 	flagSet.BoolVar(&o.AcceptUnversionedSegments, "accept-unversioned-segments", o.AcceptUnversionedSegments, "Accept unversioned WAL segments, streams and snapshots for one-time upgrade")
 	flagSet.BoolVar(&o.TrimWALHistory, "trim-wal-history", o.TrimWALHistory, "Trim covered sealed WAL stream files from object storage after durable snapshots")
 }
@@ -211,6 +214,9 @@ func (o *Options) Validate() error {
 	}
 	if o.CompactDeleteGracePeriod < 0 {
 		return fmt.Errorf("invalid configuration: --compact-delete-grace-period must be non-negative, got %v", o.CompactDeleteGracePeriod)
+	}
+	if o.VolumeIdleTimeout < 0 {
+		return fmt.Errorf("invalid configuration: --volume-idle-timeout must be non-negative, got %v", o.VolumeIdleTimeout)
 	}
 	if !o.Insecure {
 		if err := spiffe.ValidateTrustDomain(o.TrustDomain); err != nil {
@@ -361,6 +367,7 @@ func startup(ctx context.Context, options Options) (started *startedController, 
 	}
 	serverOptions = append(serverOptions, controller.WithServerCompactInterval(options.CompactInterval))
 	serverOptions = append(serverOptions, controller.WithServerCompactDeleteGracePeriod(options.CompactDeleteGracePeriod))
+	serverOptions = append(serverOptions, controller.WithServerVolumeIdleTimeout(options.VolumeIdleTimeout))
 	if options.AcceptUnversionedSegments {
 		serverOptions = append(serverOptions, controller.WithServerAcceptUnversioned(true))
 	}

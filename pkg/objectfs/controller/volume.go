@@ -274,7 +274,13 @@ type Volume struct {
 	metadataStream *sds.Writer
 	// lastCommitSeq holds the highest committed stream sequence number for this volume.
 	// Written only under mu; readable lock-free via atomic load (for example Position).
-	lastCommitSeq          atomic.Uint64
+	lastCommitSeq atomic.Uint64
+	// lastAccessUnixNano records the last time this volume was resolved by a controller RPC.
+	// Updated and read lock-free via atomic operations.
+	lastAccessUnixNano atomic.Int64
+	// activeUses counts in-flight borrows acquired under Server.mu; non-zero
+	// pins the volume against idle eviction until every active caller finishes.
+	activeUses             atomic.Int64
 	snapshotPointers       []*sdsv1.SnapshotPointer
 	replayStartPos         uint64
 	replaySnapshotLocation string
@@ -719,6 +725,7 @@ func NewVolume(volumeID string, backend ObjectStorageBackend, broadcaster *Event
 	}
 	v.stagingMu.Unlock()
 
+	v.touchLastAccess()
 	return v, nil
 }
 
@@ -842,6 +849,55 @@ func (v *Volume) FsyncWithTrigger(ctx context.Context, inodeID uint64, blocking 
 
 func (v *Volume) now() time.Time {
 	return v.blobStore.Now()
+}
+
+func (v *Volume) touchLastAccess() {
+	v.lastAccessUnixNano.Store(v.now().UnixNano())
+}
+
+func (v *Volume) releaseUse(touchAccess bool) {
+	if touchAccess {
+		v.touchLastAccess()
+	}
+	v.activeUses.Add(-1)
+}
+
+func (v *Volume) lastAccessTime() time.Time {
+	return time.Unix(0, v.lastAccessUnixNano.Load())
+}
+
+// hasUnsyncedStagedWrites reports whether the volume holds local pack data not
+// yet persisted to object storage (open packs, pending LOCAL uploads, or
+// local-only NONE packs that Close would discard).
+func (v *Volume) hasUnsyncedStagedWrites() bool {
+	v.stagingMu.Lock()
+	defer v.stagingMu.Unlock()
+	if v.unuploadedPackBytes > 0 {
+		return true
+	}
+	if v.activePack != nil && v.activePack.Count() > 0 {
+		return true
+	}
+	for _, info := range v.packs {
+		if info != nil && info.pack != nil && info.state != packUploaded {
+			return true
+		}
+	}
+	return false
+}
+
+// resumeAfterAbortedStop clears stopping when a non-terminal Stop fails and
+// the volume remains active in Server.volumes.
+func (v *Volume) resumeAfterAbortedStop() {
+	blobDurability := v.BlobDurability()
+	v.stagingMu.Lock()
+	if !v.stagingClosed {
+		v.stopping = false
+		if blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL && v.activePack != nil && v.activePack.Count() > 0 {
+			v.armOpenPackSealTimerLocked()
+		}
+	}
+	v.stagingMu.Unlock()
 }
 
 // putBlobs stores blobs with a single pack seal time and returns that time in

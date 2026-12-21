@@ -111,13 +111,14 @@ func (c *CSIController) CreateVolume(ctx context.Context, req *csi.CreateVolumeR
 	}
 
 	// Initialize the volume in the server
-	volume, err := c.server.getOrCreateVolume(ctx, volumeID)
+	volume, release, err := c.server.borrowVolume(ctx, volumeID)
 	if err != nil {
 		if _, ok := status.FromError(err); ok {
 			return nil, err
 		}
 		return nil, status.Errorf(codes.Internal, "failed to get volume: %v", err)
 	}
+	defer release()
 
 	storedMode := volume.StoredMetadataDurability()
 	if metadataDurability != pb.MetadataDurability_METADATA_DURABILITY_UNSPECIFIED {
