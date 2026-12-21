@@ -33,13 +33,13 @@ The protocol follows the PacificA / Azure Storage pattern: a 2-replica chain (`P
 
 ### 3.1 Epoch manifest
 
-Each epoch is an immutable object at `epochs/<epoch>.json` (or scoped per shard range, composing directly with the `e<epoch>ss<start>se<end>` layout in [`docs/streams.md`](../streams.md)) containing:
+Each epoch is an immutable object at `streams/wal/epochs/<epoch>.json` with zero-padded `<epoch>` (matching the zero-padded `streams/wal/segments/%012d-%012d.wal` layout in [`docs/streams.md`](../streams.md) so `ListObjects` returns numeric order; or scoped per shard range to compose with `e<epoch>ss<start>se<end>`), containing:
 
 ```json
 {"primary": "<id/addr>", "backup": "<id/addr>", "prev_epoch_end": 1048576}
 ```
 
-Epoch transitions advance from `epoch` to `epoch+1` by writing `epochs/<epoch+1>.json` with `PutObject` conditioned on `If-None-Match: *`. Adding conditional create to `pkg/objectstore.Backend` is the only object-store prerequisite.
+Epoch transitions advance from `epoch` to `epoch+1` by writing `streams/wal/epochs/<epoch+1>.json` with `PutObject` conditioned on `If-None-Match: *`. Adding conditional create to `pkg/objectstore.Backend` is the only object-store prerequisite.
 
 ### 3.2 Steady-state `Append`
 
@@ -49,29 +49,31 @@ Steady-state writes take **one cross-zone RTT and zero object-store calls**:
 2. `B` verifies `epoch == current_epoch`, writes the batch locally, and acks `pos` back to `P`.
 3. `P` advances `replicated_pos` once `pos` is durable on both `P` and `B`, and only then acknowledges `Witness` clients or serves `Tail` reads up to `replicated_pos`.
 
-Periodic and size-triggered background flushes to object storage continue asynchronously on `P`, exactly as today.
+Steady-state flushes to object storage (periodic, size-triggered, and explicit `Flush` RPCs), `Permanent` (`s3Seq`) acks, and per-stream `StreamStore` writes/sealing (`streams/<uuid>/from<from>-to<to>.wal`) must all stay bounded by `<= replicated_pos` so `P` never permanently acknowledges or seals records that `B` does not hold.
 
 ### 3.3 Failover and partition recovery
 
 When `B` detects that `P` has failed, or when `P` detects that `B` has failed or stalled, the surviving replica initiates an epoch transition:
 
 1. Immediately stop accepting new writes for `epoch`.
-2. Flush all locally durable records from the last flushed position through its highest local position `N` to object storage as immutable, epoch-tagged segment(s).
-3. Race `PutObject(..., If-None-Match: *)` on `epochs/<epoch+1>.json` with `prev_epoch_end: N` and the new `{primary, backup}` pair (a healthy `P` replaces a dead `B`; a surviving `B` promotes itself to `P` with a fresh `B_new`).
+2. Flush all locally durable records from the last flushed position through its highest local position `N` to object storage as immutable, epoch-tagged segment(s), without sending acks or sealing per-stream objects for records `> replicated_pos` unless step 3 succeeds.
+3. Race `PutObject(..., If-None-Match: *)` on `streams/wal/epochs/<epoch+1>.json` with `prev_epoch_end: N` and the new `{primary, backup}` pair.
 
-Because `P` never acknowledges a record until `B` has stored it, **both** `P` and `B` hold 100% of `Witness`-acknowledged records (`N >= replicated_pos`). Under a network partition where both replicas race to fence the other, the object store's conditional PUT guarantees that exactly one commits `epochs/<epoch+1>.json`; the loser receives `412 Precondition Failed` and steps down.
+Because `P` never acknowledges a record until `B` has stored it, **both** `P` and `B` hold 100% of acknowledged records (`N >= replicated_pos`). Under a network partition where both replicas race to advance the epoch, the object store's conditional PUT guarantees that exactly one commits `streams/wal/epochs/<epoch+1>.json`; the loser receives `412 Precondition Failed` and steps down.
+
+Because starting a cold replacement pod in Kubernetes takes seconds rather than ~100 ms, keeping failover in the ~100 ms class requires either (a) promoting a warm standby as `B_new` directly in `epoch+1`, or (b) committing a temporary solo epoch `{primary: survivor, backup: ""}` in `epoch+1`—accepting either degraded 1-replica `Witness` durability or `Permanent`-only acks—until Kubernetes starts `B_new` and `epoch+2` adds it.
 
 ### 3.4 Zero-catch-up backup replacement
 
-Because every epoch transition flushes the entire un-flushed tail of `epoch` (`..N`) to object storage *before* committing `epochs/<epoch+1>.json`, a replacement backup `B_new` starts completely empty at `prev_epoch_end`. No backup log catch-up or snapshot transfer protocol is needed; any read prior to `prev_epoch_end` is served from immutable object-store segments.
+Because every epoch transition flushes the entire un-flushed tail of `epoch` (`..N`) to object storage *before* committing `streams/wal/epochs/<epoch+1>.json`, a replacement backup `B_new` (whether joining from a warm standby in `epoch+1` or after a solo epoch in `epoch+2`) starts completely empty at `prev_epoch_end`. No backup log catch-up or snapshot transfer protocol is needed; any read prior to `prev_epoch_end` is served from immutable object-store segments.
 
 ## 4. Invariants and Edge Cases
 
-- **Strict `replicated_pos` fencing on `Append` and `Tail`:** `P` must never return a `Witness` ack or emit a `Tail` record above `replicated_pos`. Records written locally on `P` but not yet acked by `B` can be discarded if `B` wins `epoch+1` with a smaller `N`; exposing them to `Tail` would break durability-before-visibility.
-- **Epoch-tagged segments and reader truncation:** Flushed segment keys carry their epoch (for example, `e<epoch>-<first>-<last>.wal`). Because `B` replicates `(epoch, pos, bytes)` verbatim from `P`, any overlapping segments flushed from the same `epoch` are byte-identical on their overlap; if a partitioned `P` flushes past the winning `prev_epoch_end` before receiving `412`, those trailing records are orphaned, and readers walking epoch `e` truncate at `epochs/<e+1>.json`'s `prev_epoch_end` and ignore any segment or record beyond it.
-- **Preserving per-stream `writer_epoch` across failover:** Today `wal-buffer` stores per-stream writer epochs and locks only in local `<data-dir>/writer-locks/<stream_id>` files. Under HA replication, `writer_epoch` advances must survive primary failover—for example, by logging writer-epoch transitions as control records in the replicated streamserver log so `B` holds the exact `writer_epoch` state on takeover without separate local-only lock files.
+- **Strict `replicated_pos` bound on acks, flushes, and `Tail`:** `P` must never return `Witness` or `Permanent` (`s3Seq`) acks, emit `Tail` records, run steady-state flushes (periodic, size-triggered, or explicit `Flush`), or write/seal per-stream `StreamStore` objects (`streams/<uuid>/from<from>-to<to>.wal`, which are not truncated by `prev_epoch_end`) above `replicated_pos`. Records written locally on `P` but not yet acked by `B` can be truncated if `B` wins `epoch+1` with a smaller `N`; exposing or sealing them would break durability-before-visibility or leak truncated records into per-stream files. Failover step 2 may flush through local `N`, but records `> replicated_pos` are only committed if its `epoch+1` manifest PUT wins.
+- **Epoch-tagged segments and reader truncation:** Flushed segment keys live under `streams/wal/segments/e<epoch>-<first>-<last>.wal` (with zero-padded fields). Because `B` replicates `(epoch, pos, bytes)` verbatim from `P`, any overlapping segments flushed from the same `epoch` are byte-identical on their overlap; if a partitioned `P` flushes past the winning `prev_epoch_end` before receiving `412`, those trailing records are orphaned, and readers walking epoch `e` truncate at `streams/wal/epochs/<e+1>.json`'s `prev_epoch_end` and ignore any segment or record beyond it.
+- **Preserving per-stream `writer_epoch` across failover:** Today `wal-buffer` stores per-stream writer epochs and locks only in local `<data-dir>/writer-locks/<stream_id>` files. Under HA replication, `writer_epoch` advances must survive primary failover—for example, by logging writer-epoch transitions as control records in the replicated streamserver log so `B` holds the exact `writer_epoch` state on takeover without separate local-only lock files. `P` must wait for a `writer_epoch` transition to reach `replicated_pos` before returning `HelloAck`, otherwise failover to `B` would lose the new epoch and let a superseded leader keep appending.
 - **Simultaneous 2-replica / 2-zone failure trade-off:** Running `P` and `B` on `emptyDir` or local NVMe minimizes write latency and simplifies pod replacement, but loses un-flushed `Witness` data if both replicas (or both zones) fail simultaneously. Backing each replica with a persistent disk preserves un-flushed tails across correlated node restarts at the cost of PV lifecycle management.
-- **Client discovery and reconnect:** Existing stream clients already handle failover cleanly: on reconnect to the new primary, `Hello`/`HelloAck` reconciles watermarks, `wal-buffer` deduplicates retries by `(stream_id, stream_seq)`, and superseded writers are fenced via `NotLeader` and `writer_epoch`. Clients only need routing or discovery to reach the current epoch's `primary`.
+- **Client discovery and reconnect:** Existing stream clients already handle failover cleanly: on reconnect to the new primary, `Hello`/`HelloAck` reconciles watermarks, `wal-buffer` deduplicates retries by `(stream_id, stream_seq)`, and superseded leaders are refused with `NotLeader` and `writer_epoch`. Clients only need routing or discovery to reach the current epoch's `primary`.
 
 ## 5. Open Questions
 

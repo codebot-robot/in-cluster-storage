@@ -376,6 +376,6 @@ In this design, **a single stream (`stream_id`) cannot span two stream servers s
   - Namespace and stream-level authorization policies.
   - Rate limiting, bandwidth quotas, and storage tiering per stream.
 - [ ] **High-Availability (HA) Witness Buffering:**
-  - 2-replica Primary-Backup witness replication with object-store epoch fencing to eliminate single-pod buffer restarts during node upgrades and crashes; see [`docs/design/stream-replication.md`](design/stream-replication.md).
+  - 2-replica Primary-Backup witness replication with object-store epoch fencing to avoid buffer downtime during node upgrades and crashes; see [`docs/design/stream-replication.md`](design/stream-replication.md).
 - [ ] **Compaction & Retention Lifecycle:**
   - Automated segment compaction and retention policies (TTL or max-bytes) for archived stream segments in object storage.
