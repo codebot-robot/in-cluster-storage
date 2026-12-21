@@ -101,7 +101,7 @@ func startBufferServer(t *testing.T, backend objectstore.Backend, dataDir string
 	}()
 
 	grpcServer := grpc.NewServer(grpcutil.ServerKeepaliveOptions()...)
-	pb.RegisterWalBufferServer(grpcServer, srv)
+	pb.RegisterStreamServerServer(grpcServer, srv)
 
 	go func() {
 		_ = grpcServer.Serve(listener)
@@ -255,7 +255,7 @@ func TestBufferServiceRestartWithoutClose(t *testing.T) {
 	}
 	defer conn.Close()
 
-	client := pb.NewWalBufferClient(conn)
+	client := pb.NewStreamServerClient(conn)
 	tailCtx, tailCancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer tailCancel()
 
@@ -360,7 +360,7 @@ func TestConsumerTailThroughCrashWithDedup(t *testing.T) {
 	}
 	defer conn1.Close()
 
-	client1 := pb.NewWalBufferClient(conn1)
+	client1 := pb.NewStreamServerClient(conn1)
 	tailStream1, err := client1.Tail(ctx, &pb.TailRequest{FromPosition: 1})
 	if err != nil {
 		t.Fatalf("tail failed: %v", err)
@@ -412,7 +412,7 @@ func TestConsumerTailThroughCrashWithDedup(t *testing.T) {
 	}
 	defer conn2.Close()
 
-	client2 := pb.NewWalBufferClient(conn2)
+	client2 := pb.NewStreamServerClient(conn2)
 	tailStream2, err := client2.Tail(ctx, &pb.TailRequest{FromPosition: consumerCursor})
 	if err != nil {
 		t.Fatalf("tail 2 failed: %v", err)
@@ -561,7 +561,7 @@ func TestTwoClientsInterleaved(t *testing.T) {
 	}
 	defer conn.Close()
 
-	client := pb.NewWalBufferClient(conn)
+	client := pb.NewStreamServerClient(conn)
 	tailCtx, tailCancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer tailCancel()
 
@@ -1476,7 +1476,7 @@ func startBufferServerOnAddr(t *testing.T, backend objectstore.Backend, dataDir 
 	}()
 
 	grpcServer := grpc.NewServer(grpcutil.ServerKeepaliveOptions()...)
-	pb.RegisterWalBufferServer(grpcServer, srv)
+	pb.RegisterStreamServerServer(grpcServer, srv)
 
 	go func() {
 		_ = grpcServer.Serve(listener)
@@ -1897,7 +1897,7 @@ func TestWaitPermanentAcrossBufferRestart(t *testing.T) {
 	flushAttempted := make(chan struct{}, 1)
 	interceptor := func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		err := invoker(ctx, method, req, reply, cc, opts...)
-		if method == "/wal.v1alpha1.WalBuffer/Flush" {
+		if method == pb.StreamServer_Flush_FullMethodName {
 			select {
 			case flushAttempted <- struct{}{}:
 			default:
@@ -1993,7 +1993,7 @@ func TestWaitPermanentWhileFlushInFlight(t *testing.T) {
 	var flushCount atomic.Int32
 
 	interceptor := func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-		if method == "/wal.v1alpha1.WalBuffer/Flush" {
+		if method == pb.StreamServer_Flush_FullMethodName {
 			if flushCount.Add(1) == 1 {
 				err := invoker(ctx, method, req, reply, cc, opts...)
 				close(firstFlushRunning)
@@ -2187,7 +2187,7 @@ func TestAppendWaitsWhileVerifying(t *testing.T) {
 	release := func() { releaseOnce.Do(func() { close(releaseHandshake) }) }
 
 	interceptor := func(ctx context.Context, description *grpc.StreamDesc, connection *grpc.ClientConn, method string, streamer grpc.Streamer, callOptions ...grpc.CallOption) (grpc.ClientStream, error) {
-		if method == "/wal.v1alpha1.WalBuffer/Append" && appendCalls.Add(1) == 2 {
+		if method == pb.StreamServer_Append_FullMethodName && appendCalls.Add(1) == 2 {
 			close(secondHandshakeStarted)
 			select {
 			case <-releaseHandshake:

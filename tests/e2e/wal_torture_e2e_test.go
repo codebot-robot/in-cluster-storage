@@ -908,7 +908,7 @@ func callBufferFlush(ctx context.Context, bufferAddress string) error {
 		return fmt.Errorf("dialing wal-buffer %s for Flush: %w", bufferAddress, err)
 	}
 	defer errutil.CloseAndLog(connection, "buffer flush grpc connection")
-	bufferClient := pb.NewWalBufferClient(connection)
+	bufferClient := pb.NewStreamServerClient(connection)
 	if _, err := bufferClient.Flush(ctx, &pb.FlushRequest{}); err != nil {
 		return err
 	}
@@ -1017,7 +1017,7 @@ func verifyGlobalTail(t *testing.T, ctx context.Context, bufferAddress string, w
 	tailCtx, cancelTail := context.WithCancel(ctx)
 	defer cancelTail()
 
-	bufferClient := pb.NewWalBufferClient(connection)
+	bufferClient := pb.NewStreamServerClient(connection)
 	tailStream, err := bufferClient.Tail(tailCtx, &pb.TailRequest{FromPosition: 1})
 	if err != nil {
 		t.Fatalf("global Tail RPC failed: %v", err)
@@ -1507,7 +1507,7 @@ func (c *walTortureChaos) runFakeS3Outage(workloadCtx, testCtx context.Context, 
 		return nil
 	}
 	if flushErr == nil {
-		return errors.New("WalBuffer.Flush succeeded unexpectedly while fakes3 outage was active")
+		return errors.New("StreamServer.Flush succeeded unexpectedly while fakes3 outage was active")
 	}
 
 	// Verify Witness writes across streams keep making progress while S3 is down.

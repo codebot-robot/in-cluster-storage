@@ -87,7 +87,7 @@ func startBufferServer(t *testing.T, backend objectstore.Backend, dataDir string
 	}()
 
 	grpcServer := grpc.NewServer(grpcutil.ServerKeepaliveOptions()...)
-	pb.RegisterWalBufferServer(grpcServer, srv)
+	pb.RegisterStreamServerServer(grpcServer, srv)
 
 	go func() {
 		_ = grpcServer.Serve(listener)

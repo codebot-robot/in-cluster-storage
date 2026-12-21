@@ -294,7 +294,7 @@ func TestHandleHelloAck_TruncateFailureDegradedErr(t *testing.T) {
 }
 
 type mockBufferClientWithTail struct {
-	pb.WalBufferClient
+	pb.StreamServerClient
 	records []*pb.LogRecord
 }
 

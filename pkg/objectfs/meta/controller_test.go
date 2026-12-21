@@ -60,13 +60,13 @@ func (s *fakeStarter) callCount() int {
 }
 
 type partitionableWalClient struct {
-	walpb.WalBufferClient
+	walpb.StreamServerClient
 	mu      sync.Mutex
 	cut     bool
 	cancels []context.CancelFunc
 }
 
-func (c *partitionableWalClient) Append(ctx context.Context, opts ...grpc.CallOption) (walpb.WalBuffer_AppendClient, error) {
+func (c *partitionableWalClient) Append(ctx context.Context, opts ...grpc.CallOption) (walpb.StreamServer_AppendClient, error) {
 	c.mu.Lock()
 	if c.cut {
 		c.mu.Unlock()
@@ -75,7 +75,7 @@ func (c *partitionableWalClient) Append(ctx context.Context, opts ...grpc.CallOp
 	streamCtx, cancel := context.WithCancel(ctx)
 	c.cancels = append(c.cancels, cancel)
 	c.mu.Unlock()
-	return c.WalBufferClient.Append(streamCtx, opts...)
+	return c.StreamServerClient.Append(streamCtx, opts...)
 }
 
 func (c *partitionableWalClient) Cut() {
@@ -95,7 +95,7 @@ func (c *partitionableWalClient) Restore() {
 	c.mu.Unlock()
 }
 
-func openMetaStream(ctx context.Context, t *testing.T, serverTest *streamservertest.BufferTest, grpcClient walpb.WalBufferClient) walclient.Stream {
+func openMetaStream(ctx context.Context, t *testing.T, serverTest *streamservertest.BufferTest, grpcClient walpb.StreamServerClient) walclient.Stream {
 	t.Helper()
 	stream, err := walclient.Open(
 		ctx, t.TempDir(), MetaStreamID, serverTest.Target,
@@ -114,7 +114,7 @@ func openMetaControllerWithClient(
 	ctx context.Context,
 	t *testing.T,
 	serverTest *streamservertest.BufferTest,
-	grpcClient walpb.WalBufferClient,
+	grpcClient walpb.StreamServerClient,
 	clock Clock,
 	starter ControllerStarter,
 	leaseTTL time.Duration,
@@ -602,7 +602,7 @@ func TestLostLeadershipRejectsStaleCalls(t *testing.T) {
 		streamservertest.WithClock(clock),
 	)
 
-	clientA := &partitionableWalClient{WalBufferClient: serverTest.Client}
+	clientA := &partitionableWalClient{StreamServerClient: serverTest.Client}
 	controllerA, closeA := openMetaControllerWithClient(ctx, t, serverTest, clientA, clock, nil, 0)
 	defer closeA()
 

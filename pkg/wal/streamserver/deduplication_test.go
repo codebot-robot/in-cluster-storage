@@ -31,7 +31,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-func openStreamForID(t *testing.T, address string, streamID uuid.UUID, epoch uint64) (pb.WalBuffer_AppendClient, uint64) {
+func openStreamForID(t *testing.T, address string, streamID uuid.UUID, epoch uint64) (pb.StreamServer_AppendClient, uint64) {
 	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		t.Fatalf("dial failed: %v", err)
@@ -42,7 +42,7 @@ func openStreamForID(t *testing.T, address string, streamID uuid.UUID, epoch uin
 		}
 	})
 
-	stream, err := pb.NewWalBufferClient(conn).Append(t.Context())
+	stream, err := pb.NewStreamServerClient(conn).Append(t.Context())
 	if err != nil {
 		t.Fatalf("failed to start stream: %v", err)
 	}
@@ -84,7 +84,7 @@ func TestAppend_DuplicateWithinSameBatch(t *testing.T) {
 	stream1, issuedEpoch := openStreamForID(t, address, streamID, 0)
 	stream2, _ := openStreamForID(t, address, streamID, issuedEpoch)
 
-	sendRecord := func(stream pb.WalBuffer_AppendClient) {
+	sendRecord := func(stream pb.StreamServer_AppendClient) {
 		if err := stream.Send(&pb.AppendRequest{
 			Msg: &pb.AppendRequest_Record{
 				Record: &pb.AppendRecord{StreamSeq: 1, Payload: []byte("duplicate-payload")},
@@ -96,7 +96,7 @@ func TestAppend_DuplicateWithinSameBatch(t *testing.T) {
 	sendRecord(stream1)
 	sendRecord(stream2)
 
-	recvAck := func(stream pb.WalBuffer_AppendClient) {
+	recvAck := func(stream pb.StreamServer_AppendClient) {
 		response, err := stream.Recv()
 		if err != nil {
 			t.Fatalf("recv failed: %v", err)

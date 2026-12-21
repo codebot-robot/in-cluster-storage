@@ -38,21 +38,21 @@ import (
 )
 
 type appendFuncServer struct {
-	pb.UnimplementedWalBufferServer
-	appendFunc func(pb.WalBuffer_AppendServer) error
+	pb.UnimplementedStreamServerServer
+	appendFunc func(pb.StreamServer_AppendServer) error
 }
 
-func (s *appendFuncServer) Append(stream pb.WalBuffer_AppendServer) error {
+func (s *appendFuncServer) Append(stream pb.StreamServer_AppendServer) error {
 	return s.appendFunc(stream)
 }
 
 type helloRecordingStream struct {
-	pb.WalBuffer_AppendServer
+	pb.StreamServer_AppendServer
 	recorder *recordingBuffer
 }
 
 func (s *helloRecordingStream) Recv() (*pb.AppendRequest, error) {
-	request, err := s.WalBuffer_AppendServer.Recv()
+	request, err := s.StreamServer_AppendServer.Recv()
 	if err == nil {
 		if hello := request.GetHello(); hello != nil {
 			s.recorder.mu.Lock()
@@ -91,11 +91,11 @@ func (r *recordingBuffer) allIDs() []string {
 	return append([]string(nil), r.recordedIDs...)
 }
 
-func serveAppendFunc(t *testing.T, appendFunc func(pb.WalBuffer_AppendServer) error) (*bufconn.Listener, []grpc.DialOption) {
+func serveAppendFunc(t *testing.T, appendFunc func(pb.StreamServer_AppendServer) error) (*bufconn.Listener, []grpc.DialOption) {
 	t.Helper()
 	listener := bufconn.Listen(4 * 1024 * 1024)
 	grpcServer := grpc.NewServer(grpcutil.ServerKeepaliveOptions()...)
-	pb.RegisterWalBufferServer(grpcServer, &appendFuncServer{appendFunc: appendFunc})
+	pb.RegisterStreamServerServer(grpcServer, &appendFuncServer{appendFunc: appendFunc})
 	go func() { _ = grpcServer.Serve(listener) }()
 	t.Cleanup(func() {
 		grpcServer.Stop()
@@ -116,8 +116,8 @@ func startRecordingBuffer(t *testing.T) *recordingBuffer {
 		clock:        clock,
 		sessionEnded: make(chan struct{}, 8),
 	}
-	recorder.listener, recorder.dialOptions = serveAppendFunc(t, func(stream pb.WalBuffer_AppendServer) error {
-		err := bufferTest.Server.Append(&helloRecordingStream{WalBuffer_AppendServer: stream, recorder: recorder})
+	recorder.listener, recorder.dialOptions = serveAppendFunc(t, func(stream pb.StreamServer_AppendServer) error {
+		err := bufferTest.Server.Append(&helloRecordingStream{StreamServer_AppendServer: stream, recorder: recorder})
 		select {
 		case recorder.sessionEnded <- struct{}{}:
 		default:
@@ -153,7 +153,7 @@ func appendAndWaitWitness(t *testing.T, stream Stream, payload string) {
 	}
 }
 
-func sendHelloAck(stream pb.WalBuffer_AppendServer) error {
+func sendHelloAck(stream pb.StreamServer_AppendServer) error {
 	if _, err := stream.Recv(); err != nil {
 		return err
 	}
@@ -256,7 +256,7 @@ func TestWriterLock_DefaultClientIDSharedInProcess(t *testing.T) {
 }
 
 func TestOpen_SilentServerRespectsDeadline(t *testing.T) {
-	_, dialOptions := serveAppendFunc(t, func(stream pb.WalBuffer_AppendServer) error {
+	_, dialOptions := serveAppendFunc(t, func(stream pb.StreamServer_AppendServer) error {
 		<-stream.Context().Done()
 		return stream.Context().Err()
 	})
@@ -271,7 +271,7 @@ func TestOpen_SilentServerRespectsDeadline(t *testing.T) {
 }
 
 func TestClose_ReleaseTimeoutBoundsWait(t *testing.T) {
-	_, dialOptions := serveAppendFunc(t, func(stream pb.WalBuffer_AppendServer) error {
+	_, dialOptions := serveAppendFunc(t, func(stream pb.StreamServer_AppendServer) error {
 		if err := sendHelloAck(stream); err != nil {
 			return err
 		}
@@ -298,7 +298,7 @@ func TestClose_StopsReconnectBackoff(t *testing.T) {
 	var attempts atomic.Int32
 	dropFirst := make(chan struct{})
 	fourthFailed := make(chan struct{})
-	_, dialOptions := serveAppendFunc(t, func(stream pb.WalBuffer_AppendServer) error {
+	_, dialOptions := serveAppendFunc(t, func(stream pb.StreamServer_AppendServer) error {
 		attempt := attempts.Add(1)
 		if attempt == 1 {
 			if err := sendHelloAck(stream); err != nil {

@@ -875,8 +875,8 @@ const file_proto_wal_proto_rawDesc = "" +
 	"\x1cDURABILITY_LEVEL_UNSPECIFIED\x10\x00\x12\t\n" +
 	"\x05LOCAL\x10\x01\x12\v\n" +
 	"\aWITNESS\x10\x02\x12\r\n" +
-	"\tPERMANENT\x10\x032\xd7\x01\n" +
-	"\tWalBuffer\x12G\n" +
+	"\tPERMANENT\x10\x032\xda\x01\n" +
+	"\fStreamServer\x12G\n" +
 	"\x06Append\x12\x1b.wal.v1alpha1.AppendRequest\x1a\x1c.wal.v1alpha1.AppendResponse(\x010\x01\x12@\n" +
 	"\x05Flush\x12\x1a.wal.v1alpha1.FlushRequest\x1a\x1b.wal.v1alpha1.FlushResponse\x12?\n" +
 	"\x04Tail\x12\x19.wal.v1alpha1.TailRequest\x1a\x1a.wal.v1alpha1.TailResponse0\x01BFZDgithub.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1;v1alpha1b\x06proto3"
@@ -916,12 +916,12 @@ var file_proto_wal_proto_depIdxs = []int32{
 	5,  // 2: wal.v1alpha1.AppendResponse.hello_ack:type_name -> wal.v1alpha1.HelloAck
 	7,  // 3: wal.v1alpha1.AppendResponse.ack:type_name -> wal.v1alpha1.Ack
 	11, // 4: wal.v1alpha1.TailResponse.record:type_name -> wal.v1alpha1.LogRecord
-	1,  // 5: wal.v1alpha1.WalBuffer.Append:input_type -> wal.v1alpha1.AppendRequest
-	8,  // 6: wal.v1alpha1.WalBuffer.Flush:input_type -> wal.v1alpha1.FlushRequest
-	10, // 7: wal.v1alpha1.WalBuffer.Tail:input_type -> wal.v1alpha1.TailRequest
-	4,  // 8: wal.v1alpha1.WalBuffer.Append:output_type -> wal.v1alpha1.AppendResponse
-	9,  // 9: wal.v1alpha1.WalBuffer.Flush:output_type -> wal.v1alpha1.FlushResponse
-	12, // 10: wal.v1alpha1.WalBuffer.Tail:output_type -> wal.v1alpha1.TailResponse
+	1,  // 5: wal.v1alpha1.StreamServer.Append:input_type -> wal.v1alpha1.AppendRequest
+	8,  // 6: wal.v1alpha1.StreamServer.Flush:input_type -> wal.v1alpha1.FlushRequest
+	10, // 7: wal.v1alpha1.StreamServer.Tail:input_type -> wal.v1alpha1.TailRequest
+	4,  // 8: wal.v1alpha1.StreamServer.Append:output_type -> wal.v1alpha1.AppendResponse
+	9,  // 9: wal.v1alpha1.StreamServer.Flush:output_type -> wal.v1alpha1.FlushResponse
+	12, // 10: wal.v1alpha1.StreamServer.Tail:output_type -> wal.v1alpha1.TailResponse
 	8,  // [8:11] is the sub-list for method output_type
 	5,  // [5:8] is the sub-list for method input_type
 	5,  // [5:5] is the sub-list for extension type_name

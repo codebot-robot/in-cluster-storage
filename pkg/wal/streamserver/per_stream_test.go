@@ -221,7 +221,7 @@ func TestTailHistoryAcrossTiersAndLocalEviction(t *testing.T) {
 	}
 	defer conn.Close()
 
-	client := pb.NewWalBufferClient(conn)
+	client := pb.NewStreamServerClient(conn)
 
 	streamID := uuid.New()
 	appendStream, err := client.Append(ctx)
@@ -815,7 +815,7 @@ func TestTailOnEmptyStreamReceivesSubsequentAppends(t *testing.T) {
 	}
 	defer conn.Close()
 
-	client := pb.NewWalBufferClient(conn)
+	client := pb.NewStreamServerClient(conn)
 	streamID := uuid.New()
 
 	// 1. Start Tail on empty stream before any appends occur
@@ -1865,7 +1865,7 @@ func TestServerStreams_ConnectedAppendSurvivesIdlePasses(t *testing.T) {
 	}
 	defer conn.Close()
 
-	client := pb.NewWalBufferClient(conn)
+	client := pb.NewStreamServerClient(conn)
 
 	streamID := uuid.New()
 	streamCtx, cancelStream := context.WithCancel(ctx)

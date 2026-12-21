@@ -101,7 +101,7 @@ func seedRemoteSealedStream(t *testing.T, ctx context.Context, backend objectsto
 }
 
 // dialTestServer starts a WAL buffer gRPC server on dataDir and returns the server, its address, and a client.
-func dialTestServer(t *testing.T, backend objectstore.Backend, dataDir string) (*Server, string, pb.WalBufferClient) {
+func dialTestServer(t *testing.T, backend objectstore.Backend, dataDir string) (*Server, string, pb.StreamServerClient) {
 	t.Helper()
 	server, address, cleanup := startTestServer(t, backend, dataDir)
 	t.Cleanup(cleanup)
@@ -115,7 +115,7 @@ func dialTestServer(t *testing.T, backend objectstore.Backend, dataDir string) (
 			t.Errorf("connection.Close failed: %v", closeErr)
 		}
 	})
-	return server, address, pb.NewWalBufferClient(connection)
+	return server, address, pb.NewStreamServerClient(connection)
 }
 
 // closeSessionCleanly half-closes the Append stream and drains until the server
@@ -239,7 +239,7 @@ func assertHelloRefused(t *testing.T, ctx context.Context, address string, strea
 }
 
 // assertTailSequences reads one record per expected sequence from tailStream and checks its StreamSeq.
-func assertTailSequences(t *testing.T, tailStream pb.WalBuffer_TailClient, sequences ...uint64) {
+func assertTailSequences(t *testing.T, tailStream pb.StreamServer_TailClient, sequences ...uint64) {
 	t.Helper()
 	for _, expected := range sequences {
 		tailMessage, err := tailStream.Recv()

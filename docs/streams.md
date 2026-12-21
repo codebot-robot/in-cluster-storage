@@ -66,9 +66,9 @@ The stream client keeps its own copy of its records in its **local buffer** (rec
 |  +---------------------------------------------------------------------------+  |
 |         |                                              |                        |
 |         v (Local Fsync)                                v (Tail Subscribers)     |
-|  [ log-*.wal ]                                   +-------------------+          |
-|  (LogSegmentStore)                               | WalBuffer.Tail()  |          |
-|         |                                        +-------------------+          |
+|  [ log-*.wal ]                                   +----------------------+       |
+|  (LogSegmentStore)                               | StreamServer.Tail()  |       |
+|         |                                        +----------------------+       |
 |         v (Periodic / Size-triggered Flush)                                     |
 +---------|-----------------------------------------------------------------------+
           |
@@ -113,7 +113,7 @@ volumes/<pvc>/stream.id       PVC to stream pointers
    - Uses a micro-batched **group commit loop** (`batchMaxDelay`, `batchMaxSize`) to fsync batches to the streamserver log on local disk (`LogSegmentStore`).
    - Periodically packages committed records into immutable, self-describing streamserver log segment objects in cloud storage (`streams/wal/segments/<first_pos>-<last_pos>.wal`).
 
-3. **Unified Tail Reader (`WalBuffer.Tail`):**
+3. **Unified Tail Reader (`StreamServer.Tail`):**
    - When `stream_id` is set, delegates to per-stream tailing across remote sealed per-stream objects, local per-stream files, and live commits.
    - When `stream_id` is unset, provides a continuous stream of merged records ordered by `position` directly from local streamserver log segment files (`LogSegmentStore.ReadFrom`, covering both flushed `<first>-<last>.wal` and active `log-<first>.wal` files) and live commits via real-time waiter notifications.
 
@@ -297,7 +297,7 @@ The `wal-buffer` daemon exposes the following flags to tune archiving and cache 
 
 ## gRPC Protocol Specification
 
-The gRPC service contract is defined in [`proto/wal.proto`](../proto/wal.proto) (`WalBuffer` service, `Append`, `Flush`, and `Tail`).
+The gRPC service contract is defined in [`proto/wal.proto`](../proto/wal.proto) (`StreamServer` service, `Append`, `Flush`, and `Tail`).
 
 ### Connection Handshake & Replay Semantics
 

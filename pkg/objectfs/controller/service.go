@@ -176,7 +176,7 @@ type serverWAL struct {
 	// conn is the active gRPC client connection to the WAL buffer.
 	conn *grpc.ClientConn
 	// client is the gRPC client stub for the WAL buffer service.
-	client walpb.WalBufferClient
+	client walpb.StreamServerClient
 	// err records any dial or configuration error encountered when setting up the WAL buffer connection.
 	err error
 	// defaultDurability is the default sync durability level requested for volume WAL streams.
@@ -537,7 +537,7 @@ func WithServerWithoutFsync() ServerOption {
 }
 
 // WithServerWALClient sets an existing gRPC client for the WAL buffer service (for testing).
-func WithServerWALClient(client walpb.WalBufferClient) ServerOption {
+func WithServerWALClient(client walpb.StreamServerClient) ServerOption {
 	return func(s *Server) {
 		s.wal.client = client
 	}
@@ -611,7 +611,7 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) (*Server, err
 			s.wal.err = err
 		} else {
 			s.wal.conn = conn
-			s.wal.client = walpb.NewWalBufferClient(conn)
+			s.wal.client = walpb.NewStreamServerClient(conn)
 		}
 	} else if s.wal.streamFactory == nil {
 		s.wal.err = errors.New("wal target is required: no --wal-target configured")

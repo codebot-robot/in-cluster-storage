@@ -39,13 +39,13 @@ import (
 )
 
 type partitionableWalBufferClient struct {
-	walpb.WalBufferClient
+	walpb.StreamServerClient
 	mu      sync.Mutex
 	cut     bool
 	cancels []context.CancelFunc
 }
 
-func (c *partitionableWalBufferClient) Append(ctx context.Context, opts ...grpc.CallOption) (walpb.WalBuffer_AppendClient, error) {
+func (c *partitionableWalBufferClient) Append(ctx context.Context, opts ...grpc.CallOption) (walpb.StreamServer_AppendClient, error) {
 	c.mu.Lock()
 	if c.cut {
 		c.mu.Unlock()
@@ -54,7 +54,7 @@ func (c *partitionableWalBufferClient) Append(ctx context.Context, opts ...grpc.
 	streamCtx, cancel := context.WithCancel(ctx)
 	c.cancels = append(c.cancels, cancel)
 	c.mu.Unlock()
-	return c.WalBufferClient.Append(streamCtx, opts...)
+	return c.StreamServerClient.Append(streamCtx, opts...)
 }
 
 func (c *partitionableWalBufferClient) Cut() {
@@ -78,7 +78,7 @@ func startLeadershipTestController(
 	t *testing.T,
 	backend *MemoryBackend,
 	bufferTest *streamservertest.BufferTest,
-	walClient walpb.WalBufferClient,
+	walClient walpb.StreamServerClient,
 	walDirectory string,
 	clientID string,
 	extraOpts ...ServerOption,
@@ -152,7 +152,7 @@ func TestServer_LostLeadershipVolumeDroppedSegmentsMovedAsideAndReloaded(t *test
 	)
 
 	walDirectoryA := t.TempDir()
-	clientA := &partitionableWalBufferClient{WalBufferClient: bufferTest.Client}
+	clientA := &partitionableWalBufferClient{StreamServerClient: bufferTest.Client}
 	controllerA := startLeadershipTestController(t, backend, bufferTest, clientA, walDirectoryA, "controller-a")
 
 	initialData := []byte("initial-from-controller-a")
@@ -294,7 +294,7 @@ func TestServer_LostLeadershipVolumeRetriesDropWhenMoveSegmentsAsideFails(t *tes
 	)
 
 	walDirectoryA := t.TempDir()
-	clientA := &partitionableWalBufferClient{WalBufferClient: bufferTest.Client}
+	clientA := &partitionableWalBufferClient{StreamServerClient: bufferTest.Client}
 	var openCount atomic.Int32
 	controllerA, err := NewServer(backend,
 		WithServerWAL(walDirectoryA, bufferTest.Target, walclient.Witness),
@@ -465,7 +465,7 @@ func TestServer_Shutdown_DropsLostLeadershipVolumeAndDrainsHealthyVolume(t *test
 			)
 
 			walDirectoryA := t.TempDir()
-			clientA := &partitionableWalBufferClient{WalBufferClient: bufferTest.Client}
+			clientA := &partitionableWalBufferClient{StreamServerClient: bufferTest.Client}
 			controllerA := startLeadershipTestController(t, backend, bufferTest, clientA, walDirectoryA, "controller-a",
 				WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL),
 			)

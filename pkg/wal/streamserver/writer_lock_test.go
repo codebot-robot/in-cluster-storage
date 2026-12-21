@@ -309,7 +309,7 @@ func TestAppend_WriterLockOverWire(t *testing.T) {
 		if err != nil {
 			t.Fatalf("grpc.NewClient: %v", err)
 		}
-		stream, err := pb.NewWalBufferClient(connection).Append(sessionCtx)
+		stream, err := pb.NewStreamServerClient(connection).Append(sessionCtx)
 		if err != nil {
 			errutil.CloseAndLog(connection, "client connection")
 			t.Fatalf("Append: %v", err)
@@ -499,7 +499,7 @@ func TestAppend_RefusedHelloOverWire(t *testing.T) {
 		}
 	}()
 
-	stream1, err := pb.NewWalBufferClient(connection1).Append(session1Ctx)
+	stream1, err := pb.NewStreamServerClient(connection1).Append(session1Ctx)
 	if err != nil {
 		t.Fatalf("Append 1: %v", err)
 	}
@@ -532,7 +532,7 @@ func TestAppend_RefusedHelloOverWire(t *testing.T) {
 		}
 	}()
 
-	stream2, err := pb.NewWalBufferClient(connection2).Append(ctx)
+	stream2, err := pb.NewStreamServerClient(connection2).Append(ctx)
 	if err != nil {
 		t.Fatalf("Append 2: %v", err)
 	}
@@ -581,7 +581,7 @@ func TestAppend_CleanlyEndedSessionExitsForwarder(t *testing.T) {
 		}
 	}()
 
-	stream, err := pb.NewWalBufferClient(connection).Append(ctx)
+	stream, err := pb.NewStreamServerClient(connection).Append(ctx)
 	if err != nil {
 		t.Fatalf("Append: %v", err)
 	}
@@ -655,12 +655,12 @@ func TestAppend_CleanEndReleasesWriterLock(t *testing.T) {
 	})
 	t.Cleanup(cleanup)
 
-	openAppendStream := func(sessionCtx context.Context) (*grpc.ClientConn, pb.WalBuffer_AppendClient) {
+	openAppendStream := func(sessionCtx context.Context) (*grpc.ClientConn, pb.StreamServer_AppendClient) {
 		conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
 		if err != nil {
 			t.Fatalf("grpc.NewClient: %v", err)
 		}
-		stream, err := pb.NewWalBufferClient(conn).Append(sessionCtx)
+		stream, err := pb.NewStreamServerClient(conn).Append(sessionCtx)
 		if err != nil {
 			errutil.CloseAndLog(conn, "client connection")
 			t.Fatalf("Append: %v", err)
@@ -668,7 +668,7 @@ func TestAppend_CleanEndReleasesWriterLock(t *testing.T) {
 		return conn, stream
 	}
 
-	sendHello := func(stream pb.WalBuffer_AppendClient, streamID uuid.UUID, epoch uint64, clientID []byte) error {
+	sendHello := func(stream pb.StreamServer_AppendClient, streamID uuid.UUID, epoch uint64, clientID []byte) error {
 		return stream.Send(&pb.AppendRequest{
 			Msg: &pb.AppendRequest_Hello{
 				Hello: &pb.Hello{
@@ -680,7 +680,7 @@ func TestAppend_CleanEndReleasesWriterLock(t *testing.T) {
 		})
 	}
 
-	recvHelloAck := func(stream pb.WalBuffer_AppendClient) (*pb.HelloAck, error) {
+	recvHelloAck := func(stream pb.StreamServer_AppendClient) (*pb.HelloAck, error) {
 		resp, err := stream.Recv()
 		if err != nil {
 			return nil, err
@@ -692,7 +692,7 @@ func TestAppend_CleanEndReleasesWriterLock(t *testing.T) {
 		return ack, nil
 	}
 
-	closeSendAndDrainEOF := func(stream pb.WalBuffer_AppendClient) {
+	closeSendAndDrainEOF := func(stream pb.StreamServer_AppendClient) {
 		if err := stream.CloseSend(); err != nil {
 			t.Fatalf("CloseSend: %v", err)
 		}
@@ -911,7 +911,7 @@ func startTestServerWithConfig(t *testing.T, config ServerConfig) (*Server, stri
 	}
 
 	grpcServer := grpc.NewServer()
-	pb.RegisterWalBufferServer(grpcServer, server)
+	pb.RegisterStreamServerServer(grpcServer, server)
 
 	go func() {
 		if serveErr := grpcServer.Serve(listener); serveErr != nil && !errors.Is(serveErr, net.ErrClosed) {
@@ -944,7 +944,7 @@ func TestWriterLock_RestartRemembersHolder(t *testing.T) {
 		if err != nil {
 			return nil, nil, err
 		}
-		stream, err := pb.NewWalBufferClient(connection).Append(sessionCtx)
+		stream, err := pb.NewStreamServerClient(connection).Append(sessionCtx)
 		if err != nil {
 			errutil.CloseAndLog(connection, "client connection")
 			return nil, nil, err
@@ -1475,7 +1475,7 @@ func TestAppend_CleanEndSurvivesEvictionAndRestart(t *testing.T) {
 			}
 		}()
 
-		stream, err := pb.NewWalBufferClient(connection).Append(t.Context())
+		stream, err := pb.NewStreamServerClient(connection).Append(t.Context())
 		if err != nil {
 			t.Fatalf("Append: %v", err)
 		}

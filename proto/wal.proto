@@ -18,7 +18,7 @@ package wal.v1alpha1;
 
 option go_package = "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1;v1alpha1";
 
-service WalBuffer {
+service StreamServer {
   // One bidi stream per client stream. First message must be Hello.
   rpc Append(stream AppendRequest) returns (stream AppendResponse);
   // Force a flush to permanent object storage now. Returns once the segment is durable.
