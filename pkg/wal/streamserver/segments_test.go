@@ -986,6 +986,136 @@ func TestStartupRecovery_DeletesCoveredLocalSegmentsWithoutDownloading(t *testin
 	}
 }
 
+func TestStartupRecovery_GCsCoveredBackendSegments(t *testing.T) {
+	streamID := uuid.New()
+	firstName := wal.FormatSegmentFileName(1, 2)
+	secondName := wal.FormatSegmentFileName(3, 4)
+	thirdName := wal.FormatSegmentFileName(5, 6)
+	firstBytes := encodeTestSegment(streamID, 1, 2)
+	secondBytes := encodeTestSegment(streamID, 3, 4)
+	thirdBytes := encodeTestSegment(streamID, 5, 6)
+
+	type seededSegment struct {
+		name         string
+		bytes        []byte
+		writeLocally bool
+	}
+
+	setupRestart := func(t *testing.T, coveredPosition uint64, segments []seededSegment) (*recordingSegmentBackend, *countingSegmentBackend, string, string) {
+		t.Helper()
+		ctx := t.Context()
+		recordingBackend := newRecordingSegmentBackend()
+		backend := &countingSegmentBackend{Backend: recordingBackend}
+		dataDirectory := t.TempDir()
+		segmentsDirectory := filepath.Join(dataDirectory, "segments")
+		if err := os.MkdirAll(segmentsDirectory, 0755); err != nil {
+			t.Fatalf("MkdirAll failed: %v", err)
+		}
+		for _, segment := range segments {
+			if _, err := recordingBackend.Backend.PutObject(ctx, "", SegmentsPrefix+segment.name, blob.NewByteStreamFromBytes(segment.bytes)); err != nil {
+				t.Fatalf("PutObject(%s) failed: %v", segment.name, err)
+			}
+			if segment.writeLocally {
+				if err := os.WriteFile(filepath.Join(segmentsDirectory, segment.name), segment.bytes, 0644); err != nil {
+					t.Fatalf("WriteFile(%s) failed: %v", segment.name, err)
+				}
+			}
+		}
+		coverageData, err := json.Marshal(StreamCoverage{CoveredPos: coveredPosition})
+		if err != nil {
+			t.Fatalf("Marshal coverage failed: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dataDirectory, "coverage.json"), coverageData, 0644); err != nil {
+			t.Fatalf("WriteFile coverage.json failed: %v", err)
+		}
+		return recordingBackend, backend, dataDirectory, segmentsDirectory
+	}
+
+	t.Run("deletes covered local and backend segments at startup", func(t *testing.T) {
+		ctx := t.Context()
+		// Seed covered 1..2 locally and in backend, covered 3..4 in backend only, and uncovered 5..6 in both.
+		recordingBackend, backend, dataDirectory, segmentsDirectory := setupRestart(t, 4, []seededSegment{
+			{firstName, firstBytes, true},
+			{secondName, secondBytes, false},
+			{thirdName, thirdBytes, true},
+		})
+
+		server := runServer(t, ctx, ServerConfig{
+			Backend:       backend,
+			DataDir:       dataDirectory,
+			FlushInterval: time.Hour,
+			BatchMaxDelay: 1 * time.Millisecond,
+		})
+
+		if got := backend.readSegmentCalls.Load(); got != 0 {
+			t.Fatalf("segment GetObject count = %d, want 0", got)
+		}
+		if _, err := os.Stat(filepath.Join(segmentsDirectory, firstName)); !os.IsNotExist(err) {
+			t.Fatalf("expected covered local segment %s to be deleted, stat err = %v", firstName, err)
+		}
+		for _, coveredName := range []string{firstName, secondName} {
+			objectKey := SegmentsPrefix + coveredName
+			if _, err := recordingBackend.Backend.GetObject(ctx, "", objectKey, 0, 0, io.Discard); err == nil {
+				t.Fatalf("expected covered backend segment %s to be deleted at startup", objectKey)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(segmentsDirectory, thirdName)); err != nil {
+			t.Fatalf("expected uncovered local segment %s to remain: %v", thirdName, err)
+		}
+		if _, err := recordingBackend.Backend.GetObject(ctx, "", SegmentsPrefix+thirdName, 0, 0, io.Discard); err != nil {
+			t.Fatalf("expected uncovered backend segment %s to remain: %v", thirdName, err)
+		}
+		if deleted, err := server.streamStore.CheckSegmentGC(ctx); err != nil || len(deleted) != 0 {
+			t.Fatalf("subsequent CheckSegmentGC = (%v, %v), want (empty, nil)", deleted, err)
+		}
+	})
+
+	t.Run("retries covered backend segment after transient delete failure", func(t *testing.T) {
+		ctx := t.Context()
+		recordingBackend, backend, dataDirectory, segmentsDirectory := setupRestart(t, 2, []seededSegment{
+			{firstName, firstBytes, true},
+			{secondName, secondBytes, true},
+		})
+
+		recordingBackend.failSegmentDeletes.Store(true)
+		server := runServer(t, ctx, ServerConfig{
+			Backend:       backend,
+			DataDir:       dataDirectory,
+			FlushInterval: time.Hour,
+			BatchMaxDelay: 1 * time.Millisecond,
+		})
+
+		if got := backend.readSegmentCalls.Load(); got != 0 {
+			t.Fatalf("segment GetObject count = %d, want 0", got)
+		}
+		if _, err := os.Stat(filepath.Join(segmentsDirectory, firstName)); !os.IsNotExist(err) {
+			t.Fatalf("expected covered local segment %s to be deleted, stat err = %v", firstName, err)
+		}
+		coveredKey := SegmentsPrefix + firstName
+		if _, err := recordingBackend.Backend.GetObject(ctx, "", coveredKey, 0, 0, io.Discard); err != nil {
+			t.Fatalf("expected covered backend segment %s to remain while DeleteObject fails: %v", coveredKey, err)
+		}
+
+		recordingBackend.failSegmentDeletes.Store(false)
+		deleted, err := server.streamStore.CheckSegmentGC(ctx)
+		if err != nil {
+			t.Fatalf("retry CheckSegmentGC failed: %v", err)
+		}
+		if len(deleted) != 1 || deleted[0] != coveredKey {
+			t.Fatalf("retry CheckSegmentGC deleted = %v, want [%s]", deleted, coveredKey)
+		}
+		if _, err := recordingBackend.Backend.GetObject(ctx, "", coveredKey, 0, 0, io.Discard); err == nil {
+			t.Fatalf("expected covered backend segment %s to be deleted on retry", coveredKey)
+		}
+		if _, err := recordingBackend.Backend.GetObject(ctx, "", SegmentsPrefix+secondName, 0, 0, io.Discard); err != nil {
+			t.Fatalf("expected uncovered backend segment %s to remain: %v", secondName, err)
+		}
+		if deleted, err := server.streamStore.CheckSegmentGC(ctx); err != nil || len(deleted) != 0 {
+			t.Fatalf("post-retry CheckSegmentGC = (%v, %v), want (empty, nil)", deleted, err)
+		}
+	})
+}
+
 type countingGetBackend struct {
 	objectstore.Backend
 	getCalls atomic.Int64
