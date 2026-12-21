@@ -372,45 +372,40 @@ func newVolumesGCCommand(baseOptions *options) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("failed to garbage collect volume %s: %w", volumeID, err)
 			}
-
-			output := command.OutOrStdout()
-			var printErr error
-			printf := func(format string, values ...any) {
-				if printErr != nil {
-					return
-				}
-				if _, err := fmt.Fprintf(output, format, values...); err != nil {
-					printErr = fmt.Errorf("failed writing to output: %w", err)
-				}
-			}
-
-			mode := "dry-run"
-			if response.GetApplied() {
-				mode = "apply"
-			}
-			printf("Mode:              %s\n", mode)
-			printf("Packs scanned:     %d\n", response.GetPacksScanned())
-			printf("Packs skipped:     %d (grace period)\n", response.GetPacksSkippedGrace())
-			printf("Packs retained:    %d\n", response.GetPacksRetained())
-			if response.GetApplied() {
-				printf("Deleted packs:     %d\n", len(response.GetDeletedPackKeys()))
-				printf("Deleted bytes:     %d\n", response.GetDeletedBytes())
-				for _, packKey := range response.GetDeletedPackKeys() {
-					printf("  %s\n", packKey)
-				}
-			} else {
-				printf("Candidate packs:   %d\n", len(response.GetCandidatePackKeys()))
-				printf("Reclaimable bytes: %d\n", response.GetReclaimableBytes())
-				for _, packKey := range response.GetCandidatePackKeys() {
-					printf("  %s\n", packKey)
-				}
-			}
-			return printErr
+			return writeGarbageCollectSummary(command.OutOrStdout(), response)
 		},
 	}
 	command.Flags().BoolVar(&apply, "apply", false, "Delete unreferenced packs instead of performing a dry run")
 	command.Flags().DurationVar(&gracePeriod, "grace-period", 15*time.Minute, "Minimum age of packs before reclamation")
 	return command
+}
+
+func writeGarbageCollectSummary(output io.Writer, response *pb.GarbageCollectVolumeResponse) error {
+	mode := "dry-run"
+	label := "Candidate packs"
+	bytesLabel := "Reclaimable bytes"
+	packKeys := response.GetCandidatePackKeys()
+	totalBytes := response.GetReclaimableBytes()
+	if response.GetApplied() {
+		mode = "apply"
+		label = "Deleted packs"
+		bytesLabel = "Deleted bytes"
+		packKeys = response.GetDeletedPackKeys()
+		totalBytes = response.GetDeletedBytes()
+	}
+	if _, err := fmt.Fprintf(output,
+		"Mode:              %s\nPacks scanned:     %d\nPacks skipped:     %d (grace period)\nPacks retained:    %d\n%-18s %d\n%-18s %d\n",
+		mode, response.GetPacksScanned(), response.GetPacksSkippedGrace(), response.GetPacksRetained(),
+		label+":", len(packKeys), bytesLabel+":", totalBytes,
+	); err != nil {
+		return fmt.Errorf("failed writing to output: %w", err)
+	}
+	for _, packKey := range packKeys {
+		if _, err := fmt.Fprintf(output, "  %s\n", packKey); err != nil {
+			return fmt.Errorf("failed writing to output: %w", err)
+		}
+	}
+	return nil
 }
 
 func newVolumesDeleteCommand(opts *options) *cobra.Command {
