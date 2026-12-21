@@ -322,7 +322,7 @@ type faultyPutBackend struct {
 }
 
 func (b *faultyPutBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (objectstore.ObjectVersion, error) {
-	if b.failPut.Load() && !strings.HasPrefix(key, "streams/") {
+	if b.failPut.Load() && (!strings.HasPrefix(key, "streams/") || strings.Contains(key, "/snapshots/")) {
 		return objectstore.ObjectVersion{}, errors.New("injected backend put failure")
 	}
 	return b.Backend.PutObject(ctx, volumeID, key, stream)
