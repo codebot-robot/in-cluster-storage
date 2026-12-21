@@ -230,6 +230,35 @@ func TestCompactDeleteGracePeriodFlag(t *testing.T) {
 	}
 }
 
+func TestVolumeIdleTimeoutFlag(t *testing.T) {
+	options := NewOptions()
+	flagSet := flag.NewFlagSet("test", flag.ContinueOnError)
+	options.AddFlags(flagSet)
+	idleFlag := flagSet.Lookup("volume-idle-timeout")
+	if idleFlag == nil {
+		t.Fatal("flag --volume-idle-timeout not registered")
+	}
+	if idleFlag.DefValue != "30m0s" {
+		t.Errorf("default value = %q, want 30m0s", idleFlag.DefValue)
+	}
+	if options.VolumeIdleTimeout != 30*time.Minute {
+		t.Errorf("options.VolumeIdleTimeout = %v, want 30m", options.VolumeIdleTimeout)
+	}
+
+	options.Backend = "memory://"
+	options.MetadataDir = "/tmp/meta"
+	options.WALDir = "/tmp/wal"
+	options.WALTarget = "localhost:50051"
+	options.VolumeIdleTimeout = 0
+	if err := options.Validate(); err != nil {
+		t.Fatalf("Validate with 0 timeout failed: %v", err)
+	}
+	options.VolumeIdleTimeout = -time.Second
+	if err := options.Validate(); err == nil || !strings.Contains(err.Error(), "volume-idle-timeout") {
+		t.Fatalf("Validate with negative timeout = %v, want volume-idle-timeout error", err)
+	}
+}
+
 func TestOptionsParseAndValidate(t *testing.T) {
 	options := NewOptions()
 	flagSet := flag.NewFlagSet("test", flag.ContinueOnError)

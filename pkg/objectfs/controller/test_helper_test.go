@@ -272,3 +272,13 @@ func (w *spanWatcher) waitForSpans(t *testing.T, name string, target int) []sdkt
 		}
 	}
 }
+
+func (s *Server) loadedVolume(volumeID string) (*Volume, bool) {
+	s.mu.RLock()
+	var volume *Volume
+	if state := s.volumes[volumeID]; state != nil && state.done == nil {
+		volume = state.volume
+	}
+	s.mu.RUnlock()
+	return volume, volume != nil
+}

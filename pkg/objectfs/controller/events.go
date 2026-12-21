@@ -60,6 +60,12 @@ func (eb *EventBroadcaster) Unsubscribe(volumeID string, ch chan *pb.WatchVolume
 	}
 }
 
+func (eb *EventBroadcaster) HasSubscribers(volumeID string) bool {
+	eb.mu.RLock()
+	defer eb.mu.RUnlock()
+	return len(eb.subscribers[volumeID]) > 0
+}
+
 func (eb *EventBroadcaster) Broadcast(volumeID string, event *pb.WatchVolumeResponse) {
 	eb.mu.RLock()
 	subs, ok := eb.subscribers[volumeID]
