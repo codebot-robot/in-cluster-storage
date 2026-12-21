@@ -51,6 +51,8 @@ spec:
 
 ---
 
+# Only add a PodDisruptionBudget if wal-buffer runs with more than 1 replica;
+# maxUnavailable: 0 on a single-replica workload blocks voluntary node drains.
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -122,16 +124,3 @@ spec:
         resources:
           requests:
             storage: 10Gi
-
----
-
-apiVersion: policy/v1
-kind: PodDisruptionBudget
-metadata:
-  name: wal-buffer-pdb
-  namespace: kube-objectfs-system
-spec:
-  maxUnavailable: 0
-  selector:
-    matchLabels:
-      app: wal-buffer
