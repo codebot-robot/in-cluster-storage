@@ -149,6 +149,22 @@ func TestGarbageCollectPacks(t *testing.T) {
 		t.Fatalf("deleted pack table cache entry still exists: err=%v", err)
 	}
 
+	// Explicit Now anchors the grace-period cutoff even when the store clock has advanced.
+	store.SetClock(fixedClock{now: baseTime.Add(time.Hour)})
+	anchoredResult, err := store.GarbageCollectPacks(ctx, GarbageCollectPacksOptions{
+		VolumeID:    volumeID,
+		LiveBlobs:   liveBlobs,
+		GracePeriod: 15 * time.Minute,
+		Now:         baseTime,
+		DryRun:      true,
+	})
+	if err != nil {
+		t.Fatalf("GarbageCollectPacks anchored Now failed: %v", err)
+	}
+	if anchoredResult.PacksSkippedGrace != 1 || len(anchoredResult.CandidatePackKeys) != 0 {
+		t.Fatalf("anchored result = %+v, want recent pack skipped by anchored cutoff", anchoredResult)
+	}
+
 	// Empty LiveBlobs with zero grace period reclaims all remaining packs of the volume.
 	reclaimAll, err := store.GarbageCollectPacks(ctx, GarbageCollectPacksOptions{
 		VolumeID:    volumeID,

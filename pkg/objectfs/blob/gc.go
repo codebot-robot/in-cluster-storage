@@ -53,7 +53,12 @@ type GarbageCollectPacksOptions struct {
 	VolumeID    string
 	LiveBlobs   map[[32]byte]struct{}
 	GracePeriod time.Duration
-	DryRun      bool
+	// Now anchors the grace-period cutoff (Now - GracePeriod). Callers that scan
+	// live metadata before calling GarbageCollectPacks should capture Now before
+	// scanning so packs sealed during the scan are never deleted. When zero, the
+	// store's clock is used.
+	Now    time.Time
+	DryRun bool
 }
 
 // GarbageCollectPacksResult summarizes a completed per-volume pack garbage collection pass.
@@ -124,7 +129,11 @@ func (s *Store) garbageCollectPacks(ctx context.Context, options GarbageCollectP
 		return comparePackRanges(left.packRange, right.packRange)
 	})
 
-	cutoffUnixNano := s.now().Add(-options.GracePeriod).UnixNano()
+	now := options.Now
+	if now.IsZero() {
+		now = s.now()
+	}
+	cutoffUnixNano := now.Add(-options.GracePeriod).UnixNano()
 	var result GarbageCollectPacksResult
 	for _, pack := range packs {
 		if err := ctx.Err(); err != nil {
