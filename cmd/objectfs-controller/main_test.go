@@ -20,7 +20,11 @@ import (
 	"crypto/x509"
 	"flag"
 	"io"
+	"math"
+	"os"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -309,6 +313,8 @@ func TestOptionsParseAndValidate(t *testing.T) {
 		{"invalid metadata index", func(o *Options) { o.MetadataIndex = "memory" }, "accepted values"},
 		{"invalid csi endpoint", func(o *Options) { o.CSIEndpoint = "http://invalid" }, "invalid endpoint"},
 		{"non-positive shutdown timeout", func(o *Options) { o.ShutdownTimeout = 0 }, "--shutdown-timeout"},
+		{"negative max local staging bytes", func(o *Options) { o.MaxLocalStagingBytes = -1 }, "--max-local-staging-bytes"},
+		{"negative local pack cache target bytes", func(o *Options) { o.LocalPackCacheTargetBytes = -1 }, "--local-pack-cache-target-bytes"},
 		{"negative compact interval", func(o *Options) { o.CompactInterval = -time.Second }, "--compact-interval"},
 		{"negative compact delete grace period", func(o *Options) { o.CompactDeleteGracePeriod = -time.Second }, "--compact-delete-grace-period"},
 		{"empty trust domain", func(o *Options) { o.TrustDomain = "" }, "--trust-domain"},
@@ -389,5 +395,85 @@ func TestCheckLeafExpiry(t *testing.T) {
 			NotAfter: now.Add(200 * 24 * time.Hour),
 		}
 		evaluateLeafExpiry(ctx, cert, now)
+	})
+}
+
+func TestCheckStagingDiskSpace(t *testing.T) {
+	tempDirectory := t.TempDir()
+	assertRefusal := func(t *testing.T, err error, wants ...string) {
+		t.Helper()
+		if err == nil {
+			t.Fatal("expected startup refusal, got nil")
+		}
+		errorMessage := err.Error()
+		for _, want := range wants {
+			if !strings.Contains(errorMessage, want) {
+				t.Errorf("expected error to mention %q, got: %s", want, errorMessage)
+			}
+		}
+	}
+
+	t.Run("succeeds when disk space is sufficient", func(t *testing.T) {
+		if err := checkStagingDiskSpace(tempDirectory, 1024, 1024, 1024); err != nil {
+			t.Fatalf("checkStagingDiskSpace failed unexpectedly: %v", err)
+		}
+	})
+
+	t.Run("skips check when both caps are disabled", func(t *testing.T) {
+		if err := checkStagingDiskSpace(tempDirectory, 0, 0, int64(1)<<60); err != nil {
+			t.Fatalf("expected check to be skipped when both caps are 0, got: %v", err)
+		}
+	})
+
+	t.Run("counts existing regular files toward available space", func(t *testing.T) {
+		existingDirectory := t.TempDir()
+		var statfs syscall.Statfs_t
+		if err := syscall.Statfs(existingDirectory, &statfs); err != nil {
+			t.Fatalf("statfs failed: %v", err)
+		}
+		freeBytes := uint64(statfs.Bavail) * uint64(statfs.Bsize)
+		const halfGiB, oneGiB = 512 * 1024 * 1024, 1024 * 1024 * 1024
+		if freeBytes > math.MaxInt64-oneGiB {
+			t.Skipf("free space %d too large for int64 cap test", freeBytes)
+		}
+		stagingCap := int64(freeBytes) + halfGiB
+		if err := checkStagingDiskSpace(existingDirectory, 0, stagingCap, 0); err == nil {
+			t.Fatal("expected refusal before existing files are present, got nil")
+		}
+
+		packDirectory := filepath.Join(existingDirectory, "volume-1", "staging")
+		packPath := filepath.Join(packDirectory, "pack-1")
+		if err := os.MkdirAll(packDirectory, 0755); err != nil {
+			t.Fatalf("MkdirAll failed: %v", err)
+		}
+		if err := os.WriteFile(packPath, nil, 0644); err != nil {
+			t.Fatalf("WriteFile failed: %v", err)
+		}
+		if err := os.Truncate(packPath, oneGiB); err != nil {
+			t.Fatalf("Truncate failed: %v", err)
+		}
+		if err := checkStagingDiskSpace(existingDirectory, 0, stagingCap, 0); err != nil {
+			t.Fatalf("expected check to pass once existing files are counted, got: %v", err)
+		}
+	})
+
+	t.Run("refuses to start when caps exceed free space", func(t *testing.T) {
+		hugeBytes := int64(1) << 60
+		err := checkStagingDiskSpace(tempDirectory, hugeBytes, hugeBytes, defaultDiskMarginBytes)
+		assertRefusal(t, err, "insufficient disk space", "required", "available", "--max-local-staging-bytes", "--local-pack-cache-target-bytes")
+	})
+
+	t.Run("refuses to start when required bytes overflow", func(t *testing.T) {
+		err := checkStagingDiskSpace(tempDirectory, math.MaxInt64, math.MaxInt64, defaultDiskMarginBytes)
+		assertRefusal(t, err, "insufficient disk space", "available", "--max-local-staging-bytes", "--local-pack-cache-target-bytes")
+	})
+
+	t.Run("startup refuses when caps exceed free space", func(t *testing.T) {
+		options := NewOptions()
+		options.MetadataDir = tempDirectory
+		options.MaxLocalStagingBytes = int64(1) << 60
+		options.LocalPackCacheTargetBytes = int64(1) << 60
+		_, err := startup(t.Context(), *options)
+		assertRefusal(t, err, "insufficient disk space", "--max-local-staging-bytes", "--local-pack-cache-target-bytes")
 	})
 }
