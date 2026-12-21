@@ -469,6 +469,14 @@ func NewServer(ctx context.Context, cfg ServerConfig) (server *Server, err error
 		return nil, fmt.Errorf("failed to load stream coverage: %w", err)
 	}
 
+	if minCoveredPosition > 0 {
+		for _, segment := range listedSegments {
+			if segment.lastPosition <= minCoveredPosition {
+				streamStore.TrackCoveredSegment(segment.key)
+			}
+		}
+	}
+
 	segmentsDirectory := filepath.Join(dataDirectory, "segments")
 	if err := deleteCoveredLocalSegments(segmentsDirectory, minCoveredPosition); err != nil {
 		return nil, err

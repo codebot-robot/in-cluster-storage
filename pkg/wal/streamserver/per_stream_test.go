@@ -1218,9 +1218,10 @@ func TestStartup_10kSegments(t *testing.T) {
 	}
 
 	// 3. Narrowed startup: reading only 10 uncovered segments
+	retainedBackend := &retentionBackend{Backend: backend}
 	startNarrowed := time.Now()
 	srvNarrowed := runServer(t, ctx, ServerConfig{
-		Backend:       backend,
+		Backend:       retainedBackend,
 		DataDir:       dataDir,
 		FlushInterval: 10 * time.Second,
 	})
@@ -1237,7 +1238,7 @@ func TestStartup_10kSegments(t *testing.T) {
 	if os.Getenv("OBJECTFS_BENCH") != "" {
 		startFull := time.Now()
 		_ = runServer(t, ctx, ServerConfig{
-			Backend:       backend,
+			Backend:       retainedBackend,
 			DataDir:       t.TempDir(), // fresh dir = no coverage.json
 			FlushInterval: 10 * time.Second,
 		})
@@ -1286,10 +1287,11 @@ func BenchmarkStartup_10kSegments(b *testing.B) {
 		b.Fatalf("failed to write coverage.json: %v", err)
 	}
 
+	retainedBackend := &retentionBackend{Backend: backend}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_, stop := startServer(b, ctx, ServerConfig{
-			Backend:       backend,
+			Backend:       retainedBackend,
 			DataDir:       dataDir,
 			FlushInterval: 10 * time.Second,
 		})

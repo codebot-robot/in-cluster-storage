@@ -525,9 +525,10 @@ type StreamStore struct {
 	listingsMu sync.Mutex
 	// listings holds the remote listing of every stream listed successfully
 	// in this process, by stream ID. Entries are never removed.
-	listings    map[string]*remoteListing
-	coverageMu  sync.Mutex
-	segmentReqs map[string]map[string]uint64 // segPath -> streamID string -> maxSeq
+	listings        map[string]*remoteListing
+	coverageMu      sync.Mutex
+	segmentReqs     map[string]map[string]uint64 // segPath -> streamID string -> maxSeq
+	coveredSegments map[string]struct{}          // segment paths already covered by coverage.json
 
 	localStore *wal.LogSegmentStore
 	evictHook  func(context.Context)
@@ -564,14 +565,15 @@ func NewStreamStore(dataDir string, backend objectstore.Backend, sealInterval ti
 		sealBytes = DefaultStreamSealBytes
 	}
 	return &StreamStore{
-		dataDir:      dataDir,
-		backend:      backend,
-		sealInterval: sealInterval,
-		sealBytes:    sealBytes,
-		streams:      make(map[string]*streamWriter),
-		listings:     make(map[string]*remoteListing),
-		writeNotify:  make(chan struct{}, 1),
-		segmentReqs:  make(map[string]map[string]uint64),
+		dataDir:         dataDir,
+		backend:         backend,
+		sealInterval:    sealInterval,
+		sealBytes:       sealBytes,
+		streams:         make(map[string]*streamWriter),
+		listings:        make(map[string]*remoteListing),
+		writeNotify:     make(chan struct{}, 1),
+		segmentReqs:     make(map[string]map[string]uint64),
+		coveredSegments: make(map[string]struct{}),
 	}
 }
 
@@ -926,6 +928,10 @@ func (s *StreamStore) TrackSegmentCoverage(segPath string, records []*wal.LogRec
 	s.coverageMu.Lock()
 	defer s.coverageMu.Unlock()
 
+	if _, covered := s.coveredSegments[segPath]; covered {
+		return
+	}
+
 	reqs := make(map[string]uint64)
 	for _, rec := range records {
 		sid := rec.StreamID.String()
@@ -936,6 +942,16 @@ func (s *StreamStore) TrackSegmentCoverage(segPath string, records []*wal.LogRec
 	s.segmentReqs[segPath] = reqs
 }
 
+// TrackCoveredSegment registers an aggregated segment already covered by sealed
+// per-stream files so checkSegmentGC deletes it.
+func (s *StreamStore) TrackCoveredSegment(segmentPath string) {
+	s.coverageMu.Lock()
+	defer s.coverageMu.Unlock()
+
+	delete(s.segmentReqs, segmentPath)
+	s.coveredSegments[segmentPath] = struct{}{}
+}
+
 // CheckSegmentGC deletes aggregated segments from object storage once all streams
 // in the segment have sealed and uploaded files past their respective sequences in that segment.
 func (s *StreamStore) CheckSegmentGC(ctx context.Context) ([]string, error) {
@@ -943,13 +959,43 @@ func (s *StreamStore) CheckSegmentGC(ctx context.Context) ([]string, error) {
 	return deleted, err
 }
 
+func (s *StreamStore) deleteAggregatedSegment(ctx context.Context, segmentPath string) error {
+	log := scoped.Log(ctx)
+
+	s.mu.RLock()
+	localStore := s.localStore
+	s.mu.RUnlock()
+	if localStore != nil {
+		if err := localStore.DeleteSegment(filepath.Base(segmentPath)); err != nil {
+			log.Error(err, "failed to delete local aggregated segment", "segment", segmentPath)
+			return err
+		}
+	}
+	if s.backend != nil {
+		if err := s.backend.DeleteObject(ctx, "", segmentPath); err != nil {
+			log.Error(err, "failed to delete covered aggregated segment", "segment", segmentPath)
+			return err
+		}
+	}
+	log.Info("deleted aggregated WAL segment covered by per-stream files", "segment", segmentPath)
+	return nil
+}
+
 func (s *StreamStore) checkSegmentGC(ctx context.Context) (int, []string, error) {
 	s.coverageMu.Lock()
 	defer s.coverageMu.Unlock()
 
-	checked := len(s.segmentReqs)
+	checked := len(s.segmentReqs) + len(s.coveredSegments)
 	var deleted []string
 	var errs []error
+	for segmentPath := range s.coveredSegments {
+		if err := s.deleteAggregatedSegment(ctx, segmentPath); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		delete(s.coveredSegments, segmentPath)
+		deleted = append(deleted, segmentPath)
+	}
 	for segPath, reqs := range s.segmentReqs {
 		allCovered := true
 		for sid, maxSeq := range reqs {
@@ -972,26 +1018,12 @@ func (s *StreamStore) checkSegmentGC(ctx context.Context) (int, []string, error)
 			}
 		}
 		if allCovered && len(reqs) > 0 {
-			s.mu.RLock()
-			localStore := s.localStore
-			s.mu.RUnlock()
-			if localStore != nil {
-				if err := localStore.DeleteSegment(filepath.Base(segPath)); err != nil {
-					scoped.Log(ctx).Error(err, "failed to delete local aggregated segment", "segment", segPath)
-					errs = append(errs, err)
-					continue
-				}
-			}
-			if s.backend != nil {
-				if err := s.backend.DeleteObject(ctx, "", segPath); err != nil {
-					klog.Warningf("Failed to delete covered aggregated segment %s: %v", segPath, err)
-					errs = append(errs, err)
-					continue
-				}
+			if err := s.deleteAggregatedSegment(ctx, segPath); err != nil {
+				errs = append(errs, err)
+				continue
 			}
 			delete(s.segmentReqs, segPath)
 			deleted = append(deleted, segPath)
-			klog.Infof("Deleted aggregated WAL segment %s covered by per-stream files", segPath)
 		}
 	}
 	return checked, deleted, errors.Join(errs...)
