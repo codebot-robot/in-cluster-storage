@@ -318,3 +318,94 @@ func TestGarbageCollectVolume_CutoffAnchoredBeforeScan(t *testing.T) {
 		t.Fatalf("concurrent file unreadable after GC: err=%v errno=%d", err, readResponse.GetError())
 	}
 }
+
+func TestGarbageCollectVolume_RewritesCompactedPartiallyDeadPack(t *testing.T) {
+	ctx := t.Context()
+	backend := NewMemoryBackend()
+	clock := &testClock{now: time.Date(2026, 12, 21, 18, 0, 0, 0, time.UTC), step: time.Second}
+	server := NewTestServer(t, backend,
+		WithServerClock(clock),
+		WithServerCompactInterval(0),
+		WithServerCompactDeleteGracePeriod(0),
+	)
+
+	const volumeID = "vol-gc-rewrite-rpc"
+	volume, err := server.getOrCreateVolume(ctx, volumeID)
+	if err != nil {
+		t.Fatalf("getOrCreateVolume(%s) failed: %v", volumeID, err)
+	}
+
+	makePayload := func(seed byte) []byte {
+		payload := make([]byte, 8192)
+		for i := range payload {
+			payload[i] = byte((int(seed)*31 + i*17 + (i >> 3)) & 0xff)
+		}
+		return payload
+	}
+
+	var keepData []byte
+	var keepInode uint64
+	for i := range 5 {
+		data := makePayload(byte(i + 1))
+		path := "/file-" + string(rune('a'+i)) + ".bin"
+		inodeID := writeAndSyncFileForGCTest(t, ctx, server, volume, volumeID, path, data)
+		if i == 0 {
+			keepData = data
+			keepInode = inodeID
+		}
+	}
+
+	compactResponse, err := server.CompactPacks(ctx, &pb.CompactPacksRequest{
+		VolumeId:          volumeID,
+		MaxInputPackBytes: 256 * 1024,
+		TargetPackBytes:   1024 * 1024,
+	})
+	if err != nil || compactResponse.GetOutputPackKey() == "" {
+		t.Fatalf("CompactPacks failed: response=%+v err=%v", compactResponse, err)
+	}
+	compactedKey := compactResponse.GetOutputPackKey()
+
+	// Unlink 4 of the 5 files (~80% dead) and advance past the 15-minute grace period.
+	for i := 1; i < 5; i++ {
+		path := "/file-" + string(rune('a'+i)) + ".bin"
+		if unlinkResponse, err := testUnlink(ctx, server, volumeID, path); err != nil || unlinkResponse.GetError() != 0 {
+			t.Fatalf("Unlink(%s) failed: err=%v errno=%d", path, err, unlinkResponse.GetError())
+		}
+	}
+	clock.mu.Lock()
+	clock.now = clock.now.Add(20 * time.Minute)
+	clock.mu.Unlock()
+
+	dryResponse, err := server.GarbageCollectVolume(ctx, &pb.GarbageCollectVolumeRequest{VolumeId: volumeID})
+	if err != nil {
+		t.Fatalf("GarbageCollectVolume dry-run failed: %v", err)
+	}
+	if dryResponse.GetRewrittenPacks() != 1 || dryResponse.GetReclaimableBytes() <= 0 {
+		t.Fatalf("dry-run response = rewritten:%d reclaimable:%d, want 1 / >0",
+			dryResponse.GetRewrittenPacks(), dryResponse.GetReclaimableBytes())
+	}
+
+	applyResponse, err := server.GarbageCollectVolume(ctx, &pb.GarbageCollectVolumeRequest{
+		VolumeId: volumeID,
+		Apply:    true,
+	})
+	if err != nil {
+		t.Fatalf("GarbageCollectVolume apply failed: %v", err)
+	}
+	if applyResponse.GetRewrittenPacks() != 1 || !slices.Equal(applyResponse.GetDeletedPackKeys(), []string{compactedKey}) {
+		t.Fatalf("apply response = rewritten:%d deleted:%v, want 1 / [%s]",
+			applyResponse.GetRewrittenPacks(), applyResponse.GetDeletedPackKeys(), compactedKey)
+	}
+	if applyResponse.GetDeletedBytes() != dryResponse.GetReclaimableBytes() {
+		t.Fatalf("apply deleted bytes = %d, want %d", applyResponse.GetDeletedBytes(), dryResponse.GetReclaimableBytes())
+	}
+
+	packsAfter := listVolumePackKeysForTest(t, ctx, backend, volumeID)
+	if len(packsAfter) != 1 || packsAfter[0] == compactedKey {
+		t.Fatalf("packs after rewrite = %v, want 1 fresh pack replacing %s", packsAfter, compactedKey)
+	}
+	readResponse, err := server.ReadFile(ctx, &pb.ReadFileRequest{VolumeId: volumeID, Inode: keepInode, Size: int64(len(keepData))})
+	if err != nil || readResponse.GetError() != 0 || !bytes.Equal(readResponse.GetData(), keepData) {
+		t.Fatalf("ReadFile(/file-a.bin) after rewrite failed: err=%v errno=%d len=%d", err, readResponse.GetError(), len(readResponse.GetData()))
+	}
+}

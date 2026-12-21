@@ -6872,8 +6872,10 @@ type GarbageCollectVolumeResponse struct {
 	DeletedPackKeys   []string               `protobuf:"bytes,6,rep,name=deleted_pack_keys,json=deletedPackKeys,proto3" json:"deleted_pack_keys,omitempty"`
 	ReclaimableBytes  int64                  `protobuf:"varint,7,opt,name=reclaimable_bytes,json=reclaimableBytes,proto3" json:"reclaimable_bytes,omitempty"`
 	DeletedBytes      int64                  `protobuf:"varint,8,opt,name=deleted_bytes,json=deletedBytes,proto3" json:"deleted_bytes,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Number of partially-dead packs rewritten (or eligible for rewrite in dry-run).
+	RewrittenPacks int64 `protobuf:"varint,9,opt,name=rewritten_packs,json=rewrittenPacks,proto3" json:"rewritten_packs,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *GarbageCollectVolumeResponse) Reset() {
@@ -6958,6 +6960,13 @@ func (x *GarbageCollectVolumeResponse) GetReclaimableBytes() int64 {
 func (x *GarbageCollectVolumeResponse) GetDeletedBytes() int64 {
 	if x != nil {
 		return x.DeletedBytes
+	}
+	return 0
+}
+
+func (x *GarbageCollectVolumeResponse) GetRewrittenPacks() int64 {
+	if x != nil {
+		return x.RewrittenPacks
 	}
 	return 0
 }
@@ -7494,7 +7503,7 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x14\n" +
 	"\x05apply\x18\x02 \x01(\bR\x05apply\x125\n" +
 	"\x14grace_period_seconds\x18\x03 \x01(\x03H\x00R\x12gracePeriodSeconds\x88\x01\x01B\x17\n" +
-	"\x15_grace_period_seconds\"\xe2\x02\n" +
+	"\x15_grace_period_seconds\"\x8b\x03\n" +
 	"\x1cGarbageCollectVolumeResponse\x12\x18\n" +
 	"\aapplied\x18\x01 \x01(\bR\aapplied\x12#\n" +
 	"\rpacks_scanned\x18\x02 \x01(\x03R\fpacksScanned\x12.\n" +
@@ -7503,7 +7512,8 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x13candidate_pack_keys\x18\x05 \x03(\tR\x11candidatePackKeys\x12*\n" +
 	"\x11deleted_pack_keys\x18\x06 \x03(\tR\x0fdeletedPackKeys\x12+\n" +
 	"\x11reclaimable_bytes\x18\a \x01(\x03R\x10reclaimableBytes\x12#\n" +
-	"\rdeleted_bytes\x18\b \x01(\x03R\fdeletedBytes*T\n" +
+	"\rdeleted_bytes\x18\b \x01(\x03R\fdeletedBytes\x12'\n" +
+	"\x0frewritten_packs\x18\t \x01(\x03R\x0erewrittenPacks*T\n" +
 	"\x0fConsistencyMode\x12 \n" +
 	"\x1cCONSISTENCY_MODE_UNSPECIFIED\x10\x00\x12\f\n" +
 	"\bSTANDARD\x10\x01\x12\x11\n" +

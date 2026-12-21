@@ -897,6 +897,8 @@ message GarbageCollectVolumeResponse {
   repeated string deleted_pack_keys = 6;
   int64 reclaimable_bytes = 7;
   int64 deleted_bytes = 8;
+  // Number of partially-dead packs rewritten (or eligible for rewrite in dry-run).
+  int64 rewritten_packs = 9;
 }
 
 
