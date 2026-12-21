@@ -6377,14 +6377,6 @@ func (v *Volume) flushToBackendLocked(ctx context.Context) error {
 			}
 			v.snapshotPointers = append(v.snapshotPointers, ptr)
 		}
-
-		volKey := fmt.Sprintf("volumes/%s/stream.id", v.volumeID)
-		streamObj := blob.NewByteStreamFromBytes([]byte(v.streamID.String()))
-		if _, err := v.backend.PutObject(ctx, "", volKey, streamObj); err != nil {
-			errutil.CloseAndLog(streamObj, "stream id object")
-			return fmt.Errorf("failed to save volume marker: %w", err)
-		}
-		errutil.CloseAndLog(streamObj, "stream id object")
 	}
 
 	return nil

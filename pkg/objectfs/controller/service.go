@@ -638,7 +638,7 @@ func (s *Server) walClientOptions() []walclient.Option {
 	return options
 }
 
-func (s *Server) openStreamForVolume(ctx context.Context, volumeID string, dir string) (stream walclient.Stream, err error) {
+func (s *Server) openStreamForVolume(ctx context.Context, volumeID string, streamID uuid.UUID, directory string) (stream walclient.Stream, err error) {
 	_, span := scoped.StartSpan(ctx, spanVolumeOpenStream)
 	defer func() {
 		if err == nil && stream != nil {
@@ -650,28 +650,50 @@ func (s *Server) openStreamForVolume(ctx context.Context, volumeID string, dir s
 	if s.wal.streamFactory != nil {
 		return s.wal.streamFactory(volumeID)
 	}
+	if streamID == uuid.Nil {
+		return nil, fmt.Errorf("missing stream_id for volume %s", volumeID)
+	}
 	if s.wal.dirErr != nil {
 		return nil, fmt.Errorf("failed to initialize WAL directory: %w", s.wal.dirErr)
 	}
-	if dir == "" {
-		dir = s.wal.dir
+	if directory == "" {
+		directory = s.wal.dir
 	}
 	if s.wal.err != nil {
 		return nil, fmt.Errorf("failed to connect to WAL buffer: %w", s.wal.err)
 	}
-	streamID := StreamIDForVolume(volumeID)
-	return walclient.Open(context.Background(), dir, streamID, s.wal.target, s.walClientOptions()...)
+	return walclient.Open(context.Background(), directory, streamID, s.wal.target, s.walClientOptions()...)
+}
+
+func parseVolumeStreamID(volumeID string, volumeInfo *pb.VolumeInfo) (uuid.UUID, error) {
+	rawStreamID := volumeInfo.GetStreamId()
+	if rawStreamID == "" {
+		return uuid.Nil, fmt.Errorf("missing stream_id for volume %s", volumeID)
+	}
+	streamID, err := uuid.Parse(rawStreamID)
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("invalid stream_id %q for volume %s: %w", rawStreamID, volumeID, err)
+	}
+	if streamID == uuid.Nil {
+		return uuid.Nil, fmt.Errorf("invalid nil stream_id for volume %s", volumeID)
+	}
+	return streamID, nil
 }
 
 func (s *Server) createVolumeInstanceLocked(ctx context.Context, volumeID string, volumeInfo *pb.VolumeInfo) (*Volume, error) {
+	streamID, err := parseVolumeStreamID(volumeID, volumeInfo)
+	if err != nil {
+		return nil, err
+	}
 	var volumeOptions []VolumeOption
-	stream, err := s.openStreamForVolume(ctx, volumeID, s.wal.dir)
+	stream, err := s.openStreamForVolume(ctx, volumeID, streamID, s.wal.dir)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open stream for volume %s: %w", volumeID, err)
 	}
 	if stream != nil {
 		volumeOptions = append(volumeOptions, WithStream(stream))
 	}
+	volumeOptions = append(volumeOptions, WithStreamID(streamID))
 	volumeOptions = append(volumeOptions, WithWalDurability(waldurability.FromLevel(s.wal.defaultDurability)))
 	volumeOptions = append(volumeOptions, WithMetadataDurability(s.metadata.defaultDurability))
 	volumeOptions = append(volumeOptions, WithBlobDurability(s.defaultBlobDurability))
@@ -2029,17 +2051,17 @@ func (s *Server) findVolume(ctx context.Context, volumeID string) (*Volume, erro
 		}
 		return s.getOrCreateVolume(ctx, volumeID)
 	}
-	found := false
-	for _, err := range s.backend.ListObjects(ctx, "", fmt.Sprintf("volumes/%s/", volumeID)) {
-		if err != nil {
-			return nil, status.Errorf(codes.Internal, "failed to check volume in backend: %v", err)
+	metaController, err := s.getMetaController(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := metaController.GetVolume(ctx, &pb.GetVolumeRequest{VolumeId: volumeID}); err != nil {
+		if status.Code(err) == codes.NotFound {
+			return nil, status.Errorf(codes.NotFound, "volume %s not found", volumeID)
 		}
-		found = true
+		return nil, err
 	}
-	if found {
-		return s.getOrCreateVolume(ctx, volumeID)
-	}
-	return nil, status.Errorf(codes.NotFound, "volume %s not found", volumeID)
+	return s.getOrCreateVolume(ctx, volumeID)
 }
 
 func (s *Server) DeleteSnapshot(ctx context.Context, request *pb.DeleteSnapshotRequest) (*pb.DeleteSnapshotResponse, error) {
@@ -2108,17 +2130,44 @@ func (s *Server) readVolumeInfoForOpen(ctx context.Context, volumeID string) (in
 	if err != nil {
 		return nil, err
 	}
-	return metaController.UpdateVolume(ctx, volumeID, func(volumeInfo *pb.VolumeInfo) (bool, error) {
-		deleted := volumeInfo.GetDeletedAt() != nil
-		span.SetAttributes(attribute.Bool(attributeOpenCatalogueDeleted, deleted))
-		if deleted {
-			return false, status.Errorf(codes.NotFound, "volume %s has been deleted", volumeID)
-		}
-		if err := validateVolumeInfo(volumeInfo); err != nil {
-			return false, fmt.Errorf("invalid volume catalogue info for %s: %w", volumeID, err)
-		}
-		return false, nil
+	getResponse, err := metaController.GetVolume(ctx, &pb.GetVolumeRequest{
+		VolumeId:       volumeID,
+		IncludeDeleted: true,
 	})
+	if err != nil {
+		if status.Code(err) != codes.NotFound {
+			return nil, err
+		}
+		createResponse, createErr := metaController.CreateVolume(ctx, &pb.CreateVolumeRequest{
+			VolumeId: volumeID,
+			StreamId: StreamIDForVolume(volumeID).String(),
+		})
+		if createErr == nil {
+			span.SetAttributes(attribute.Bool(attributeOpenCatalogueDeleted, false))
+			return createResponse.GetVolume(), nil
+		}
+		if status.Code(createErr) != codes.AlreadyExists && status.Code(createErr) != codes.FailedPrecondition {
+			return nil, createErr
+		}
+		getResponse, err = metaController.GetVolume(ctx, &pb.GetVolumeRequest{
+			VolumeId:       volumeID,
+			IncludeDeleted: true,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	volumeInfo := getResponse.GetVolume()
+	deleted := volumeInfo.GetDeletedAt() != nil
+	span.SetAttributes(attribute.Bool(attributeOpenCatalogueDeleted, deleted))
+	if deleted {
+		return nil, status.Errorf(codes.NotFound, "volume %s has been deleted", volumeID)
+	}
+	if err := validateVolumeInfo(volumeInfo); err != nil {
+		return nil, fmt.Errorf("invalid volume catalogue info for %s: %w", volumeID, err)
+	}
+	return volumeInfo, nil
 }
 
 func (v *Volume) updateVolumeInfoSetting(ctx context.Context, mutate func(*pb.VolumeInfo) bool, applyLocked func()) error {
@@ -2384,7 +2433,7 @@ func (s *Server) RepairVolume(ctx context.Context, req *pb.RepairVolumeRequest) 
 		oldPath = movedPath
 	}
 
-	newStream, err := s.openStreamForVolume(ctx, volumeID, s.wal.dir)
+	newStream, err := s.openStreamForVolume(ctx, volumeID, vol.StreamID(), s.wal.dir)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to reopen stream for volume %s: %v", volumeID, err)
 	}
