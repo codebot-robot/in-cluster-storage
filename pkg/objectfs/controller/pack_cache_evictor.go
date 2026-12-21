@@ -77,12 +77,7 @@ func (s *Server) collectEvictablePackCandidates(ctx context.Context) []evictable
 		return nil
 	}
 
-	s.mu.RLock()
-	volumes := make([]*Volume, 0, len(s.volumes))
-	for _, volume := range s.volumes {
-		volumes = append(volumes, volume)
-	}
-	s.mu.RUnlock()
+	volumes := s.loadedVolumes()
 
 	var candidates []evictablePackCandidate
 	for _, volume := range volumes {
