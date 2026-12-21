@@ -161,181 +161,148 @@ func TestCreateVolumeFromSnapshot(t *testing.T) {
 	}
 }
 
+type snapshotCloneFileFixture struct {
+	path    string
+	payload []byte
+}
+
+func seedLegacyContentSHAInode(t *testing.T, server *Server, volumeID, name string, payload []byte) {
+	t.Helper()
+	ctx := t.Context()
+	volume, err := server.GetVolume(volumeID)
+	if err != nil {
+		t.Fatalf("GetVolume(%s): %v", volumeID, err)
+	}
+	digest := sha256.Sum256(payload)
+	if err := server.blobStore.PutBlobs(ctx, volumeID, server.blobStore.Now(), map[[32]byte]blob.ByteStream{
+		digest: blob.NewByteStreamFromBytes(payload),
+	}); err != nil {
+		t.Fatalf("PutBlobs: %v", err)
+	}
+
+	volume.mu.Lock()
+	defer volume.mu.Unlock()
+	transaction := volume.beginTxLocked("seed-legacy-inode")
+	if _, _, err := volume.getDirEntrySQLiteLocked(ctx, transaction, 1, name); err != nil {
+		t.Fatalf("getDirEntrySQLiteLocked(%s): %v", name, err)
+	}
+	inodeID := volume.allocInode(transaction)
+	if _, err := transaction.Insert(ctx, &pb.Inode{
+		Ino: proto.Uint64(inodeID), Mode: 0644 | syscall.S_IFREG, Size: int64(len(payload)),
+		ChunkSize: 64 * 1024, ContentSha256: digest[:], Nlink: 1,
+	}); err != nil {
+		t.Fatalf("insert legacy inode: %v", err)
+	}
+	if _, err := transaction.Insert(ctx, &pb.DirEntry{ParentIno: proto.Uint64(1), Name: proto.String(name), Ino: inodeID}); err != nil {
+		t.Fatalf("insert legacy dirent: %v", err)
+	}
+	if _, err := volume.commitTxLocked(ctx, transaction); err != nil {
+		t.Fatalf("commit legacy inode: %v", err)
+	}
+}
+
+func verifyClonedVolumeReadable(t *testing.T, server *Server, volumeID string, files []snapshotCloneFileFixture, wantFileChunks int64, stage string) {
+	t.Helper()
+	ctx := t.Context()
+	for _, file := range files {
+		readResponse, err := testReadFile(ctx, server, volumeID, file.path, 0, int64(len(file.payload))+1024)
+		if err != nil || readResponse.GetError() != 0 || !bytes.Equal(readResponse.GetData(), file.payload) {
+			t.Fatalf("%s: ReadFile(%s) failed: err=%v code=%d len=%d want=%d", stage, file.path, err, readResponse.GetError(), len(readResponse.GetData()), len(file.payload))
+		}
+		if len(file.payload) <= 4096 {
+			continue
+		}
+		attributeResponse, err := testGetAttr(ctx, server, volumeID, file.path)
+		if err != nil || attributeResponse.GetError() != 0 {
+			t.Fatalf("%s: GetAttr(%s): err=%v code=%d", stage, file.path, err, attributeResponse.GetError())
+		}
+		manifest, err := server.GetManifest(ctx, &pb.GetManifestRequest{VolumeId: volumeID, Inode: attributeResponse.GetAttr().GetInode().GetIno()})
+		if err != nil || len(manifest.GetChunkSha256()) == 0 {
+			t.Fatalf("%s: GetManifest(%s): err=%v chunks=%d", stage, file.path, err, len(manifest.GetChunkSha256()))
+		}
+		for i, chunkSHA := range manifest.GetChunkSha256() {
+			packTime := manifest.GetChunkPackTimeUnixNano()[i]
+			if packTime <= 0 {
+				t.Fatalf("%s: GetManifest(%s) chunk %d missing pack time", stage, file.path, i)
+			}
+			if err := server.GetBlob(&pb.GetBlobRequest{VolumeId: volumeID, Sha256: chunkSHA, PackTimeUnixNano: packTime}, &testGetBlobServer{ctx: ctx}); err != nil {
+				t.Fatalf("%s: GetBlob(%s, chunk %d): %v", stage, file.path, i, err)
+			}
+		}
+	}
+	volume, err := server.GetVolume(volumeID)
+	if err != nil {
+		t.Fatalf("%s: GetVolume(%s): %v", stage, volumeID, err)
+	}
+	if got := volume.Stats().Stats.GetFileChunks(); got != wantFileChunks {
+		t.Fatalf("%s: VolumeStats.FileChunks = %d, want %d", stage, got, wantFileChunks)
+	}
+}
+
 func TestCreateVolumeFromSnapshot_IndependentPackPrefix(t *testing.T) {
 	ctx := t.Context()
 	backend := NewMemoryBackend()
 	server1 := NewTestServer(t, backend, WithServerMetadataDir(t.TempDir()))
+	const volumeA, volumeB = "volume-a-independent", "volume-b-independent"
 
-	const (
-		volumeA = "volume-a-independent"
-		volumeB = "volume-b-independent"
-	)
-
-	inlinePayload := []byte("inline file payload")
-	singleChunkPayload := makeIncompressiblePayload(16*1024, 101)
-	multiChunkPayload := makeIncompressiblePayload(192*1024, 202)
 	repeatedChunk := makeIncompressiblePayload(64*1024, 303)
-	duplicateChunksPayload := append(append([]byte(nil), repeatedChunk...), repeatedChunk...)
-	legacyPayload := makeIncompressiblePayload(12*1024, 404)
-
-	files := []struct {
-		path    string
-		payload []byte
-	}{
-		{path: "/inline.txt", payload: inlinePayload},
-		{path: "/single-chunk.bin", payload: singleChunkPayload},
-		{path: "/multi-chunk.bin", payload: multiChunkPayload},
-		{path: "/duplicate-chunks.bin", payload: duplicateChunksPayload},
+	files := []snapshotCloneFileFixture{
+		{path: "/inline.txt", payload: []byte("inline file payload")},
+		{path: "/single-chunk.bin", payload: makeIncompressiblePayload(16*1024, 101)},
+		{path: "/multi-chunk.bin", payload: makeIncompressiblePayload(192*1024, 202)},
+		{path: "/duplicate-chunks.bin", payload: append(append([]byte(nil), repeatedChunk...), repeatedChunk...)},
 	}
-
 	for _, file := range files {
-		response, err := testCreateFile(ctx, server1, volumeA, file.path, 0644, file.payload, 0, 0)
-		if err != nil || response.GetError() != 0 {
-			t.Fatalf("testCreateFile(%s) on volume A failed: err=%v code=%d", file.path, err, response.GetError())
+		if response, err := testCreateFile(ctx, server1, volumeA, file.path, 0644, file.payload, 0, 0); err != nil || response.GetError() != 0 {
+			t.Fatalf("testCreateFile(%s): err=%v code=%d", file.path, err, response.GetError())
 		}
 	}
-
-	// Seed a legacy single-blob inode (no FileChunk rows, only Inode.ContentSha256)
-	// backed by a pack under packs/<volumeA>/ to verify legacy references are also copied.
-	volumeAInstance, err := server1.GetVolume(volumeA)
-	if err != nil {
-		t.Fatalf("GetVolume(%s) failed: %v", volumeA, err)
-	}
-	legacyDigest := sha256.Sum256(legacyPayload)
-	if err := server1.blobStore.PutBlobs(ctx, volumeA, server1.blobStore.Now(), map[[32]byte]blob.ByteStream{
-		legacyDigest: blob.NewByteStreamFromBytes(legacyPayload),
-	}); err != nil {
-		t.Fatalf("PutBlobs for legacy inode failed: %v", err)
-	}
-	func() {
-		volumeAInstance.mu.Lock()
-		defer volumeAInstance.mu.Unlock()
-		transaction := volumeAInstance.beginTxLocked("seed-legacy-inode")
-		if _, _, err := volumeAInstance.getDirEntrySQLiteLocked(ctx, transaction, 1, "legacy.bin"); err != nil {
-			t.Fatalf("getDirEntrySQLiteLocked for legacy.bin failed: %v", err)
-		}
-		legacyInodeID := volumeAInstance.allocInode(transaction)
-		if _, err := transaction.Insert(ctx, &pb.Inode{
-			Ino:           proto.Uint64(legacyInodeID),
-			Mode:          0644 | syscall.S_IFREG,
-			Size:          int64(len(legacyPayload)),
-			ChunkSize:     64 * 1024,
-			ContentSha256: legacyDigest[:],
-			Nlink:         1,
-		}); err != nil {
-			t.Fatalf("insert legacy inode failed: %v", err)
-		}
-		if _, err := transaction.Insert(ctx, &pb.DirEntry{
-			ParentIno: proto.Uint64(1),
-			Name:      proto.String("legacy.bin"),
-			Ino:       legacyInodeID,
-		}); err != nil {
-			t.Fatalf("insert legacy dirent failed: %v", err)
-		}
-		if _, err := volumeAInstance.commitTxLocked(ctx, transaction); err != nil {
-			t.Fatalf("commit legacy inode failed: %v", err)
-		}
-	}()
-
-	files = append(files, struct {
-		path    string
-		payload []byte
-	}{path: "/legacy.bin", payload: legacyPayload})
+	legacyPayload := makeIncompressiblePayload(12*1024, 404)
+	seedLegacyContentSHAInode(t, server1, volumeA, "legacy.bin", legacyPayload)
+	files = append(files, snapshotCloneFileFixture{path: "/legacy.bin", payload: legacyPayload})
 
 	snapshotResponse, err := server1.CreateSnapshot(ctx, &pb.CreateSnapshotRequest{VolumeId: volumeA})
 	if err != nil {
-		t.Fatalf("CreateSnapshot on volume A failed: %v", err)
+		t.Fatalf("CreateSnapshot(%s): %v", volumeA, err)
 	}
-	snapshotName := snapshotResponse.GetSnapshotName()
-
-	if count := countVolumePacksInBackend(t, ctx, backend, volumeA); count == 0 {
-		t.Fatalf("expected source volume %s to have packs in backend before clone", volumeA)
+	if err := server1.CreateVolumeFromSnapshot(ctx, volumeB, volumeA, snapshotResponse.GetSnapshotName()); err != nil {
+		t.Fatalf("CreateVolumeFromSnapshot: %v", err)
 	}
-	if count := countVolumePacksInBackend(t, ctx, backend, volumeB); count != 0 {
-		t.Fatalf("expected cloned volume %s to have 0 packs before clone, got %d", volumeB, count)
+	if countVolumePacksInBackend(t, ctx, backend, volumeB) == 0 {
+		t.Fatalf("expected cloned volume %s to have packs under its own prefix", volumeB)
 	}
 
-	if err := server1.CreateVolumeFromSnapshot(ctx, volumeB, volumeA, snapshotName); err != nil {
-		t.Fatalf("CreateVolumeFromSnapshot failed: %v", err)
+	volumeBInstance, err := server1.GetVolume(volumeB)
+	if err != nil {
+		t.Fatalf("GetVolume(%s): %v", volumeB, err)
+	}
+	volumeBInstance.stagingMu.Lock()
+	pinnedPacks := len(volumeBInstance.packs)
+	volumeBInstance.stagingMu.Unlock()
+	if pinnedPacks != 0 {
+		t.Fatalf("expected cloned volume %s not to pin local staging packs, got %d", volumeB, pinnedPacks)
 	}
 
-	if count := countVolumePacksInBackend(t, ctx, backend, volumeB); count == 0 {
-		t.Fatalf("expected cloned volume %s to have packs under its own prefix after clone", volumeB)
-	}
-
-	// Delete every pack under packs/<volumeA>/ from the object store backend.
-	var deletedKeys []string
+	var deletedPacks int
 	for entry, err := range backend.ListObjects(ctx, "", "packs/"+volumeA+"/") {
 		if err != nil {
-			t.Fatalf("ListObjects(packs/%s/) failed: %v", volumeA, err)
+			t.Fatalf("ListObjects(packs/%s/): %v", volumeA, err)
 		}
-		deletedKeys = append(deletedKeys, entry.Key)
-	}
-	if len(deletedKeys) == 0 {
-		t.Fatalf("expected at least one pack under packs/%s/ to delete", volumeA)
-	}
-	for _, key := range deletedKeys {
-		if err := backend.DeleteObject(ctx, "", key); err != nil {
-			t.Fatalf("DeleteObject(%s) failed: %v", key, err)
+		if err := backend.DeleteObject(ctx, "", entry.Key); err != nil {
+			t.Fatalf("DeleteObject(%s): %v", entry.Key, err)
 		}
+		deletedPacks++
 	}
-	if count := countVolumePacksInBackend(t, ctx, backend, volumeA); count != 0 {
-		t.Fatalf("packs/%s/ count after delete = %d, want 0", volumeA, count)
-	}
-
-	verifyCloneReadable := func(server *Server, stage string) {
-		t.Helper()
-		for _, file := range files {
-			readResponse, err := testReadFile(ctx, server, volumeB, file.path, 0, int64(len(file.payload))+1024)
-			if err != nil || readResponse.GetError() != 0 {
-				t.Fatalf("%s: ReadFile(%s, %s) failed: err=%v code=%d", stage, volumeB, file.path, err, readResponse.GetError())
-			}
-			if !bytes.Equal(readResponse.GetData(), file.payload) {
-				t.Fatalf("%s: ReadFile(%s, %s) mismatch: got %d bytes, want %d bytes", stage, volumeB, file.path, len(readResponse.GetData()), len(file.payload))
-			}
-
-			if len(file.payload) <= 4096 {
-				continue
-			}
-			attrResponse, err := testGetAttr(ctx, server, volumeB, file.path)
-			if err != nil || attrResponse.GetError() != 0 {
-				t.Fatalf("%s: GetAttr(%s, %s) failed: err=%v code=%d", stage, volumeB, file.path, err, attrResponse.GetError())
-			}
-			manifest, err := server.GetManifest(ctx, &pb.GetManifestRequest{
-				VolumeId: volumeB,
-				Inode:    attrResponse.GetAttr().GetInode().GetIno(),
-			})
-			if err != nil {
-				t.Fatalf("%s: GetManifest(%s, %s) failed: %v", stage, volumeB, file.path, err)
-			}
-			if len(manifest.GetChunkSha256()) == 0 {
-				t.Fatalf("%s: GetManifest(%s, %s) returned no chunks", stage, volumeB, file.path)
-			}
-			for i, chunkSHA := range manifest.GetChunkSha256() {
-				packTime := manifest.GetChunkPackTimeUnixNano()[i]
-				if packTime <= 0 {
-					t.Fatalf("%s: GetManifest(%s, %s) chunk %d missing pack time", stage, volumeB, file.path, i)
-				}
-				stream := &testGetBlobServer{ctx: ctx}
-				if err := server.GetBlob(&pb.GetBlobRequest{
-					VolumeId:         volumeB,
-					Sha256:           chunkSHA,
-					PackTimeUnixNano: packTime,
-				}, stream); err != nil {
-					t.Fatalf("%s: GetBlob(%s, %s, chunk %d) failed: %v", stage, volumeB, file.path, i, err)
-				}
-			}
-		}
+	if deletedPacks == 0 {
+		t.Fatalf("expected packs under packs/%s/ to delete", volumeA)
 	}
 
-	verifyCloneReadable(server1, "before-restart")
-
+	// 1 inline + 1 single-chunk + 3 multi-chunk + 2 duplicate-chunks + 1 materialized legacy chunk.
+	const wantFileChunks = 8
+	verifyClonedVolumeReadable(t, server1, volumeB, files, wantFileChunks, "before-restart")
 	if err := server1.Close(); err != nil {
-		t.Fatalf("server1.Close failed: %v", err)
+		t.Fatalf("server1.Close: %v", err)
 	}
-
-	// Start a fresh controller with an empty local metadata directory so every
-	// metadata row and blob must be read from object storage under volume B.
 	server2 := NewTestServer(t, backend, WithServerMetadataDir(t.TempDir()))
-	verifyCloneReadable(server2, "after-restart")
+	verifyClonedVolumeReadable(t, server2, volumeB, files, wantFileChunks, "after-restart")
 }
