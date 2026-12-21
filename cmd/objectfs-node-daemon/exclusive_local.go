@@ -19,6 +19,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -45,12 +46,72 @@ import (
 const requestedCheckpointTimeout = 60 * time.Second
 
 const (
+	defaultExclusiveRenewInterval = 10 * time.Second
+	setAsideSuffix                = ".lost-"
+	setAsideTimestampFormat       = "20060102T150405.000000000Z"
+
 	mountMetadataFile            = "mount.json"
 	legacyModeFile               = "mode"
 	legacyVolumeIDFile           = "volume_id"
 	legacyCheckpointIntervalFile = "checkpoint_interval"
 	legacyTargetPathFile         = "target_path"
 )
+
+func leaseLost(err error) (*pb.LeaseLost, bool) {
+	if err == nil {
+		return nil, false
+	}
+	if grpcStatus, ok := status.FromError(err); ok {
+		for _, detail := range grpcStatus.Details() {
+			if lost, ok := detail.(*pb.LeaseLost); ok {
+				return lost, true
+			}
+		}
+	}
+	type singleUnwrap interface{ Unwrap() error }
+	type multiUnwrap interface{ Unwrap() []error }
+	if unwrapped, ok := err.(singleUnwrap); ok {
+		return leaseLost(unwrapped.Unwrap())
+	}
+	if unwrapped, ok := err.(multiUnwrap); ok {
+		for _, child := range unwrapped.Unwrap() {
+			if lost, ok := leaseLost(child); ok {
+				return lost, true
+			}
+		}
+	}
+	return nil, false
+}
+
+func setAside(ctx context.Context, volumeDirectory string) (string, error) {
+	volumeDirectory = filepath.Clean(volumeDirectory)
+	if _, err := os.Stat(volumeDirectory); os.IsNotExist(err) {
+		return "", nil
+	} else if err != nil {
+		return "", fmt.Errorf("stat volume directory %s before set-aside: %w", volumeDirectory, err)
+	}
+
+	baseDestination := volumeDirectory + setAsideSuffix + time.Now().UTC().Format(setAsideTimestampFormat)
+	destination := baseDestination
+	for attempt := 1; ; attempt++ {
+		_, statErr := os.Lstat(destination)
+		if os.IsNotExist(statErr) {
+			if err := os.Rename(volumeDirectory, destination); err != nil {
+				if errors.Is(err, syscall.EEXIST) || errors.Is(err, syscall.ENOTEMPTY) {
+					destination = fmt.Sprintf("%s-%d", baseDestination, attempt)
+					continue
+				}
+				return "", fmt.Errorf("rename %s to %s: %w", volumeDirectory, destination, err)
+			}
+			scoped.Log(ctx).V(4).Info("set aside lost volume directory", "source", volumeDirectory, "destination", destination)
+			return destination, nil
+		}
+		if statErr != nil {
+			return "", fmt.Errorf("stat set-aside destination %s: %w", destination, statErr)
+		}
+		destination = fmt.Sprintf("%s-%d", baseDestination, attempt)
+	}
+}
 
 type mountMetadata struct {
 	Mode               string
@@ -286,7 +347,14 @@ func (d *objectFSDriver) publishExclusiveLocal(ctx context.Context, req *csi.Nod
 		return nil, fmt.Errorf("failed to get controller client: %w", err)
 	}
 
-	// 1. Acquire exclusive hold from controller before touching local state or materialising.
+	// 1. Guard against a live local mount and recover any leftover uncommitted upper layer
+	// BEFORE acquiring a new lease so replay presents the previous lease_id and is
+	// fenced with LeaseLost if another holder has since taken over.
+	if err := d.recoverLeftoverUpper(ctx, client, volumeID, targetPath, volumeDir); err != nil {
+		return nil, err
+	}
+
+	// 2. Acquire exclusive lease from controller before materialising fresh state.
 	// If another node holds the lease, controller returns codes.Aborted, which we surface as
 	// a retryable CSI error so kubelet retries publish with backoff.
 	acquireRequest := &pb.AcquireExclusiveRequest{
@@ -328,22 +396,6 @@ func (d *objectFSDriver) publishExclusiveLocal(ctx context.Context, req *csi.Nod
 			}
 		}
 	}()
-
-	// Check if a previous session left an uncommitted upper layer (e.g. from a failed checkpoint)
-	if hasLeftover, err := isUpperNonEmpty(upperPath); err != nil {
-		return nil, fmt.Errorf("failed to inspect upper directory at %s: %w", upperPath, err)
-	} else if hasLeftover {
-		log.Info("found non-empty upper directory from previous uncommitted session, replaying checkpoint first", "path", upperPath)
-		if _, commitErr := commitUpper(ctx, client, volumeID, volumeDir, leaseID); commitErr != nil {
-			// On failure, leave upper intact and fail publish naming upperPath
-			return nil, fmt.Errorf("failed to recover and commit leftover upper layer from previous session at %s: %w", upperPath, commitErr)
-		}
-		log.Info("successfully recovered and committed leftover upper layer from previous session")
-		// After successful recovery, wipe volumeDir clean to materialise fresh
-		if err := os.RemoveAll(volumeDir); err != nil {
-			return nil, fmt.Errorf("failed to cleanup volume directory %s after recovery: %w", volumeDir, err)
-		}
-	}
 
 	if err := os.MkdirAll(lowerPath, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create lower path %s: %w", lowerPath, err)
@@ -415,7 +467,7 @@ func (d *objectFSDriver) registerExclusiveLocalMount(
 	watchCtx, cancel := context.WithCancel(scoped.WithLog(context.Background(), mountLogger))
 	var renewWg sync.WaitGroup
 	renewCtx, renewCancel := context.WithCancel(scoped.WithLog(context.Background(), mountLogger))
-	d.startExclusiveLocalSync(watchCtx, &syncWg, renewCtx, &renewWg, client, volumeID, volumeDir, mountID, checkpointInterval, leaseID)
+	d.startExclusiveLocalSync(watchCtx, cancel, &syncWg, renewCtx, renewCancel, &renewWg, client, volumeID, volumeDir, mountID, checkpointInterval, leaseID)
 
 	d.mu.Lock()
 	if old, ok := d.mounts[targetPath]; ok {
@@ -474,12 +526,171 @@ func parseCheckpointInterval(ctx context.Context, raw string) time.Duration {
 	return interval
 }
 
+func (d *objectFSDriver) recoverLeftoverUpper(
+	ctx context.Context,
+	client pb.ObjectFSControllerClient,
+	volumeID, targetPath, volumeDirectory string,
+) error {
+	log := scoped.Log(ctx)
+	d.mu.Lock()
+	for activeTarget, activeMountInfo := range d.mounts {
+		if activeMountInfo != nil && activeMountInfo.volumeID == volumeID && activeTarget != targetPath {
+			d.mu.Unlock()
+			return status.Errorf(codes.Aborted, "volume %s is already mounted locally at %s", volumeID, activeTarget)
+		}
+	}
+	d.mu.Unlock()
+
+	previousMetadata, found, metadataErr := loadMountMetadata(ctx, volumeDirectory)
+	if metadataErr != nil {
+		log.Info("failed to load previous mount metadata for leftover recovery; defaulting lease ID to empty", "path", volumeDirectory, "err", metadataErr)
+	}
+	if found && previousMetadata.TargetPath != "" && previousMetadata.TargetPath != targetPath {
+		notMount, mountErr := isNotMountPoint(previousMetadata.TargetPath)
+		if mountErr != nil {
+			return fmt.Errorf("failed to check previous mount point %s: %w", previousMetadata.TargetPath, mountErr)
+		}
+		if !notMount {
+			return status.Errorf(codes.Aborted, "volume %s is still mounted locally at %s", volumeID, previousMetadata.TargetPath)
+		}
+	}
+
+	upperPath := filepath.Join(volumeDirectory, "upper")
+	hasLeftover, err := isUpperNonEmpty(upperPath)
+	if err != nil {
+		return fmt.Errorf("failed to inspect upper directory at %s: %w", upperPath, err)
+	}
+	if !hasLeftover {
+		return nil
+	}
+
+	var previousLeaseID string
+	previousMountID := targetPath
+	if found {
+		previousLeaseID = previousMetadata.LeaseID
+		if previousMetadata.TargetPath != "" {
+			previousMountID = previousMetadata.TargetPath
+		}
+	}
+	log.Info("found non-empty upper directory from previous uncommitted session, replaying checkpoint first",
+		"path", upperPath, "previousLeaseID", previousLeaseID)
+	if _, commitErr := commitUpper(ctx, client, volumeID, volumeDirectory, previousLeaseID); commitErr != nil {
+		if lost, ok := leaseLost(commitErr); ok {
+			setAsidePath, setAsideErr := setAside(ctx, volumeDirectory)
+			if setAsideErr != nil {
+				return fmt.Errorf("failed to set aside lost volume directory %s: %w", volumeDirectory, setAsideErr)
+			}
+			log.Error(commitErr, "exclusive lease lost while recovering leftover upper layer; set aside volume directory",
+				"presentedLeaseID", lost.GetPresentedLeaseId(),
+				"currentLeaseID", lost.GetCurrentLeaseId(),
+				"holderNodeID", lost.GetHolderNodeId(),
+				"setAsidePath", setAsidePath)
+			return nil
+		}
+		// On failure, leave upper intact and fail publish naming upperPath.
+		return fmt.Errorf("failed to recover and commit leftover upper layer from previous session at %s: %w", upperPath, commitErr)
+	}
+
+	log.Info("successfully recovered and committed leftover upper layer from previous session")
+	if err := os.RemoveAll(volumeDirectory); err != nil {
+		return fmt.Errorf("failed to cleanup volume directory %s after recovery: %w", volumeDirectory, err)
+	}
+	if previousLeaseID != "" {
+		releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		releaseRequest := &pb.ReleaseExclusiveRequest{
+			VolumeId: volumeID,
+			NodeId:   d.nodeID,
+			MountId:  previousMountID,
+			LeaseId:  previousLeaseID,
+		}
+		if _, releaseErr := grpcutil.Retry(releaseCtx, func(ctx context.Context) (*pb.ReleaseExclusiveResponse, error) {
+			return client.ReleaseExclusive(ctx, releaseRequest)
+		}); releaseErr != nil {
+			log.Info("failed to release previous exclusive lease after leftover recovery",
+				"mount", previousMountID, "leaseID", previousLeaseID, "err", releaseErr)
+		}
+		releaseCancel()
+	}
+	return nil
+}
+
+func (d *objectFSDriver) establishReadoptedLease(
+	ctx context.Context,
+	client pb.ObjectFSControllerClient,
+	volumeID, targetPath, volumeDirectory string,
+	metadata *mountMetadata,
+) (string, *pb.ExclusiveHold, bool) {
+	mountLogger := scoped.Log(ctx)
+	rpcTimeout := d.rpcTimeout
+	if rpcTimeout <= 0 {
+		rpcTimeout = 30 * time.Second
+	}
+	rpcCtx, rpcCancel := context.WithTimeout(ctx, rpcTimeout)
+	defer rpcCancel()
+
+	if metadata.LeaseID != "" {
+		renewRequest := &pb.RenewExclusiveRequest{
+			VolumeId: volumeID,
+			NodeId:   d.nodeID,
+			MountId:  targetPath,
+			LeaseId:  metadata.LeaseID,
+		}
+		renewResponse, renewErr := grpcutil.Retry(rpcCtx, func(ctx context.Context) (*pb.RenewExclusiveResponse, error) {
+			return client.RenewExclusive(ctx, renewRequest)
+		})
+		if renewErr != nil {
+			if lost, ok := leaseLost(renewErr); ok {
+				mountLogger.Error(renewErr, "skipping re-adoption of exclusive-local mount: exclusive lease lost",
+					"presentedLeaseID", lost.GetPresentedLeaseId(),
+					"currentLeaseID", lost.GetCurrentLeaseId(),
+					"holderNodeID", lost.GetHolderNodeId())
+				return "", nil, false
+			}
+			mountLogger.Info("failed to renew exclusive lease at startup; adopting mount so renewal loop can re-establish lease", "err", renewErr)
+			return metadata.LeaseID, nil, true
+		}
+		return metadata.LeaseID, renewResponse.GetHold(), true
+	}
+
+	acquireRequest := &pb.AcquireExclusiveRequest{
+		VolumeId: volumeID,
+		NodeId:   d.nodeID,
+		MountId:  targetPath,
+	}
+	acquireResponse, acquireErr := grpcutil.Retry(rpcCtx, func(ctx context.Context) (*pb.AcquireExclusiveResponse, error) {
+		return client.AcquireExclusive(ctx, acquireRequest)
+	})
+	if acquireErr != nil {
+		if status.Code(acquireErr) == codes.Aborted {
+			mountLogger.Error(acquireErr, "skipping re-adoption of exclusive-local mount: lease is owned by another node")
+			return "", nil, false
+		}
+		mountLogger.Info("failed to re-acquire exclusive lease at startup; adopting mount so renewal loop can re-establish lease", "err", acquireErr)
+		return "", nil, true
+	}
+
+	hold := acquireResponse.GetHold()
+	leaseID := hold.GetLeaseId()
+	if leaseID != "" {
+		metadata.LeaseID = leaseID
+		if metadata.VolumeID == "" {
+			metadata.VolumeID = volumeID
+		}
+		if saveErr := saveMountMetadata(ctx, volumeDirectory, *metadata); saveErr != nil {
+			mountLogger.Info("failed to persist re-adopted lease ID", "leaseID", leaseID, "err", saveErr)
+		}
+	}
+	return leaseID, hold, true
+}
+
 // readoptExclusiveLocalMounts walks the cache directory for exclusive-local
-// volumes whose target path is still mounted, re-acquires each exclusive hold,
-// and restarts the checkpoint and hold-renewal loops. Mounts whose hold is
-// owned by another node (codes.Aborted) are not adopted; unpublish behaves as
-// before this change. On transient errors the mount is still adopted so the
-// renewal loop can re-establish the hold once the controller is reachable.
+// volumes whose target path is still mounted, renews each persisted lease ID
+// (or re-acquires legacy mounts with empty lease_id), and restarts the
+// checkpoint and lease-renewal loops. Mounts whose lease was lost (LeaseLost)
+// or owned by another node (codes.Aborted on legacy mounts) are not adopted;
+// later unpublish handles set-aside. On transient errors the mount is still
+// adopted so the renewal loop can re-establish the lease once the controller is
+// reachable.
 func (d *objectFSDriver) readoptExclusiveLocalMounts(ctx context.Context) (err error) {
 	ctx, span := scoped.StartSpan(ctx, spanReadoptExclusiveLocal)
 	defer scoped.EndSpan(span, &err)
@@ -494,7 +705,7 @@ func (d *objectFSDriver) readoptExclusiveLocalMounts(ctx context.Context) (err e
 
 	var client pb.ObjectFSControllerClient
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if !entry.IsDir() || strings.Contains(entry.Name(), setAsideSuffix) {
 			continue
 		}
 		volumeID := entry.Name()
@@ -530,50 +741,26 @@ func (d *objectFSDriver) readoptExclusiveLocalMounts(ctx context.Context) (err e
 		mountLogger := scoped.Log(ctx).WithValues("volume", volumeID, "target", targetPath)
 		mountCtx := scoped.WithLog(ctx, mountLogger)
 
-		acquireCtx, acquireCancel := context.WithTimeout(mountCtx, d.rpcTimeout)
-		acquireRequest := &pb.AcquireExclusiveRequest{
-			VolumeId: volumeID,
-			NodeId:   d.nodeID,
-			MountId:  targetPath,
-		}
-		acquireResponse, acquireErr := grpcutil.Retry(acquireCtx, func(ctx context.Context) (*pb.AcquireExclusiveResponse, error) {
-			return client.AcquireExclusive(ctx, acquireRequest)
-		})
-		acquireCancel()
-		if acquireErr != nil {
-			if status.Code(acquireErr) == codes.Aborted {
-				mountLogger.Error(acquireErr, "skipping re-adoption of exclusive-local mount: hold is owned by another node")
-				continue
-			}
-			mountLogger.Info("failed to re-acquire exclusive hold at startup; adopting mount so renewal loop can re-establish hold", "err", acquireErr)
+		leaseID, hold, adopt := d.establishReadoptedLease(mountCtx, client, volumeID, targetPath, volumeDir, &metadata)
+		if !adopt {
+			continue
 		}
 
 		checkpointInterval := metadata.CheckpointInterval
-		leaseID := metadata.LeaseID
-		if acquireErr == nil && leaseID == "" && acquireResponse.GetHold().GetLeaseId() != "" {
-			leaseID = acquireResponse.GetHold().GetLeaseId()
-			metadata.LeaseID = leaseID
-			if metadata.VolumeID == "" {
-				metadata.VolumeID = volumeID
-			}
-			if saveErr := saveMountMetadata(mountCtx, volumeDir, metadata); saveErr != nil {
-				mountLogger.Info("failed to persist re-adopted lease ID", "leaseID", leaseID, "err", saveErr)
-			}
-		}
 		d.registerExclusiveLocalMount(client, volumeID, targetPath, volumeDir, targetPath, checkpointInterval, leaseID)
-		if acquireErr == nil {
+		if hold != nil {
 			mountLogger.Info("re-adopted exclusive-local mount",
 				"checkpointInterval", checkpointInterval,
 				"leaseID", leaseID,
-				"leaseExpiry", acquireResponse.GetHold().GetLeaseExpiry().AsTime().Format(time.RFC3339))
+				"leaseExpiry", hold.GetLeaseExpiry().AsTime().Format(time.RFC3339))
 		}
 	}
 	return nil
 }
 
 func (d *objectFSDriver) startExclusiveLocalSync(
-	ctx context.Context, wg *sync.WaitGroup,
-	renewCtx context.Context, renewWg *sync.WaitGroup,
+	ctx context.Context, cancel context.CancelFunc, wg *sync.WaitGroup,
+	renewCtx context.Context, renewCancel context.CancelFunc, renewWg *sync.WaitGroup,
 	client pb.ObjectFSControllerClient,
 	volumeID, volumeDir, mountID string,
 	interval time.Duration,
@@ -583,6 +770,22 @@ func (d *objectFSDriver) startExclusiveLocalSync(
 		mountID = filepath.Join(volumeDir, "mount")
 	}
 	var checkpointMu sync.Mutex
+	var leaseLostOnce sync.Once
+
+	handleLeaseLost := func(logCtx context.Context, lost *pb.LeaseLost, err error) {
+		leaseLostOnce.Do(func() {
+			scoped.Log(logCtx).Error(err, "exclusive lease lost; stopping checkpoint and renew loops",
+				"presentedLeaseID", lost.GetPresentedLeaseId(),
+				"currentLeaseID", lost.GetCurrentLeaseId(),
+				"holderNodeID", lost.GetHolderNodeId())
+			if cancel != nil {
+				cancel()
+			}
+			if renewCancel != nil {
+				renewCancel()
+			}
+		})
+	}
 
 	doCheckpoint := func(checkpointCtx context.Context) (uint64, error) {
 		checkpointMu.Lock()
@@ -610,6 +813,10 @@ func (d *objectFSDriver) startExclusiveLocalSync(
 					_, err := doCheckpoint(checkpointCtx)
 					checkpointCancel()
 					if err != nil {
+						if lost, ok := leaseLost(err); ok {
+							handleLeaseLost(ctx, lost, err)
+							return
+						}
 						if ctx.Err() != nil {
 							return
 						}
@@ -661,6 +868,10 @@ func (d *objectFSDriver) startExclusiveLocalSync(
 					commitSeq, cpErr := doCheckpoint(checkpointCtx)
 					checkpointCancel()
 					if cpErr != nil {
+						if lost, ok := leaseLost(cpErr); ok {
+							handleLeaseLost(ctx, lost, cpErr)
+							return
+						}
 						if ctx.Err() != nil {
 							return
 						}
@@ -689,19 +900,23 @@ func (d *objectFSDriver) startExclusiveLocalSync(
 		}
 	}()
 
-	// 3. Periodic lease renewal for exclusive-local hold (renew well inside 30s lease)
+	// 3. Periodic lease renewal for exclusive-local lease (renew well inside 30s lease)
 	if renewCtx != nil && renewWg != nil {
+		renewInterval := d.renewInterval
+		if renewInterval <= 0 {
+			renewInterval = defaultExclusiveRenewInterval
+		}
 		renewWg.Add(1)
 		go func() {
 			defer renewWg.Done()
-			ticker := time.NewTicker(10 * time.Second)
+			ticker := time.NewTicker(renewInterval)
 			defer ticker.Stop()
 			for {
 				select {
 				case <-renewCtx.Done():
 					return
 				case <-ticker.C:
-					ctxTimeout, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					ctxTimeout, rpcCancel := context.WithTimeout(renewCtx, 5*time.Second)
 					renewRequest := &pb.RenewExclusiveRequest{
 						VolumeId: volumeID,
 						NodeId:   d.nodeID,
@@ -711,16 +926,23 @@ func (d *objectFSDriver) startExclusiveLocalSync(
 					resp, err := grpcutil.Retry(ctxTimeout, func(ctx context.Context) (*pb.RenewExclusiveResponse, error) {
 						return client.RenewExclusive(ctx, renewRequest)
 					})
-					cancel()
+					rpcCancel()
 					if err != nil {
+						if lost, ok := leaseLost(err); ok {
+							handleLeaseLost(renewCtx, lost, err)
+							return
+						}
+						if renewCtx.Err() != nil {
+							return
+						}
 						st, ok := status.FromError(err)
 						if ok && (st.Code() == codes.FailedPrecondition || st.Code() == codes.Aborted) {
-							scoped.Log(renewCtx).Error(err, "lost exclusive hold to another node while still mounted (split hand-off)")
+							scoped.Log(renewCtx).Error(err, "lost exclusive lease to another node while still mounted (split hand-off)")
 						} else {
-							scoped.Log(renewCtx).Info("failed to renew exclusive hold", "err", err)
+							scoped.Log(renewCtx).Info("failed to renew exclusive lease", "err", err)
 						}
 					} else if resp.GetHold() != nil {
-						scoped.Log(renewCtx).V(4).Info("renewed exclusive hold",
+						scoped.Log(renewCtx).V(4).Info("renewed exclusive lease",
 							"leaseExpiry", resp.GetHold().GetLeaseExpiry().AsTime().Format(time.RFC3339))
 					}
 				}
@@ -759,10 +981,12 @@ func (d *objectFSDriver) unpublishExclusiveLocal(ctx context.Context, req *csi.N
 	}
 
 	// Unpublish ordering:
-	// The hold must be live for as long as there are uncommitted bytes in upper/;
+	// The lease must be live for as long as there are uncommitted bytes in upper/;
 	// it is released by a successful final checkpoint or by node death, never by time while the node is alive.
 	//
-	// Synchronously renew the hold at the top of unpublish so the lease is immediately fresh.
+	// Synchronously renew the lease at the top of unpublish so it is immediately fresh.
+	var renewLost *pb.LeaseLost
+	var renewLostErr error
 	renewCtx, renewCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	renewRequest := &pb.RenewExclusiveRequest{
 		VolumeId: volumeID,
@@ -773,21 +997,32 @@ func (d *objectFSDriver) unpublishExclusiveLocal(ctx context.Context, req *csi.N
 	if resp, renewErr := grpcutil.Retry(renewCtx, func(ctx context.Context) (*pb.RenewExclusiveResponse, error) {
 		return client.RenewExclusive(ctx, renewRequest)
 	}); renewErr != nil {
-		st, ok := status.FromError(renewErr)
-		if ok && (st.Code() == codes.FailedPrecondition || st.Code() == codes.Aborted) {
-			log.Error(renewErr, "lost exclusive hold to another node while unpublishing (split hand-off)")
+		if lost, ok := leaseLost(renewErr); ok {
+			renewLost = lost
+			renewLostErr = renewErr
+		} else if st, ok := status.FromError(renewErr); ok && (st.Code() == codes.FailedPrecondition || st.Code() == codes.Aborted) {
+			log.Error(renewErr, "lost exclusive lease to another node while unpublishing (split hand-off)")
 		} else {
-			log.Info("failed to renew exclusive hold at start of unpublish", "err", renewErr)
+			log.Info("failed to renew exclusive lease at start of unpublish", "err", renewErr)
 		}
 	} else if resp.GetHold() != nil {
-		log.V(4).Info("renewed exclusive hold for unpublish",
+		log.V(4).Info("renewed exclusive lease for unpublish",
 			"leaseExpiry", resp.GetHold().GetLeaseExpiry().AsTime().Format(time.RFC3339))
 	}
 	renewCancel()
 
+	stopRenewLoop := func() {
+		if mountInfo != nil && mountInfo.renewCancel != nil {
+			mountInfo.renewCancel()
+			if mountInfo.renewWg != nil {
+				mountInfo.renewWg.Wait()
+			}
+		}
+	}
+
 	// 1. Cancel background watcher and checkpoint ticker.
-	// NOTE: We do NOT cancel the background renew ticker here. It must keep renewing the hold
-	// while unmount, scan, and replay are in progress, and while retries occur if replay fails.
+	// NOTE: We do NOT cancel the background renew ticker here unless the lease is already lost.
+	// While the lease is live, it must keep renewing during unmount, scan, replay, and retries.
 	if mountInfo != nil && mountInfo.cancelFunc != nil {
 		mountInfo.cancelFunc()
 	}
@@ -796,14 +1031,38 @@ func (d *objectFSDriver) unpublishExclusiveLocal(ctx context.Context, req *csi.N
 	if mountInfo != nil && mountInfo.syncWg != nil {
 		mountInfo.syncWg.Wait()
 	}
+	if renewLost != nil {
+		stopRenewLoop()
+	}
 
 	// 3. Unmount overlay from targetPath
 	if err := unmountTarget(ctx, targetPath); err != nil {
 		return nil, fmt.Errorf("failed to unmount overlay at %s: %w", targetPath, err)
 	}
 
+	finishLeaseLost := func(lost *pb.LeaseLost, lostErr error) (*csi.NodeUnpublishVolumeResponse, error) {
+		stopRenewLoop()
+		setAsidePath, setAsideErr := setAside(ctx, volumeDir)
+		if setAsideErr != nil {
+			return nil, fmt.Errorf("failed to set aside lost volume directory %s: %w", volumeDir, setAsideErr)
+		}
+		log.Error(lostErr, "exclusive lease lost during unpublish; set aside volume directory and skipped release",
+			"presentedLeaseID", lost.GetPresentedLeaseId(),
+			"currentLeaseID", lost.GetCurrentLeaseId(),
+			"holderNodeID", lost.GetHolderNodeId(),
+			"setAsidePath", setAsidePath)
+		return &csi.NodeUnpublishVolumeResponse{}, nil
+	}
+
+	if renewLost != nil {
+		return finishLeaseLost(renewLost, renewLostErr)
+	}
+
 	// 4. Commit final unmount checkpoint from upper layer to controller
 	if _, err := commitUpper(ctx, client, volumeID, volumeDir, leaseID); err != nil {
+		if lost, ok := leaseLost(err); ok {
+			return finishLeaseLost(lost, err)
+		}
 		log.Error(err, "failed to commit final checkpoint, leaving upper layer intact")
 		return nil, fmt.Errorf("final checkpoint commit failed: %w", err)
 	}
@@ -813,7 +1072,7 @@ func (d *objectFSDriver) unpublishExclusiveLocal(ctx context.Context, req *csi.N
 		log.Info("failed to cleanup volume directory after checkpoint", "path", volumeDir, "err", err)
 	}
 
-	// 6. Release exclusive hold AFTER the final checkpoint has committed, never before.
+	// 6. Release exclusive lease AFTER the final checkpoint has committed, never before.
 	relCtx, relCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer relCancel()
 	releaseRequest := &pb.ReleaseExclusiveRequest{
@@ -825,18 +1084,13 @@ func (d *objectFSDriver) unpublishExclusiveLocal(ctx context.Context, req *csi.N
 	if _, relErr := grpcutil.Retry(relCtx, func(ctx context.Context) (*pb.ReleaseExclusiveResponse, error) {
 		return client.ReleaseExclusive(ctx, releaseRequest)
 	}); relErr != nil {
-		log.Info("failed to release exclusive hold after checkpoint", "err", relErr)
+		log.Info("failed to release exclusive lease after checkpoint", "err", relErr)
 	} else {
-		log.Info("released exclusive hold", "node", d.nodeID, "mount", mountID)
+		log.Info("released exclusive lease", "node", d.nodeID, "mount", mountID)
 	}
 
 	// 7. Now that ReleaseExclusive has completed, stop the background renew ticker.
-	if mountInfo != nil && mountInfo.renewCancel != nil {
-		mountInfo.renewCancel()
-		if mountInfo.renewWg != nil {
-			mountInfo.renewWg.Wait()
-		}
-	}
+	stopRenewLoop()
 
 	log.Info("successfully unpublished and checkpointed ObjectFS volume")
 	return &csi.NodeUnpublishVolumeResponse{}, nil

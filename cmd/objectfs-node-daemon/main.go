@@ -235,6 +235,7 @@ type objectFSDriver struct {
 	rpcTimeout             time.Duration
 	syncTimeout            time.Duration
 	backgroundSyncInterval time.Duration
+	renewInterval          time.Duration
 	clientCertDir          string
 	insecure               bool
 	fuseHolderSocket       string

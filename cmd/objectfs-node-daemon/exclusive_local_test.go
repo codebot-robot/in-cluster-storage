@@ -1537,7 +1537,7 @@ func TestUnpublishExclusiveLocal_ReplayFailurePreservesHoldUntilRetrySucceeds(t 
 	defer renewCancel()
 
 	// Start background renew ticker
-	driver.startExclusiveLocalSync(syncCtx, &syncWg, renewCtx, &renewWg, client, volumeID, volumeDir, mountID, 0, "")
+	driver.startExclusiveLocalSync(syncCtx, syncCancel, &syncWg, renewCtx, renewCancel, &renewWg, client, volumeID, volumeDir, mountID, 0, "")
 
 	mountInfo := &activeMount{
 		volumeID:    volumeID,
