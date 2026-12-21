@@ -1083,10 +1083,16 @@ func (s *StreamStore) Recover(ctx context.Context, aggRecords []*wal.LogRecord) 
 	return errors.Join(errs...)
 }
 
-// TrimStreamHistory deletes sealed per-stream files in object storage whose records are all <= trimSeq,
-// strictly guarded by snapshotSeq. Default policy is to retain all history; this is only invoked
-// when an explicit retention policy is configured.
+// TrimStreamHistory deletes sealed per-stream files in object storage (and any
+// matching local cached sealed files on disk) whose records are all <= trimSeq,
+// strictly guarded by snapshotSeq. The newest uploaded sealed file is always
+// retained so object storage preserves the stream's durable watermark across
+// server restarts.
 func (s *StreamStore) TrimStreamHistory(ctx context.Context, streamID uuid.UUID, trimSeq, snapshotSeq uint64) ([]string, error) {
+	return s.trimStreamHistory(ctx, streamID, trimSeq, snapshotSeq, nil)
+}
+
+func (s *StreamStore) trimStreamHistory(ctx context.Context, streamID uuid.UUID, trimSeq, snapshotSeq uint64, beforeDelete func() error) ([]string, error) {
 	if snapshotSeq == 0 || trimSeq == 0 {
 		return nil, nil
 	}
@@ -1094,37 +1100,129 @@ func (s *StreamStore) TrimStreamHistory(ctx context.Context, streamID uuid.UUID,
 		trimSeq = snapshotSeq
 	}
 
-	w := s.getStream(streamID)
-	if w == nil {
-		return nil, nil
+	candidates, listing, err := s.collectTrimCandidates(ctx, streamID, trimSeq)
+	if err != nil || len(candidates) == 0 {
+		return nil, err
 	}
 
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	deletedKeys, deletedSet, localRemovedSet, trimErr := s.deleteTrimCandidates(ctx, streamID, candidates, listing, beforeDelete)
+	s.applyTrimResults(streamID, deletedSet, localRemovedSet)
+	return deletedKeys, trimErr
+}
 
-	var deleted []string
-	var remaining []*StreamMeta
-	var errs []error
-	for _, sm := range w.sealed {
-		if sm.ToSeq <= trimSeq && sm.ToSeq <= snapshotSeq && sm.Key != "" {
-			if s.backend != nil {
-				if err := s.backend.DeleteObject(ctx, "", sm.Key); err != nil {
-					klog.Warningf("Failed to delete trimmed stream file %s: %v", sm.Key, err)
-					errs = append(errs, err)
-					remaining = append(remaining, sm)
-					continue
-				}
+func (s *StreamStore) collectTrimCandidates(ctx context.Context, streamID uuid.UUID, trimSeq uint64) ([]StreamMeta, *remoteListing, error) {
+	var writer *streamWriter
+	for {
+		writer = s.getStream(streamID)
+		if writer == nil {
+			if s.backend == nil {
+				return nil, nil, nil
 			}
-			if w.listing != nil {
-				w.listing.remove(sm.Key)
-			}
-			deleted = append(deleted, sm.Key)
-		} else {
-			remaining = append(remaining, sm)
+			writer = s.getOrCreateStream(streamID)
+		}
+		writer.mu.Lock()
+		if writer.evicted {
+			writer.mu.Unlock()
+			continue
+		}
+		break
+	}
+
+	if writer.listing == nil && s.backend != nil {
+		if err := writer.loadSealedLocked(ctx, s); err != nil {
+			writer.mu.Unlock()
+			return nil, nil, err
 		}
 	}
-	w.sealed = remaining
-	return deleted, errors.Join(errs...)
+
+	var maxUploadedTo uint64
+	for _, meta := range writer.sealed {
+		if meta.Key != "" && meta.ToSeq > maxUploadedTo {
+			maxUploadedTo = meta.ToSeq
+		}
+	}
+
+	var candidates []StreamMeta
+	for _, meta := range writer.sealed {
+		if meta.Key != "" && meta.ToSeq <= trimSeq && meta.ToSeq < maxUploadedTo {
+			candidates = append(candidates, *meta)
+		}
+	}
+	listing := writer.listing
+	writer.mu.Unlock()
+
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].FromSeq != candidates[j].FromSeq {
+			return candidates[i].FromSeq < candidates[j].FromSeq
+		}
+		return candidates[i].ToSeq < candidates[j].ToSeq
+	})
+	return candidates, listing, nil
+}
+
+func (s *StreamStore) deleteTrimCandidates(
+	ctx context.Context,
+	streamID uuid.UUID,
+	candidates []StreamMeta,
+	listing *remoteListing,
+	beforeDelete func() error,
+) ([]string, map[string]struct{}, map[string]struct{}, error) {
+	var deletedKeys []string
+	deletedSet := make(map[string]struct{}, len(candidates))
+	localRemovedSet := make(map[string]struct{}, len(candidates))
+
+	for _, candidate := range candidates {
+		if beforeDelete != nil {
+			if err := beforeDelete(); err != nil {
+				return deletedKeys, deletedSet, localRemovedSet, err
+			}
+		}
+		// Remove the local cached file before deleting from object storage so a
+		// restart or reload cannot rediscover and re-upload a deleted object.
+		if candidate.Path != "" {
+			if err := os.Remove(candidate.Path); err != nil && !os.IsNotExist(err) {
+				scoped.Log(ctx).Error(err, "failed to remove local trimmed stream file", "stream", streamID, "path", candidate.Path)
+				return deletedKeys, deletedSet, localRemovedSet, err
+			}
+			localRemovedSet[candidate.Key] = struct{}{}
+		}
+		if s.backend != nil {
+			if err := s.backend.DeleteObject(ctx, "", candidate.Key); err != nil && !errors.Is(err, objectstore.ErrNotFound) {
+				scoped.Log(ctx).Error(err, "failed to delete trimmed stream object", "stream", streamID, "key", candidate.Key)
+				return deletedKeys, deletedSet, localRemovedSet, err
+			}
+		}
+		if listing != nil {
+			listing.remove(candidate.Key)
+		}
+		deletedSet[candidate.Key] = struct{}{}
+		deletedKeys = append(deletedKeys, candidate.Key)
+	}
+	return deletedKeys, deletedSet, localRemovedSet, nil
+}
+
+func (s *StreamStore) applyTrimResults(streamID uuid.UUID, deletedSet, localRemovedSet map[string]struct{}) {
+	if len(deletedSet) == 0 && len(localRemovedSet) == 0 {
+		return
+	}
+	writer := s.getStream(streamID)
+	if writer == nil {
+		return
+	}
+	writer.mu.Lock()
+	defer writer.mu.Unlock()
+
+	remaining := make([]*StreamMeta, 0, len(writer.sealed))
+	for _, meta := range writer.sealed {
+		if _, deleted := deletedSet[meta.Key]; deleted {
+			continue
+		}
+		if _, removedLocal := localRemovedSet[meta.Key]; removedLocal {
+			meta.Path = ""
+		}
+		remaining = append(remaining, meta)
+	}
+	writer.sealed = remaining
 }
 
 // flushPending flushes pending in-memory records across all stream writers.

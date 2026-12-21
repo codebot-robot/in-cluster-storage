@@ -102,10 +102,11 @@ func (s *Server) getMetaController(ctx context.Context) (*meta.Controller, error
 	}
 
 	metaController, err := meta.New(ctx, meta.Config{
-		Stream:   stream,
-		Backend:  s.backend,
-		LeaseTTL: s.exclusiveLeaseTTL,
-		Clock:    s.clock,
+		Stream:                stream,
+		Backend:               s.backend,
+		LeaseTTL:              s.exclusiveLeaseTTL,
+		Clock:                 s.clock,
+		DisableWALHistoryTrim: !s.wal.trimHistory,
 	})
 	if err != nil {
 		if closeErr := stream.Close(); closeErr != nil {

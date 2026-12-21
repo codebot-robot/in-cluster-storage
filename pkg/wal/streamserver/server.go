@@ -2214,9 +2214,113 @@ func (s *Server) SealStream(ctx context.Context, streamID uuid.UUID) error {
 	return err
 }
 
-// TrimStreamHistory deletes sealed per-stream files in object storage <= trimSeq, guarded strictly by snapshotSeq.
-func (s *Server) TrimStreamHistory(ctx context.Context, streamID uuid.UUID, trimSeq, snapshotSeq uint64) ([]string, error) {
-	return s.streamStore.TrimStreamHistory(ctx, streamID, trimSeq, snapshotSeq)
+// pinAndVerifyWriterEpoch pins the stream state (preventing idle eviction while
+// the caller holds it), loads the writer lock file if needed, and verifies that
+// writerEpoch matches the stream's current durable epoch. The caller must call
+// the returned unpin function when done.
+// Lock order: holderFile.mu, then Server.mu, then streamState.mu.
+func (s *Server) pinAndVerifyWriterEpoch(ctx context.Context, streamID uuid.UUID, writerEpoch uint64) (*streamState, func(), error) {
+	if writerEpoch == 0 {
+		return nil, nil, status.Errorf(codes.InvalidArgument, "writer_epoch must be non-zero")
+	}
+
+	s.mu.Lock()
+	state := s.getOrCreateStreamLocked(streamID, 0)
+	state.mu.Lock()
+	state.attachments++
+	state.mu.Unlock()
+	s.mu.Unlock()
+
+	unpin := func() {
+		state.mu.Lock()
+		state.attachments--
+		state.mu.Unlock()
+	}
+
+	state.holderFile.mu.Lock()
+	recorded, firstLoad, err := state.holderFile.loadLocked(s.holderStore, streamID)
+	if err != nil {
+		state.holderFile.mu.Unlock()
+		unpin()
+		scoped.Log(ctx).Error(err, "failed to load stream writer lock holder", "stream", streamID)
+		return nil, nil, status.Errorf(codes.Internal, "failed to load stream writer lock holder")
+	}
+
+	s.mu.Lock()
+	state.mu.Lock()
+	if firstLoad {
+		state.epoch = recorded.epoch
+		if recorded.holder != "" {
+			state.holder = recorded.holder
+			state.holderSessions = 0
+			state.lastSessionEnd = s.startedAt
+		}
+	}
+	acceptedEpoch := state.epoch
+	state.mu.Unlock()
+	s.mu.Unlock()
+	state.holderFile.mu.Unlock()
+
+	if writerEpoch != acceptedEpoch {
+		unpin()
+		return nil, nil, notLeaderStatus(streamID, writerEpoch, acceptedEpoch)
+	}
+	return state, unpin, nil
+}
+
+// TrimStreamHistory deletes sealed per-stream files whose records are all <= min(trim_seq, snapshot_seq),
+// enforcing writer_epoch against the stream's active writer lock.
+func (s *Server) TrimStreamHistory(ctx context.Context, request *pb.TrimStreamHistoryRequest) (*pb.TrimStreamHistoryResponse, error) {
+	select {
+	case <-ctx.Done():
+		return nil, status.FromContextError(ctx.Err()).Err()
+	case <-s.stopCtx.Done():
+		return nil, status.Errorf(codes.Unavailable, "server shutting down")
+	default:
+	}
+
+	if len(request.GetStreamId()) != 16 {
+		return nil, status.Errorf(codes.InvalidArgument, "stream_id must be exactly 16 bytes")
+	}
+	var streamID uuid.UUID
+	copy(streamID[:], request.GetStreamId())
+
+	writerEpoch := request.GetWriterEpoch()
+	state, unpin, err := s.pinAndVerifyWriterEpoch(ctx, streamID, writerEpoch)
+	if err != nil {
+		return nil, err
+	}
+	defer unpin()
+
+	if s.streamStore == nil {
+		return &pb.TrimStreamHistoryResponse{}, nil
+	}
+
+	checkEpoch := func() error {
+		state.mu.Lock()
+		acceptedEpoch := state.epoch
+		state.mu.Unlock()
+		if writerEpoch != acceptedEpoch {
+			return notLeaderStatus(streamID, writerEpoch, acceptedEpoch)
+		}
+		return nil
+	}
+
+	deletedKeys, err := s.streamStore.trimStreamHistory(ctx, streamID, request.GetTrimSeq(), request.GetSnapshotSeq(), checkEpoch)
+	if err != nil {
+		if _, ok := status.FromError(err); ok {
+			return nil, err
+		}
+		if errors.Is(err, objectstore.ErrUnavailable) {
+			return nil, grpcutil.ResendStatus("object store unavailable", objectStoreUnavailableResendDelay)
+		}
+		scoped.Log(ctx).Error(err, "failed to trim stream history", "stream", streamID)
+		return nil, status.Error(codes.Internal, "failed to trim stream history")
+	}
+	return &pb.TrimStreamHistoryResponse{
+		DeletedKeys:  deletedKeys,
+		DeletedCount: uint64(len(deletedKeys)),
+	}, nil
 }
 
 func (s *Server) tailPerStream(ctx context.Context, streamID uuid.UUID, req *pb.TailRequest, stream pb.StreamServer_TailServer) error {

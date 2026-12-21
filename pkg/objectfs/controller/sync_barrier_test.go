@@ -101,6 +101,10 @@ func (s *recordingStream) Tail(ctx context.Context, fromSequence uint64) (iter.S
 	return func(yield func(uint64, []byte) bool) {}, nil
 }
 
+func (s *recordingStream) TrimHistory(ctx context.Context, trimSequence, snapshotSequence uint64) error {
+	return nil
+}
+
 func (s *recordingStream) Degraded() *walclient.DegradedError { return nil }
 
 func (s *recordingStream) LostLeadership() *walclient.NotLeaderError { return nil }

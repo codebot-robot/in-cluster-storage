@@ -40,7 +40,9 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/wal"
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 // TestPeriodicPerStreamSealing tests periodic per-stream sealing by interval and size,
@@ -579,13 +581,13 @@ func TestSnapshotThenTrimRetention(t *testing.T) {
 	key4 := wal.FormatStreamObjectKey(streamID, 31, 40)
 
 	// Case 1: Default policy (trimSeq = 0) -> nothing is deleted
-	deleted, err := srv.TrimStreamHistory(ctx, streamID, 0, 25)
+	deleted, err := srv.streamStore.TrimStreamHistory(ctx, streamID, 0, 25)
 	if err != nil || len(deleted) != 0 {
 		t.Fatalf("expected 0 deleted with trimSeq=0, got %d, err: %v", len(deleted), err)
 	}
 
 	// Case 2: No published snapshot (snapshotSeq = 0), even with trimSeq = 30 -> nothing is deleted
-	deleted, err = srv.TrimStreamHistory(ctx, streamID, 30, 0)
+	deleted, err = srv.streamStore.TrimStreamHistory(ctx, streamID, 30, 0)
 	if err != nil || len(deleted) != 0 {
 		t.Fatalf("expected 0 deleted with snapshotSeq=0, got %d, err: %v", len(deleted), err)
 	}
@@ -596,7 +598,7 @@ func TestSnapshotThenTrimRetention(t *testing.T) {
 	// Only files where to <= 25 (key1: 1..10, key2: 11..20) may be deleted.
 	// key3 (21..30) has records > 25, so it MUST NOT be deleted.
 	// key4 (31..40) MUST NOT be deleted.
-	deleted, err = srv.TrimStreamHistory(ctx, streamID, 35, 25)
+	deleted, err = srv.streamStore.TrimStreamHistory(ctx, streamID, 35, 25)
 	if err != nil {
 		t.Fatalf("TrimStreamHistory failed: %v", err)
 	}
@@ -604,7 +606,7 @@ func TestSnapshotThenTrimRetention(t *testing.T) {
 		t.Fatalf("expected 2 files deleted, got %d (%v)", len(deleted), deleted)
 	}
 
-	// Verify key1 and key2 are deleted from backend
+	// Verify key1 and key2 are deleted from backend and local cache
 	var buf bytes.Buffer
 	if _, err := backend.GetObject(ctx, "", key1, 0, 0, &buf); err == nil {
 		t.Fatalf("expected key1 to be deleted from backend")
@@ -612,6 +614,12 @@ func TestSnapshotThenTrimRetention(t *testing.T) {
 	buf.Reset()
 	if _, err := backend.GetObject(ctx, "", key2, 0, 0, &buf); err == nil {
 		t.Fatalf("expected key2 to be deleted from backend")
+	}
+	for _, localName := range []string{wal.FormatStreamFileName(1, 10, true), wal.FormatStreamFileName(11, 20, true)} {
+		localPath := filepath.Join(dataDir, "streams", streamID.String(), localName)
+		if _, err := os.Stat(localPath); !os.IsNotExist(err) {
+			t.Fatalf("expected trimmed local sealed file %s to be removed, got err=%v", localPath, err)
+		}
 	}
 
 	// Verify key3 and key4 are preserved in backend
@@ -622,6 +630,352 @@ func TestSnapshotThenTrimRetention(t *testing.T) {
 	buf.Reset()
 	if _, err := backend.GetObject(ctx, "", key4, 0, 0, &buf); err != nil {
 		t.Fatalf("expected key4 to be preserved in backend, err: %v", err)
+	}
+
+	// Case 4: Trimming up to the latest sequence deletes key3 (21..30) while retaining
+	// key4 (31..40), the newest uploaded sealed file, as the durable watermark anchor.
+	deleted, err = srv.streamStore.TrimStreamHistory(ctx, streamID, 40, 40)
+	if err != nil {
+		t.Fatalf("TrimStreamHistory(40, 40) failed: %v", err)
+	}
+	if len(deleted) != 1 || deleted[0] != key3 {
+		t.Fatalf("expected [%s] deleted, got %v", key3, deleted)
+	}
+	buf.Reset()
+	if _, err := backend.GetObject(ctx, "", key4, 0, 0, &buf); err != nil {
+		t.Fatalf("expected newest uploaded sealed file key4 to be retained, err: %v", err)
+	}
+}
+
+type hookDeleteBackend struct {
+	objectstore.Backend
+	onDelete func(ctx context.Context, key string) error
+}
+
+func (b *hookDeleteBackend) DeleteObject(ctx context.Context, bucket, key string) error {
+	if b.onDelete != nil {
+		if err := b.onDelete(ctx, key); err != nil {
+			return err
+		}
+	}
+	return b.Backend.DeleteObject(ctx, bucket, key)
+}
+
+func TestTrimStreamHistoryRPC_EpochEnforcementAndTrim(t *testing.T) {
+	ctx := t.Context()
+	backend := inmemorystorage.New()
+	dataDir := t.TempDir()
+
+	server, address, cleanup := startTestServerWithConfig(t, ServerConfig{
+		Backend:       backend,
+		DataDir:       dataDir,
+		FlushInterval: 10 * time.Second,
+		BatchMaxDelay: 1 * time.Millisecond,
+	})
+	defer cleanup()
+
+	streamID := uuid.New()
+	session1, helloAck1, err := openClientEpochSession(ctx, t, address, streamID, 0, "client-1")
+	if err != nil {
+		t.Fatalf("openClientEpochSession(1) failed: %v", err)
+	}
+	defer session1.close(t)
+
+	for seq := uint64(1); seq <= 5; seq++ {
+		if _, err := session1.appendRecord(seq, []byte(fmt.Sprintf("rec-%d", seq))); err != nil {
+			t.Fatalf("appendRecord(%d) failed: %v", seq, err)
+		}
+	}
+	if err := server.SealStream(ctx, streamID); err != nil {
+		t.Fatalf("SealStream(1..5) failed: %v", err)
+	}
+	for seq := uint64(6); seq <= 10; seq++ {
+		if _, err := session1.appendRecord(seq, []byte(fmt.Sprintf("rec-%d", seq))); err != nil {
+			t.Fatalf("appendRecord(%d) failed: %v", seq, err)
+		}
+	}
+	if err := server.SealStream(ctx, streamID); err != nil {
+		t.Fatalf("SealStream(6..10) failed: %v", err)
+	}
+
+	rpcClient := pb.NewStreamServerClient(session1.connection)
+
+	if _, err := rpcClient.TrimStreamHistory(ctx, &pb.TrimStreamHistoryRequest{
+		StreamId:    []byte("short"),
+		TrimSeq:     5,
+		SnapshotSeq: 5,
+		WriterEpoch: helloAck1.Epoch,
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("invalid stream_id: got %v, want InvalidArgument", err)
+	}
+
+	if _, err := rpcClient.TrimStreamHistory(ctx, &pb.TrimStreamHistoryRequest{
+		StreamId:    streamID[:],
+		TrimSeq:     5,
+		SnapshotSeq: 5,
+		WriterEpoch: 0,
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("zero writer_epoch: got %v, want InvalidArgument", err)
+	}
+
+	if _, err := rpcClient.TrimStreamHistory(ctx, &pb.TrimStreamHistoryRequest{
+		StreamId:    streamID[:],
+		TrimSeq:     5,
+		SnapshotSeq: 5,
+		WriterEpoch: helloAck1.Epoch + 99,
+	}); err == nil {
+		t.Fatal("expected NotLeader error for mismatched writer_epoch")
+	} else {
+		assertNotLeaderError(t, err, streamID, helloAck1.Epoch+99, helloAck1.Epoch)
+	}
+
+	response, err := rpcClient.TrimStreamHistory(ctx, &pb.TrimStreamHistoryRequest{
+		StreamId:    streamID[:],
+		TrimSeq:     5,
+		SnapshotSeq: 5,
+		WriterEpoch: helloAck1.Epoch,
+	})
+	if err != nil {
+		t.Fatalf("TrimStreamHistory RPC failed: %v", err)
+	}
+	wantKey := wal.FormatStreamObjectKey(streamID, 1, 5)
+	if response.GetDeletedCount() != 1 || len(response.GetDeletedKeys()) != 1 || response.GetDeletedKeys()[0] != wantKey {
+		t.Fatalf("TrimStreamHistory response = (count=%d, keys=%v), want (1, [%s])",
+			response.GetDeletedCount(), response.GetDeletedKeys(), wantKey)
+	}
+
+	// Trimming up to 10 must retain the newest uploaded sealed file (6..10).
+	retainResp, err := rpcClient.TrimStreamHistory(ctx, &pb.TrimStreamHistoryRequest{
+		StreamId:    streamID[:],
+		TrimSeq:     10,
+		SnapshotSeq: 10,
+		WriterEpoch: helloAck1.Epoch,
+	})
+	if err != nil {
+		t.Fatalf("TrimStreamHistory(10, 10) failed: %v", err)
+	}
+	if retainResp.GetDeletedCount() != 0 {
+		t.Fatalf("expected newest uploaded file to be retained, deleted=%v", retainResp.GetDeletedKeys())
+	}
+
+	// Close session1 cleanly so client-2 can claim epoch 2, then verify stale epoch 1 is rejected.
+	closeSessionCleanly(t, session1)
+
+	session2, helloAck2, err := openClientEpochSession(ctx, t, address, streamID, 0, "client-2")
+	if err != nil {
+		t.Fatalf("openClientEpochSession(2) failed: %v", err)
+	}
+	defer session2.close(t)
+
+	if _, err := rpcClient.TrimStreamHistory(ctx, &pb.TrimStreamHistoryRequest{
+		StreamId:    streamID[:],
+		TrimSeq:     10,
+		SnapshotSeq: 10,
+		WriterEpoch: helloAck1.Epoch,
+	}); err == nil {
+		t.Fatal("expected NotLeader error for superseded writer_epoch")
+	} else {
+		assertNotLeaderError(t, err, streamID, helloAck1.Epoch, helloAck2.Epoch)
+	}
+}
+
+func TestTrimStreamHistory_PrefixOrderAndRestartAnchor(t *testing.T) {
+	ctx := t.Context()
+	memBackend := inmemorystorage.New()
+	streamID := uuid.New()
+	key1 := wal.FormatStreamObjectKey(streamID, 1, 5)
+	key2 := wal.FormatStreamObjectKey(streamID, 6, 10)
+	key3 := wal.FormatStreamObjectKey(streamID, 11, 15)
+
+	var failKey1 atomic.Bool
+	failKey1.Store(true)
+	backend := &hookDeleteBackend{
+		Backend: memBackend,
+		onDelete: func(_ context.Context, key string) error {
+			if key == key1 && failKey1.Load() {
+				return errors.New("injected delete failure for key1")
+			}
+			return nil
+		},
+	}
+
+	server1, address1, cleanup1 := startTestServerWithConfig(t, ServerConfig{
+		Backend:       backend,
+		DataDir:       t.TempDir(),
+		FlushInterval: 10 * time.Second,
+		BatchMaxDelay: 1 * time.Millisecond,
+	})
+	session1, helloAck1, err := openClientEpochSession(ctx, t, address1, streamID, 0, "client-1")
+	if err != nil {
+		t.Fatalf("openClientEpochSession(1) failed: %v", err)
+	}
+
+	for batch := uint64(0); batch < 3; batch++ {
+		for offset := uint64(1); offset <= 5; offset++ {
+			seq := batch*5 + offset
+			if _, err := session1.appendRecord(seq, []byte(fmt.Sprintf("rec-%d", seq))); err != nil {
+				t.Fatalf("appendRecord(%d) failed: %v", seq, err)
+			}
+		}
+		if err := server1.SealStream(ctx, streamID); err != nil {
+			t.Fatalf("SealStream(batch=%d) failed: %v", batch, err)
+		}
+	}
+
+	rpcClient := pb.NewStreamServerClient(session1.connection)
+
+	// Injected S3 failure on key1 must stop before deleting key2 (prefix-only order),
+	// return Internal without leaking internal error details, and clear meta.Path so
+	// Tail falls back to S3 seamlessly.
+	_, err = rpcClient.TrimStreamHistory(ctx, &pb.TrimStreamHistoryRequest{
+		StreamId:    streamID[:],
+		TrimSeq:     15,
+		SnapshotSeq: 15,
+		WriterEpoch: helloAck1.Epoch,
+	})
+	if status.Code(err) != codes.Internal {
+		t.Fatalf("expected Internal on delete error, got %v", err)
+	}
+	if strings.Contains(status.Convert(err).Message(), "injected delete failure") {
+		t.Fatalf("gRPC status message leaked internal error detail: %q", status.Convert(err).Message())
+	}
+	var buf bytes.Buffer
+	for _, key := range []string{key1, key2, key3} {
+		buf.Reset()
+		if _, err := memBackend.GetObject(ctx, "", key, 0, 0, &buf); err != nil {
+			t.Fatalf("expected %s to remain in backend after prefix-stop error: %v", key, err)
+		}
+	}
+
+	tailStream, err := rpcClient.Tail(ctx, &pb.TailRequest{StreamId: streamID[:], FromStreamSeq: 0})
+	if err != nil {
+		t.Fatalf("Tail after failed trim failed: %v", err)
+	}
+	for wantSeq := uint64(1); wantSeq <= 15; wantSeq++ {
+		msg, err := tailStream.Recv()
+		if err != nil {
+			t.Fatalf("Tail.Recv(%d) after local removal + S3 fallback failed: %v", wantSeq, err)
+		}
+		if msg.GetRecord().GetStreamSeq() != wantSeq {
+			t.Fatalf("Tail seq = %d, want %d", msg.GetRecord().GetStreamSeq(), wantSeq)
+		}
+	}
+
+	// Unblock key1 delete: now key1 and key2 are trimmed while key3 (11..15) stays as anchor.
+	failKey1.Store(false)
+	trimResp, err := rpcClient.TrimStreamHistory(ctx, &pb.TrimStreamHistoryRequest{
+		StreamId:    streamID[:],
+		TrimSeq:     15,
+		SnapshotSeq: 15,
+		WriterEpoch: helloAck1.Epoch,
+	})
+	if err != nil {
+		t.Fatalf("TrimStreamHistory retry failed: %v", err)
+	}
+	if !slices.Equal(trimResp.GetDeletedKeys(), []string{key1, key2}) || trimResp.GetDeletedCount() != 2 {
+		t.Fatalf("TrimStreamHistory retry = (count=%d, keys=%v), want (2, [%s %s])",
+			trimResp.GetDeletedCount(), trimResp.GetDeletedKeys(), key1, key2)
+	}
+	session1.close(t)
+	cleanup1()
+
+	// Restart a fresh StreamServer on a brand-new DataDir against the same object store.
+	// Retaining key3 ensures witness/s3 watermarks remain anchored at 15.
+	_, address2, cleanup2 := startTestServerWithConfig(t, ServerConfig{
+		Backend:       memBackend,
+		DataDir:       t.TempDir(),
+		FlushInterval: 10 * time.Second,
+		BatchMaxDelay: 1 * time.Millisecond,
+	})
+	defer cleanup2()
+
+	session2, helloAck2, err := openClientEpochSession(ctx, t, address2, streamID, 0, "client-2")
+	if err != nil {
+		t.Fatalf("openClientEpochSession(2) after restart failed: %v", err)
+	}
+	defer session2.close(t)
+	if helloAck2.GetWitnessAckedStreamSeq() != 15 || helloAck2.GetS3AckedStreamSeq() != 15 {
+		t.Fatalf("HelloAck after restart = (witness=%d, s3=%d), want (15, 15)",
+			helloAck2.GetWitnessAckedStreamSeq(), helloAck2.GetS3AckedStreamSeq())
+	}
+}
+
+func TestTrimStreamHistory_InFlightEpochTakeoverStopsDeletion(t *testing.T) {
+	ctx := t.Context()
+	memBackend := inmemorystorage.New()
+	streamID := uuid.New()
+	key1 := wal.FormatStreamObjectKey(streamID, 1, 5)
+	key2 := wal.FormatStreamObjectKey(streamID, 6, 10)
+
+	deleteStarted := make(chan struct{})
+	releaseDelete := make(chan struct{})
+	backend := &hookDeleteBackend{
+		Backend: memBackend,
+		onDelete: func(_ context.Context, key string) error {
+			if key == key1 {
+				close(deleteStarted)
+				<-releaseDelete
+			}
+			return nil
+		},
+	}
+
+	server, address, cleanup := startTestServerWithConfig(t, ServerConfig{
+		Backend:       backend,
+		DataDir:       t.TempDir(),
+		FlushInterval: 10 * time.Second,
+		BatchMaxDelay: 1 * time.Millisecond,
+	})
+	defer cleanup()
+
+	session1, helloAck1, err := openClientEpochSession(ctx, t, address, streamID, 0, "client-1")
+	if err != nil {
+		t.Fatalf("openClientEpochSession(1) failed: %v", err)
+	}
+	defer session1.close(t)
+
+	for batch := uint64(0); batch < 3; batch++ {
+		for offset := uint64(1); offset <= 5; offset++ {
+			seq := batch*5 + offset
+			if _, err := session1.appendRecord(seq, []byte(fmt.Sprintf("rec-%d", seq))); err != nil {
+				t.Fatalf("appendRecord(%d) failed: %v", seq, err)
+			}
+		}
+		if err := server.SealStream(ctx, streamID); err != nil {
+			t.Fatalf("SealStream(batch=%d) failed: %v", batch, err)
+		}
+	}
+	closeSessionCleanly(t, session1)
+
+	rpcClient := pb.NewStreamServerClient(session1.connection)
+	trimErrCh := make(chan error, 1)
+	go func() {
+		_, trimErr := rpcClient.TrimStreamHistory(ctx, &pb.TrimStreamHistoryRequest{
+			StreamId:    streamID[:],
+			TrimSeq:     15,
+			SnapshotSeq: 15,
+			WriterEpoch: helloAck1.Epoch,
+		})
+		trimErrCh <- trimErr
+	}()
+
+	<-deleteStarted
+	session2, helloAck2, err := openClientEpochSession(ctx, t, address, streamID, 0, "client-2")
+	if err != nil {
+		t.Fatalf("openClientEpochSession(2) during in-flight trim failed: %v", err)
+	}
+	defer session2.close(t)
+	close(releaseDelete)
+
+	trimErr := <-trimErrCh
+	if trimErr == nil {
+		t.Fatal("expected NotLeader when epoch changed during in-flight TrimStreamHistory")
+	}
+	assertNotLeaderError(t, trimErr, streamID, helloAck1.Epoch, helloAck2.Epoch)
+
+	var buf bytes.Buffer
+	if _, err := memBackend.GetObject(ctx, "", key2, 0, 0, &buf); err != nil {
+		t.Fatalf("expected key2 to remain untouched after epoch takeover, err: %v", err)
 	}
 }
 

@@ -33,6 +33,10 @@ service StreamServer {
   // preserving the global position-ordered stream across aggregated segments. Production consumers
   // should supply stream_id to stream directly from per-stream files.
   rpc Tail(TailRequest) returns (stream TailResponse);
+  // Delete sealed per-stream WAL files whose records are all <= min(trim_seq, snapshot_seq).
+  // Requires writer_epoch to match the stream's current writer epoch, returning
+  // FailedPrecondition with NotLeader details otherwise.
+  rpc TrimStreamHistory(TrimStreamHistoryRequest) returns (TrimStreamHistoryResponse);
 }
 
 enum DurabilityLevel {
@@ -122,4 +126,16 @@ message LogRecord {
 message TailResponse {
   LogRecord record = 1;
   uint64 resumed_from = 2;
+}
+
+message TrimStreamHistoryRequest {
+  bytes stream_id = 1;
+  uint64 trim_seq = 2;
+  uint64 snapshot_seq = 3;
+  uint64 writer_epoch = 4;
+}
+
+message TrimStreamHistoryResponse {
+  repeated string deleted_keys = 1;
+  uint64 deleted_count = 2;
 }

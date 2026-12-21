@@ -821,6 +821,126 @@ func (x *TailResponse) GetResumedFrom() uint64 {
 	return 0
 }
 
+type TrimStreamHistoryRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	StreamId      []byte                 `protobuf:"bytes,1,opt,name=stream_id,json=streamId,proto3" json:"stream_id,omitempty"`
+	TrimSeq       uint64                 `protobuf:"varint,2,opt,name=trim_seq,json=trimSeq,proto3" json:"trim_seq,omitempty"`
+	SnapshotSeq   uint64                 `protobuf:"varint,3,opt,name=snapshot_seq,json=snapshotSeq,proto3" json:"snapshot_seq,omitempty"`
+	WriterEpoch   uint64                 `protobuf:"varint,4,opt,name=writer_epoch,json=writerEpoch,proto3" json:"writer_epoch,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TrimStreamHistoryRequest) Reset() {
+	*x = TrimStreamHistoryRequest{}
+	mi := &file_proto_wal_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TrimStreamHistoryRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TrimStreamHistoryRequest) ProtoMessage() {}
+
+func (x *TrimStreamHistoryRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_wal_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TrimStreamHistoryRequest.ProtoReflect.Descriptor instead.
+func (*TrimStreamHistoryRequest) Descriptor() ([]byte, []int) {
+	return file_proto_wal_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *TrimStreamHistoryRequest) GetStreamId() []byte {
+	if x != nil {
+		return x.StreamId
+	}
+	return nil
+}
+
+func (x *TrimStreamHistoryRequest) GetTrimSeq() uint64 {
+	if x != nil {
+		return x.TrimSeq
+	}
+	return 0
+}
+
+func (x *TrimStreamHistoryRequest) GetSnapshotSeq() uint64 {
+	if x != nil {
+		return x.SnapshotSeq
+	}
+	return 0
+}
+
+func (x *TrimStreamHistoryRequest) GetWriterEpoch() uint64 {
+	if x != nil {
+		return x.WriterEpoch
+	}
+	return 0
+}
+
+type TrimStreamHistoryResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	DeletedKeys   []string               `protobuf:"bytes,1,rep,name=deleted_keys,json=deletedKeys,proto3" json:"deleted_keys,omitempty"`
+	DeletedCount  uint64                 `protobuf:"varint,2,opt,name=deleted_count,json=deletedCount,proto3" json:"deleted_count,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TrimStreamHistoryResponse) Reset() {
+	*x = TrimStreamHistoryResponse{}
+	mi := &file_proto_wal_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TrimStreamHistoryResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TrimStreamHistoryResponse) ProtoMessage() {}
+
+func (x *TrimStreamHistoryResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_wal_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TrimStreamHistoryResponse.ProtoReflect.Descriptor instead.
+func (*TrimStreamHistoryResponse) Descriptor() ([]byte, []int) {
+	return file_proto_wal_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *TrimStreamHistoryResponse) GetDeletedKeys() []string {
+	if x != nil {
+		return x.DeletedKeys
+	}
+	return nil
+}
+
+func (x *TrimStreamHistoryResponse) GetDeletedCount() uint64 {
+	if x != nil {
+		return x.DeletedCount
+	}
+	return 0
+}
+
 var File_proto_wal_proto protoreflect.FileDescriptor
 
 const file_proto_wal_proto_rawDesc = "" +
@@ -870,16 +990,25 @@ const file_proto_wal_proto_rawDesc = "" +
 	"\x06crc32c\x18\x05 \x01(\rR\x06crc32c\"b\n" +
 	"\fTailResponse\x12/\n" +
 	"\x06record\x18\x01 \x01(\v2\x17.wal.v1alpha1.LogRecordR\x06record\x12!\n" +
-	"\fresumed_from\x18\x02 \x01(\x04R\vresumedFrom*Z\n" +
+	"\fresumed_from\x18\x02 \x01(\x04R\vresumedFrom\"\x98\x01\n" +
+	"\x18TrimStreamHistoryRequest\x12\x1b\n" +
+	"\tstream_id\x18\x01 \x01(\fR\bstreamId\x12\x19\n" +
+	"\btrim_seq\x18\x02 \x01(\x04R\atrimSeq\x12!\n" +
+	"\fsnapshot_seq\x18\x03 \x01(\x04R\vsnapshotSeq\x12!\n" +
+	"\fwriter_epoch\x18\x04 \x01(\x04R\vwriterEpoch\"c\n" +
+	"\x19TrimStreamHistoryResponse\x12!\n" +
+	"\fdeleted_keys\x18\x01 \x03(\tR\vdeletedKeys\x12#\n" +
+	"\rdeleted_count\x18\x02 \x01(\x04R\fdeletedCount*Z\n" +
 	"\x0fDurabilityLevel\x12 \n" +
 	"\x1cDURABILITY_LEVEL_UNSPECIFIED\x10\x00\x12\t\n" +
 	"\x05LOCAL\x10\x01\x12\v\n" +
 	"\aWITNESS\x10\x02\x12\r\n" +
-	"\tPERMANENT\x10\x032\xda\x01\n" +
+	"\tPERMANENT\x10\x032\xc0\x02\n" +
 	"\fStreamServer\x12G\n" +
 	"\x06Append\x12\x1b.wal.v1alpha1.AppendRequest\x1a\x1c.wal.v1alpha1.AppendResponse(\x010\x01\x12@\n" +
 	"\x05Flush\x12\x1a.wal.v1alpha1.FlushRequest\x1a\x1b.wal.v1alpha1.FlushResponse\x12?\n" +
-	"\x04Tail\x12\x19.wal.v1alpha1.TailRequest\x1a\x1a.wal.v1alpha1.TailResponse0\x01BFZDgithub.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1;v1alpha1b\x06proto3"
+	"\x04Tail\x12\x19.wal.v1alpha1.TailRequest\x1a\x1a.wal.v1alpha1.TailResponse0\x01\x12d\n" +
+	"\x11TrimStreamHistory\x12&.wal.v1alpha1.TrimStreamHistoryRequest\x1a'.wal.v1alpha1.TrimStreamHistoryResponseBFZDgithub.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1;v1alpha1b\x06proto3"
 
 var (
 	file_proto_wal_proto_rawDescOnce sync.Once
@@ -894,21 +1023,23 @@ func file_proto_wal_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_wal_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_proto_wal_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
+var file_proto_wal_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
 var file_proto_wal_proto_goTypes = []any{
-	(DurabilityLevel)(0),   // 0: wal.v1alpha1.DurabilityLevel
-	(*AppendRequest)(nil),  // 1: wal.v1alpha1.AppendRequest
-	(*Hello)(nil),          // 2: wal.v1alpha1.Hello
-	(*NotLeader)(nil),      // 3: wal.v1alpha1.NotLeader
-	(*AppendResponse)(nil), // 4: wal.v1alpha1.AppendResponse
-	(*HelloAck)(nil),       // 5: wal.v1alpha1.HelloAck
-	(*AppendRecord)(nil),   // 6: wal.v1alpha1.AppendRecord
-	(*Ack)(nil),            // 7: wal.v1alpha1.Ack
-	(*FlushRequest)(nil),   // 8: wal.v1alpha1.FlushRequest
-	(*FlushResponse)(nil),  // 9: wal.v1alpha1.FlushResponse
-	(*TailRequest)(nil),    // 10: wal.v1alpha1.TailRequest
-	(*LogRecord)(nil),      // 11: wal.v1alpha1.LogRecord
-	(*TailResponse)(nil),   // 12: wal.v1alpha1.TailResponse
+	(DurabilityLevel)(0),              // 0: wal.v1alpha1.DurabilityLevel
+	(*AppendRequest)(nil),             // 1: wal.v1alpha1.AppendRequest
+	(*Hello)(nil),                     // 2: wal.v1alpha1.Hello
+	(*NotLeader)(nil),                 // 3: wal.v1alpha1.NotLeader
+	(*AppendResponse)(nil),            // 4: wal.v1alpha1.AppendResponse
+	(*HelloAck)(nil),                  // 5: wal.v1alpha1.HelloAck
+	(*AppendRecord)(nil),              // 6: wal.v1alpha1.AppendRecord
+	(*Ack)(nil),                       // 7: wal.v1alpha1.Ack
+	(*FlushRequest)(nil),              // 8: wal.v1alpha1.FlushRequest
+	(*FlushResponse)(nil),             // 9: wal.v1alpha1.FlushResponse
+	(*TailRequest)(nil),               // 10: wal.v1alpha1.TailRequest
+	(*LogRecord)(nil),                 // 11: wal.v1alpha1.LogRecord
+	(*TailResponse)(nil),              // 12: wal.v1alpha1.TailResponse
+	(*TrimStreamHistoryRequest)(nil),  // 13: wal.v1alpha1.TrimStreamHistoryRequest
+	(*TrimStreamHistoryResponse)(nil), // 14: wal.v1alpha1.TrimStreamHistoryResponse
 }
 var file_proto_wal_proto_depIdxs = []int32{
 	2,  // 0: wal.v1alpha1.AppendRequest.hello:type_name -> wal.v1alpha1.Hello
@@ -919,11 +1050,13 @@ var file_proto_wal_proto_depIdxs = []int32{
 	1,  // 5: wal.v1alpha1.StreamServer.Append:input_type -> wal.v1alpha1.AppendRequest
 	8,  // 6: wal.v1alpha1.StreamServer.Flush:input_type -> wal.v1alpha1.FlushRequest
 	10, // 7: wal.v1alpha1.StreamServer.Tail:input_type -> wal.v1alpha1.TailRequest
-	4,  // 8: wal.v1alpha1.StreamServer.Append:output_type -> wal.v1alpha1.AppendResponse
-	9,  // 9: wal.v1alpha1.StreamServer.Flush:output_type -> wal.v1alpha1.FlushResponse
-	12, // 10: wal.v1alpha1.StreamServer.Tail:output_type -> wal.v1alpha1.TailResponse
-	8,  // [8:11] is the sub-list for method output_type
-	5,  // [5:8] is the sub-list for method input_type
+	13, // 8: wal.v1alpha1.StreamServer.TrimStreamHistory:input_type -> wal.v1alpha1.TrimStreamHistoryRequest
+	4,  // 9: wal.v1alpha1.StreamServer.Append:output_type -> wal.v1alpha1.AppendResponse
+	9,  // 10: wal.v1alpha1.StreamServer.Flush:output_type -> wal.v1alpha1.FlushResponse
+	12, // 11: wal.v1alpha1.StreamServer.Tail:output_type -> wal.v1alpha1.TailResponse
+	14, // 12: wal.v1alpha1.StreamServer.TrimStreamHistory:output_type -> wal.v1alpha1.TrimStreamHistoryResponse
+	9,  // [9:13] is the sub-list for method output_type
+	5,  // [5:9] is the sub-list for method input_type
 	5,  // [5:5] is the sub-list for extension type_name
 	5,  // [5:5] is the sub-list for extension extendee
 	0,  // [0:5] is the sub-list for field type_name
@@ -948,7 +1081,7 @@ func file_proto_wal_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_wal_proto_rawDesc), len(file_proto_wal_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   12,
+			NumMessages:   14,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

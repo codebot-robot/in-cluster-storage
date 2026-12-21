@@ -79,12 +79,13 @@ func (realClock) Now() time.Time { return time.Now() }
 
 // Config configures a Volume Meta Controller.
 type Config struct {
-	Stream            walclient.Stream
-	StreamID          uuid.UUID
-	Backend           objectstore.Backend
-	LeaseTTL          time.Duration
-	Clock             Clock
-	ControllerStarter ControllerStarter
+	Stream                walclient.Stream
+	StreamID              uuid.UUID
+	Backend               objectstore.Backend
+	LeaseTTL              time.Duration
+	Clock                 Clock
+	ControllerStarter     ControllerStarter
+	DisableWALHistoryTrim bool
 }
 
 type leaseKey struct {
@@ -102,16 +103,17 @@ type Controller struct {
 	snapshotMu           sync.Mutex
 	lastSnapshotPosition uint64
 
-	mu            sync.Mutex
-	stream        walclient.Stream
-	backend       objectstore.Backend
-	writer        *sds.Writer
-	store         *memtable.MemStore
-	leaseTTL      time.Duration
-	clock         Clock
-	starter       ControllerStarter
-	controllers   map[string]VolumeControllerInfo
-	leaseExpiries map[leaseKey]time.Time
+	mu                    sync.Mutex
+	stream                walclient.Stream
+	backend               objectstore.Backend
+	writer                *sds.Writer
+	store                 *memtable.MemStore
+	leaseTTL              time.Duration
+	clock                 Clock
+	starter               ControllerStarter
+	disableWALHistoryTrim bool
+	controllers           map[string]VolumeControllerInfo
+	leaseExpiries         map[leaseKey]time.Time
 }
 
 var _ pb.ObjectFSMetaServer = (*Controller)(nil)
@@ -145,17 +147,18 @@ func New(ctx context.Context, config Config) (*Controller, error) {
 	}
 
 	controller := &Controller{
-		leaseLocks:           make(map[string]*sync.RWMutex),
-		lastSnapshotPosition: snapshotPosition,
-		stream:               config.Stream,
-		backend:              config.Backend,
-		writer:               writer,
-		store:                store,
-		leaseTTL:             leaseTTL,
-		clock:                clock,
-		starter:              config.ControllerStarter,
-		controllers:          make(map[string]VolumeControllerInfo),
-		leaseExpiries:        make(map[leaseKey]time.Time),
+		leaseLocks:            make(map[string]*sync.RWMutex),
+		lastSnapshotPosition:  snapshotPosition,
+		stream:                config.Stream,
+		backend:               config.Backend,
+		writer:                writer,
+		store:                 store,
+		leaseTTL:              leaseTTL,
+		clock:                 clock,
+		starter:               config.ControllerStarter,
+		disableWALHistoryTrim: config.DisableWALHistoryTrim,
+		controllers:           make(map[string]VolumeControllerInfo),
+		leaseExpiries:         make(map[leaseKey]time.Time),
 	}
 
 	startupExpiry := clock.Now().Add(leaseTTL)
@@ -210,6 +213,28 @@ func (c *Controller) Snapshot(ctx context.Context) (string, uint64, error) {
 		return "", 0, nil
 	}
 
+	location, position, err := c.publishSnapshot(ctx)
+	if err != nil || location == "" {
+		return location, position, err
+	}
+
+	scoped.Log(ctx).Info("published meta snapshot",
+		"stream", c.store.StreamID(),
+		"location", location,
+		"position", position,
+	)
+	if !c.disableWALHistoryTrim && position > 0 {
+		if trimErr := c.stream.TrimHistory(ctx, position, position); trimErr != nil {
+			scoped.Log(ctx).Error(trimErr, "failed to trim meta WAL stream history",
+				"stream", c.store.StreamID(),
+				"position", position,
+			)
+		}
+	}
+	return location, position, nil
+}
+
+func (c *Controller) publishSnapshot(ctx context.Context) (string, uint64, error) {
 	c.snapshotMu.Lock()
 	defer c.snapshotMu.Unlock()
 	if err := c.checkLeadership(); err != nil {
@@ -237,12 +262,6 @@ func (c *Controller) Snapshot(ctx context.Context) (string, uint64, error) {
 		return "", 0, c.writeError("appending meta snapshot pointer", err)
 	}
 	c.lastSnapshotPosition = position
-
-	scoped.Log(ctx).Info("published meta snapshot",
-		"stream", c.store.StreamID(),
-		"location", location,
-		"position", position,
-	)
 	return location, position, nil
 }
 

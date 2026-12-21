@@ -813,6 +813,10 @@ func (s *durabilityCountingStream) Tail(_ context.Context, _ uint64) (iter.Seq2[
 	return func(yield func(uint64, []byte) bool) {}, nil
 }
 
+func (s *durabilityCountingStream) TrimHistory(_ context.Context, _, _ uint64) error {
+	return nil
+}
+
 func (s *durabilityCountingStream) Degraded() *walclient.DegradedError {
 	return nil
 }

@@ -3265,6 +3265,10 @@ func (s *fakeBlockingStream) Tail(ctx context.Context, fromSeq uint64) (iter.Seq
 	return func(yield func(uint64, []byte) bool) {}, nil
 }
 
+func (s *fakeBlockingStream) TrimHistory(ctx context.Context, trimSeq, snapshotSeq uint64) error {
+	return nil
+}
+
 func (s *fakeBlockingStream) Degraded() *walclient.DegradedError {
 	return nil
 }

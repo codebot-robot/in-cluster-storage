@@ -98,6 +98,7 @@ type Options struct {
 	CompactInterval           time.Duration
 	CompactDeleteGracePeriod  time.Duration
 	AcceptUnversionedSegments bool
+	TrimWALHistory            bool
 }
 
 // NewOptions returns an Options struct populated with defaults.
@@ -122,6 +123,7 @@ func NewOptions() *Options {
 		ShutdownTimeout:           20 * time.Second,
 		CompactInterval:           controller.DefaultCompactInterval,
 		CompactDeleteGracePeriod:  controller.DefaultCompactDeleteGracePeriod,
+		TrimWALHistory:            true,
 	}
 }
 
@@ -184,6 +186,7 @@ func (o *Options) AddFlags(flagSet *flag.FlagSet) {
 	flagSet.DurationVar(&o.CompactInterval, "compact-interval", o.CompactInterval, "Interval between background pack compaction passes across served volumes (0 disables)")
 	flagSet.DurationVar(&o.CompactDeleteGracePeriod, "compact-delete-grace-period", o.CompactDeleteGracePeriod, "Minimum age of a covering pack before compaction deletes covered input packs (0 deletes immediately)")
 	flagSet.BoolVar(&o.AcceptUnversionedSegments, "accept-unversioned-segments", o.AcceptUnversionedSegments, "Accept unversioned WAL segments, streams and snapshots for one-time upgrade")
+	flagSet.BoolVar(&o.TrimWALHistory, "trim-wal-history", o.TrimWALHistory, "Trim covered sealed WAL stream files from object storage after durable snapshots")
 }
 
 // Validate validates that the configured options are valid.
@@ -361,6 +364,7 @@ func startup(ctx context.Context, options Options) (started *startedController, 
 	if options.AcceptUnversionedSegments {
 		serverOptions = append(serverOptions, controller.WithServerAcceptUnversioned(true))
 	}
+	serverOptions = append(serverOptions, controller.WithServerTrimWALHistory(options.TrimWALHistory))
 	serverOptions = append(serverOptions, controller.WithServerMetadataDurability(options.MetadataDurability))
 	walDurabilityLevel, err := waldurability.ToLevel(options.WALDurability)
 	if err != nil {
