@@ -668,6 +668,8 @@ func TestLostLeadershipRejectsStaleCalls(t *testing.T) {
 	assertStatusCode(t, err, codes.Unavailable)
 	_, err = controllerA.CreateVolume(ctx, &pb.CreateVolumeRequest{VolumeId: "vol-3"})
 	assertStatusCode(t, err, codes.Unavailable)
+	_, err = controllerA.UpdateVolume(ctx, "vol-1", func(*pb.VolumeInfo) (bool, error) { return false, nil })
+	assertStatusCode(t, err, codes.Unavailable)
 	_, err = controllerA.DeleteVolume(ctx, &pb.MetaDeleteVolumeRequest{VolumeId: "vol-1"})
 	assertStatusCode(t, err, codes.Unavailable)
 	_, err = controllerA.RegisterVolumeController(ctx, &pb.RegisterVolumeControllerRequest{
@@ -702,4 +704,64 @@ func TestLostLeadershipRejectsStaleCalls(t *testing.T) {
 		Generation:    1,
 	})
 	assertStatusCode(t, err, codes.Unavailable)
+}
+
+func TestUpdateVolume(t *testing.T) {
+	ctx := t.Context()
+	serverTest, _ := streamservertest.Start(ctx, t)
+	clock := streamservertest.NewFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+
+	controller, closeFirst := openMetaController(ctx, t, serverTest, clock, nil, 0)
+
+	// Error from mutate on a non-existent volume must not persist a row.
+	_, err := controller.UpdateVolume(ctx, "vol-aborted", func(*pb.VolumeInfo) (bool, error) {
+		return true, status.Error(codes.FailedPrecondition, "rejected")
+	})
+	assertStatusCode(t, err, codes.FailedPrecondition)
+	_, err = controller.GetVolume(ctx, &pb.GetVolumeRequest{VolumeId: "vol-aborted", IncludeDeleted: true})
+	assertStatusCode(t, err, codes.NotFound)
+
+	// First UpdateVolume initializes VolumeId, StreamId, CreatedAt and persists even when changed=false.
+	created, err := controller.UpdateVolume(ctx, "vol-1", func(info *pb.VolumeInfo) (bool, error) {
+		info.Degraded = &pb.Degraded{Code: pb.Degraded_WAL_STREAM_DEGRADED, Message: "transient"}
+		return false, nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateVolume create: %v", err)
+	}
+	if created.GetVolumeId() != "vol-1" || created.GetCreatedAt() == nil || created.GetDegraded() != nil {
+		t.Fatalf("unexpected created VolumeInfo: %+v", created)
+	}
+	if _, err := uuid.Parse(created.GetStreamId()); err != nil {
+		t.Fatalf("expected valid stream_id UUID, got %q: %v", created.GetStreamId(), err)
+	}
+
+	// Mutating settings persists changes, preserves StreamId/CreatedAt, and strips Degraded.
+	updated, err := controller.UpdateVolume(ctx, "vol-1", func(info *pb.VolumeInfo) (bool, error) {
+		info.Retention = proto.Int32(14)
+		info.ConsistencyMode = pb.ConsistencyMode_CLOSE_TO_OPEN
+		info.Degraded = &pb.Degraded{Code: pb.Degraded_WAL_STREAM_DEGRADED, Message: "transient"}
+		return true, nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateVolume mutate: %v", err)
+	}
+	if updated.GetStreamId() != created.GetStreamId() || updated.GetRetention() != 14 ||
+		updated.GetConsistencyMode() != pb.ConsistencyMode_CLOSE_TO_OPEN || updated.GetDegraded() != nil {
+		t.Fatalf("unexpected updated VolumeInfo: %+v", updated)
+	}
+
+	// Re-open on a fresh meta controller and verify durability.
+	closeFirst()
+	restarted, closeSecond := openMetaController(ctx, t, serverTest, clock, nil, 0)
+	defer closeSecond()
+
+	got, err := restarted.GetVolume(ctx, &pb.GetVolumeRequest{VolumeId: "vol-1"})
+	if err != nil {
+		t.Fatalf("restarted GetVolume: %v", err)
+	}
+	if got.GetVolume().GetStreamId() != created.GetStreamId() || got.GetVolume().GetRetention() != 14 ||
+		got.GetVolume().GetConsistencyMode() != pb.ConsistencyMode_CLOSE_TO_OPEN || got.GetVolume().GetDegraded() != nil {
+		t.Fatalf("restarted VolumeInfo mismatch: %+v", got.GetVolume())
+	}
 }
