@@ -14,10 +14,11 @@
 
 FROM golang:1.27.5 AS builder
 
-WORKDIR /app
-COPY . .
 WORKDIR /app/certsigner
-RUN go mod download
+COPY certsigner/go.mod certsigner/go.sum ./
+RUN for attempt in 1 2 3; do if go mod download; then break; fi; if [ "$attempt" -eq 3 ]; then exit 1; fi; sleep $((attempt * 2)); done
+
+COPY certsigner/ ./
 RUN CGO_ENABLED=0 go build -o certsigner ./cmd/certsigner
 
 FROM gcr.io/distroless/static-debian12:nonroot

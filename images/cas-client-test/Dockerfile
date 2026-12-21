@@ -14,10 +14,11 @@
 
 FROM golang:1.27.5 AS builder
 
-WORKDIR /app
-COPY . .
 WORKDIR /app/cas
-RUN go mod download
+COPY cas/go.mod cas/go.sum ./
+RUN for attempt in 1 2 3; do if go mod download; then break; fi; if [ "$attempt" -eq 3 ]; then exit 1; fi; sleep $((attempt * 2)); done
+
+COPY cas/ ./
 RUN CGO_ENABLED=0 go build -o cas-client-test ./cmd/cas-client-test
 
 FROM alpine:latest

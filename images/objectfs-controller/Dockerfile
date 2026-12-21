@@ -16,7 +16,7 @@ FROM golang:1.27.5 AS builder
 
 WORKDIR /app
 COPY go.mod go.sum ./
-RUN go mod download
+RUN for attempt in 1 2 3; do if go mod download; then break; fi; if [ "$attempt" -eq 3 ]; then exit 1; fi; sleep $((attempt * 2)); done
 
 # Build controller daemon and objectfsctl CLI (shipped in controller image for operator convenience)
 COPY . .
