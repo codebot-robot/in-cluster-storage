@@ -234,7 +234,7 @@ func getPodUID(podName, namespace string) string {
 
 var tortureMonitoredContainers = []string{
 	"objectfs-controller",
-	"wal-buffer",
+	"streamserver",
 	"objectfs-node-daemon",
 	"objectfs-fuse-holder",
 }
@@ -503,7 +503,7 @@ func saveContainerLog(t *testing.T, h *Harness, podName, containerName, filePref
 func dumpAllDiagnosticLogs(t *testing.T, h *Harness, pod1, pod2 string) {
 	t.Log("======= DIAGNOSTIC LOG DUMP =======")
 	t.Logf("ObjectFS Controller Logs:\n%s", h.GetPodLogsByName("objectfs-controller-0", "default"))
-	t.Logf("WAL Buffer Logs:\n%s", h.GetPodLogsByName("wal-buffer-0", "default"))
+	t.Logf("StreamServer Logs:\n%s", h.GetPodLogsByName("streamserver-0", "default"))
 	t.Logf("Node Daemon Logs:\n%s", h.GetPodLogs("app=objectfs-node-daemon", "default"))
 	if pod1 != "" {
 		out, _ := h.RunInPod(pod1, "default", "/bin/sh", "-c", "tail -n 200 /tmp/fsx_*.log 2>/dev/null || true")
@@ -807,8 +807,8 @@ spec:
 	}
 	walManifest := string(b)
 	walManifest = strings.ReplaceAll(walManifest, "namespace: kube-objectfs-system", "namespace: default")
-	walNodeSelectorNode1 := fmt.Sprintf("nodeSelector:\n        kubernetes.io/hostname: %s\n      terminationGracePeriodSeconds: 5\n      tolerations:\n        - key: \"node-role.kubernetes.io/control-plane\"\n          operator: \"Exists\"\n          effect: \"NoSchedule\"\n      serviceAccountName: wal-buffer", node1)
-	walManifest = strings.ReplaceAll(walManifest, "serviceAccountName: wal-buffer", walNodeSelectorNode1)
+	walNodeSelectorNode1 := fmt.Sprintf("nodeSelector:\n        kubernetes.io/hostname: %s\n      terminationGracePeriodSeconds: 5\n      tolerations:\n        - key: \"node-role.kubernetes.io/control-plane\"\n          operator: \"Exists\"\n          effect: \"NoSchedule\"\n      serviceAccountName: streamserver", node1)
+	walManifest = strings.ReplaceAll(walManifest, "serviceAccountName: streamserver", walNodeSelectorNode1)
 
 	awsEnvWAL := `env:
             - name: AWS_ACCESS_KEY_ID
@@ -831,11 +831,11 @@ spec:
 		t.Fatalf("Failed to inject node daemon gRPC logging: %v", err)
 	}
 
-	t.Logf("Deploying ObjectFS (on %s) and WAL Buffer with --debug-mutation-check and mounts --debug", node1)
+	t.Logf("Deploying ObjectFS (on %s) and StreamServer with --debug-mutation-check and mounts --debug", node1)
 	h.ApDeploy(t, map[string]string{
-		"fakes3":     fakes3Manifest,
-		"objectfs":   objectfsManifest,
-		"wal-buffer": walManifest,
+		"fakes3":       fakes3Manifest,
+		"objectfs":     objectfsManifest,
+		"streamserver": walManifest,
 	})
 
 	if err := h.WaitForDeployment("fakes3", "default", 2*time.Minute); err != nil {
@@ -844,8 +844,8 @@ spec:
 
 	h.RunCommand("kubectl", "wait", "--for=condition=complete", "job/objectfs-certsigner", "-n", "default", "--timeout=60s")
 
-	if err := h.WaitForStatefulSet("wal-buffer", "default", 2*time.Minute); err != nil {
-		t.Fatalf("WAL Buffer failed to start: %v", err)
+	if err := h.WaitForStatefulSet("streamserver", "default", 2*time.Minute); err != nil {
+		t.Fatalf("StreamServer failed to start: %v", err)
 	}
 	if err := h.WaitForStatefulSet("objectfs-controller", "default", 2*time.Minute); err != nil {
 		t.Fatalf("ObjectFS Controller failed to start on %s: %v", node1, err)
@@ -1007,7 +1007,7 @@ func TestObjectFSTortureE2E(t *testing.T) {
 
 	t.Logf("================================================================================")
 	t.Logf("ObjectFS Torture Test: duration=%v, K=%d/node, masterSeed=%d", duration, kPerNode, masterSeed)
-	t.Logf("Disruptions active: controller kill (~90s), wal-buffer kill (~120s), controller outage, object store outage with wal-buffer restart (~240s), snapshot, pack compaction (~180s)")
+	t.Logf("Disruptions active: controller kill (~90s), streamserver kill (~120s), controller outage, object store outage with streamserver restart (~240s), snapshot, pack compaction (~180s)")
 	t.Logf("Deferred disruptions: node daemon restart pending #132 (FUSE fd handoff)")
 	t.Logf("================================================================================")
 
@@ -1069,7 +1069,7 @@ func TestObjectFSTortureE2E(t *testing.T) {
 
 	var savedStreamServerLogs []string
 	saveStreamServer := func(reason string) {
-		if path := saveContainerLog(t, h, "wal-buffer-0", "wal-buffer", "wal-buffer", reason, len(savedStreamServerLogs)+1); path != "" {
+		if path := saveContainerLog(t, h, "streamserver-0", "streamserver", "streamserver", reason, len(savedStreamServerLogs)+1); path != "" {
 			savedStreamServerLogs = append(savedStreamServerLogs, path)
 		}
 	}
@@ -1675,7 +1675,7 @@ disruptionLoop:
 
 			// Disruption 4: Object store outage (fakes3 503) with a stream server
 			// restart inside it.
-			// Checked before the higher-frequency controller/wal-buffer kills so they
+			// Checked before the higher-frequency controller/streamserver kills so they
 			// cannot starve this rarer disruption.
 			// Counts as an outage window for the hang detector because in-flight
 			// Fsync and read/punch RPCs pause until the object store and stream
@@ -1694,7 +1694,7 @@ disruptionLoop:
 
 				// Wait ~1/3 into the outage so local-only WAL records accumulate while
 				// still leaving time for kubelet teardown and data-dir lock handoff so
-				// the replacement wal-buffer-0 starts while fakes3 is still returning 503.
+				// the replacement streamserver-0 starts while fakes3 is still returning 503.
 				killDelay := objectStoreOutageDuration / 3
 				killTimer := time.NewTimer(killDelay)
 				select {
@@ -1707,13 +1707,13 @@ disruptionLoop:
 				saveStreamServer("before-kill-during-object-store-outage")
 				sessionsBeforeKill := countControllerReplicationSessions(h)
 				streamCount = countDistinctControllerReplicationStreams(h)
-				oldWalUID := getPodUID("wal-buffer-0", "default")
-				checkContainers("before wal-buffer kill during object store outage")
-				t.Logf("[%s] DISRUPTION: Force-killing wal-buffer-0 during object store outage (~%v remaining)",
+				oldWalUID := getPodUID("streamserver-0", "default")
+				checkContainers("before streamserver kill during object store outage")
+				t.Logf("[%s] DISRUPTION: Force-killing streamserver-0 during object store outage (~%v remaining)",
 					time.Now().Format("15:04:05"), time.Until(outageEnd).Round(time.Millisecond))
-				h.RunCommand("kubectl", "delete", "pod", "wal-buffer-0", "-n", "default", "--force", "--grace-period=0")
+				h.RunCommand("kubectl", "delete", "pod", "streamserver-0", "-n", "default", "--force", "--grace-period=0")
 
-				// Per #793/#847, wal-buffer retries startup with back-off while the
+				// Per #793/#847, streamserver retries startup with back-off while the
 				// object store is unavailable and serves nothing until the store
 				// recovers, so let the outage end before waiting for readiness.
 				if remaining := time.Until(outageEnd); remaining > 0 {
@@ -1725,19 +1725,19 @@ disruptionLoop:
 					case <-remainingTimer.C:
 					}
 				}
-				t.Logf("[%s] DISRUPTION: Object store outage ended; waiting for wal-buffer-0 and fsync recovery", time.Now().Format("15:04:05"))
+				t.Logf("[%s] DISRUPTION: Object store outage ended; waiting for streamserver-0 and fsync recovery", time.Now().Format("15:04:05"))
 
 				recoveryStart := time.Now()
-				if err := waitForNewPodReady(t, h, "wal-buffer-0", "default", oldWalUID, 2*time.Minute); err != nil {
+				if err := waitForNewPodReady(t, h, "streamserver-0", "default", oldWalUID, 2*time.Minute); err != nil {
 					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-					t.Fatalf("WAL Buffer failed to recover after kill during object store outage: %v", err)
+					t.Fatalf("StreamServer failed to recover after kill during object store outage: %v", err)
 				}
-				if err := h.WaitForStatefulSet("wal-buffer", "default", 2*time.Minute); err != nil {
+				if err := h.WaitForStatefulSet("streamserver", "default", 2*time.Minute); err != nil {
 					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-					t.Fatalf("WAL Buffer failed to recover after kill during object store outage: %v", err)
+					t.Fatalf("StreamServer failed to recover after kill during object store outage: %v", err)
 				}
-				recordKill("wal-buffer-0", "wal-buffer")
-				checkContainers("after wal-buffer recovery from object store outage")
+				recordKill("streamserver-0", "streamserver")
+				checkContainers("after streamserver recovery from object store outage")
 				waitForControllerReplicationSessionIncrease(t, h, sessionsBeforeKill, streamCount, 2*time.Minute)
 
 				probeDuration, err := waitForFsyncRecovery(testCtx, t, h, pod1Name, 2*time.Minute)
@@ -1749,7 +1749,7 @@ disruptionLoop:
 					t.Fatalf("Fsync recovery probe failed after object store outage: %v", err)
 				}
 				tracker.EndOutage(5 * time.Second)
-				t.Logf("[%s] DISRUPTION: Object store outage (with wal-buffer-0 restart) recovered in %v (fsync probe %v; 5s recovery window bounded)",
+				t.Logf("[%s] DISRUPTION: Object store outage (with streamserver-0 restart) recovered in %v (fsync probe %v; 5s recovery window bounded)",
 					time.Now().Format("15:04:05"), time.Since(recoveryStart).Round(time.Millisecond), probeDuration.Round(time.Millisecond))
 
 				nextObjectStoreOutage = time.Now().Add(objectStoreOutageInterval)
@@ -1758,7 +1758,7 @@ disruptionLoop:
 
 			// Disruption 3: Outage (scale controller to 0 briefly, staying within
 			// DefaultRPCTimeout once pod restart time is included).
-			// Checked before controller/wal-buffer kills so they cannot starve it.
+			// Checked before controller/streamserver kills so they cannot starve it.
 			if !outageDone && now.After(outageTriggerTime) {
 				outageDone = true
 				saveController("before-scale-to-zero")
@@ -1831,25 +1831,25 @@ disruptionLoop:
 				continue
 			}
 
-			// Disruption 2: Force-kill wal-buffer-0 (~120s, offset)
+			// Disruption 2: Force-kill streamserver-0 (~120s, offset)
 			if now.After(nextWalBufferKill) {
 				saveStreamServer("before-kill")
-				t.Logf("[%s] DISRUPTION: Force-killing wal-buffer-0", time.Now().Format("15:04:05"))
+				t.Logf("[%s] DISRUPTION: Force-killing streamserver-0", time.Now().Format("15:04:05"))
 				sessionsBeforeKill := countControllerReplicationSessions(h)
 				streamCount = countDistinctControllerReplicationStreams(h)
-				oldWalUID := getPodUID("wal-buffer-0", "default")
-				checkContainers("before wal-buffer kill")
+				oldWalUID := getPodUID("streamserver-0", "default")
+				checkContainers("before streamserver kill")
 				recoveryStart := time.Now()
-				h.RunCommand("kubectl", "delete", "pod", "wal-buffer-0", "-n", "default", "--force", "--grace-period=0")
-				if err := waitForNewPodReady(t, h, "wal-buffer-0", "default", oldWalUID, 2*time.Minute); err != nil {
+				h.RunCommand("kubectl", "delete", "pod", "streamserver-0", "-n", "default", "--force", "--grace-period=0")
+				if err := waitForNewPodReady(t, h, "streamserver-0", "default", oldWalUID, 2*time.Minute); err != nil {
 					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-					t.Fatalf("WAL Buffer failed to recover after kill: %v", err)
+					t.Fatalf("StreamServer failed to recover after kill: %v", err)
 				}
-				if err := h.WaitForStatefulSet("wal-buffer", "default", 2*time.Minute); err != nil {
+				if err := h.WaitForStatefulSet("streamserver", "default", 2*time.Minute); err != nil {
 					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-					t.Fatalf("WAL Buffer failed to recover after kill: %v", err)
+					t.Fatalf("StreamServer failed to recover after kill: %v", err)
 				}
-				recordKill("wal-buffer-0", "wal-buffer")
+				recordKill("streamserver-0", "streamserver")
 				waitForControllerReplicationSessionIncrease(t, h, sessionsBeforeKill, streamCount, 2*time.Minute)
 				probeDuration, err := waitForFsyncRecovery(testCtx, t, h, pod1Name, 2*time.Minute)
 				if err != nil {
@@ -1857,9 +1857,9 @@ disruptionLoop:
 						break disruptionLoop
 					}
 					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-					t.Fatalf("Fsync recovery probe failed after wal-buffer kill: %v", err)
+					t.Fatalf("Fsync recovery probe failed after streamserver kill: %v", err)
 				}
-				t.Logf("[%s] DISRUPTION: wal-buffer-0 recovered in %v (fsync probe %v)", time.Now().Format("15:04:05"), time.Since(recoveryStart).Round(time.Millisecond), probeDuration.Round(time.Millisecond))
+				t.Logf("[%s] DISRUPTION: streamserver-0 recovered in %v (fsync probe %v)", time.Now().Format("15:04:05"), time.Since(recoveryStart).Round(time.Millisecond), probeDuration.Round(time.Millisecond))
 				nextWalBufferKill = time.Now().Add(120 * time.Second)
 				continue
 			}
@@ -1881,9 +1881,9 @@ disruptionLoop:
 	readerWg.Wait()
 
 	checkContainers("after workloads stopped")
-	t.Logf("Container restart check passed (controller kills=%d, wal-buffer kills=%d)",
+	t.Logf("Container restart check passed (controller kills=%d, streamserver kills=%d)",
 		injectedKills[containerKey{pod: "objectfs-controller-0", container: "objectfs-controller"}],
-		injectedKills[containerKey{pod: "wal-buffer-0", container: "wal-buffer"}])
+		injectedKills[containerKey{pod: "streamserver-0", container: "streamserver"}])
 
 	if fatalErr != nil {
 		t.Fatalf("%v", fatalErr)

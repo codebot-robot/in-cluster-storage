@@ -72,7 +72,7 @@ ObjectFS separates metadata management from object payload storage, composed of 
    - Serves standard FUSE mounts via a high-performance user-space client (`go-fuse`) with local node caching and push-based cache invalidation.
    - Manages kernel-native `exclusive-local` OverlayFS mounts with eager materialisation and automated checkpointing.
 
-3. **WAL Buffer (`wal-buffer`)**
+3. **Stream Server (`streamserver`)**
    - Central append-only streaming buffer providing sub-millisecond durable logging for metadata mutations before they are batched to cloud object storage.
 
 ---
@@ -103,7 +103,7 @@ ObjectFS offers two distinct mount modes depending on workload access patterns:
 Deploy the ObjectFS components to your Kubernetes cluster:
 
 ```bash
-# 1. Deploy the WAL buffer service
+# 1. Deploy the streamserver service
 kubectl apply -f k8s/wal.yaml
 
 # 2. Deploy ObjectFS controller, node daemon, and storage classes

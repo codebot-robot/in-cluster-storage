@@ -35,8 +35,8 @@ Three concurrent workloads run for a configurable duration (default: 10 minutes 
 
 During the run, the test executes timed disruptions:
 - **Controller Kill:** Force-kills `objectfs-controller-0` every ~90 seconds.
-- **WAL Buffer Kill:** Force-kills `wal-buffer-0` every ~120 seconds (offset from controller kills).
-- **Controller & Object Store Outages:** Scales `objectfs-controller` to 0 replicas for 10 seconds once per run and injects 15-second `fakes3` outages with a forced `wal-buffer-0` kill during each outage, staying within the 30-second RPC timeout so `fsx` survives both as pauses.
+- **StreamServer Kill:** Force-kills `streamserver-0` every ~120 seconds (offset from controller kills).
+- **Controller & Object Store Outages:** Scales `objectfs-controller` to 0 replicas for 10 seconds once per run and injects 15-second `fakes3` outages with a forced `streamserver-0` kill during each outage, staying within the 30-second RPC timeout so `fsx` survives both as pauses.
 - **Mid-Run Snapshot:** Creates an online snapshot (`objectfsctl snapshots create`) midway through the workload.
 - **Node Daemon Restart:** Deferred pending #132 (FUSE fd handoff is required for existing mounts to survive daemon restarts).
 - **Watch Stream Kill:** Evaluated; watch streams share the primary gRPC port (50051) with controller RPCs, so stream-only disruption is skipped.
@@ -102,5 +102,5 @@ To replay a specific failure locally:
 
 ## 6. Resolved Failure Modes & Regression Tracking
 
-- **WAL buffer restart recovery (previously #308 / #291):**
-  When `wal-buffer-0` is force-killed, the controller's replication stream reconnects and pending `fsync` operations complete durably without stalling. Following the fix in #323, any hang or timeout following a forced WAL buffer restart is enforced as a hard Invariant 1 failure.
+- **StreamServer restart recovery (previously #308 / #291):**
+  When `streamserver-0` is force-killed, the controller's replication stream reconnects and pending `fsync` operations complete durably without stalling. Following the fix in #323, any hang or timeout following a forced streamserver restart is enforced as a hard Invariant 1 failure.

@@ -58,11 +58,11 @@ func TestParseURI(t *testing.T) {
 		},
 		{
 			name:   "custom trust domain",
-			rawURI: "spiffe://example.org/ns/default/sa/wal-buffer",
+			rawURI: "spiffe://example.org/ns/default/sa/streamserver",
 			want: ID{
 				TrustDomain:    "example.org",
 				Namespace:      "default",
-				ServiceAccount: "wal-buffer",
+				ServiceAccount: "streamserver",
 			},
 		},
 		{

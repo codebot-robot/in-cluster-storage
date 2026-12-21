@@ -90,7 +90,7 @@ rules:
       - "objectfs-controller-server"
       - "objectfs-node-daemon-client"
       - "objectfs-admin-client"
-      - "wal-buffer-server"
+      - "streamserver-server"
     verbs: ["get", "update", "patch"]
   - apiGroups: [""]
     resources: ["secrets"]
@@ -451,7 +451,7 @@ spec:
             - "--backend=$(OBJECT_STORAGE_BACKEND)"
             - "--wal-dir=/var/lib/objectfs/controller/wal"
             - "--metadata-dir=/var/lib/objectfs/controller/metadata"
-            - "--wal-target=wal-buffer-client:50051"
+            - "--wal-target=streamserver-client:50051"
             - "--wal-durability=witness"
             - "--server-cert-dir=/etc/objectfs/certs/server"
           env:

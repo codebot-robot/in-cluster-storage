@@ -15,7 +15,7 @@
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: wal-buffer
+  name: streamserver
   namespace: kube-objectfs-system
 
 ---
@@ -23,12 +23,12 @@ metadata:
 apiVersion: v1
 kind: Service
 metadata:
-  name: wal-buffer
+  name: streamserver
   namespace: kube-objectfs-system
 spec:
   clusterIP: None
   selector:
-    app: wal-buffer
+    app: streamserver
   ports:
     - port: 50051
       targetPort: 50051
@@ -39,11 +39,11 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: wal-buffer-client
+  name: streamserver-client
   namespace: kube-objectfs-system
 spec:
   selector:
-    app: wal-buffer
+    app: streamserver
   ports:
     - port: 50051
       targetPort: 50051
@@ -54,12 +54,12 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: wal-buffer
+  name: streamserver
   namespace: kube-objectfs-system
 spec:
   podSelector:
     matchLabels:
-      app: wal-buffer
+      app: streamserver
   policyTypes:
     - Ingress
   ingress:
@@ -76,33 +76,33 @@ spec:
 
 ---
 
-# Only add a PodDisruptionBudget if wal-buffer runs with more than 1 replica;
+# Only add a PodDisruptionBudget if streamserver runs with more than 1 replica;
 # maxUnavailable: 0 on a single-replica workload blocks voluntary node drains.
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
-  name: wal-buffer
+  name: streamserver
   namespace: kube-objectfs-system
 spec:
-  serviceName: wal-buffer
+  serviceName: streamserver
   replicas: 1
   selector:
     matchLabels:
-      app: wal-buffer
+      app: streamserver
   template:
     metadata:
       labels:
-        app: wal-buffer
+        app: streamserver
     spec:
-      serviceAccountName: wal-buffer
+      serviceAccountName: streamserver
       containers:
-        - name: wal-buffer
+        - name: streamserver
           image: streamserver:latest
           args:
             - "--v=5"
             - "--port=50051"
             - "--health-address=:8081"
-            - "--data-dir=/var/lib/objectfs/wal-buffer"
+            - "--data-dir=/var/lib/objectfs/streamserver"
             - "--backend=$(OBJECT_STORAGE_BACKEND)"
             - "--server-cert-dir=/etc/objectfs/certs/server"
           env:
@@ -135,14 +135,14 @@ spec:
             failureThreshold: 6
           volumeMounts:
             - name: data-dir
-              mountPath: /var/lib/objectfs/wal-buffer
+              mountPath: /var/lib/objectfs/streamserver
             - name: certs-server
               mountPath: /etc/objectfs/certs/server
               readOnly: true
       volumes:
         - name: certs-server
           secret:
-            secretName: wal-buffer-server
+            secretName: streamserver-server
             items:
               - key: tls.key
                 path: tls.key
@@ -150,14 +150,14 @@ spec:
                 path: tls.crt
               - key: ca.crt
                 path: trust/ca.crt
-  # Persistent volume for WAL buffer segment storage.
+  # Persistent volume for streamserver segment storage.
   # Uses the cluster's default StorageClass (e.g. standard).
   # For local single-node development without dynamic volume provisioning (dev-only),
   # volumeClaimTemplates can be omitted and replaced by a hostPath volume in spec.template.spec.volumes:
   # volumes:
   #   - name: data-dir
   #     hostPath:
-  #       path: /var/lib/objectfs/wal-buffer
+  #       path: /var/lib/objectfs/streamserver
   #       type: DirectoryOrCreate
   volumeClaimTemplates:
     - metadata:
