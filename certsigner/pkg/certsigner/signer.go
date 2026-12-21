@@ -98,6 +98,32 @@ func normalizeConfig(config Config) Config {
 	return config
 }
 
+func validateConfig(config Config) error {
+	if len(config.TrustDomain) == 0 || len(config.TrustDomain) > 255 {
+		return fmt.Errorf("invalid SPIFFE trust domain %q: length must be between 1 and 255", config.TrustDomain)
+	}
+	for i := 0; i < len(config.TrustDomain); i++ {
+		character := config.TrustDomain[i]
+		isLower := character >= 'a' && character <= 'z'
+		isDigit := character >= '0' && character <= '9'
+		if !isLower && !isDigit && character != '.' && character != '_' && character != '-' {
+			return fmt.Errorf("invalid SPIFFE trust domain %q: contains disallowed character %q", config.TrustDomain, character)
+		}
+	}
+	if config.Namespace == "" || config.Namespace == "." || config.Namespace == ".." {
+		return fmt.Errorf("invalid namespace %q", config.Namespace)
+	}
+	for i := 0; i < len(config.Namespace); i++ {
+		character := config.Namespace[i]
+		isAlpha := (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z')
+		isDigit := character >= '0' && character <= '9'
+		if !isAlpha && !isDigit && character != '.' && character != '_' && character != '-' {
+			return fmt.Errorf("invalid namespace %q: contains disallowed character %q", config.Namespace, character)
+		}
+	}
+	return nil
+}
+
 type workloadSpec struct {
 	secretName     string
 	serviceAccount string
@@ -156,6 +182,9 @@ func issueWorkloadSVID(
 // the current CA.
 func GenerateCertificates(config Config, previousCA []byte) ([]GeneratedSecret, error) {
 	config = normalizeConfig(config)
+	if err := validateConfig(config); err != nil {
+		return nil, err
+	}
 	now := time.Now()
 
 	caKey, err := rsa.GenerateKey(rand.Reader, 2048)

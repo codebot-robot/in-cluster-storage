@@ -332,6 +332,62 @@ func TestEnsureSecrets_Create(t *testing.T) {
 	}
 }
 
+func TestGenerateCertificates_InvalidConfig(t *testing.T) {
+	tests := []struct {
+		name        string
+		namespace   string
+		trustDomain string
+	}{
+		{
+			name:        "empty namespace",
+			namespace:   "",
+			trustDomain: "cluster.local",
+		},
+		{
+			name:        "dot-dot namespace",
+			namespace:   "..",
+			trustDomain: "cluster.local",
+		},
+		{
+			name:        "slash in namespace",
+			namespace:   "bad/ns",
+			trustDomain: "cluster.local",
+		},
+		{
+			name:        "uppercase trust domain",
+			namespace:   "test-ns",
+			trustDomain: "CLUSTER.LOCAL",
+		},
+		{
+			name:        "slash in trust domain",
+			namespace:   "test-ns",
+			trustDomain: "cluster.local/extra",
+		},
+		{
+			name:        "colon in trust domain",
+			namespace:   "test-ns",
+			trustDomain: "cluster.local:8443",
+		},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			config := Config{
+				Namespace:        testCase.namespace,
+				TrustDomain:      testCase.trustDomain,
+				ServiceName:      "test-controller",
+				ControllerSecret: "server-sec",
+				NodeDaemonSecret: "node-sec",
+				AdminSecret:      "admin-sec",
+				WALBufferSecret:  "wal-sec",
+			}
+			if _, err := GenerateCertificates(config, nil); err == nil {
+				t.Errorf("GenerateCertificates(%+v) succeeded, want error", config)
+			}
+		})
+	}
+}
+
 func TestEnsureSecrets_NilClient(t *testing.T) {
 	config := Config{
 		Namespace:        "test-ns",
