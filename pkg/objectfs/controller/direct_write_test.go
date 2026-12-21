@@ -190,7 +190,7 @@ func TestDirectWrite_BarrierHandlersAndExplicitFsync(t *testing.T) {
 			_ = createDirectWriteVolume(t, ctx, server, volumeID, map[string]string{
 				"blob-durability":     durability,
 				"metadata-durability": "barrier",
-				"consistency-mode":    "close-to-open",
+				"consistency":         "close-to-open",
 			})
 			inodeID := mustCreateFile(t, ctx, server, volumeID, "data.bin")
 

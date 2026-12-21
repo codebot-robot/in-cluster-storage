@@ -30,6 +30,7 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/meta"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/metadatadurability"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/volumemode"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/waldurability"
 	"github.com/gke-labs/in-cluster-storage/pkg/protoenum"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"go.opentelemetry.io/otel/attribute"
@@ -52,11 +53,37 @@ const (
 	attributeCSISnapshotName       = "objectfs.csi.snapshot_name"
 
 	publishContextControllerEndpoint = "controller_endpoint"
+
+	csiExtraCreateMetadataPrefix = "csi.storage.k8s.io/"
 )
 
 func parseBlobDurability(value string) (pb.BlobDurability, error) {
 	number, err := protoenum.Parse(pb.BlobDurability(0).Descriptor(), value)
 	return pb.BlobDurability(number), err
+}
+
+func validateCreateVolumeParameters(parameters map[string]string) error {
+	var unknown []string
+	for key := range parameters {
+		if strings.HasPrefix(key, csiExtraCreateMetadataPrefix) {
+			continue
+		}
+		switch key {
+		case "consistency",
+			"metadata-durability",
+			"blob-durability",
+			waldurability.ParameterName,
+			"mode",
+			"checkpointInterval":
+		default:
+			unknown = append(unknown, key)
+		}
+	}
+	if len(unknown) > 0 {
+		slices.Sort(unknown)
+		return status.Errorf(codes.InvalidArgument, "unknown volume parameter(s): %s", strings.Join(unknown, ", "))
+	}
+	return nil
 }
 
 // CSIController implements the CSI IdentityServer and ControllerServer interfaces.
@@ -108,6 +135,9 @@ func (c *CSIController) CreateVolume(ctx context.Context, req *csi.CreateVolumeR
 	if req.GetVolumeCapabilities() == nil || len(req.GetVolumeCapabilities()) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "volume capabilities are required")
 	}
+	if err := validateCreateVolumeParameters(req.GetParameters()); err != nil {
+		return nil, err
+	}
 
 	volumeID := req.GetName()
 	volParams := make(map[string]string)
@@ -132,6 +162,11 @@ func (c *CSIController) CreateVolume(ctx context.Context, req *csi.CreateVolumeR
 	}
 
 	blobDurability, err := parseBlobDurability(req.GetParameters()["blob-durability"])
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+
+	walDurability, err := waldurability.Parse(req.GetParameters()[waldurability.ParameterName])
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -165,6 +200,13 @@ func (c *CSIController) CreateVolume(ctx context.Context, req *csi.CreateVolumeR
 		}
 	}
 
+	storedWalDurability := volume.StoredWalDurability()
+	if walDurability != pb.WalDurability_WAL_DURABILITY_UNSPECIFIED {
+		if storedWalDurability != pb.WalDurability_WAL_DURABILITY_UNSPECIFIED && storedWalDurability != walDurability {
+			return nil, status.Errorf(codes.AlreadyExists, "volume %q already exists with WAL durability %s, requested %s", volumeID, waldurability.String(storedWalDurability), waldurability.String(walDurability))
+		}
+	}
+
 	if consistencyMode != pb.ConsistencyMode_CONSISTENCY_MODE_UNSPECIFIED {
 		if err := volume.PersistConsistencyMode(ctx, consistencyMode); err != nil {
 			return nil, status.Errorf(codes.Internal, "failed to persist consistency mode: %v", err)
@@ -180,6 +222,12 @@ func (c *CSIController) CreateVolume(ctx context.Context, req *csi.CreateVolumeR
 	if blobDurability != pb.BlobDurability_BLOB_DURABILITY_UNSPECIFIED && storedBlobDurability == pb.BlobDurability_BLOB_DURABILITY_UNSPECIFIED {
 		if err := volume.PersistBlobDurability(ctx, blobDurability); err != nil {
 			return nil, status.Errorf(codes.Internal, "failed to persist blob durability: %v", err)
+		}
+	}
+
+	if walDurability != pb.WalDurability_WAL_DURABILITY_UNSPECIFIED && storedWalDurability == pb.WalDurability_WAL_DURABILITY_UNSPECIFIED {
+		if err := volume.PersistWalDurability(ctx, walDurability); err != nil {
+			return nil, status.Errorf(codes.Internal, "failed to persist WAL durability: %v", err)
 		}
 	}
 
