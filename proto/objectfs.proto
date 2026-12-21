@@ -717,6 +717,7 @@ message ExclusiveHold {
   string mount_id = 3;
   google.protobuf.Timestamp acquired_at = 4;
   google.protobuf.Timestamp lease_expiry = 5;
+  uint64 generation = 6;
 }
 
 message AcquireExclusiveRequest {
