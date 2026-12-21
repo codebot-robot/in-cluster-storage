@@ -212,6 +212,7 @@ func (p *walBufferProcess) start(ctx context.Context) error {
 		fmt.Sprintf("--flush-bytes=%d", walTortureBufferFlushBytes),
 		fmt.Sprintf("--writer-lock-grace=%s", walTortureWriterLockGrace),
 		"--batch-max-delay=2ms",
+		"--insecure",
 		"--v=2",
 	)
 	command.Stdout = p.logs

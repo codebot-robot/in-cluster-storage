@@ -281,7 +281,8 @@ echo "Starting wal-buffer on 127.0.0.1:${BUFFER_PORT} (backend file://${STORE_DI
   exec "${BIN_DIR}/wal-buffer" \
     --port "${BUFFER_PORT}" \
     --backend "file://${STORE_DIR}" \
-    --data-dir "${BUFFER_DIR}"
+    --data-dir "${BUFFER_DIR}" \
+    --insecure
 ) >"${BUFFER_LOG}" 2>&1 &
 BUFFER_PID=$!
 
