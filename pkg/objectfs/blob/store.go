@@ -152,12 +152,14 @@ type Store struct {
 	// clock supplies time for pack read and upload timestamps; set once before use.
 	clock Clock
 
-	mu            sync.RWMutex
-	packIndexes   map[string]indexedPack      // packKey -> version and entries
-	shaToLocation map[[32]byte]BlobLocation   // sha256 -> location
-	localPacks    map[string]*IncrementalPack // packKey -> local open or sealed pack
-	volumePacks   map[string][]packRange      // volumeID -> sorted by first, last, key
-	tableCache    *packTableCache
+	mu                 sync.RWMutex
+	packIndexes        map[string]indexedPack      // packKey -> version and entries
+	shaToLocation      map[[32]byte]BlobLocation   // sha256 -> location
+	localPacks         map[string]*IncrementalPack // packKey -> local open or sealed pack
+	volumePacks        map[string][]packRange      // volumeID -> sorted by first, last, key
+	tableCache         *packTableCache
+	keyResolver        PackKeyResolver
+	packCipherMetadata map[string]packCipherMetadata // packKey -> cached encryption header and size
 
 	compactMu         sync.Mutex
 	compactingVolumes map[string]chan struct{}
@@ -171,13 +173,14 @@ func NewStore(backend ObjectStorageBackend, largeThreshold int64) *Store {
 		largeThreshold = DefaultLargeBlobThreshold
 	}
 	return &Store{
-		backend:        backend,
-		largeThreshold: largeThreshold,
-		clock:          systemClock{},
-		packIndexes:    make(map[string]indexedPack),
-		shaToLocation:  make(map[[32]byte]BlobLocation),
-		localPacks:     make(map[string]*IncrementalPack),
-		volumePacks:    make(map[string][]packRange),
+		backend:            backend,
+		largeThreshold:     largeThreshold,
+		clock:              systemClock{},
+		packIndexes:        make(map[string]indexedPack),
+		shaToLocation:      make(map[[32]byte]BlobLocation),
+		localPacks:         make(map[string]*IncrementalPack),
+		volumePacks:        make(map[string][]packRange),
+		packCipherMetadata: make(map[string]packCipherMetadata),
 	}
 }
 
@@ -395,6 +398,7 @@ func (s *Store) RemoveLocalOnlyPack(packKey string) {
 	removed, existed := s.packIndexes[packKey]
 	delete(s.localPacks, packKey)
 	delete(s.packIndexes, packKey)
+	delete(s.packCipherMetadata, packKey)
 	s.removePackRangeLocked(packKey)
 
 	if !existed {
@@ -437,7 +441,7 @@ func (s *Store) restoreOrphanedLocationsLocked(removedPackKey string, removedEnt
 // without modifying in-memory pack indexes or local pack retention.
 // If packKey is already retained in localPacks, its last-read timestamp is updated to the upload time.
 func (s *Store) UploadPackFile(ctx context.Context, packKey string, stream ByteStream) error {
-	if _, err := s.backend.PutObject(ctx, "", packKey, stream); err != nil {
+	if _, err := s.putPackObject(ctx, packKey, stream); err != nil {
 		return fmt.Errorf("failed to write packfile %s to backend: %w", packKey, err)
 	}
 	s.mu.RLock()
@@ -471,6 +475,11 @@ func (s *Store) PutBlobs(ctx context.Context, volumeID string, packTime time.Tim
 		return fmt.Errorf("pack time %v must not precede the Unix epoch", packTime)
 	}
 
+	encryptVolume, err := s.isVolumeEncryptionActive(ctx, volumeID)
+	if err != nil {
+		return fmt.Errorf("check volume encryption for %s: %w", volumeID, err)
+	}
+
 	var smallInputs []*EncodedBlob
 	for _, stream := range blobs {
 		prep, err := EncodeBlob(ctx, stream, true)
@@ -478,7 +487,7 @@ func (s *Store) PutBlobs(ctx context.Context, volumeID string, packTime time.Tim
 			return fmt.Errorf("failed to encode blob: %w", err)
 		}
 
-		if stream.Length() > s.largeThreshold {
+		if !encryptVolume && stream.Length() > s.largeThreshold {
 			looseStream, err := EncodeLooseBlob(prep)
 			if err != nil {
 				errutil.CloseAndLog(prep, "encoded blob")
@@ -534,7 +543,7 @@ func (s *Store) PutBlobs(ctx context.Context, volumeID string, packTime time.Tim
 	packHash := fmt.Sprintf("%x", packHasher.Sum(nil))
 	packStream := NewByteStreamFromReadSeekCloser(tempPackFile, packSize)
 	packFileKey := PackKey(volumeID, packTime, packTime, packHash)
-	if _, err := s.backend.PutObject(ctx, "", packFileKey, packStream); err != nil {
+	if _, err := s.putPackObject(ctx, packFileKey, packStream); err != nil {
 		return fmt.Errorf("failed to write packfile %s to backend: %w", packFileKey, err)
 	}
 	if err := packStream.Close(); err != nil {
@@ -612,8 +621,9 @@ func (s *Store) refreshIndexes(ctx context.Context) (err error) {
 		activeCacheKeys = make(map[string]struct{}, objectsListed)
 	}
 	var pendingPacks []string
-	recordPack := func(objectKey string) {
+	recordPack := func(objectKey string, objectSize int64) {
 		packsListed++
+		s.recordPackSizeLocked(objectKey, objectSize)
 		if cache != nil {
 			activeCacheKeys[path.Base(objectKey)] = struct{}{}
 		}
@@ -624,7 +634,7 @@ func (s *Store) refreshIndexes(ctx context.Context) (err error) {
 	for _, objectEntry := range blobObjects {
 		objectKey := objectEntry.Key
 		if strings.HasSuffix(objectKey, ".pack") {
-			recordPack(objectKey)
+			recordPack(objectKey, objectEntry.Size)
 			continue
 		}
 		baseName := strings.TrimPrefix(objectKey, "blobs/")
@@ -642,7 +652,7 @@ func (s *Store) refreshIndexes(ctx context.Context) (err error) {
 	}
 	for _, objectEntry := range packObjects {
 		if strings.HasSuffix(objectEntry.Key, ".pack") {
-			recordPack(objectEntry.Key)
+			recordPack(objectEntry.Key, objectEntry.Size)
 			s.recordPackRangeLocked(objectEntry.Key)
 		}
 	}
@@ -688,10 +698,12 @@ func (s *Store) refreshIndexes(ctx context.Context) (err error) {
 			}
 			packFile, rawTable, loadErr := s.loadPackTable(ctx, packKey)
 			if loadErr != nil {
-				packErrors[index] = loadErr
+				if !errors.Is(loadErr, ErrKeyUnavailable) {
+					packErrors[index] = loadErr
+				}
 				return nil
 			}
-			if cache != nil {
+			if cache != nil && !s.isPackEncrypted(packKey) {
 				cache.store(ctx, path.Base(packKey), rawTable)
 			}
 			s.installPackTable(packKey, packFile)
@@ -711,44 +723,32 @@ func (s *Store) refreshIndexes(ctx context.Context) (err error) {
 }
 
 func (s *Store) loadPackTable(ctx context.Context, packKey string) (*PackFile, []byte, error) {
+	initialReadSize := int64(defaultPackTableReadSize)
+	if s.packKeyResolver() != nil {
+		initialReadSize = max(initialReadSize, int64(encryptedPackTableInitialReadSize))
+	}
+
 	var tableBuffer bytes.Buffer
-	if _, err := s.backend.GetObject(ctx, "", packKey, 0, defaultPackTableReadSize, &tableBuffer); err != nil {
+	if _, err := s.backend.GetObject(ctx, "", packKey, 0, initialReadSize, &tableBuffer); err != nil {
 		scoped.Log(ctx).Error(err, "failed reading table for packfile", "path", packKey)
 		return nil, nil, fmt.Errorf("read table for packfile %s: %w", packKey, err)
 	}
-	if tableBuffer.Len() < PackV1HeaderSize {
-		shortErr := fmt.Errorf("short header for packfile %s: got %d bytes, want %d", packKey, tableBuffer.Len(), PackV1HeaderSize)
-		scoped.Log(ctx).Error(shortErr, "failed reading header for packfile", "path", packKey)
-		return nil, nil, shortErr
+	if isEncryptedPackHeader(tableBuffer.Bytes()) {
+		return s.loadEncryptedPackTable(ctx, packKey, tableBuffer.Bytes(), initialReadSize)
+	}
+	if s.packKeyResolver() != nil {
+		if _, err := s.parseAndCachePackMetadata(ctx, packKey, tableBuffer.Bytes(), 0); err != nil {
+			return nil, nil, err
+		}
 	}
 
-	rawHeader := tableBuffer.Bytes()
-	baseHeader, err := ParseFileHeader(rawHeader[0:FileHeaderSize])
+	totalTableSize, err := packTableSize(packKey, tableBuffer.Bytes())
 	if err != nil {
 		scoped.Log(ctx).Error(err, "invalid packfile header", "path", packKey)
-		return nil, nil, fmt.Errorf("invalid header for packfile %s: %w", packKey, err)
-	}
-	if baseHeader.FileType != FileTypePack {
-		typeErr := fmt.Errorf("invalid file type %d for packfile %s", baseHeader.FileType, packKey)
-		scoped.Log(ctx).Error(typeErr, "invalid packfile header", "path", packKey)
-		return nil, nil, typeErr
+		return nil, nil, err
 	}
 
-	var totalTableSize int64
-	switch baseHeader.Version {
-	case VersionV1:
-		entriesCount := int64(binary.BigEndian.Uint32(rawHeader[8:12]))
-		totalTableSize = int64(PackV1HeaderSize) + entriesCount*32 + (entriesCount+1)*4
-	case VersionV2:
-		slotsCount := int64(binary.BigEndian.Uint32(rawHeader[8:12]))
-		totalTableSize = int64(PackV2HeaderSize) + slotsCount*int64(PackV2SlotSize)
-	default:
-		versionErr := fmt.Errorf("unsupported packfile version %d for %s", baseHeader.Version, packKey)
-		scoped.Log(ctx).Error(versionErr, "unsupported packfile version", "version", baseHeader.Version, "path", packKey)
-		return nil, nil, versionErr
-	}
-
-	if readBytes := int64(tableBuffer.Len()); totalTableSize > readBytes && readBytes >= defaultPackTableReadSize {
+	if readBytes := int64(tableBuffer.Len()); totalTableSize > readBytes && readBytes >= initialReadSize {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
@@ -846,20 +846,23 @@ func (s *Store) readLocatedBlob(ctx context.Context, digest [32]byte, location B
 
 	// Read range from packfile. Skip GetObject when StoredLength is 0 because
 	// backends interpret a 0 length as "read to end of object".
-	var buffer bytes.Buffer
+	var slice []byte
 	if location.Entry.StoredLength > 0 {
-		if _, err := s.backend.GetObject(ctx, "", location.PackKey, int64(location.Entry.DataOffset), int64(location.Entry.StoredLength), &buffer); err != nil {
-			return nil, fmt.Errorf("failed to read blob slice from pack %s: %w", location.PackKey, err)
+		var err error
+		slice, err = s.readPackSlice(ctx, location.PackKey, int64(location.Entry.DataOffset), int64(location.Entry.StoredLength))
+		if err != nil {
+			return nil, err
 		}
 	}
+	buffer := bytes.NewBuffer(slice)
 	if location.PackVersion == VersionV1 {
-		return DecodeBlobFromPayload(ctx, &buffer, location.Entry)
+		return DecodeBlobFromPayload(ctx, buffer, location.Entry)
 	}
 	if int64(buffer.Len()) != int64(location.Entry.StoredLength) {
 		return nil, fmt.Errorf("corrupt packfile entry in %s for sha256 %s at offset %d: expected stored length %d, got %d",
 			location.PackKey, location.Entry.SHA256Hex(), location.Entry.DataOffset, location.Entry.StoredLength, buffer.Len())
 	}
-	stream, err := decodePayloadToByteStream(ctx, &buffer, location.Entry.Encoding, int64(location.Entry.FinalLength))
+	stream, err := decodePayloadToByteStream(ctx, buffer, location.Entry.Encoding, int64(location.Entry.FinalLength))
 	if err != nil {
 		return nil, fmt.Errorf("corrupt packfile entry in %s for sha256 %s at offset %d: %w",
 			location.PackKey, location.Entry.SHA256Hex(), location.Entry.DataOffset, err)
@@ -977,16 +980,27 @@ func (s *Store) candidatePackKeys(volumeID string, packTimeUnixNano int64) []str
 
 func (s *Store) listVolumePacks(ctx context.Context, volumeID string) error {
 	var ranges []packRange
+	var sizes []struct {
+		key  string
+		size int64
+	}
 	for objectEntry, err := range s.backend.ListObjects(ctx, "", "packs/"+volumeID+"/") {
 		if err != nil {
 			return fmt.Errorf("list packs for volume %s: %w", volumeID, err)
 		}
 		if parsedVolume, item, ok := parsePackKey(objectEntry.Key); ok && parsedVolume == volumeID {
 			ranges = append(ranges, item)
+			sizes = append(sizes, struct {
+				key  string
+				size int64
+			}{key: objectEntry.Key, size: objectEntry.Size})
 		}
 	}
 	slices.SortFunc(ranges, comparePackRanges)
 	s.mu.Lock()
+	for _, entry := range sizes {
+		s.recordPackSizeLocked(entry.key, entry.size)
+	}
 	if len(ranges) == 0 {
 		delete(s.volumePacks, volumeID)
 	} else {
@@ -1027,7 +1041,7 @@ func (s *Store) loadCandidatePackTable(ctx context.Context, packKey string) (*Pa
 		if packFile, rawTable, err = s.loadPackTable(ctx, packKey); err != nil {
 			return nil, localPack, err
 		}
-		if cache != nil {
+		if cache != nil && !s.isPackEncrypted(packKey) {
 			cache.store(ctx, path.Base(packKey), rawTable)
 		}
 	}

@@ -17,7 +17,6 @@ limitations under the License.
 package blob
 
 import (
-	"bytes"
 	"cmp"
 	"compress/zlib"
 	"context"
@@ -152,9 +151,10 @@ func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (
 		}
 		objects = append(objects, object)
 	}
-	s.mu.RLock()
+	s.mu.Lock()
 	packs := make([]compactCandidate, 0, len(objects))
 	for _, object := range objects {
+		s.recordPackSizeLocked(object.Key, object.Size)
 		if _, indexed := s.packIndexes[object.Key]; !indexed {
 			continue
 		}
@@ -162,7 +162,10 @@ func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (
 			packs = append(packs, compactCandidate{packRange: item, size: object.Size, lastModified: object.LastModified})
 		}
 	}
-	s.mu.RUnlock()
+	s.mu.Unlock()
+	for index := range packs {
+		packs[index].size = s.logicalPackSize(ctx, packs[index].key, packs[index].size)
+	}
 	slices.SortFunc(packs, func(left, right compactCandidate) int {
 		return cmp.Or(
 			cmp.Compare(left.first, right.first),
@@ -303,7 +306,7 @@ func (s *Store) writeCompactedPack(ctx context.Context, volumeID string, firstTi
 
 	outputPackKey := PackKey(volumeID, time.Unix(0, firstTime), time.Unix(0, lastTime), hex.EncodeToString(packHasher.Sum(nil)))
 	packStream := NewByteStreamFromReadSeekCloser(tempPackFile, bytesWritten)
-	if _, err := s.backend.PutObject(ctx, "", outputPackKey, packStream); err != nil {
+	if _, err := s.putPackObject(ctx, outputPackKey, packStream); err != nil {
 		return result, fmt.Errorf("write output packfile %s: %w", outputPackKey, err)
 	}
 	if err := packStream.Close(); err != nil {
@@ -605,32 +608,9 @@ func (s *Store) copyInputPack(ctx context.Context, pack compactInputPack, output
 	lastEntry := pack.entries[len(pack.entries)-1]
 	rangeLength := int64(lastEntry.DataOffset) + int64(lastEntry.StoredLength) - firstOffset
 
-	var reader io.Reader = bytes.NewReader(nil)
-	finishStream := func(readErr error) error { return readErr }
-	if rangeLength > 0 {
-		pipeReader, pipeWriter := io.Pipe()
-		getCtx, cancelGet := context.WithCancel(ctx)
-		getErrorChannel := make(chan error, 1)
-		go func() {
-			_, getErr := s.backend.GetObject(getCtx, "", pack.key, firstOffset, rangeLength, pipeWriter)
-			getErrorChannel <- errors.Join(getErr, pipeWriter.CloseWithError(getErr))
-		}()
-		reader = pipeReader
-		finishStream = func(readErr error) error {
-			if readErr != nil {
-				cancelGet()
-			}
-			closeErr := pipeReader.CloseWithError(readErr)
-			getErr := <-getErrorChannel
-			cancelGet()
-			if readErr != nil {
-				return errors.Join(readErr, closeErr)
-			}
-			if getErr != nil {
-				return fmt.Errorf("read pack %s: %w", pack.key, getErr)
-			}
-			return closeErr
-		}
+	reader, finishStream, err := s.openPackStream(ctx, pack.key, firstOffset, rangeLength)
+	if err != nil {
+		return 0, err
 	}
 
 	var bytesRead int64
