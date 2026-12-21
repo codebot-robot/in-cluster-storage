@@ -29,6 +29,7 @@ import (
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/inmemorystorage"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
 	"github.com/google/uuid"
@@ -117,7 +118,7 @@ func (s *customBufferServer) Flush(ctx context.Context, req *pb.FlushRequest) (*
 func serveCustomBuffer(t *testing.T, server *customBufferServer) (*bufconn.Listener, []grpc.DialOption) {
 	t.Helper()
 	listener := bufconn.Listen(4 * 1024 * 1024)
-	grpcServer := grpc.NewServer()
+	grpcServer := grpc.NewServer(grpcutil.ServerKeepaliveOptions()...)
 	pb.RegisterWalBufferServer(grpcServer, server)
 	go func() { _ = grpcServer.Serve(listener) }()
 	t.Cleanup(func() {

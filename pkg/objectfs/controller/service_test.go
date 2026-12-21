@@ -43,6 +43,7 @@ import (
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	sdsv1 "github.com/gke-labs/in-cluster-storage/pkg/api/sds/v1"
 	walpb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds/record"
@@ -2693,7 +2694,7 @@ func startTestWalBufferServerWithBackend(t *testing.T, dir string, backend Objec
 		t.Fatalf("failed to listen for walbuffer: %v", err)
 	}
 
-	grpcServer := grpc.NewServer()
+	grpcServer := grpc.NewServer(grpcutil.ServerKeepaliveOptions()...)
 	walpb.RegisterWalBufferServer(grpcServer, srv)
 
 	runCtx, cancelRun := context.WithCancel(context.WithoutCancel(ctx))

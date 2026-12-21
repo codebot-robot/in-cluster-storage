@@ -31,6 +31,7 @@ import (
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller/controllertest"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
@@ -135,7 +136,7 @@ func startTestServer(t *testing.T) (*fakeObjectFSControllerServer, string, func(
 		t.Fatalf("failed to listen: %v", err)
 	}
 
-	grpcServer := grpc.NewServer()
+	grpcServer := grpc.NewServer(grpcutil.ServerKeepaliveOptions()...)
 	backend := controller.NewMemoryBackend()
 	server := controllertest.NewTestServer(backend)
 	fakeServer := &fakeObjectFSControllerServer{Server: server}
@@ -167,7 +168,7 @@ func startTestUnixServer(t *testing.T) (*controller.Server, string, func()) {
 		t.Fatalf("failed to listen on unix socket: %v", err)
 	}
 
-	grpcServer := grpc.NewServer()
+	grpcServer := grpc.NewServer(grpcutil.ServerKeepaliveOptions()...)
 	backend := controller.NewMemoryBackend()
 	server := controllertest.NewTestServer(backend)
 	pb.RegisterObjectFSControllerServer(grpcServer, server)
@@ -926,7 +927,7 @@ func TestVolumesRepairAndDegradedDisplay(t *testing.T) {
 	)
 	defer server.Close()
 
-	grpcServer := grpc.NewServer()
+	grpcServer := grpc.NewServer(grpcutil.ServerKeepaliveOptions()...)
 	pb.RegisterObjectFSControllerServer(grpcServer, server)
 	go func() { _ = grpcServer.Serve(lis) }()
 	defer grpcServer.Stop()

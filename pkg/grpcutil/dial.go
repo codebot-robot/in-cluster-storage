@@ -21,6 +21,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
+	"google.golang.org/grpc/keepalive"
 )
 
 // ConnectParams returns the standard connection parameters for controller and buffer clients.
@@ -40,11 +41,39 @@ func ConnectParams() grpc.ConnectParams {
 	}
 }
 
-// DialOptions returns default gRPC dial options configuring the reconnect backoff parameters.
+// KeepaliveClientParameters returns HTTP/2 keepalive settings for gRPC clients
+// so silently blackholed or partitioned connections are detected within seconds
+// instead of hanging until the caller's RPC deadline.
+func KeepaliveClientParameters() keepalive.ClientParameters {
+	return keepalive.ClientParameters{
+		Time:                15 * time.Second,
+		Timeout:             5 * time.Second,
+		PermitWithoutStream: true,
+	}
+}
+
+// ServerKeepaliveOptions returns gRPC server options matching KeepaliveClientParameters.
+// Setting EnforcementPolicy.MinTime below the client ping interval prevents servers from
+// rejecting healthy client pings with ENHANCE_YOUR_CALM GOAWAY (gRPC's default MinTime is 5m).
+func ServerKeepaliveOptions() []grpc.ServerOption {
+	return []grpc.ServerOption{
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+			MinTime:             5 * time.Second,
+			PermitWithoutStream: true,
+		}),
+		grpc.KeepaliveParams(keepalive.ServerParameters{
+			Time:    30 * time.Second,
+			Timeout: 10 * time.Second,
+		}),
+	}
+}
+
+// DialOptions returns default gRPC dial options configuring reconnect backoff and keepalive parameters.
 // Any extra options provided are appended.
 func DialOptions(extra ...grpc.DialOption) []grpc.DialOption {
-	opts := []grpc.DialOption{
+	options := []grpc.DialOption{
 		grpc.WithConnectParams(ConnectParams()),
+		grpc.WithKeepaliveParams(KeepaliveClientParameters()),
 	}
-	return append(opts, extra...)
+	return append(options, extra...)
 }

@@ -27,6 +27,7 @@ import (
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/healthz"
 	"github.com/gke-labs/in-cluster-storage/pkg/lifecycle"
 	"github.com/gke-labs/in-cluster-storage/pkg/lifecycle/grpcrunnable"
@@ -103,7 +104,7 @@ func startup(ctx context.Context) (listener net.Listener, grpcServer *grpc.Serve
 		return nil, nil, nil, fmt.Errorf("failed to listen on port %d: %w", *port, err)
 	}
 
-	grpcServer = grpc.NewServer()
+	grpcServer = grpc.NewServer(grpcutil.ServerKeepaliveOptions()...)
 	pb.RegisterWalBufferServer(grpcServer, srv)
 
 	return listener, grpcServer, srv, nil
