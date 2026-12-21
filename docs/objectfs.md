@@ -383,19 +383,20 @@ ObjectFS enforces network isolation, transport encryption, and role-based mutual
    - **Fail-Closed Security:** Plaintext gRPC is strictly disabled on both the controller and clients (`objectfs-node-daemon`, `objectfsctl`) unless explicitly opted into via `--insecure` (for local development). Missing or invalid certificate directories result in immediate client startup errors rather than falling back to plaintext.
 
 3. **Client Certificate Identity & Role-Based Authorization:**
-   - Client identity is derived directly from the client certificate's URI Subject Alternative Name (SAN), formatted as `objectfs://<role>/<namespace>/<serviceaccount>`.
-   - The controller maps the role from the URI SAN and enforces namespace scoping:
-     - **`node-daemon` Role (`objectfs://node-daemon/<namespace>/objectfs-node-daemon`):** Allowed to execute filesystem, volume, blob, and CSI operations (`GetAttr`, `ReadFile`, `WriteFile`, `Fsync`, `WatchVolume`, `AckCheckpoint`, `AcquireExclusive`, `GetBlob`, `ListBlobs`, etc.). Calls to administrative methods are rejected with `PermissionDenied`.
-     - **`admin` Role (`objectfs://admin/<namespace>/objectfs-admin`):** Allowed full access to all RPCs, including `CreateSnapshot`, `ListSnapshots`, `ListVolumes`, and `Checkpoint`.
-     - **Cross-tenant / Unprivileged Certificates:** Any certificate from another namespace or without a valid `objectfs://` URI SAN receives `RoleNone` and is rejected with `PermissionDenied` or `Unauthenticated`.
+   - Client identity is derived directly from the client X.509-SVID certificate's SPIFFE URI Subject Alternative Name (SAN), formatted as `spiffe://<trust-domain>/ns/<namespace>/sa/<serviceaccount>` (default trust domain `cluster.local`, configurable via `--trust-domain`).
+   - The controller verifies the trust domain and namespace and maps the Kubernetes ServiceAccount to an authorization role:
+     - **`node-daemon` Role (`spiffe://<trust-domain>/ns/<namespace>/sa/objectfs-node-daemon`):** Allowed to execute filesystem, volume, blob, and CSI operations (`GetAttr`, `ReadFile`, `WriteFile`, `Fsync`, `WatchVolume`, `AckCheckpoint`, `AcquireExclusive`, `GetBlob`, `ListBlobs`, etc.). Calls to administrative methods are rejected with `PermissionDenied`.
+     - **`admin` Role (`spiffe://<trust-domain>/ns/<namespace>/sa/objectfs-admin` and `spiffe://<trust-domain>/ns/<namespace>/sa/objectfs-controller`):** Allowed full access to all RPCs, including `CreateSnapshot`, `ListSnapshots`, `ListVolumes`, `Checkpoint`, and controller-to-controller meta calls.
+     - **Cross-tenant / Unprivileged Certificates:** Any certificate from another trust domain, another namespace, or an unrecognized ServiceAccount receives `RoleNone` and is rejected with `PermissionDenied`; certificates without a valid single `spiffe://` URI SAN are rejected with `Unauthenticated`.
 
 4. **`certsigner` Module & Secret Issuance:**
-   - By default, `k8s/objectfs.yaml` runs a one-shot `objectfs-certsigner` Job under a dedicated `objectfs-certsigner` ServiceAccount (whose Role grants `create`/`get` strictly scoped to the three TLS Secrets).
-   - `certsigner` generates an in-memory self-signed CA (10-year validity, private key never stored on disk or in Secrets) and 1-year leaf certificates.
-   - It writes one Secret per directory (create-only, never updates existing Secrets):
-     - `objectfs-controller-server` (mounted at `/etc/objectfs/certs/server` on controller)
-     - `objectfs-node-daemon-client` (mounted at `/etc/objectfs/certs/client` on node daemon; never mounts server key)
-     - `objectfs-admin-client` (mounted at `/etc/objectfs/certs/client` on admin pods; never mounted on the controller)
+   - By default, `k8s/objectfs.yaml` runs a one-shot `objectfs-certsigner` Job under a dedicated `objectfs-certsigner` ServiceAccount (whose Role grants `get`/`update`/`patch` strictly scoped to the four TLS Secrets and `create` on Secrets).
+   - `certsigner` generates an in-memory self-signed CA (10-year validity, private key never stored on disk or in Secrets) and 1-year SPIFFE X.509-SVID leaf certificates (with both `ServerAuth` and `ClientAuth` extended key usages).
+   - It writes one Secret per workload:
+     - `objectfs-controller-server` (`sa/objectfs-controller`, mounted at `/etc/objectfs/certs/server` on controller)
+     - `objectfs-node-daemon-client` (`sa/objectfs-node-daemon`, mounted at `/etc/objectfs/certs/client` on node daemon; never mounts server key)
+     - `objectfs-admin-client` (`sa/objectfs-admin`, mounted at `/etc/objectfs/certs/client` on admin pods; never mounted on the controller)
+     - `wal-buffer-server` (`sa/wal-buffer`, for WAL buffer mTLS)
    - On initial deployment, node daemon pods may briefly log `secret "objectfs-node-daemon-client" not found` while the init Job completes; this is transient and resolves automatically once the Job creates the Secrets.
    - The controller logs a warning at startup and daily when within 30 days of leaf expiration.
    - **Rotation Procedure:** Re-running the `certsigner` Job updates the Secrets in place with new leaf certificates and a new CA, while carrying forward the previous CA certificate into the single `trust/ca.crt` trust bundle (carrying current and previous CA). This CA trust overlap allows controller and node daemons to verify both old and new certificates during the kubelet volume sync window without interruption or restart (no restart needed). Preserving this trust overlap is required for restart-free rotation:

@@ -379,7 +379,21 @@ func TestRBAC_TLSInitSecurity(t *testing.T) {
 
 	// Verify controller does not have secret write privileges
 	docs := strings.Split(content, "---")
+	foundCertsignerRole := false
 	for _, doc := range docs {
+		if strings.Contains(doc, "kind: Role") && !strings.Contains(doc, "kind: RoleBinding") && strings.Contains(doc, "name: objectfs-certsigner-role") {
+			foundCertsignerRole = true
+			for _, secretName := range []string{
+				"objectfs-controller-server",
+				"objectfs-node-daemon-client",
+				"objectfs-admin-client",
+				"wal-buffer-server",
+			} {
+				if !strings.Contains(doc, secretName) {
+					t.Errorf("objectfs-certsigner-role must include %q in resourceNames", secretName)
+				}
+			}
+		}
 		if strings.Contains(doc, "kind: Role") || strings.Contains(doc, "kind: ClusterRole") {
 			if strings.Contains(doc, "name: objectfs-controller") {
 				if strings.Contains(doc, "resources: [\"secrets\"]") || strings.Contains(doc, "\"secrets\"") {
@@ -402,6 +416,9 @@ func TestRBAC_TLSInitSecurity(t *testing.T) {
 				t.Errorf("objectfs-controller StatefulSet must not mount objectfs-admin-client")
 			}
 		}
+	}
+	if !foundCertsignerRole {
+		t.Errorf("k8s/objectfs.yaml missing Role objectfs-certsigner-role")
 	}
 }
 

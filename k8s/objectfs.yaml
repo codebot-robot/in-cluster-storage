@@ -90,6 +90,7 @@ rules:
       - "objectfs-controller-server"
       - "objectfs-node-daemon-client"
       - "objectfs-admin-client"
+      - "wal-buffer-server"
     verbs: ["get", "update", "patch"]
   - apiGroups: [""]
     resources: ["secrets"]

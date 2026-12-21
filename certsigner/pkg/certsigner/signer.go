@@ -40,51 +40,153 @@ import (
 	"k8s.io/client-go/rest"
 )
 
+const (
+	// DefaultTrustDomain is the standard Kubernetes cluster SPIFFE trust domain.
+	DefaultTrustDomain = "cluster.local"
+)
+
 // GeneratedSecret holds PEM-encoded TLS material destined for a Kubernetes Secret.
 type GeneratedSecret struct {
 	Name string
 	Data map[string]string
 }
 
-// Config specifies the configuration for issuing per-directory TLS Secrets.
+// Config specifies the configuration for issuing per-directory SPIFFE X.509-SVID Secrets.
 type Config struct {
 	Namespace        string
+	TrustDomain      string
 	ServiceName      string
 	ControllerSecret string
 	NodeDaemonSecret string
 	AdminSecret      string
+	WALBufferSecret  string
 }
 
 // DefaultConfig returns Config populated from standard in-cluster environment variables and paths.
 func DefaultConfig() Config {
-	ns := os.Getenv("POD_NAMESPACE")
-	if ns == "" {
+	namespace := os.Getenv("POD_NAMESPACE")
+	if namespace == "" {
 		data, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
 		if err == nil {
-			ns = strings.TrimSpace(string(data))
+			namespace = strings.TrimSpace(string(data))
 		} else if !os.IsNotExist(err) {
 			log.Printf("Warning: failed to read namespace file: %v", err)
 		}
 	}
-	if ns == "" {
-		ns = "kube-objectfs-system"
+	if namespace == "" {
+		namespace = "kube-objectfs-system"
 	}
 
 	return Config{
-		Namespace:        ns,
+		Namespace:        namespace,
+		TrustDomain:      DefaultTrustDomain,
 		ServiceName:      "objectfs-controller",
 		ControllerSecret: "objectfs-controller-server",
 		NodeDaemonSecret: "objectfs-node-daemon-client",
 		AdminSecret:      "objectfs-admin-client",
+		WALBufferSecret:  "wal-buffer-server",
 	}
 }
 
+func normalizeConfig(config Config) Config {
+	if config.TrustDomain == "" {
+		config.TrustDomain = DefaultTrustDomain
+	}
+	if config.WALBufferSecret == "" {
+		config.WALBufferSecret = "wal-buffer-server"
+	}
+	return config
+}
+
+func validateConfig(config Config) error {
+	if len(config.TrustDomain) == 0 || len(config.TrustDomain) > 255 {
+		return fmt.Errorf("invalid SPIFFE trust domain %q: length must be between 1 and 255", config.TrustDomain)
+	}
+	for i := 0; i < len(config.TrustDomain); i++ {
+		character := config.TrustDomain[i]
+		isLower := character >= 'a' && character <= 'z'
+		isDigit := character >= '0' && character <= '9'
+		if !isLower && !isDigit && character != '.' && character != '_' && character != '-' {
+			return fmt.Errorf("invalid SPIFFE trust domain %q: contains disallowed character %q", config.TrustDomain, character)
+		}
+	}
+	if config.Namespace == "" || config.Namespace == "." || config.Namespace == ".." {
+		return fmt.Errorf("invalid namespace %q", config.Namespace)
+	}
+	for i := 0; i < len(config.Namespace); i++ {
+		character := config.Namespace[i]
+		isAlpha := (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z')
+		isDigit := character >= '0' && character <= '9'
+		if !isAlpha && !isDigit && character != '.' && character != '_' && character != '-' {
+			return fmt.Errorf("invalid namespace %q: contains disallowed character %q", config.Namespace, character)
+		}
+	}
+	return nil
+}
+
+type workloadSpec struct {
+	secretName     string
+	serviceAccount string
+	commonName     string
+	dnsNames       []string
+	ipAddresses    []net.IP
+}
+
+func issueWorkloadSVID(
+	caTemplate *x509.Certificate,
+	caKey *rsa.PrivateKey,
+	trustDomain string,
+	namespace string,
+	serialNumber int64,
+	now time.Time,
+	spec workloadSpec,
+) ([]byte, []byte, error) {
+	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to generate key for %s: %w", spec.secretName, err)
+	}
+
+	spiffeURI, err := url.Parse(fmt.Sprintf("spiffe://%s/ns/%s/sa/%s", trustDomain, namespace, spec.serviceAccount))
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to parse SPIFFE URI SAN for %s: %w", spec.secretName, err)
+	}
+
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(serialNumber),
+		Subject: pkix.Name{
+			CommonName: spec.commonName,
+		},
+		DNSNames:    spec.dnsNames,
+		IPAddresses: spec.ipAddresses,
+		URIs:        []*url.URL{spiffeURI},
+		NotBefore:   now.Add(-1 * time.Hour),
+		NotAfter:    now.Add(365 * 24 * time.Hour),
+		KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+	}
+
+	certificateDER, err := x509.CreateCertificate(rand.Reader, template, caTemplate, &privateKey.PublicKey, caKey)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to create certificate for %s: %w", spec.secretName, err)
+	}
+	certificatePEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificateDER})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(privateKey)})
+	return certificatePEM, keyPEM, nil
+}
+
 // GenerateCertificates generates an in-memory self-signed CA (10-year validity, key never stored)
-// and creates leaf certificates (1-year validity) for the controller server and node/admin clients.
+// and creates SPIFFE X.509-SVID leaf certificates (1-year validity) for the controller, node daemon,
+// admin client, and WAL buffer workloads.
 // If previousCA is provided, the CA trust bundle (ca.crt) contains the current CA followed by
 // the previous CA (keeping two; dropping older); if previousCA is empty, ca.crt contains only
 // the current CA.
-func GenerateCertificates(cfg Config, previousCA []byte) ([]GeneratedSecret, error) {
+func GenerateCertificates(config Config, previousCA []byte) ([]GeneratedSecret, error) {
+	config = normalizeConfig(config)
+	if err := validateConfig(config); err != nil {
+		return nil, err
+	}
+	now := time.Now()
+
 	caKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate CA private key: %w", err)
@@ -95,115 +197,21 @@ func GenerateCertificates(cfg Config, previousCA []byte) ([]GeneratedSecret, err
 		Subject: pkix.Name{
 			CommonName: "objectfs-ca",
 		},
-		NotBefore:             time.Now().Add(-1 * time.Hour),
-		NotAfter:              time.Now().Add(10 * 365 * 24 * time.Hour),
+		NotBefore:             now.Add(-1 * time.Hour),
+		NotAfter:              now.Add(10 * 365 * 24 * time.Hour),
 		IsCA:                  true,
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
 		BasicConstraintsValid: true,
 	}
 
-	caDer, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
+	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create CA certificate: %w", err)
 	}
-	caPem := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDer})
-
-	// 1. Controller Server Certificate
-	serverKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		return nil, fmt.Errorf("failed to generate server key: %w", err)
-	}
-
-	dnsNames := []string{
-		cfg.ServiceName,
-		fmt.Sprintf("%s.%s", cfg.ServiceName, cfg.Namespace),
-		fmt.Sprintf("%s.%s.svc", cfg.ServiceName, cfg.Namespace),
-		fmt.Sprintf("%s.%s.svc.cluster.local", cfg.ServiceName, cfg.Namespace),
-		"localhost",
-	}
-
-	serverTemplate := &x509.Certificate{
-		SerialNumber: big.NewInt(2),
-		Subject: pkix.Name{
-			CommonName: cfg.ServiceName,
-		},
-		DNSNames:    dnsNames,
-		IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
-		NotBefore:   time.Now().Add(-1 * time.Hour),
-		NotAfter:    time.Now().Add(365 * 24 * time.Hour),
-		KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-
-	serverDer, err := x509.CreateCertificate(rand.Reader, serverTemplate, caTemplate, &serverKey.PublicKey, caKey)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create server certificate: %w", err)
-	}
-	serverPem := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: serverDer})
-	serverKeyPem := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(serverKey)})
-
-	// 2. Node Daemon Client Certificate
-	nodeKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		return nil, fmt.Errorf("failed to generate node client key: %w", err)
-	}
-
-	nodeURI, err := url.Parse(fmt.Sprintf("objectfs://node-daemon/%s/objectfs-node-daemon", cfg.Namespace))
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse node daemon URI SAN: %w", err)
-	}
-
-	nodeTemplate := &x509.Certificate{
-		SerialNumber: big.NewInt(3),
-		Subject: pkix.Name{
-			CommonName: "objectfs-node-daemon",
-		},
-		URIs:        []*url.URL{nodeURI},
-		NotBefore:   time.Now().Add(-1 * time.Hour),
-		NotAfter:    time.Now().Add(365 * 24 * time.Hour),
-		KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
-	}
-
-	nodeDer, err := x509.CreateCertificate(rand.Reader, nodeTemplate, caTemplate, &nodeKey.PublicKey, caKey)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create node client certificate: %w", err)
-	}
-	nodePem := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: nodeDer})
-	nodeKeyPem := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(nodeKey)})
-
-	// 3. Admin Client Certificate
-	adminKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		return nil, fmt.Errorf("failed to generate admin client key: %w", err)
-	}
-
-	adminURI, err := url.Parse(fmt.Sprintf("objectfs://admin/%s/objectfs-admin", cfg.Namespace))
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse admin URI SAN: %w", err)
-	}
-
-	adminTemplate := &x509.Certificate{
-		SerialNumber: big.NewInt(4),
-		Subject: pkix.Name{
-			CommonName: "objectfs-admin",
-		},
-		URIs:        []*url.URL{adminURI},
-		NotBefore:   time.Now().Add(-1 * time.Hour),
-		NotAfter:    time.Now().Add(365 * 24 * time.Hour),
-		KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
-	}
-
-	adminDer, err := x509.CreateCertificate(rand.Reader, adminTemplate, caTemplate, &adminKey.PublicKey, caKey)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create admin client certificate: %w", err)
-	}
-	adminPem := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: adminDer})
-	adminKeyPem := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(adminKey)})
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
 
 	var caBundle bytes.Buffer
-	caBundle.Write(caPem)
+	caBundle.Write(caPEM)
 
 	if len(previousCA) > 0 {
 		block, _ := pem.Decode(previousCA)
@@ -215,38 +223,84 @@ func GenerateCertificates(cfg Config, previousCA []byte) ([]GeneratedSecret, err
 		}
 	}
 
-	return []GeneratedSecret{
+	loopback := []net.IP{net.ParseIP("127.0.0.1")}
+	workloads := []workloadSpec{
 		{
-			Name: cfg.ControllerSecret,
-			Data: map[string]string{
-				"tls.key": string(serverKeyPem),
-				"tls.crt": string(serverPem),
-				"ca.crt":  caBundle.String(),
+			secretName:     config.ControllerSecret,
+			serviceAccount: "objectfs-controller",
+			commonName:     config.ServiceName,
+			dnsNames: []string{
+				config.ServiceName,
+				fmt.Sprintf("%s.%s", config.ServiceName, config.Namespace),
+				fmt.Sprintf("%s.%s.svc", config.ServiceName, config.Namespace),
+				fmt.Sprintf("%s.%s.svc.cluster.local", config.ServiceName, config.Namespace),
+				"localhost",
 			},
+			ipAddresses: loopback,
 		},
 		{
-			Name: cfg.NodeDaemonSecret,
-			Data: map[string]string{
-				"tls.key": string(nodeKeyPem),
-				"tls.crt": string(nodePem),
-				"ca.crt":  caBundle.String(),
-			},
+			secretName:     config.NodeDaemonSecret,
+			serviceAccount: "objectfs-node-daemon",
+			commonName:     "objectfs-node-daemon",
 		},
 		{
-			Name: cfg.AdminSecret,
+			secretName:     config.AdminSecret,
+			serviceAccount: "objectfs-admin",
+			commonName:     "objectfs-admin",
+		},
+		{
+			secretName:     config.WALBufferSecret,
+			serviceAccount: "wal-buffer",
+			commonName:     "wal-buffer",
+			dnsNames: []string{
+				"wal-buffer",
+				fmt.Sprintf("wal-buffer.%s", config.Namespace),
+				fmt.Sprintf("wal-buffer.%s.svc", config.Namespace),
+				fmt.Sprintf("wal-buffer.%s.svc.cluster.local", config.Namespace),
+				fmt.Sprintf("*.wal-buffer.%s.svc", config.Namespace),
+				fmt.Sprintf("*.wal-buffer.%s.svc.cluster.local", config.Namespace),
+				"wal-buffer-client",
+				fmt.Sprintf("wal-buffer-client.%s", config.Namespace),
+				fmt.Sprintf("wal-buffer-client.%s.svc", config.Namespace),
+				fmt.Sprintf("wal-buffer-client.%s.svc.cluster.local", config.Namespace),
+				"localhost",
+			},
+			ipAddresses: loopback,
+		},
+	}
+
+	secrets := make([]GeneratedSecret, 0, len(workloads))
+	for i, workload := range workloads {
+		certificatePEM, keyPEM, err := issueWorkloadSVID(
+			caTemplate,
+			caKey,
+			config.TrustDomain,
+			config.Namespace,
+			int64(i+2),
+			now,
+			workload,
+		)
+		if err != nil {
+			return nil, err
+		}
+		secrets = append(secrets, GeneratedSecret{
+			Name: workload.secretName,
 			Data: map[string]string{
-				"tls.key": string(adminKeyPem),
-				"tls.crt": string(adminPem),
+				"tls.key": string(keyPEM),
+				"tls.crt": string(certificatePEM),
 				"ca.crt":  caBundle.String(),
 			},
-		},
-	}, nil
+		})
+	}
+
+	return secrets, nil
 }
 
 // EnsureSecrets checks whether the required TLS Secrets exist in the configured namespace,
 // creating them if absent or rotating them in place if present while carrying forward previous CA
 // certificates in the trust bundle.
-func EnsureSecrets(ctx context.Context, client kubernetes.Interface, cfg Config) error {
+func EnsureSecrets(ctx context.Context, client kubernetes.Interface, config Config) error {
+	config = normalizeConfig(config)
 	if client == nil {
 		restConfig, err := rest.InClusterConfig()
 		if err != nil {
@@ -258,58 +312,63 @@ func EnsureSecrets(ctx context.Context, client kubernetes.Interface, cfg Config)
 		}
 	}
 
-	secretNames := []string{cfg.ControllerSecret, cfg.NodeDaemonSecret, cfg.AdminSecret}
+	secretNames := []string{
+		config.ControllerSecret,
+		config.NodeDaemonSecret,
+		config.AdminSecret,
+		config.WALBufferSecret,
+	}
 
 	var previousCA []byte
 	existingSecrets := make(map[string]*corev1.Secret)
 
 	for _, name := range secretNames {
-		sec, err := client.CoreV1().Secrets(cfg.Namespace).Get(ctx, name, metav1.GetOptions{})
+		secret, err := client.CoreV1().Secrets(config.Namespace).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
 			if !apierrors.IsNotFound(err) {
-				return fmt.Errorf("failed to get secret %s/%s: %w", cfg.Namespace, name, err)
+				return fmt.Errorf("failed to get secret %s/%s: %w", config.Namespace, name, err)
 			}
 			continue
 		}
-		existingSecrets[name] = sec
-		if len(previousCA) == 0 && len(sec.Data["ca.crt"]) > 0 {
-			previousCA = sec.Data["ca.crt"]
+		existingSecrets[name] = secret
+		if len(previousCA) == 0 && len(secret.Data["ca.crt"]) > 0 {
+			previousCA = secret.Data["ca.crt"]
 		}
 	}
 
-	secrets, err := GenerateCertificates(cfg, previousCA)
+	secrets, err := GenerateCertificates(config, previousCA)
 	if err != nil {
 		return err
 	}
 
-	for _, sec := range secrets {
-		dataBytes := make(map[string][]byte, len(sec.Data))
-		for k, v := range sec.Data {
-			dataBytes[k] = []byte(v)
+	for _, generated := range secrets {
+		dataBytes := make(map[string][]byte, len(generated.Data))
+		for key, value := range generated.Data {
+			dataBytes[key] = []byte(value)
 		}
 
-		if existing, ok := existingSecrets[sec.Name]; ok {
+		if existing, ok := existingSecrets[generated.Name]; ok {
 			existing.Data = dataBytes
 			existing.StringData = nil
-			if _, err := client.CoreV1().Secrets(cfg.Namespace).Update(ctx, existing, metav1.UpdateOptions{}); err != nil {
-				return fmt.Errorf("failed to update secret %s/%s: %w", cfg.Namespace, sec.Name, err)
+			if _, err := client.CoreV1().Secrets(config.Namespace).Update(ctx, existing, metav1.UpdateOptions{}); err != nil {
+				return fmt.Errorf("failed to update secret %s/%s: %w", config.Namespace, generated.Name, err)
 			}
-			log.Printf("Successfully updated TLS Secret %s/%s (carried forward previous CA in trust bundle)", cfg.Namespace, sec.Name)
+			log.Printf("Successfully updated TLS Secret %s/%s (carried forward previous CA in trust bundle)", config.Namespace, generated.Name)
 		} else {
-			secretObj := &corev1.Secret{
+			secretObject := &corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{
-					Name:      sec.Name,
-					Namespace: cfg.Namespace,
+					Name:      generated.Name,
+					Namespace: config.Namespace,
 				},
 				Type: corev1.SecretTypeTLS,
 				Data: dataBytes,
 			}
-			if _, err := client.CoreV1().Secrets(cfg.Namespace).Create(ctx, secretObj, metav1.CreateOptions{}); err != nil {
+			if _, err := client.CoreV1().Secrets(config.Namespace).Create(ctx, secretObject, metav1.CreateOptions{}); err != nil {
 				if !apierrors.IsAlreadyExists(err) {
-					return fmt.Errorf("failed to create secret %s/%s: %w", cfg.Namespace, sec.Name, err)
+					return fmt.Errorf("failed to create secret %s/%s: %w", config.Namespace, generated.Name, err)
 				}
 			}
-			log.Printf("Successfully created TLS Secret %s/%s", cfg.Namespace, sec.Name)
+			log.Printf("Successfully created TLS Secret %s/%s", config.Namespace, generated.Name)
 		}
 	}
 

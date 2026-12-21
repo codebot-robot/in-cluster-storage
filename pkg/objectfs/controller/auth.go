@@ -20,15 +20,12 @@ import (
 	"context"
 	"crypto/x509"
 	"fmt"
-	"net/url"
-	"strings"
 
+	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
+	"github.com/gke-labs/in-cluster-storage/pkg/spiffe"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials"
-	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
-	"k8s.io/klog/v2"
 )
 
 // Role represents the authorization level granted to an authenticated caller.
@@ -100,15 +97,17 @@ var nodeAllowedMethods = map[string]bool{
 
 // AuthConfig controls controller authentication and role-based authorization.
 type AuthConfig struct {
-	Namespace string
-	Insecure  bool
+	TrustDomain string
+	Namespace   string
+	Insecure    bool
 }
 
 // DefaultAuthConfig returns default authorization configuration.
 func DefaultAuthConfig() *AuthConfig {
 	return &AuthConfig{
-		Namespace: "kube-objectfs-system",
-		Insecure:  false,
+		TrustDomain: spiffe.DefaultTrustDomain,
+		Namespace:   "kube-objectfs-system",
+		Insecure:    false,
 	}
 }
 
@@ -131,10 +130,11 @@ func (c *AuthConfig) Authorize(role Role, fullMethod string) error {
 	}
 }
 
-// AuthIdentity holds the identity extracted from a verified client certificate.
+// AuthIdentity holds the identity extracted from a verified client X.509-SVID.
 type AuthIdentity struct {
 	Username       string
 	Role           Role
+	TrustDomain    string
 	Namespace      string
 	ServiceAccount string
 }
@@ -143,150 +143,94 @@ type authIdentityKey struct{}
 
 // AuthIdentityFromContext retrieves the authenticated identity from ctx.
 func AuthIdentityFromContext(ctx context.Context) (AuthIdentity, bool) {
-	val := ctx.Value(authIdentityKey{})
-	if val == nil {
+	value := ctx.Value(authIdentityKey{})
+	if value == nil {
 		return AuthIdentity{}, false
 	}
-	id, ok := val.(AuthIdentity)
-	return id, ok
+	identity, ok := value.(AuthIdentity)
+	return identity, ok
+}
+
+func identityFromSPIFFE(id spiffe.ID, expectedTrustDomain, expectedNamespace string) AuthIdentity {
+	if expectedTrustDomain == "" {
+		expectedTrustDomain = spiffe.DefaultTrustDomain
+	}
+
+	identity := AuthIdentity{
+		Username:       fmt.Sprintf("system:serviceaccount:%s:%s", id.Namespace, id.ServiceAccount),
+		Role:           RoleNone,
+		TrustDomain:    id.TrustDomain,
+		Namespace:      id.Namespace,
+		ServiceAccount: id.ServiceAccount,
+	}
+
+	if id.TrustDomain != expectedTrustDomain {
+		return identity
+	}
+	if expectedNamespace == "" || id.Namespace != expectedNamespace {
+		return identity
+	}
+
+	switch id.ServiceAccount {
+	case "objectfs-node-daemon":
+		identity.Role = RoleNode
+	case "objectfs-admin", "objectfs-controller":
+		identity.Role = RoleAdmin
+	default:
+		identity.Role = RoleNone
+	}
+	return identity
 }
 
 // ParseCertificateIdentity extracts caller identity and role from a client certificate's
-// URI Subject Alternative Name (SAN) formatted as objectfs://<role>/<namespace>/<serviceaccount>.
-func ParseCertificateIdentity(cert *x509.Certificate, expectedNamespace string) (AuthIdentity, error) {
-	if cert == nil {
-		return AuthIdentity{}, fmt.Errorf("client certificate is nil")
-	}
-
-	var matchURI *url.URL
-	for _, u := range cert.URIs {
-		if u != nil && u.Scheme == "objectfs" {
-			if matchURI != nil {
-				return AuthIdentity{}, fmt.Errorf("client certificate carries multiple objectfs:// URI SANs")
-			}
-			matchURI = u
-		}
-	}
-
-	if matchURI == nil {
-		return AuthIdentity{}, fmt.Errorf("client certificate missing objectfs:// URI SAN")
-	}
-
-	roleStr := matchURI.Host
-	if strings.HasSuffix(matchURI.Path, "/") {
-		return AuthIdentity{}, fmt.Errorf("invalid objectfs URI SAN %q: trailing slash not permitted", matchURI.String())
-	}
-	path := strings.TrimPrefix(matchURI.Path, "/")
-	parts := strings.Split(path, "/")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return AuthIdentity{}, fmt.Errorf("invalid objectfs URI SAN %q: expected format objectfs://<role>/<namespace>/<serviceaccount>", matchURI.String())
-	}
-
-	namespace := parts[0]
-	serviceAccount := parts[1]
-	username := fmt.Sprintf("system:serviceaccount:%s:%s", namespace, serviceAccount)
-
-	// Validate namespace matching
-	if expectedNamespace != "" && namespace != expectedNamespace {
-		klog.Warningf("Client certificate identity namespace mismatch: certificate has namespace %q, controller expected %q", namespace, expectedNamespace)
-		return AuthIdentity{
-			Username:       username,
-			Role:           RoleNone,
-			Namespace:      namespace,
-			ServiceAccount: serviceAccount,
-		}, nil
-	}
-
-	var role Role
-	switch roleStr {
-	case "node-daemon":
-		role = RoleNode
-	case "admin":
-		role = RoleAdmin
-	default:
-		role = RoleNone
-	}
-
-	return AuthIdentity{
-		Username:       username,
-		Role:           role,
-		Namespace:      namespace,
-		ServiceAccount: serviceAccount,
-	}, nil
-}
-
-// ServerAuthInterceptor enforces client certificate verification and role-based authorization.
-type ServerAuthInterceptor struct {
-	cfg *AuthConfig
-}
-
-// NewServerAuthInterceptor creates an interceptor enforcing mTLS client certificate authorization.
-func NewServerAuthInterceptor(cfg *AuthConfig) *ServerAuthInterceptor {
-	if cfg == nil {
-		cfg = DefaultAuthConfig()
-	}
-	return &ServerAuthInterceptor{cfg: cfg}
-}
-
-func (s *ServerAuthInterceptor) authenticateAndAuthorize(ctx context.Context, fullMethod string) (context.Context, error) {
-	if s.cfg.Insecure {
-		return ctx, nil
-	}
-
-	p, ok := peer.FromContext(ctx)
-	if !ok || p.AuthInfo == nil {
-		klog.Warningf("Peer authentication failed for RPC %s: missing peer info", fullMethod)
-		return nil, status.Errorf(codes.Unauthenticated, "missing peer authentication")
-	}
-
-	tlsInfo, ok := p.AuthInfo.(credentials.TLSInfo)
-	if !ok || len(tlsInfo.State.VerifiedChains) == 0 || len(tlsInfo.State.VerifiedChains[0]) == 0 {
-		klog.Warningf("Client certificate authentication failed for RPC %s: missing verified client certificate", fullMethod)
-		return nil, status.Errorf(codes.Unauthenticated, "missing verified client certificate")
-	}
-
-	leaf := tlsInfo.State.VerifiedChains[0][0]
-	identity, err := ParseCertificateIdentity(leaf, s.cfg.Namespace)
+// SPIFFE URI SAN formatted as spiffe://<trust-domain>/ns/<namespace>/sa/<serviceaccount>.
+func ParseCertificateIdentity(certificate *x509.Certificate, expectedTrustDomain, expectedNamespace string) (AuthIdentity, error) {
+	id, err := spiffe.FromCertificate(certificate)
 	if err != nil {
-		klog.Warningf("Client certificate identity extraction failed for RPC %s: %v", fullMethod, err)
-		return nil, status.Errorf(codes.Unauthenticated, "invalid client certificate identity: %v", err)
+		return AuthIdentity{}, err
 	}
+	return identityFromSPIFFE(id, expectedTrustDomain, expectedNamespace), nil
+}
 
-	if err := s.cfg.Authorize(identity.Role, fullMethod); err != nil {
-		klog.Warningf("Authorization failed for user %q (role %s) calling %s: %v", identity.Username, identity.Role, fullMethod, err)
-		return nil, err
+// ServerAuthInterceptor enforces SPIFFE client certificate verification and role-based authorization.
+type ServerAuthInterceptor struct {
+	inner *spiffe.ServerAuthInterceptor
+}
+
+// NewServerAuthInterceptor creates an interceptor enforcing mTLS SPIFFE authorization.
+func NewServerAuthInterceptor(config *AuthConfig) *ServerAuthInterceptor {
+	if config == nil {
+		config = DefaultAuthConfig()
 	}
-
-	return context.WithValue(ctx, authIdentityKey{}, identity), nil
+	expectedTrustDomain := config.TrustDomain
+	if expectedTrustDomain == "" {
+		expectedTrustDomain = spiffe.DefaultTrustDomain
+	}
+	authorizer := func(ctx context.Context, id spiffe.ID, fullMethod string) (context.Context, error) {
+		identity := identityFromSPIFFE(id, expectedTrustDomain, config.Namespace)
+		if err := config.Authorize(identity.Role, fullMethod); err != nil {
+			scoped.Log(ctx).Info("authorization denied",
+				"spiffeID", id.String(),
+				"user", identity.Username,
+				"role", identity.Role,
+				"method", fullMethod,
+				"error", err,
+			)
+			return nil, err
+		}
+		return context.WithValue(ctx, authIdentityKey{}, identity), nil
+	}
+	return &ServerAuthInterceptor{
+		inner: spiffe.NewServerAuthInterceptor(config.Insecure, authorizer),
+	}
 }
 
 // UnaryServerInterceptor returns a grpc.UnaryServerInterceptor enforcing client certificate auth.
 func (s *ServerAuthInterceptor) UnaryServerInterceptor() grpc.UnaryServerInterceptor {
-	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-		newCtx, err := s.authenticateAndAuthorize(ctx, info.FullMethod)
-		if err != nil {
-			return nil, err
-		}
-		return handler(newCtx, req)
-	}
-}
-
-type wrappedServerStream struct {
-	grpc.ServerStream
-	ctx context.Context
-}
-
-func (w *wrappedServerStream) Context() context.Context {
-	return w.ctx
+	return s.inner.UnaryServerInterceptor()
 }
 
 // StreamServerInterceptor returns a grpc.StreamServerInterceptor enforcing client certificate auth.
 func (s *ServerAuthInterceptor) StreamServerInterceptor() grpc.StreamServerInterceptor {
-	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-		newCtx, err := s.authenticateAndAuthorize(ss.Context(), info.FullMethod)
-		if err != nil {
-			return err
-		}
-		return handler(srv, &wrappedServerStream{ServerStream: ss, ctx: newCtx})
-	}
+	return s.inner.StreamServerInterceptor()
 }

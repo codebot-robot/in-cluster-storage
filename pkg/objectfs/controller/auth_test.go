@@ -35,126 +35,168 @@ import (
 
 func TestParseCertificateIdentity(t *testing.T) {
 	tests := []struct {
-		name         string
-		uri          string
-		multipleURIs []string
-		expectNS     string
-		wantRole     Role
-		wantUsername string
-		wantErr      bool
+		name              string
+		uri               string
+		multipleURIs      []string
+		expectTrustDomain string
+		expectNamespace   string
+		wantRole          Role
+		wantUsername      string
+		wantErr           bool
 	}{
 		{
-			name:         "node-daemon in expected namespace",
-			uri:          "objectfs://node-daemon/kube-objectfs-system/objectfs-node-daemon",
-			expectNS:     "kube-objectfs-system",
-			wantRole:     RoleNode,
-			wantUsername: "system:serviceaccount:kube-objectfs-system:objectfs-node-daemon",
+			name:              "node-daemon in expected trust domain and namespace",
+			uri:               "spiffe://cluster.local/ns/kube-objectfs-system/sa/objectfs-node-daemon",
+			expectTrustDomain: "cluster.local",
+			expectNamespace:   "kube-objectfs-system",
+			wantRole:          RoleNode,
+			wantUsername:      "system:serviceaccount:kube-objectfs-system:objectfs-node-daemon",
 		},
 		{
-			name:         "admin in expected namespace",
-			uri:          "objectfs://admin/kube-objectfs-system/objectfs-admin",
-			expectNS:     "kube-objectfs-system",
-			wantRole:     RoleAdmin,
-			wantUsername: "system:serviceaccount:kube-objectfs-system:objectfs-admin",
+			name:              "admin in expected trust domain and namespace",
+			uri:               "spiffe://cluster.local/ns/kube-objectfs-system/sa/objectfs-admin",
+			expectTrustDomain: "cluster.local",
+			expectNamespace:   "kube-objectfs-system",
+			wantRole:          RoleAdmin,
+			wantUsername:      "system:serviceaccount:kube-objectfs-system:objectfs-admin",
 		},
 		{
-			name:         "tenant isolation: node-daemon in evil namespace gets RoleNone",
-			uri:          "objectfs://node-daemon/evil/objectfs-node-daemon",
-			expectNS:     "kube-objectfs-system",
-			wantRole:     RoleNone,
-			wantUsername: "system:serviceaccount:evil:objectfs-node-daemon",
+			name:              "controller in expected trust domain and namespace gets RoleAdmin",
+			uri:               "spiffe://cluster.local/ns/kube-objectfs-system/sa/objectfs-controller",
+			expectTrustDomain: "cluster.local",
+			expectNamespace:   "kube-objectfs-system",
+			wantRole:          RoleAdmin,
+			wantUsername:      "system:serviceaccount:kube-objectfs-system:objectfs-controller",
 		},
 		{
-			name:         "tenant isolation: admin in evil namespace gets RoleNone",
-			uri:          "objectfs://admin/evil/objectfs-admin",
-			expectNS:     "kube-objectfs-system",
-			wantRole:     RoleNone,
-			wantUsername: "system:serviceaccount:evil:objectfs-admin",
+			name:              "trust domain mismatch gets RoleNone",
+			uri:               "spiffe://evil.local/ns/kube-objectfs-system/sa/objectfs-admin",
+			expectTrustDomain: "cluster.local",
+			expectNamespace:   "kube-objectfs-system",
+			wantRole:          RoleNone,
+			wantUsername:      "system:serviceaccount:kube-objectfs-system:objectfs-admin",
 		},
 		{
-			name:         "unknown role gets RoleNone",
-			uri:          "objectfs://attacker/kube-objectfs-system/attacker-sa",
-			expectNS:     "kube-objectfs-system",
-			wantRole:     RoleNone,
-			wantUsername: "system:serviceaccount:kube-objectfs-system:attacker-sa",
+			name:              "empty expected namespace fails closed with RoleNone",
+			uri:               "spiffe://cluster.local/ns/kube-objectfs-system/sa/objectfs-admin",
+			expectTrustDomain: "cluster.local",
+			expectNamespace:   "",
+			wantRole:          RoleNone,
+			wantUsername:      "system:serviceaccount:kube-objectfs-system:objectfs-admin",
 		},
 		{
-			name:     "malformed uri path missing serviceaccount",
-			uri:      "objectfs://admin/kube-objectfs-system",
-			expectNS: "kube-objectfs-system",
-			wantErr:  true,
+			name:              "tenant isolation: node-daemon in evil namespace gets RoleNone",
+			uri:               "spiffe://cluster.local/ns/evil/sa/objectfs-node-daemon",
+			expectTrustDomain: "cluster.local",
+			expectNamespace:   "kube-objectfs-system",
+			wantRole:          RoleNone,
+			wantUsername:      "system:serviceaccount:evil:objectfs-node-daemon",
 		},
 		{
-			name:     "trailing slash rejected",
-			uri:      "objectfs://admin/kube-objectfs-system/objectfs-admin/",
-			expectNS: "kube-objectfs-system",
-			wantErr:  true,
+			name:              "tenant isolation: admin in evil namespace gets RoleNone",
+			uri:               "spiffe://cluster.local/ns/evil/sa/objectfs-admin",
+			expectTrustDomain: "cluster.local",
+			expectNamespace:   "kube-objectfs-system",
+			wantRole:          RoleNone,
+			wantUsername:      "system:serviceaccount:evil:objectfs-admin",
 		},
 		{
-			name:     "extra path segment rejected",
-			uri:      "objectfs://admin/kube-objectfs-system/objectfs-admin/extra",
-			expectNS: "kube-objectfs-system",
-			wantErr:  true,
+			name:              "unknown service account gets RoleNone",
+			uri:               "spiffe://cluster.local/ns/kube-objectfs-system/sa/attacker-sa",
+			expectTrustDomain: "cluster.local",
+			expectNamespace:   "kube-objectfs-system",
+			wantRole:          RoleNone,
+			wantUsername:      "system:serviceaccount:kube-objectfs-system:attacker-sa",
 		},
 		{
-			name:     "empty path segment rejected",
-			uri:      "objectfs://admin//objectfs-admin",
-			expectNS: "kube-objectfs-system",
-			wantErr:  true,
+			name:              "uppercase service account gets RoleNone",
+			uri:               "spiffe://cluster.local/ns/kube-objectfs-system/sa/OBJECTFS-ADMIN",
+			expectTrustDomain: "cluster.local",
+			expectNamespace:   "kube-objectfs-system",
+			wantRole:          RoleNone,
+			wantUsername:      "system:serviceaccount:kube-objectfs-system:OBJECTFS-ADMIN",
 		},
 		{
-			name:         "uppercase role gets RoleNone",
-			uri:          "objectfs://ADMIN/kube-objectfs-system/objectfs-admin",
-			expectNS:     "kube-objectfs-system",
-			wantRole:     RoleNone,
-			wantUsername: "system:serviceaccount:kube-objectfs-system:objectfs-admin",
+			name:              "legacy objectfs scheme rejected",
+			uri:               "objectfs://admin/kube-objectfs-system/objectfs-admin",
+			expectTrustDomain: "cluster.local",
+			expectNamespace:   "kube-objectfs-system",
+			wantErr:           true,
 		},
 		{
-			name:         "multiple objectfs URIs rejected",
-			uri:          "objectfs://admin/kube-objectfs-system/objectfs-admin",
-			multipleURIs: []string{"objectfs://admin/kube-objectfs-system/objectfs-admin", "objectfs://node-daemon/kube-objectfs-system/objectfs-node-daemon"},
-			expectNS:     "kube-objectfs-system",
-			wantErr:      true,
+			name:              "malformed uri path missing serviceaccount",
+			uri:               "spiffe://cluster.local/ns/kube-objectfs-system/sa",
+			expectTrustDomain: "cluster.local",
+			expectNamespace:   "kube-objectfs-system",
+			wantErr:           true,
 		},
 		{
-			name:     "missing URI SAN",
-			uri:      "",
-			expectNS: "kube-objectfs-system",
-			wantErr:  true,
+			name:              "trailing slash rejected",
+			uri:               "spiffe://cluster.local/ns/kube-objectfs-system/sa/objectfs-admin/",
+			expectTrustDomain: "cluster.local",
+			expectNamespace:   "kube-objectfs-system",
+			wantErr:           true,
+		},
+		{
+			name:              "extra path segment rejected",
+			uri:               "spiffe://cluster.local/ns/kube-objectfs-system/sa/objectfs-admin/extra",
+			expectTrustDomain: "cluster.local",
+			expectNamespace:   "kube-objectfs-system",
+			wantErr:           true,
+		},
+		{
+			name:              "empty path segment rejected",
+			uri:               "spiffe://cluster.local/ns//sa/objectfs-admin",
+			expectTrustDomain: "cluster.local",
+			expectNamespace:   "kube-objectfs-system",
+			wantErr:           true,
+		},
+		{
+			name:              "multiple spiffe URIs rejected",
+			multipleURIs:      []string{"spiffe://cluster.local/ns/kube-objectfs-system/sa/objectfs-admin", "spiffe://cluster.local/ns/kube-objectfs-system/sa/objectfs-node-daemon"},
+			expectTrustDomain: "cluster.local",
+			expectNamespace:   "kube-objectfs-system",
+			wantErr:           true,
+		},
+		{
+			name:              "missing URI SAN",
+			expectTrustDomain: "cluster.local",
+			expectNamespace:   "kube-objectfs-system",
+			wantErr:           true,
 		},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cert := &x509.Certificate{}
-			if len(tt.multipleURIs) > 0 {
-				for _, uStr := range tt.multipleURIs {
-					u, err := url.Parse(uStr)
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			certificate := &x509.Certificate{}
+			if len(testCase.multipleURIs) > 0 {
+				for _, rawURI := range testCase.multipleURIs {
+					parsed, err := url.Parse(rawURI)
 					if err != nil {
-						t.Fatalf("failed to parse URI %q: %v", uStr, err)
+						t.Fatalf("failed to parse URI %q: %v", rawURI, err)
 					}
-					cert.URIs = append(cert.URIs, u)
+					certificate.URIs = append(certificate.URIs, parsed)
 				}
-			} else if tt.uri != "" {
-				u, err := url.Parse(tt.uri)
+			} else if testCase.uri != "" {
+				parsed, err := url.Parse(testCase.uri)
 				if err != nil {
-					t.Fatalf("failed to parse test URI %q: %v", tt.uri, err)
+					t.Fatalf("failed to parse test URI %q: %v", testCase.uri, err)
 				}
-				cert.URIs = []*url.URL{u}
+				certificate.URIs = []*url.URL{parsed}
 			}
 
-			id, err := ParseCertificateIdentity(cert, tt.expectNS)
-			if (err != nil) != tt.wantErr {
-				t.Fatalf("ParseCertificateIdentity() error = %v, wantErr %v", err, tt.wantErr)
+			identity, err := ParseCertificateIdentity(certificate, testCase.expectTrustDomain, testCase.expectNamespace)
+			if (err != nil) != testCase.wantErr {
+				t.Fatalf("ParseCertificateIdentity() error = %v, wantErr %v", err, testCase.wantErr)
 			}
-			if tt.wantErr {
+			if testCase.wantErr {
 				return
 			}
-			if id.Role != tt.wantRole {
-				t.Errorf("got role %q, want %q", id.Role, tt.wantRole)
+			if identity.Role != testCase.wantRole {
+				t.Errorf("got role %q, want %q", identity.Role, testCase.wantRole)
 			}
-			if id.Username != tt.wantUsername {
-				t.Errorf("got username %q, want %q", id.Username, tt.wantUsername)
+			if identity.Username != testCase.wantUsername {
+				t.Errorf("got username %q, want %q", identity.Username, testCase.wantUsername)
 			}
 		})
 	}
@@ -172,28 +214,44 @@ func contextWithPeerCert(ctx context.Context, cert *x509.Certificate) context.Co
 	return peer.NewContext(ctx, p)
 }
 
-func TestServerAuthInterceptor(t *testing.T) {
-	cfg := &AuthConfig{
-		Namespace: "kube-objectfs-system",
-		Insecure:  false,
+func mustParseURL(t *testing.T, rawURI string) *url.URL {
+	t.Helper()
+	parsed, err := url.Parse(rawURI)
+	if err != nil {
+		t.Fatalf("url.Parse(%q) failed: %v", rawURI, err)
 	}
-	interceptor := NewServerAuthInterceptor(cfg)
+	return parsed
+}
 
-	nodeURI, _ := url.Parse("objectfs://node-daemon/kube-objectfs-system/objectfs-node-daemon")
+func TestServerAuthInterceptor(t *testing.T) {
+	config := &AuthConfig{
+		TrustDomain: "cluster.local",
+		Namespace:   "kube-objectfs-system",
+		Insecure:    false,
+	}
+	interceptor := NewServerAuthInterceptor(config)
+
+	nodeURI := mustParseURL(t, "spiffe://cluster.local/ns/kube-objectfs-system/sa/objectfs-node-daemon")
 	nodeCert := &x509.Certificate{URIs: []*url.URL{nodeURI}}
 
-	adminURI, _ := url.Parse("objectfs://admin/kube-objectfs-system/objectfs-admin")
+	adminURI := mustParseURL(t, "spiffe://cluster.local/ns/kube-objectfs-system/sa/objectfs-admin")
 	adminCert := &x509.Certificate{URIs: []*url.URL{adminURI}}
 
-	evilURI, _ := url.Parse("objectfs://admin/evil/objectfs-admin")
+	controllerURI := mustParseURL(t, "spiffe://cluster.local/ns/kube-objectfs-system/sa/objectfs-controller")
+	controllerCert := &x509.Certificate{URIs: []*url.URL{controllerURI}}
+
+	evilURI := mustParseURL(t, "spiffe://cluster.local/ns/evil/sa/objectfs-admin")
 	evilCert := &x509.Certificate{URIs: []*url.URL{evilURI}}
 
-	handler := func(ctx context.Context, req any) (any, error) {
-		id, ok := AuthIdentityFromContext(ctx)
+	wrongDomainURI := mustParseURL(t, "spiffe://other.local/ns/kube-objectfs-system/sa/objectfs-admin")
+	wrongDomainCert := &x509.Certificate{URIs: []*url.URL{wrongDomainURI}}
+
+	handler := func(ctx context.Context, request any) (any, error) {
+		identity, ok := AuthIdentityFromContext(ctx)
 		if !ok {
 			return nil, fmt.Errorf("missing AuthIdentity in context")
 		}
-		return id, nil
+		return identity, nil
 	}
 
 	// 1. Missing peer info -> Unauthenticated
@@ -204,13 +262,13 @@ func TestServerAuthInterceptor(t *testing.T) {
 
 	// 2. Node cert calling allowed method (GetAttr) -> succeeds
 	ctxNode := contextWithPeerCert(t.Context(), nodeCert)
-	res, err := interceptor.UnaryServerInterceptor()(ctxNode, nil, &grpc.UnaryServerInfo{FullMethod: "/objectfs.v1alpha1.ObjectFSController/GetAttr"}, handler)
+	result, err := interceptor.UnaryServerInterceptor()(ctxNode, nil, &grpc.UnaryServerInfo{FullMethod: "/objectfs.v1alpha1.ObjectFSController/GetAttr"}, handler)
 	if err != nil {
 		t.Fatalf("expected node calling GetAttr to succeed, got %v", err)
 	}
-	id := res.(AuthIdentity)
-	if id.Role != RoleNode {
-		t.Errorf("expected RoleNode, got %v", id.Role)
+	identity := result.(AuthIdentity)
+	if identity.Role != RoleNode {
+		t.Errorf("expected RoleNode, got %v", identity.Role)
 	}
 
 	// 3. Node cert calling admin method (CreateSnapshot) -> PermissionDenied
@@ -226,17 +284,38 @@ func TestServerAuthInterceptor(t *testing.T) {
 		t.Fatalf("expected admin calling CreateSnapshot to succeed, got %v", err)
 	}
 
-	// 5. Cross-namespace tenant cert calling GetAttr -> PermissionDenied
+	// 5. Controller cert calling admin/meta method (RegisterVolumeController) -> succeeds
+	ctxController := contextWithPeerCert(t.Context(), controllerCert)
+	_, err = interceptor.UnaryServerInterceptor()(ctxController, nil, &grpc.UnaryServerInfo{FullMethod: "/objectfs.v1alpha1.ObjectFSMeta/RegisterVolumeController"}, handler)
+	if err != nil {
+		t.Fatalf("expected controller calling RegisterVolumeController to succeed, got %v", err)
+	}
+
+	// 6. Cross-namespace tenant cert calling GetAttr -> PermissionDenied
 	ctxEvil := contextWithPeerCert(t.Context(), evilCert)
 	_, err = interceptor.UnaryServerInterceptor()(ctxEvil, nil, &grpc.UnaryServerInfo{FullMethod: "/objectfs.v1alpha1.ObjectFSController/GetAttr"}, handler)
 	if status.Code(err) != codes.PermissionDenied {
 		t.Errorf("expected PermissionDenied for cross-namespace cert, got %v", err)
 	}
 
-	// 6. Insecure mode allows any caller without peer info
-	insecureCfg := &AuthConfig{Insecure: true}
-	insecureInterceptor := NewServerAuthInterceptor(insecureCfg)
-	_, err = insecureInterceptor.UnaryServerInterceptor()(t.Context(), nil, &grpc.UnaryServerInfo{FullMethod: "/objectfs.v1alpha1.ObjectFSController/CreateSnapshot"}, func(ctx context.Context, req any) (any, error) {
+	// 7. Wrong trust domain cert calling GetAttr -> PermissionDenied
+	ctxWrongDomain := contextWithPeerCert(t.Context(), wrongDomainCert)
+	_, err = interceptor.UnaryServerInterceptor()(ctxWrongDomain, nil, &grpc.UnaryServerInfo{FullMethod: "/objectfs.v1alpha1.ObjectFSController/GetAttr"}, handler)
+	if status.Code(err) != codes.PermissionDenied {
+		t.Errorf("expected PermissionDenied for wrong trust domain cert, got %v", err)
+	}
+
+	// 8. Empty expected namespace fails closed -> PermissionDenied
+	emptyNamespaceInterceptor := NewServerAuthInterceptor(&AuthConfig{TrustDomain: "cluster.local"})
+	_, err = emptyNamespaceInterceptor.UnaryServerInterceptor()(ctxAdmin, nil, &grpc.UnaryServerInfo{FullMethod: "/objectfs.v1alpha1.ObjectFSController/GetAttr"}, handler)
+	if status.Code(err) != codes.PermissionDenied {
+		t.Errorf("expected PermissionDenied when AuthConfig.Namespace is empty, got %v", err)
+	}
+
+	// 9. Insecure mode allows any caller without peer info
+	insecureConfig := &AuthConfig{Insecure: true}
+	insecureInterceptor := NewServerAuthInterceptor(insecureConfig)
+	_, err = insecureInterceptor.UnaryServerInterceptor()(t.Context(), nil, &grpc.UnaryServerInfo{FullMethod: "/objectfs.v1alpha1.ObjectFSController/CreateSnapshot"}, func(ctx context.Context, request any) (any, error) {
 		return "ok", nil
 	})
 	if err != nil {
