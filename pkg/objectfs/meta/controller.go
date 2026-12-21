@@ -373,6 +373,53 @@ func (c *Controller) DeleteVolume(ctx context.Context, request *pb.MetaDeleteVol
 	return &pb.MetaDeleteVolumeResponse{}, nil
 }
 
+// UpdateVolume reads or initializes the VolumeInfo for volumeID, runs mutate under c.mu,
+// strips the RPC-only Degraded field, and durably persists the record when created or changed.
+func (c *Controller) UpdateVolume(ctx context.Context, volumeID string, mutate func(*pb.VolumeInfo) (bool, error)) (*pb.VolumeInfo, error) {
+	if err := c.checkLeadership(); err != nil {
+		return nil, err
+	}
+	if volumeID == "" {
+		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkLeadership(); err != nil {
+		return nil, err
+	}
+
+	existing := getRow[*pb.VolumeInfo](c.store, volumeInfoTableName, pb.VolumeInfoKey(volumeID))
+	var volumeInfo *pb.VolumeInfo
+	if existing != nil {
+		volumeInfo = proto.CloneOf(existing)
+	} else {
+		volumeInfo = &pb.VolumeInfo{
+			VolumeId:  volumeID,
+			StreamId:  uuid.NewString(),
+			CreatedAt: timestamppb.New(c.clock.Now().UTC()),
+		}
+	}
+
+	changed := false
+	if mutate != nil {
+		var err error
+		changed, err = mutate(volumeInfo)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	volumeInfo.VolumeId = volumeID
+	volumeInfo.Degraded = nil
+	if existing == nil || changed {
+		if err := c.persistRowLocked(ctx, volumeInfoTableName, pb.VolumeInfoKey(volumeID), volumeInfo, existing != nil); err != nil {
+			return nil, c.writeError("persisting volume info", err)
+		}
+	}
+	return proto.CloneOf(volumeInfo), nil
+}
+
 // RegisterVolumeController registers a live volume controller and its volume capacity.
 func (c *Controller) RegisterVolumeController(ctx context.Context, request *pb.RegisterVolumeControllerRequest) (*pb.RegisterVolumeControllerResponse, error) {
 	if err := c.checkLeadership(); err != nil {

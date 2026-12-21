@@ -223,42 +223,6 @@ func TestRegression_ChunkListScanFailure(t *testing.T) {
 	}
 }
 
-type faultyListBackend struct {
-	objectstore.Backend
-	failList atomic.Bool
-}
-
-func (backend *faultyListBackend) ListObjects(ctx context.Context, bucket, prefix string) iter.Seq2[objectstore.ObjectEntry, error] {
-	if backend.failList.Load() {
-		return func(yield func(objectstore.ObjectEntry, error) bool) {
-			yield(objectstore.ObjectEntry{}, errors.New("injected backend list failure"))
-		}
-	}
-	return backend.Backend.ListObjects(ctx, bucket, prefix)
-}
-
-func TestRegression_ListVolumesBackendFailure(t *testing.T) {
-	ctx := t.Context()
-	backend := &faultyListBackend{Backend: inmemorystorage.New()}
-	server := NewTestServer(t, backend)
-
-	// ListVolumes succeeds when backend does not fail
-	resp, err := server.ListVolumes(ctx, &pb.ListVolumesRequest{})
-	if err != nil {
-		t.Fatalf("ListVolumes failed unexpectedly: %v", err)
-	}
-	if resp == nil {
-		t.Fatal("expected non-nil response")
-	}
-
-	// ListVolumes must surface the error when backend.ListObjects fails
-	backend.failList.Store(true)
-	_, err = server.ListVolumes(ctx, &pb.ListVolumesRequest{})
-	if err == nil {
-		t.Fatal("expected ListVolumes to fail when backend.ListObjects fails, got nil")
-	}
-}
-
 type faultyInodeGetIndex struct {
 	sds.LocalIndex
 	failInodeGet atomic.Bool

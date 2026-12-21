@@ -21,7 +21,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -2167,7 +2166,15 @@ func TestControllerListBlobsAndGetBlob(t *testing.T) {
 func TestListVolumes(t *testing.T) {
 	ctx := t.Context()
 	backend := NewMemoryBackend()
-	server := NewTestServer(t, backend)
+	bufferTest, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
+	newServer := func() *Server {
+		return NewTestServer(t, backend,
+			WithServerWAL(t.TempDir(), bufferTest.Target, walclient.Witness),
+			WithServerWALClient(bufferTest.Client),
+			WithServerWALDialOptions(bufferTest.DialOpts...),
+		)
+	}
+	server := newServer()
 
 	// 1. Empty server returns empty list
 	resp, err := server.ListVolumes(ctx, &pb.ListVolumesRequest{})
@@ -2220,37 +2227,38 @@ func TestListVolumes(t *testing.T) {
 		t.Fatalf("Unexpected volumes after vol-a: %v", resp.GetVolumes())
 	}
 
-	// 6. Flush vol-a and check backend discovery with a fresh Server instance
-	if err := server.FlushAll(ctx); err != nil {
-		t.Fatalf("FlushAll failed: %v", err)
+	// 6. Restart controller sharing the streamserver and verify volumes survive in meta stream
+	if err := server.Close(); err != nil {
+		t.Fatalf("server.Close failed: %v", err)
 	}
-	recoveredServer := NewTestServer(t, backend)
+	recoveredServer := newServer()
 	recResp, err := recoveredServer.ListVolumes(ctx, &pb.ListVolumesRequest{})
 	if err != nil {
 		t.Fatalf("recovered server ListVolumes failed: %v", err)
 	}
 	if len(recResp.GetVolumes()) != 3 {
-		t.Fatalf("Expected 3 volumes discovered in backend, got %d: %v", len(recResp.GetVolumes()), recResp.GetVolumes())
+		t.Fatalf("Expected 3 volumes recovered from meta stream, got %d: %v", len(recResp.GetVolumes()), recResp.GetVolumes())
 	}
 }
 
 func TestListVolumesExcludesDeleted(t *testing.T) {
 	ctx := t.Context()
 	backend := NewMemoryBackend()
-	server := NewTestServer(t, backend)
-
-	// Seed vol-c with a non-deleted catalogue document to ensure presence of
-	// volumeinfo.json without deleted_at does not hide a live volume.
-	if _, err := backend.PutObject(ctx, "", volumeInfoObjectKey("vol-c"), blob.NewByteStreamFromBytes([]byte(`{}`))); err != nil {
-		t.Fatalf("PutObject volumeinfo.json failed: %v", err)
+	bufferTest, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
+	newServer := func(extraOpts ...ServerOption) *Server {
+		opts := []ServerOption{
+			WithServerWAL(t.TempDir(), bufferTest.Target, walclient.Witness),
+			WithServerWALClient(bufferTest.Client),
+			WithServerWALDialOptions(bufferTest.DialOpts...),
+		}
+		return NewTestServer(t, backend, append(opts, extraOpts...)...)
 	}
+	server := newServer()
+
 	for _, volumeID := range []string{"vol-a", "vol-b", "vol-c"} {
 		if _, err := testCreateFile(ctx, server, volumeID, "/hello.txt", 0644, []byte("data"), 0, 0); err != nil {
 			t.Fatalf("CreateFile for %s failed: %v", volumeID, err)
 		}
-	}
-	if err := server.FlushAll(ctx); err != nil {
-		t.Fatalf("FlushAll failed: %v", err)
 	}
 
 	if _, err := server.DeleteVolume(ctx, &pb.DeleteVolumeRequest{VolumeId: "vol-a"}); err != nil {
@@ -2258,6 +2266,9 @@ func TestListVolumesExcludesDeleted(t *testing.T) {
 	}
 	if _, err := server.DeleteVolume(ctx, &pb.DeleteVolumeRequest{VolumeId: "vol-never-created"}); err != nil {
 		t.Fatalf("DeleteVolume(vol-never-created) failed: %v", err)
+	}
+	if err := server.Close(); err != nil {
+		t.Fatalf("server.Close failed: %v", err)
 	}
 
 	volumeIDs := func(volumes []*pb.VolumeInfo) []string {
@@ -2268,9 +2279,9 @@ func TestListVolumesExcludesDeleted(t *testing.T) {
 		return ids
 	}
 
-	// A cold controller must filter deleted volumes without opening any stream,
+	// A cold controller must filter deleted volumes without opening any volume stream,
 	// and pagination must count only live volumes when computing limit and end_of_data.
-	freshServer := NewTestServer(t, backend, WithServerStreamFactory(func(volumeID string) (walclient.Stream, error) {
+	freshServer := newServer(WithServerStreamFactory(func(volumeID string) (walclient.Stream, error) {
 		return nil, fmt.Errorf("unexpected stream open for %s", volumeID)
 	}))
 	page1, err := freshServer.ListVolumes(ctx, &pb.ListVolumesRequest{Limit: 1})
@@ -2289,224 +2300,54 @@ func TestListVolumesExcludesDeleted(t *testing.T) {
 	}
 }
 
-type contentHashRaceBackend struct {
+type volumeListCountingBackend struct {
 	ObjectStorageBackend
-	mu         sync.Mutex
-	changeTags map[string]string
-	raceKey    string
-	beforeRead func()
+	volumeListCalls atomic.Int64
 }
 
-func (b *contentHashRaceBackend) ListObjects(ctx context.Context, volumeID, prefix string) iter.Seq2[blob.ObjectEntry, error] {
-	return func(yield func(blob.ObjectEntry, error) bool) {
-		for entry, err := range b.ObjectStorageBackend.ListObjects(ctx, volumeID, prefix) {
-			if err != nil {
-				yield(blob.ObjectEntry{}, err)
-				return
-			}
-			b.mu.Lock()
-			if changeTag, ok := b.changeTags[entry.Key]; ok {
-				entry.ChangeTag = changeTag
-			}
-			b.mu.Unlock()
-			if !yield(entry, nil) {
-				return
-			}
-		}
+func (b *volumeListCountingBackend) ListObjects(ctx context.Context, volumeID, prefix string) iter.Seq2[blob.ObjectEntry, error] {
+	if prefix == "volumes/" {
+		b.volumeListCalls.Add(1)
 	}
+	return b.ObjectStorageBackend.ListObjects(ctx, volumeID, prefix)
 }
 
-func (b *contentHashRaceBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) (blob.ObjectVersion, error) {
-	b.mu.Lock()
-	var hook func()
-	if b.raceKey == key {
-		hook, b.raceKey, b.beforeRead = b.beforeRead, "", nil
-	}
-	b.mu.Unlock()
-	if hook != nil {
-		hook()
-	}
-	version, err := b.ObjectStorageBackend.GetObject(ctx, volumeID, key, offset, length, writer)
-	if err != nil {
-		return blob.ObjectVersion{}, err
-	}
-	b.mu.Lock()
-	version.ChangeTag = b.changeTags[key]
-	b.mu.Unlock()
-	return version, nil
-}
-
-func TestListVolumesCatalogCache(t *testing.T) {
+func TestListVolumesPaginationAndNoBackendScan(t *testing.T) {
 	ctx := t.Context()
-	raceBackend := &contentHashRaceBackend{ObjectStorageBackend: NewMemoryBackend(), changeTags: make(map[string]string)}
-	backend := newRecordingBackend(raceBackend)
+	backend := &volumeListCountingBackend{ObjectStorageBackend: NewMemoryBackend()}
 	server := NewTestServer(t, backend)
 
-	putObject := func(volumeID, body string) {
-		t.Helper()
-		key := volumeInfoObjectKey(volumeID)
-		if _, err := backend.PutObject(ctx, "", key, blob.NewByteStreamFromBytes([]byte(body))); err != nil {
-			t.Fatalf("PutObject(%s) failed: %v", volumeID, err)
-		}
-		raceBackend.mu.Lock()
-		raceBackend.changeTags[key] = fmt.Sprintf("%x", sha256.Sum256([]byte(body)))
-		raceBackend.mu.Unlock()
-	}
-	assertListing := func(wantVolumes, wantReadKeys []string) {
-		t.Helper()
-		response, err := server.ListVolumes(ctx, &pb.ListVolumesRequest{})
-		if err != nil {
-			t.Fatalf("ListVolumes failed: %v", err)
-		}
-		gotVolumes := make([]string, len(response.GetVolumes()))
-		for i, info := range response.GetVolumes() {
-			gotVolumes[i] = info.GetVolumeId()
-		}
-		if !slices.Equal(gotVolumes, wantVolumes) {
-			t.Fatalf("ListVolumes volumes = %v, want %v", gotVolumes, wantVolumes)
-		}
-		if gotKeys := backend.takeGetKeys(); !slices.Equal(gotKeys, wantReadKeys) {
-			t.Fatalf("GetObject keys = %v, want %v", gotKeys, wantReadKeys)
-		}
-	}
-
-	putObject("vol-a", `{}`)
-	putObject("vol-b", `{}`)
-
-	// Two listings in a row read each object once; rewriting vol-a reads only vol-a.
-	assertListing([]string{"vol-a", "vol-b"}, []string{volumeInfoObjectKey("vol-a"), volumeInfoObjectKey("vol-b")})
-	assertListing([]string{"vol-a", "vol-b"}, nil)
-
-	putObject("vol-a", `{"deletedAt":"2026-12-14T00:00:00Z"}`)
-	assertListing([]string{"vol-b"}, []string{volumeInfoObjectKey("vol-a")})
-
-	// Object changing A -> B between list and read, then back to A, must not serve B under A's change tag.
-	putObject("vol-c", `{}`)
-	raceBackend.mu.Lock()
-	raceBackend.raceKey = volumeInfoObjectKey("vol-c")
-	raceBackend.beforeRead = func() { putObject("vol-c", `{"deletedAt":"2026-12-14T00:00:00Z"}`) }
-	raceBackend.mu.Unlock()
-	assertListing([]string{"vol-b"}, []string{volumeInfoObjectKey("vol-c")})
-
-	putObject("vol-c", `{}`)
-	assertListing([]string{"vol-b", "vol-c"}, []string{volumeInfoObjectKey("vol-c")})
-}
-
-func TestListVolumesCatalogFactsAndUnreadableIsolation(t *testing.T) {
-	ctx := t.Context()
-	backend := &unavailableGetBackend{ObjectStorageBackend: NewMemoryBackend()}
-	server := NewTestServer(t, backend,
-		WithServerStreamFactory(func(volumeID string) (walclient.Stream, error) {
-			return nil, fmt.Errorf("unexpected stream open for %s", volumeID)
-		}),
-	)
-
-	putCatalog := func(volumeID, body string) {
-		t.Helper()
-		if _, err := backend.PutObject(ctx, "", volumeInfoObjectKey(volumeID), blob.NewByteStreamFromBytes([]byte(body))); err != nil {
-			t.Fatalf("PutObject(%s) failed: %v", volumeID, err)
-		}
-	}
-	putCatalog("vol-a", `{"consistencyMode":"CLOSE_TO_OPEN","retention":14}`)
-	putCatalog("vol-b", `{"unknownField":"v"}`)
-	putCatalog("vol-c", `{}`)
-
-	response, err := server.ListVolumes(ctx, &pb.ListVolumesRequest{})
-	if err != nil {
-		t.Fatalf("ListVolumes failed: %v", err)
-	}
-	volumes := response.GetVolumes()
-	if len(volumes) != 3 || !response.GetEndOfData() {
-		t.Fatalf("ListVolumes returned %d volumes (endOfData=%v), want 3 (endOfData=true)", len(volumes), response.GetEndOfData())
-	}
-	if volumes[0].GetVolumeId() != "vol-a" || volumes[0].GetDegraded() != nil ||
-		volumes[0].GetConsistencyMode() != pb.ConsistencyMode_CLOSE_TO_OPEN || volumes[0].GetRetention() != 14 {
-		t.Fatalf("vol-a entry = %v, want healthy with CLOSE_TO_OPEN and retention=14", volumes[0])
-	}
-	if degraded := volumes[1].GetDegraded(); volumes[1].GetVolumeId() != "vol-b" ||
-		degraded.GetCode() != pb.Degraded_CATALOG_UNREADABLE ||
-		!strings.Contains(degraded.GetMessage(), "unknownField") || degraded.GetSince() != nil {
-		t.Fatalf("vol-b entry = %v, want CATALOG_UNREADABLE with unknownField and no since", volumes[1])
-	}
-	if volumes[2].GetVolumeId() != "vol-c" || volumes[2].GetDegraded() != nil {
-		t.Fatalf("vol-c entry = %v, want healthy", volumes[2])
-	}
-
-	backend.unavailable.Store(true)
-	if _, err := server.ListVolumes(ctx, &pb.ListVolumesRequest{}); err == nil {
-		t.Fatalf("ListVolumes during outage: expected error, got nil")
-	}
-}
-
-type pagedListBackend struct {
-	ObjectStorageBackend
-	pageSize int
-	pages    atomic.Int64
-}
-
-func (b *pagedListBackend) ListObjects(ctx context.Context, volumeID, prefix string) iter.Seq2[blob.ObjectEntry, error] {
-	return func(yield func(blob.ObjectEntry, error) bool) {
-		count := 0
-		for entry, err := range b.ObjectStorageBackend.ListObjects(ctx, volumeID, prefix) {
-			if err != nil {
-				yield(blob.ObjectEntry{}, err)
-				return
-			}
-			if count%b.pageSize == 0 {
-				b.pages.Add(1)
-			}
-			count++
-			if !yield(entry, nil) {
-				return
-			}
-		}
-	}
-}
-
-func TestListVolumesStopsAtPageLimit(t *testing.T) {
-	ctx := t.Context()
-	backend := &pagedListBackend{ObjectStorageBackend: NewMemoryBackend(), pageSize: 5}
-	server := NewTestServer(t, backend)
-
-	putObject := func(key, body string) {
-		t.Helper()
-		if _, err := backend.PutObject(ctx, "", key, blob.NewByteStreamFromBytes([]byte(body))); err != nil {
-			t.Fatalf("PutObject(%s) failed: %v", key, err)
-		}
-	}
 	wantVolumes := make([]string, 0, 31)
 	for i := range 30 {
 		volumeID := fmt.Sprintf("vol-%02d", i)
-		putObject(fmt.Sprintf("volumes/%s/stream.id", volumeID), "stream")
-		putObject(volumeInfoObjectKey(volumeID), `{}`)
+		if _, err := server.MetaServer().CreateVolume(ctx, &pb.CreateVolumeRequest{VolumeId: volumeID}); err != nil {
+			t.Fatalf("CreateVolume(%s) failed: %v", volumeID, err)
+		}
 		wantVolumes = append(wantVolumes, volumeID)
 	}
-	putObject(volumeInfoObjectKey("vol-deleted"), `{"deletedAt":"2026-12-14T00:00:00Z"}`)
-	putObject("volumes/vol/stream.id", "stream")
-	putObject(volumeInfoObjectKey("vol"), `{}`)
+	if _, err := server.DeleteVolume(ctx, &pb.DeleteVolumeRequest{VolumeId: "vol-deleted"}); err != nil {
+		t.Fatalf("DeleteVolume(vol-deleted) failed: %v", err)
+	}
+	if _, err := server.MetaServer().CreateVolume(ctx, &pb.CreateVolumeRequest{
+		VolumeId:        "vol",
+		ConsistencyMode: pb.ConsistencyMode_CLOSE_TO_OPEN,
+		Retention:       proto.Int32(14),
+	}); err != nil {
+		t.Fatalf("CreateVolume(vol) failed: %v", err)
+	}
 	wantVolumes = append(wantVolumes, "vol")
 
 	fullResponse, err := server.ListVolumes(ctx, &pb.ListVolumesRequest{})
 	if err != nil {
 		t.Fatalf("full ListVolumes failed: %v", err)
 	}
-	fullPages := backend.pages.Load()
 	if len(fullResponse.GetVolumes()) != len(wantVolumes) || !fullResponse.GetEndOfData() {
 		t.Fatalf("full ListVolumes returned %d volumes (endOfData=%v), want %d (endOfData=true)",
 			len(fullResponse.GetVolumes()), fullResponse.GetEndOfData(), len(wantVolumes))
 	}
-
-	backend.pages.Store(0)
-	firstPage, err := server.ListVolumes(ctx, &pb.ListVolumesRequest{Limit: 3})
-	if err != nil {
-		t.Fatalf("first page ListVolumes failed: %v", err)
-	}
-	if len(firstPage.GetVolumes()) != 3 || firstPage.GetEndOfData() {
-		t.Fatalf("first page = %d volumes (endOfData=%v), want 3 (endOfData=false)",
-			len(firstPage.GetVolumes()), firstPage.GetEndOfData())
-	}
-	if gotPages := backend.pages.Load(); gotPages >= fullPages {
-		t.Fatalf("first page fetched %d listing pages, want fewer than full listing (%d)", gotPages, fullPages)
+	lastVolume := fullResponse.GetVolumes()[len(fullResponse.GetVolumes())-1]
+	if lastVolume.GetVolumeId() != "vol" || lastVolume.GetConsistencyMode() != pb.ConsistencyMode_CLOSE_TO_OPEN || lastVolume.GetRetention() != 14 {
+		t.Fatalf("unexpected last volume entry: %+v", lastVolume)
 	}
 
 	var paged []string
@@ -2525,6 +2366,9 @@ func TestListVolumesStopsAtPageLimit(t *testing.T) {
 	}
 	if !slices.Equal(paged, wantVolumes) {
 		t.Fatalf("paged volumes = %v, want %v", paged, wantVolumes)
+	}
+	if calls := backend.volumeListCalls.Load(); calls != 0 {
+		t.Fatalf("ListVolumes issued %d S3 ListObjects(volumes/) calls, want 0", calls)
 	}
 }
 
@@ -8282,27 +8126,27 @@ func TestDeleteVolume_RPCAndCSI(t *testing.T) {
 			t.Fatalf("expected NotFound with 'has been deleted' for %s, got: %v", volumeID, err)
 		}
 	}
-	assertCatalogueListed := func(t *testing.T, store ObjectStorageBackend, volumeID string) {
+	assertMetaDeleted := func(t *testing.T, server *Server, volumeID string) *pb.VolumeInfo {
 		t.Helper()
-		var entries []blob.ObjectEntry
-		for entry, err := range store.ListObjects(ctx, "", "volumes/") {
-			if err != nil {
-				t.Fatalf("ListObjects(volumes/) failed: %v", err)
-			}
-			entries = append(entries, entry)
+		got, err := server.MetaServer().GetVolume(ctx, &pb.GetVolumeRequest{VolumeId: volumeID, IncludeDeleted: true})
+		if err != nil {
+			t.Fatalf("MetaServer.GetVolume(%s) failed: %v", volumeID, err)
 		}
-		wantKey := volumeInfoObjectKey(volumeID)
-		if !slices.ContainsFunc(entries, func(entry blob.ObjectEntry) bool { return entry.Key == wantKey }) {
-			t.Fatalf("expected %q in volumes/ listing, got %v", wantKey, entries)
+		if got.GetVolume().GetDeletedAt() == nil {
+			t.Fatalf("expected deleted_at to be set for %s, got %+v", volumeID, got.GetVolume())
 		}
+		return got.GetVolume()
 	}
 
-	// 1. Delete via RPC: writes volumeinfo.json, preserves existing objects, idempotent, unloads volume.
-	// Seed vol-delete-csi with a known field to verify non-deleted volumeinfo.json opens and survives delete.
-	if _, err := backend.PutObject(ctx, "", volumeInfoObjectKey("vol-delete-csi"), blob.NewByteStreamFromBytes([]byte(`{"retention":7}`))); err != nil {
-		t.Fatalf("PutObject seed volumeinfo.json failed: %v", err)
-	}
+	// 1. Delete via RPC: records deleted_at in meta stream, preserves existing objects, idempotent, unloads volume.
+	// Seed vol-delete-csi with a known Retention field to verify pre-existing settings survive delete.
 	server1 := newServer(t)
+	if _, err := server1.MetaServer().CreateVolume(ctx, &pb.CreateVolumeRequest{
+		VolumeId:  "vol-delete-csi",
+		Retention: proto.Int32(7),
+	}); err != nil {
+		t.Fatalf("MetaServer.CreateVolume(vol-delete-csi) failed: %v", err)
+	}
 	if _, err := testCreateFile(ctx, server1, "vol-delete-rpc", "/data.txt", 0644, []byte("payload"), 0, 0); err != nil {
 		t.Fatalf("testCreateFile failed: %v", err)
 	}
@@ -8337,7 +8181,7 @@ func TestDeleteVolume_RPCAndCSI(t *testing.T) {
 			t.Fatalf("DeleteVolume removed object %q from object store", entry.Key)
 		}
 	}
-	assertCatalogueListed(t, backend, "vol-delete-rpc")
+	assertMetaDeleted(t, server1, "vol-delete-rpc")
 	if _, err := server1.DeleteVolume(ctx, &pb.DeleteVolumeRequest{VolumeId: "vol-delete-rpc"}); err != nil {
 		t.Fatalf("second DeleteVolume failed: %v", err)
 	}
@@ -8346,7 +8190,7 @@ func TestDeleteVolume_RPCAndCSI(t *testing.T) {
 		t.Fatalf("server1.Close failed: %v", err)
 	}
 
-	// 2. Delete unloaded volumes via CSI/RPC and open deleted volumes without opening any stream.
+	// 2. Delete unloaded volumes via CSI/RPC and open deleted volumes without opening any volume stream.
 	var streamsOpened atomic.Int32
 	server2 := newServer(t, WithServerStreamFactory(func(volumeID string) (walclient.Stream, error) {
 		streamsOpened.Add(1)
@@ -8362,44 +8206,40 @@ func TestDeleteVolume_RPCAndCSI(t *testing.T) {
 	if streamsOpened.Load() != 0 {
 		t.Fatalf("expected 0 streams opened on server2, got %d", streamsOpened.Load())
 	}
-	assertCatalogueListed(t, backend, "vol-delete-csi")
-	assertCatalogueListed(t, backend, "vol-unflushed")
-	var rawInfo bytes.Buffer
-	if _, err := backend.GetObject(ctx, "", volumeInfoObjectKey("vol-delete-csi"), 0, 0, &rawInfo); err != nil {
-		t.Fatalf("GetObject volumeinfo.json failed: %v", err)
+	deletedCSI := assertMetaDeleted(t, server2, "vol-delete-csi")
+	if deletedCSI.GetRetention() != 7 {
+		t.Fatalf("expected retention=7 to survive DeleteVolume, got %+v", deletedCSI)
 	}
-	var fields map[string]any
-	if err := json.Unmarshal(rawInfo.Bytes(), &fields); err != nil {
-		t.Fatalf("json.Unmarshal volumeinfo.json failed: %v", err)
+	assertMetaDeleted(t, server2, "vol-unflushed")
+	if err := server2.Close(); err != nil {
+		t.Fatalf("server2.Close failed: %v", err)
 	}
-	if fields["retention"] != float64(7) || fields["deletedAt"] == "" || fields["deletedAt"] == nil {
-		t.Fatalf("expected retention=7 and deletedAt in volumeinfo.json, got %s", rawInfo.String())
-	}
+
 	freshServer := newServer(t)
 	assertDeleted(t, freshServer, "vol-delete-csi")
 	assertDeleted(t, freshServer, "vol-unflushed")
 
-	// 3. Never-created volume ID: DeleteVolume writes its catalogue marker idempotently and rejects subsequent opens.
-	emptyBackend := NewMemoryBackend()
-	emptyServer := NewTestServer(t, emptyBackend)
+	// 3. Never-created volume ID: DeleteVolume records its deletion marker idempotently and rejects subsequent opens.
+	emptyServer := NewTestServer(t, NewMemoryBackend())
 	if _, err := NewCSIController(emptyServer).DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: "never-created-csi"}); err != nil {
 		t.Fatalf("CSI DeleteVolume on unknown volume failed: %v", err)
 	}
 	if _, err := NewCSIController(emptyServer).DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: "never-created-csi"}); err != nil {
 		t.Fatalf("repeat CSI DeleteVolume on unknown volume failed: %v", err)
 	}
-	assertCatalogueListed(t, emptyBackend, "never-created-csi")
+	assertMetaDeleted(t, emptyServer, "never-created-csi")
 	assertDeleted(t, emptyServer, "never-created-csi")
 }
 
 func TestUpdateVolumeInfoOmitsDegraded(t *testing.T) {
 	ctx := t.Context()
-	backend := NewMemoryBackend()
-	server := NewTestServer(t, backend)
+	server := NewTestServer(t, NewMemoryBackend())
 
-	seed := `{"retention":7,"degraded":{"code":"WAL_STREAM_DEGRADED","message":"stale"}}`
-	if _, err := backend.PutObject(ctx, "", volumeInfoObjectKey("vol-degraded"), blob.NewByteStreamFromBytes([]byte(seed))); err != nil {
-		t.Fatalf("PutObject seed failed: %v", err)
+	if _, err := server.MetaServer().CreateVolume(ctx, &pb.CreateVolumeRequest{
+		VolumeId:  "vol-degraded",
+		Retention: proto.Int32(7),
+	}); err != nil {
+		t.Fatalf("MetaServer.CreateVolume failed: %v", err)
 	}
 	if err := server.updateVolumeInfo(ctx, "vol-degraded", func(info *pb.VolumeInfo) (bool, error) {
 		info.Degraded = &pb.Degraded{Code: pb.Degraded_WAL_STREAM_DEGRADED, Message: "transient"}
@@ -8407,16 +8247,12 @@ func TestUpdateVolumeInfoOmitsDegraded(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("updateVolumeInfo failed: %v", err)
 	}
-	var raw bytes.Buffer
-	if _, err := backend.GetObject(ctx, "", volumeInfoObjectKey("vol-degraded"), 0, 0, &raw); err != nil {
-		t.Fatalf("GetObject failed: %v", err)
+	got, err := server.MetaServer().GetVolume(ctx, &pb.GetVolumeRequest{VolumeId: "vol-degraded"})
+	if err != nil {
+		t.Fatalf("MetaServer.GetVolume failed: %v", err)
 	}
-	var fields map[string]any
-	if err := json.Unmarshal(raw.Bytes(), &fields); err != nil {
-		t.Fatalf("json.Unmarshal failed: %v", err)
-	}
-	if _, hasDegraded := fields["degraded"]; hasDegraded || fields["retention"] != float64(7) {
-		t.Fatalf("expected degraded omitted and retention preserved, got %s", raw.String())
+	if got.GetVolume().GetDegraded() != nil || got.GetVolume().GetRetention() != 7 {
+		t.Fatalf("expected degraded omitted and retention=7 preserved, got %+v", got.GetVolume())
 	}
 }
 

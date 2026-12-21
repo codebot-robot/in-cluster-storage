@@ -17,13 +17,11 @@ limitations under the License.
 package controller
 
 import (
-	"bytes"
 	"context"
 	"strings"
 	"testing"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
-	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
 )
 
@@ -210,36 +208,30 @@ func TestWALDurability_SurvivesRestartAndControllerDefault(t *testing.T) {
 
 func TestWALDurability_UnknownStoredValueFailsLoad(t *testing.T) {
 	ctx := t.Context()
-	backend := NewMemoryBackend()
-	server := NewTestServer(t, backend, WithServerDurability(walclient.Permanent),
+	server := NewTestServer(t, NewMemoryBackend(), WithServerDurability(walclient.Permanent),
 		WithServerStreamFactory(func(volumeID string) (walclient.Stream, error) {
-			t.Fatalf("stream opened for invalid volumeinfo.json on %s", volumeID)
+			t.Fatalf("stream opened for invalid volume catalogue entry on %s", volumeID)
 			return nil, nil
 		}),
 	)
-	for _, tc := range []struct{ id, doc, want string }{
-		{"vol-unknown-wal-num", `{"walDurability":999}`, "999"},
-		{"vol-unknown-consistency-num", `{"consistencyMode":999}`, "999"},
-		{"vol-unknown-metadata-num", `{"metadataDurability":999}`, "999"},
-		{"vol-unknown-name", `{"walDurability":"FUTURE_LEVEL"}`, "FUTURE_LEVEL"},
-		{"vol-bad-value", `{"walDurability":{}}`, "walDurability"},
-		{"vol-unknown-key", `{"unknownField":"v"}`, "unknownField"},
+	for _, tc := range []struct {
+		id     string
+		mutate func(*pb.VolumeInfo)
+		want   string
+	}{
+		{"vol-unknown-wal-num", func(info *pb.VolumeInfo) { info.WalDurability = pb.WalDurability(999) }, "999"},
+		{"vol-unknown-consistency-num", func(info *pb.VolumeInfo) { info.ConsistencyMode = pb.ConsistencyMode(999) }, "999"},
+		{"vol-unknown-metadata-num", func(info *pb.VolumeInfo) { info.MetadataDurability = pb.MetadataDurability(999) }, "999"},
+		{"vol-unknown-blob-num", func(info *pb.VolumeInfo) { info.BlobDurability = pb.BlobDurability(999) }, "999"},
 	} {
-		if _, err := backend.PutObject(ctx, "", volumeInfoObjectKey(tc.id), blob.NewByteStreamFromBytes([]byte(tc.doc))); err != nil {
-			t.Fatalf("PutObject(%s): %v", tc.id, err)
+		if err := server.updateVolumeInfo(ctx, tc.id, func(info *pb.VolumeInfo) (bool, error) {
+			tc.mutate(info)
+			return true, nil
+		}); err != nil {
+			t.Fatalf("updateVolumeInfo(%s): %v", tc.id, err)
 		}
 		if _, err := server.getOrCreateVolume(ctx, tc.id); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Fatalf("getOrCreateVolume(%s): got %v, want %q", tc.id, err, tc.want)
 		}
-	}
-	if _, err := server.DeleteVolume(ctx, &pb.DeleteVolumeRequest{VolumeId: "vol-unknown-key"}); err == nil {
-		t.Fatalf("DeleteVolume(vol-unknown-key): expected error, got nil")
-	}
-	var raw bytes.Buffer
-	if _, err := backend.GetObject(ctx, "", volumeInfoObjectKey("vol-unknown-key"), 0, 0, &raw); err != nil {
-		t.Fatalf("GetObject(vol-unknown-key): %v", err)
-	}
-	if raw.String() != `{"unknownField":"v"}` {
-		t.Fatalf("unknown-key document was modified: got %s", raw.String())
 	}
 }

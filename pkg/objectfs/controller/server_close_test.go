@@ -71,9 +71,9 @@ func TestServer_Close_ClosesVolumesConcurrently(t *testing.T) {
 		}
 	}
 
-	server, err := NewServer(
+	server := NewTestServer(
+		t,
 		NewMemoryBackend(),
-		WithServerMetadataDir(t.TempDir()),
 		WithServerStreamFactory(func(volumeID string) (walclient.Stream, error) {
 			stream, ok := streamsByVolume[volumeID]
 			if !ok {
@@ -82,17 +82,6 @@ func TestServer_Close_ClosesVolumesConcurrently(t *testing.T) {
 			return stream, nil
 		}),
 	)
-	if err != nil {
-		t.Fatalf("NewServer failed: %v", err)
-	}
-	if err := server.Start(t.Context()); err != nil {
-		t.Fatalf("server.Start failed: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := server.Close(); err != nil && !errors.Is(err, injectedError) {
-			t.Errorf("server.Close failed on cleanup: %v", err)
-		}
-	})
 
 	for i := range volumeCount {
 		volumeID := fmt.Sprintf("volume-%d", i)
