@@ -231,7 +231,9 @@ func parseSHA256Hex(sha256Hex string) ([32]byte, error) {
 	if len(sha256Hex) != sha256.Size*2 {
 		return digest, fmt.Errorf("invalid sha256 %q: expected %d hex characters, got %d", sha256Hex, sha256.Size*2, len(sha256Hex))
 	}
-	if _, err := hex.Decode(digest[:], []byte(sha256Hex)); err != nil {
+	var encoded [sha256.Size * 2]byte
+	copy(encoded[:], sha256Hex)
+	if _, err := hex.Decode(digest[:], encoded[:]); err != nil {
 		return digest, fmt.Errorf("invalid sha256 %q: %w", sha256Hex, err)
 	}
 	return digest, nil
@@ -625,11 +627,14 @@ func (s *Store) refreshIndexes(ctx context.Context) (err error) {
 		}
 		baseName := strings.TrimPrefix(objectKey, "blobs/")
 		baseName = strings.TrimPrefix(baseName, "/")
-		if digest, err := parseSHA256Hex(baseName); err == nil {
-			if _, exists := s.shaToLocation[digest]; !exists {
-				s.shaToLocation[digest] = BlobLocation{
-					IsStandalone: true,
-				}
+		digest, parseErr := parseSHA256Hex(baseName)
+		if parseErr != nil {
+			scoped.Log(ctx).V(2).Info("skipping non-blob object during RefreshIndexes", "path", objectKey, "err", parseErr)
+			continue
+		}
+		if _, exists := s.shaToLocation[digest]; !exists {
+			s.shaToLocation[digest] = BlobLocation{
+				IsStandalone: true,
 			}
 		}
 	}
