@@ -22,9 +22,9 @@ import (
 	"testing"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
-	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
+	"google.golang.org/protobuf/proto"
 )
 
 // durabilityTestEnvironment manages shared backend, metadata, and buffer state across controller restarts.
@@ -78,10 +78,11 @@ func assertVolumeDurabilityInList(ctx context.Context, t *testing.T, server *Ser
 
 func assertStoredVolumeFields(ctx context.Context, t *testing.T, server *Server, volumeID string, expectedConsistency pb.ConsistencyMode, expectedDurability pb.MetadataDurability) {
 	t.Helper()
-	storedVolumeInfo, _, err := server.readVolumeInfo(ctx, volumeID, "")
+	got, err := server.MetaServer().GetVolume(ctx, &pb.GetVolumeRequest{VolumeId: volumeID})
 	if err != nil {
-		t.Fatalf("readVolumeInfo failed: %v", err)
+		t.Fatalf("MetaServer.GetVolume failed: %v", err)
 	}
+	storedVolumeInfo := got.GetVolume()
 	if storedVolumeInfo.GetConsistencyMode() != expectedConsistency {
 		t.Fatalf("expected ConsistencyMode %v, got %v", expectedConsistency, storedVolumeInfo.GetConsistencyMode())
 	}
@@ -177,10 +178,12 @@ func TestMetadataDurability_PreExistingFieldsSurviveReadModifyWrite(t *testing.T
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
 
-	// Seed volumeinfo.json with pre-existing field Retention=42.
-	if _, err := environment.backend.PutObject(ctx, "", volumeInfoObjectKey(volumeID),
-		blob.NewByteStreamFromBytes([]byte(`{"retention":42}`))); err != nil {
-		t.Fatalf("PutObject seed failed: %v", err)
+	// Seed pre-existing field Retention=42 in the meta controller's volume catalogue.
+	if err := server.updateVolumeInfo(ctx, volumeID, func(info *pb.VolumeInfo) (bool, error) {
+		info.Retention = proto.Int32(42)
+		return true, nil
+	}); err != nil {
+		t.Fatalf("updateVolumeInfo seed failed: %v", err)
 	}
 
 	// 1. Update metadata durability and verify pre-existing fields survive.

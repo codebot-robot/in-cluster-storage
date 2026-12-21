@@ -46,7 +46,6 @@ type recordingBackend struct {
 	mu           sync.Mutex
 	packKeys     []string
 	packGetCalls int
-	getKeys      []string
 	failPut      bool
 	gateEntered  chan struct{}
 	gateRelease  chan struct{}
@@ -60,7 +59,6 @@ func newRecordingBackend(base ObjectStorageBackend) *recordingBackend {
 
 func (b *recordingBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) (blob.ObjectVersion, error) {
 	b.mu.Lock()
-	b.getKeys = append(b.getKeys, key)
 	if strings.HasSuffix(key, ".pack") {
 		b.packGetCalls++
 	}
@@ -143,14 +141,6 @@ func (b *recordingBackend) getPackKeys() []string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return append([]string(nil), b.packKeys...)
-}
-
-func (b *recordingBackend) takeGetKeys() []string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	keys := b.getKeys
-	b.getKeys = nil
-	return keys
 }
 
 // TestStageAndSync_CrossNodeVisibility verifies that a second client immediately

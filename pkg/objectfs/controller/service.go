@@ -17,7 +17,6 @@ limitations under the License.
 package controller
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -50,8 +49,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/encoding/protojson"
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"k8s.io/klog/v2"
 )
@@ -250,10 +247,6 @@ const (
 
 	attributeEvictorPacks = "objectfs.pack_cache_evictor.packs"
 	attributeEvictorBytes = "objectfs.pack_cache_evictor.bytes"
-
-	attributeListVolumesObjectsListed    = "objectfs.list_volumes.objects_listed"
-	attributeListVolumesObjectsRead      = "objectfs.list_volumes.objects_read"
-	attributeListVolumesObjectsFromCache = "objectfs.list_volumes.objects_from_cache"
 )
 
 var errPackCacheBytesUnderflow = errors.New("local pack cache bytes underflow")
@@ -325,20 +318,6 @@ type Server struct {
 
 	restoringMu sync.Mutex
 	restoring   map[string]bool
-
-	// volumeInfoMu serializes read-modify-write updates to volumes/<id>/volumeinfo.json.
-	// Leaf lock: never acquire s.mu or any Volume lock while holding volumeInfoMu.
-	volumeInfoMu sync.Mutex
-
-	// catalogCacheMu protects catalogCache.
-	// Leaf lock: never acquire any other lock or perform store I/O while holding it.
-	catalogCacheMu sync.Mutex
-	catalogCache   map[string]cachedVolumeInfo
-}
-
-type cachedVolumeInfo struct {
-	changeTag string
-	info      *pb.VolumeInfo
 }
 
 // WithExclusiveLeaseTTL configures the lease duration for exclusive-local holds.
@@ -1885,162 +1864,48 @@ func parseSnapshotTime(name string) time.Time {
 	return time.Time{}
 }
 
-// compareVolumeIDs orders volume IDs by their "volumes/<id>/" prefix key order
-// so streaming ListObjects and in-memory volumes share one total order.
+// compareVolumeIDs orders volume IDs consistently for pagination.
 func compareVolumeIDs(first, second string) int {
 	return strings.Compare(first+"/", second+"/")
 }
 
 func (s *Server) ListVolumes(ctx context.Context, req *pb.ListVolumesRequest) (response *pb.ListVolumesResponse, err error) {
 	ctx, span := scoped.StartSpan(ctx, spanListVolumes)
-	var objectsListed, objectsRead, objectsFromCache int64
-	defer func() {
-		span.SetAttributes(
-			attribute.Int64(attributeListVolumesObjectsListed, objectsListed),
-			attribute.Int64(attributeListVolumesObjectsRead, objectsRead),
-			attribute.Int64(attributeListVolumesObjectsFromCache, objectsFromCache),
-		)
-		scoped.EndSpan(span, &err)
-	}()
+	defer scoped.EndSpan(span, &err)
 
-	fromVolumeID := ""
-	limit := 0
-	if req != nil {
-		fromVolumeID = req.GetFromVolumeId()
-		limit = int(req.GetLimit())
+	metaController, err := s.getMetaController(ctx)
+	if err != nil {
+		return nil, err
+	}
+	listed, err := metaController.ListVolumes(ctx, &pb.MetaListVolumesRequest{})
+	if err != nil {
+		return nil, err
 	}
 
-	var memoryVolumes []string
-	s.mu.RLock()
-	for id := range s.volumes {
-		if fromVolumeID != "" && compareVolumeIDs(id, fromVolumeID) <= 0 {
-			continue
-		}
-		memoryVolumes = append(memoryVolumes, id)
-	}
-	s.mu.RUnlock()
-	slices.SortFunc(memoryVolumes, compareVolumeIDs)
+	volumes := listed.GetVolumes()
+	slices.SortFunc(volumes, func(first, second *pb.VolumeInfo) int {
+		return compareVolumeIDs(first.GetVolumeId(), second.GetVolumeId())
+	})
+
+	fromVolumeID := req.GetFromVolumeId()
+	limit := int(req.GetLimit())
 
 	var volumeInfos []*pb.VolumeInfo
 	endOfData := true
-	memoryIndex := 0
-
-	emitVolume := func(volumeID string, hasCatalog bool, changeTag string) error {
-		info := &pb.VolumeInfo{VolumeId: volumeID}
-		if hasCatalog {
-			catalogInfo, fromCache, readError := s.readVolumeInfo(ctx, volumeID, changeTag)
-			var decodeError *volumeInfoDecodeError
-			switch {
-			case errors.As(readError, &decodeError):
-				objectsRead++
-				info.Degraded = &pb.Degraded{Code: pb.Degraded_CATALOG_UNREADABLE, Message: decodeError.err.Error()}
-			case readError != nil:
-				if rpcError := checkRPCErr(readError); rpcError != nil {
-					return rpcError
-				}
-				return status.Errorf(codes.Internal, "failed to check volume catalogue info for %s: %v", volumeID, readError)
-			default:
-				if fromCache {
-					objectsFromCache++
-				} else {
-					objectsRead++
-				}
-				if catalogInfo.GetDeletedAt() != nil {
-					return nil
-				}
-				if validationError := validateVolumeInfo(catalogInfo); validationError != nil {
-					info.Degraded = &pb.Degraded{Code: pb.Degraded_CATALOG_UNREADABLE, Message: validationError.Error()}
-				} else {
-					catalogInfo.VolumeId = volumeID
-					catalogInfo.Degraded = nil
-					info = catalogInfo
-				}
-			}
+	for _, info := range volumes {
+		volumeID := info.GetVolumeId()
+		if fromVolumeID != "" && compareVolumeIDs(volumeID, fromVolumeID) <= 0 {
+			continue
 		}
 		if limit > 0 && len(volumeInfos) == limit {
 			endOfData = false
-			return nil
+			break
 		}
 		volumeInfos = append(volumeInfos, info)
-		return nil
-	}
-
-	drainMemoryBefore := func(limitVolumeID string) error {
-		for endOfData && memoryIndex < len(memoryVolumes) && (limitVolumeID == "" || compareVolumeIDs(memoryVolumes[memoryIndex], limitVolumeID) < 0) {
-			if emitError := emitVolume(memoryVolumes[memoryIndex], false, ""); emitError != nil {
-				return emitError
-			}
-			memoryIndex++
-		}
-		return nil
-	}
-
-	emitBackendVolume := func(volumeID string, hasCatalog bool, changeTag string) error {
-		if fromVolumeID != "" && compareVolumeIDs(volumeID, fromVolumeID) <= 0 {
-			return nil
-		}
-		if memoryIndex < len(memoryVolumes) && memoryVolumes[memoryIndex] == volumeID {
-			memoryIndex++
-		}
-		return emitVolume(volumeID, hasCatalog, changeTag)
-	}
-
-	catalogChangeTags := make(map[string]string)
-	var currentVolumeID, currentChangeTag, scannedBefore string
-	var currentHasCatalog bool
-
-	for object, listError := range s.backend.ListObjects(ctx, "", "volumes/") {
-		if listError != nil {
-			if rpcError := checkRPCErr(listError); rpcError != nil {
-				return nil, rpcError
-			}
-			return nil, status.Errorf(codes.Internal, "failed to list volumes from backend: %v", listError)
-		}
-		objectsListed++
-		trimmed := strings.TrimPrefix(object.Key, "volumes/")
-		volumeID, _, hasSlash := strings.Cut(trimmed, "/")
-		if !hasSlash || volumeID == "" {
-			continue
-		}
-
-		if volumeID != currentVolumeID {
-			if currentVolumeID != "" {
-				if emitError := emitBackendVolume(currentVolumeID, currentHasCatalog, currentChangeTag); emitError != nil {
-					return nil, emitError
-				}
-			}
-			if emitError := drainMemoryBefore(volumeID); emitError != nil {
-				return nil, emitError
-			}
-			if !endOfData {
-				scannedBefore = volumeID
-				break
-			}
-			currentVolumeID, currentHasCatalog, currentChangeTag = volumeID, false, ""
-		}
-
-		if object.Key == volumeInfoObjectKey(volumeID) {
-			catalogChangeTags[volumeID] = object.ChangeTag
-			currentHasCatalog, currentChangeTag = true, object.ChangeTag
-		}
-	}
-
-	if scannedBefore == "" && currentVolumeID != "" {
-		if emitError := emitBackendVolume(currentVolumeID, currentHasCatalog, currentChangeTag); emitError != nil {
-			return nil, emitError
-		}
-	}
-	s.pruneCatalogCache(catalogChangeTags, scannedBefore)
-
-	if emitError := drainMemoryBefore(""); emitError != nil {
-		return nil, emitError
 	}
 
 	s.mu.RLock()
 	for _, info := range volumeInfos {
-		if info.GetDegraded() != nil {
-			continue
-		}
 		if volume, ok := s.volumes[info.GetVolumeId()]; ok {
 			if degraded := volume.Degraded(); degraded != nil {
 				info.Degraded = &pb.Degraded{
@@ -2204,88 +2069,6 @@ func (s *Server) DeleteSnapshot(ctx context.Context, request *pb.DeleteSnapshotR
 	return &pb.DeleteSnapshotResponse{}, nil
 }
 
-type volumeInfoDecodeError struct {
-	key string
-	err error
-}
-
-func (e *volumeInfoDecodeError) Error() string {
-	return fmt.Sprintf("failed to decode volume catalogue info %s: %v", e.key, e.err)
-}
-
-func (e *volumeInfoDecodeError) Unwrap() error {
-	return e.err
-}
-
-func volumeInfoObjectKey(volumeID string) string {
-	return fmt.Sprintf("volumes/%s/volumeinfo.json", volumeID)
-}
-
-func (s *Server) readVolumeInfo(ctx context.Context, volumeID, expectedChangeTag string) (*pb.VolumeInfo, bool, error) {
-	if expectedChangeTag != "" {
-		s.catalogCacheMu.Lock()
-		entry, ok := s.catalogCache[volumeID]
-		var cached *pb.VolumeInfo
-		if ok && entry.changeTag == expectedChangeTag {
-			cached = proto.CloneOf(entry.info)
-		}
-		s.catalogCacheMu.Unlock()
-		if cached != nil {
-			return cached, true, nil
-		}
-	}
-	var encoded bytes.Buffer
-	version, err := s.backend.GetObject(ctx, "", volumeInfoObjectKey(volumeID), 0, 0, &encoded)
-	if err != nil {
-		if errors.Is(err, objectstore.ErrNotFound) {
-			s.catalogCacheMu.Lock()
-			delete(s.catalogCache, volumeID)
-			s.catalogCacheMu.Unlock()
-			return &pb.VolumeInfo{}, false, nil
-		}
-		return nil, false, err
-	}
-	info := &pb.VolumeInfo{}
-	if err := protojson.Unmarshal(encoded.Bytes(), info); err != nil {
-		s.catalogCacheMu.Lock()
-		delete(s.catalogCache, volumeID)
-		s.catalogCacheMu.Unlock()
-		return nil, false, &volumeInfoDecodeError{key: volumeInfoObjectKey(volumeID), err: err}
-	}
-	if expectedChangeTag != "" && version.ChangeTag != "" {
-		s.putCachedVolumeInfo(volumeID, version.ChangeTag, info)
-	}
-	return info, false, nil
-}
-
-func (s *Server) putCachedVolumeInfo(volumeID, changeTag string, info *pb.VolumeInfo) {
-	if changeTag == "" {
-		return
-	}
-	s.catalogCacheMu.Lock()
-	defer s.catalogCacheMu.Unlock()
-	if s.catalogCache == nil {
-		s.catalogCache = make(map[string]cachedVolumeInfo)
-	}
-	s.catalogCache[volumeID] = cachedVolumeInfo{
-		changeTag: changeTag,
-		info:      proto.CloneOf(info),
-	}
-}
-
-func (s *Server) pruneCatalogCache(listed map[string]string, scannedBefore string) {
-	s.catalogCacheMu.Lock()
-	defer s.catalogCacheMu.Unlock()
-	for volumeID := range s.catalogCache {
-		if scannedBefore != "" && compareVolumeIDs(volumeID, scannedBefore) >= 0 {
-			continue
-		}
-		if changeTag, ok := listed[volumeID]; !ok || changeTag == "" {
-			delete(s.catalogCache, volumeID)
-		}
-	}
-}
-
 func validateBlobDurability(durability pb.BlobDurability) error {
 	switch durability {
 	case pb.BlobDurability_BLOB_DURABILITY_NONE,
@@ -2320,18 +2103,22 @@ func validateVolumeInfo(info *pb.VolumeInfo) error {
 func (s *Server) readVolumeInfoForOpen(ctx context.Context, volumeID string) (info *pb.VolumeInfo, err error) {
 	ctx, span := scoped.StartSpan(ctx, spanVolumeOpenCatalogue)
 	defer scoped.EndSpan(span, &err)
-	info, _, err = s.readVolumeInfo(ctx, volumeID, "")
+
+	metaController, err := s.getMetaController(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("failed to check volume catalogue info for %s: %w", volumeID, err)
+		return nil, err
 	}
-	span.SetAttributes(attribute.Bool(attributeOpenCatalogueDeleted, info.GetDeletedAt() != nil))
-	if info.GetDeletedAt() != nil {
-		return nil, status.Errorf(codes.NotFound, "volume %s has been deleted", volumeID)
-	}
-	if err := validateVolumeInfo(info); err != nil {
-		return nil, fmt.Errorf("invalid volume catalogue info for %s: %w", volumeID, err)
-	}
-	return info, nil
+	return metaController.UpdateVolume(ctx, volumeID, func(volumeInfo *pb.VolumeInfo) (bool, error) {
+		deleted := volumeInfo.GetDeletedAt() != nil
+		span.SetAttributes(attribute.Bool(attributeOpenCatalogueDeleted, deleted))
+		if deleted {
+			return false, status.Errorf(codes.NotFound, "volume %s has been deleted", volumeID)
+		}
+		if err := validateVolumeInfo(volumeInfo); err != nil {
+			return false, fmt.Errorf("invalid volume catalogue info for %s: %w", volumeID, err)
+		}
+		return false, nil
+	})
 }
 
 func (v *Volume) updateVolumeInfoSetting(ctx context.Context, mutate func(*pb.VolumeInfo) bool, applyLocked func()) error {
@@ -2355,44 +2142,22 @@ func (v *Volume) updateVolumeInfoSetting(ctx context.Context, mutate func(*pb.Vo
 	return nil
 }
 
-// updateVolumeInfo performs a serialized read-modify-write of volumes/<id>/volumeinfo.json.
-// It is the sole writer of the volume catalogue document so future conditional-put
-// logic can live in one place. mutate runs under s.volumeInfoMu (a leaf lock) and
-// must not acquire s.mu or any Volume lock; returning changed=false skips the write.
+// updateVolumeInfo performs a serialized read-modify-write of the volume's
+// catalogue record in the in-process meta.Controller. mutate runs under the
+// meta controller's mutex and must not acquire s.mu or any Volume lock;
+// returning changed=false skips persistence for existing records.
 func (s *Server) updateVolumeInfo(ctx context.Context, volumeID string, mutate func(*pb.VolumeInfo) (bool, error)) error {
-	s.volumeInfoMu.Lock()
-	defer s.volumeInfoMu.Unlock()
-
-	info, _, err := s.readVolumeInfo(ctx, volumeID, "")
+	metaController, err := s.getMetaController(ctx)
 	if err != nil {
 		return err
 	}
-	changed, err := mutate(info)
-	if err != nil {
-		return err
-	}
-	if !changed {
-		return nil
-	}
-	// Degraded is an RPC-only transient field; clear it here so it is never persisted.
-	info.Degraded = nil
-	encoded, err := protojson.Marshal(info)
-	if err != nil {
-		return fmt.Errorf("failed to encode volume catalogue info for %s: %w", volumeID, err)
-	}
-	stream := blob.NewByteStreamFromBytes(encoded)
-	defer errutil.CloseAndLog(stream, "volume catalogue info")
-	version, err := s.backend.PutObject(ctx, "", volumeInfoObjectKey(volumeID), stream)
-	if err != nil {
-		return fmt.Errorf("failed to write volume catalogue info for %s: %w", volumeID, err)
-	}
-	s.putCachedVolumeInfo(volumeID, version.ChangeTag, info)
-	return nil
+	_, err = metaController.UpdateVolume(ctx, volumeID, mutate)
+	return err
 }
 
-// DeleteVolume records deletion in the volume's catalogue document
-// (volumes/<id>/volumeinfo.json) and unloads the volume from this controller
-// if loaded. It is idempotent and removes nothing from the object store.
+// DeleteVolume records deletion in the meta controller's volume catalogue
+// and unloads the volume from this controller if loaded. It is idempotent
+// and removes nothing from the object store.
 func (s *Server) DeleteVolume(ctx context.Context, request *pb.DeleteVolumeRequest) (*pb.DeleteVolumeResponse, error) {
 	volumeID := request.GetVolumeId()
 	if volumeID == "" {
@@ -2406,7 +2171,11 @@ func (s *Server) DeleteVolume(ctx context.Context, request *pb.DeleteVolumeReque
 		if info.GetDeletedAt() != nil {
 			return false, nil
 		}
-		info.DeletedAt = timestamppb.New(time.Now().UTC())
+		now := time.Now()
+		if s.clock != nil {
+			now = s.clock.Now()
+		}
+		info.DeletedAt = timestamppb.New(now.UTC())
 		return true, nil
 	}); err != nil {
 		return nil, deleteVolumeError(err)
