@@ -130,6 +130,11 @@ func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (
 	if options.DeleteGracePeriod < 0 {
 		return CompactPacksResult{}, 0, fmt.Errorf("%w: delete grace period (%v) must be non-negative", ErrInvalidCompactOptions, options.DeleteGracePeriod)
 	}
+	unlock, lockError := s.lockVolumeCompaction(ctx, options.VolumeID)
+	if lockError != nil {
+		return CompactPacksResult{}, 0, lockError
+	}
+	defer unlock()
 	var objects []ObjectEntry
 	for object, err := range s.backend.ListObjects(ctx, "", "packs/"+options.VolumeID+"/") {
 		if err != nil {
@@ -280,6 +285,38 @@ func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (
 		}
 	}
 	return result, candidateCount, nil
+}
+
+func (s *Store) lockVolumeCompaction(ctx context.Context, volumeID string) (func(), error) {
+	for {
+		s.compactMu.Lock()
+		wait := s.compactingVolumes[volumeID]
+		if wait == nil {
+			if err := ctx.Err(); err != nil {
+				s.compactMu.Unlock()
+				return nil, err
+			}
+			done := make(chan struct{})
+			if s.compactingVolumes == nil {
+				s.compactingVolumes = make(map[string]chan struct{})
+			}
+			s.compactingVolumes[volumeID] = done
+			s.compactMu.Unlock()
+			return func() {
+				s.compactMu.Lock()
+				delete(s.compactingVolumes, volumeID)
+				close(done)
+				s.compactMu.Unlock()
+			}, nil
+		}
+		s.compactMu.Unlock()
+
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-wait:
+		}
+	}
 }
 
 func packCoversEntries(cover *PackFile, entries []BlobEntry) bool {
