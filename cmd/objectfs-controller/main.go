@@ -95,6 +95,7 @@ type Options struct {
 	LocalPackCacheTargetBytes int64
 	ControllerSyncTimeout     time.Duration
 	ShutdownTimeout           time.Duration
+	CompactInterval           time.Duration
 	CompactDeleteGracePeriod  time.Duration
 	AcceptUnversionedSegments bool
 }
@@ -119,6 +120,7 @@ func NewOptions() *Options {
 		LocalPackCacheTargetBytes: controller.DefaultLocalPackCacheTargetBytes,
 		ControllerSyncTimeout:     10 * time.Minute,
 		ShutdownTimeout:           20 * time.Second,
+		CompactInterval:           controller.DefaultCompactInterval,
 		CompactDeleteGracePeriod:  controller.DefaultCompactDeleteGracePeriod,
 	}
 }
@@ -179,6 +181,7 @@ func (o *Options) AddFlags(flagSet *flag.FlagSet) {
 	flagSet.Int64Var(&o.LocalPackCacheTargetBytes, "local-pack-cache-target-bytes", o.LocalPackCacheTargetBytes, "Target byte size for local pack cache across all volumes before background eviction (default 1 GiB, 0 disables)")
 	flagSet.DurationVar(&o.ControllerSyncTimeout, "controller-sync-timeout", o.ControllerSyncTimeout, "Timeout for controller sync operations")
 	flagSet.DurationVar(&o.ShutdownTimeout, "shutdown-timeout", o.ShutdownTimeout, "Timeout for each volume drain attempt during controller shutdown before logging and retrying")
+	flagSet.DurationVar(&o.CompactInterval, "compact-interval", o.CompactInterval, "Interval between background pack compaction passes across served volumes (0 disables)")
 	flagSet.DurationVar(&o.CompactDeleteGracePeriod, "compact-delete-grace-period", o.CompactDeleteGracePeriod, "Minimum age of a covering pack before compaction deletes covered input packs (0 deletes immediately)")
 	flagSet.BoolVar(&o.AcceptUnversionedSegments, "accept-unversioned-segments", o.AcceptUnversionedSegments, "Accept unversioned WAL segments, streams and snapshots for one-time upgrade")
 }
@@ -199,6 +202,9 @@ func (o *Options) Validate() error {
 	}
 	if o.ShutdownTimeout <= 0 {
 		return fmt.Errorf("invalid configuration: --shutdown-timeout must be positive, got %v", o.ShutdownTimeout)
+	}
+	if o.CompactInterval < 0 {
+		return fmt.Errorf("invalid configuration: --compact-interval must be non-negative, got %v", o.CompactInterval)
 	}
 	if o.CompactDeleteGracePeriod < 0 {
 		return fmt.Errorf("invalid configuration: --compact-delete-grace-period must be non-negative, got %v", o.CompactDeleteGracePeriod)
@@ -350,6 +356,7 @@ func startup(ctx context.Context, options Options) (started *startedController, 
 	if options.ControllerSyncTimeout > 0 {
 		serverOptions = append(serverOptions, controller.WithServerSyncTimeout(options.ControllerSyncTimeout))
 	}
+	serverOptions = append(serverOptions, controller.WithServerCompactInterval(options.CompactInterval))
 	serverOptions = append(serverOptions, controller.WithServerCompactDeleteGracePeriod(options.CompactDeleteGracePeriod))
 	if options.AcceptUnversionedSegments {
 		serverOptions = append(serverOptions, controller.WithServerAcceptUnversioned(true))

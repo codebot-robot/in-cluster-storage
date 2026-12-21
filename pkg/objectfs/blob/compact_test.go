@@ -18,12 +18,15 @@ package blob
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"io"
+	"iter"
 	"math"
 	"reflect"
 	"sort"
+	"sync"
 	"testing"
 	"time"
 )
@@ -392,5 +395,80 @@ func TestCompactPacks_DeleteGracePeriod(t *testing.T) {
 	}
 	if !hasObject(passP2.OutputPackKey) {
 		t.Fatalf("final chained output pack %s missing", passP2.OutputPackKey)
+	}
+}
+
+type blockingListBackend struct {
+	ObjectStorageBackend
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingListBackend) ListObjects(ctx context.Context, volumeID, prefix string) iter.Seq2[ObjectEntry, error] {
+	b.once.Do(func() {
+		close(b.entered)
+		<-b.release
+	})
+	return b.ObjectStorageBackend.ListObjects(ctx, volumeID, prefix)
+}
+
+func TestCompactPacks_SerializesPerVolume(t *testing.T) {
+	ctx := t.Context()
+	memory := newTestMemoryBackend()
+	const volumeID = "vol-serial"
+	baseTime := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	putCompactTestPack(t, memory, PackKey(volumeID, baseTime, baseTime, "p1"), DefaultPackSlots, baseTime, []byte("first"))
+	putCompactTestPack(t, memory, PackKey(volumeID, baseTime.Add(time.Second), baseTime.Add(time.Second), "p2"), DefaultPackSlots, baseTime, []byte("second"))
+
+	backend := &blockingListBackend{
+		ObjectStorageBackend: memory,
+		entered:              make(chan struct{}),
+		release:              make(chan struct{}),
+	}
+	store := NewStore(memory, DefaultLargeBlobThreshold)
+	if err := store.RefreshIndexes(ctx); err != nil {
+		t.Fatalf("RefreshIndexes: %v", err)
+	}
+	store.backend = backend
+
+	options := CompactPacksOptions{
+		VolumeID:          volumeID,
+		MaxInputPackBytes: 100 * 1024,
+		TargetPackBytes:   1024 * 1024,
+	}
+
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := store.CompactPacks(ctx, options)
+		firstDone <- err
+	}()
+	<-backend.entered
+
+	cancelledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := store.CompactPacks(cancelledCtx, options); !errors.Is(err, context.Canceled) {
+		t.Fatalf("CompactPacks with cancelled ctx = %v, want context.Canceled", err)
+	}
+
+	secondDone := make(chan struct {
+		result CompactPacksResult
+		err    error
+	}, 1)
+	go func() {
+		result, err := store.CompactPacks(ctx, options)
+		secondDone <- struct {
+			result CompactPacksResult
+			err    error
+		}{result: result, err: err}
+	}()
+
+	close(backend.release)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first CompactPacks failed: %v", err)
+	}
+	second := <-secondDone
+	if second.err != nil || second.result.OutputPackKey != "" {
+		t.Fatalf("second CompactPacks = (%+v, %v), want no-op without error", second.result, second.err)
 	}
 }

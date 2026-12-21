@@ -159,6 +159,9 @@ type Store struct {
 	volumePacks   map[string][]packRange      // volumeID -> sorted by first, last, key
 	tableCache    *packTableCache
 
+	compactMu         sync.Mutex
+	compactingVolumes map[string]chan struct{}
+
 	refreshGroup singleflight.Group
 }
 
