@@ -21,6 +21,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"net/url"
+	"strings"
 	"testing"
 
 	"google.golang.org/grpc"
@@ -29,6 +30,15 @@ import (
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 )
+
+func mustParseURL(t *testing.T, rawURI string) *url.URL {
+	t.Helper()
+	parsed, err := url.Parse(rawURI)
+	if err != nil {
+		t.Fatalf("url.Parse(%q) failed: %v", rawURI, err)
+	}
+	return parsed
+}
 
 func TestParseURI(t *testing.T) {
 	tests := []struct {
@@ -61,13 +71,43 @@ func TestParseURI(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "opaque URI rejected",
+			rawURI:  "spiffe:cluster.local/ns/default/sa/app",
+			wantErr: true,
+		},
+		{
 			name:    "empty trust domain",
 			rawURI:  "spiffe:///ns/default/sa/app",
 			wantErr: true,
 		},
 		{
+			name:    "uppercase trust domain rejected",
+			rawURI:  "spiffe://CLUSTER.LOCAL/ns/default/sa/app",
+			wantErr: true,
+		},
+		{
 			name:    "trust domain with port",
 			rawURI:  "spiffe://cluster.local:8443/ns/default/sa/app",
+			wantErr: true,
+		},
+		{
+			name:    "trust domain exceeding 255 characters",
+			rawURI:  "spiffe://" + strings.Repeat("a", 256) + "/ns/default/sa/app",
+			wantErr: true,
+		},
+		{
+			name:    "trust domain with percent-encoded dot",
+			rawURI:  "spiffe://cluster%2elocal/ns/default/sa/app",
+			wantErr: true,
+		},
+		{
+			name:    "percent-encoded slash in path",
+			rawURI:  "spiffe://cluster.local/ns/kube-objectfs-system%2Fsa%2Fobjectfs-admin",
+			wantErr: true,
+		},
+		{
+			name:    "percent-encoded letter in path",
+			rawURI:  "spiffe://cluster.local/ns/kube-objectfs-system/sa/objectfs-%61dmin",
 			wantErr: true,
 		},
 		{
@@ -101,6 +141,16 @@ func TestParseURI(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "invalid character in namespace",
+			rawURI:  "spiffe://cluster.local/ns/bad space/sa/app",
+			wantErr: true,
+		},
+		{
+			name:    "invalid character in serviceaccount",
+			rawURI:  "spiffe://cluster.local/ns/default/sa/app@home",
+			wantErr: true,
+		},
+		{
 			name:    "query string rejected",
 			rawURI:  "spiffe://cluster.local/ns/default/sa/app?foo=bar",
 			wantErr: true,
@@ -111,8 +161,18 @@ func TestParseURI(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "empty fragment rejected",
+			rawURI:  "spiffe://cluster.local/ns/default/sa/app#",
+			wantErr: true,
+		},
+		{
 			name:    "userinfo rejected",
 			rawURI:  "spiffe://user@cluster.local/ns/default/sa/app",
+			wantErr: true,
+		},
+		{
+			name:    "SPIFFE ID exceeding 2048 bytes",
+			rawURI:  "spiffe://cluster.local/ns/default/sa/" + strings.Repeat("a", 2020),
 			wantErr: true,
 		},
 	}
@@ -136,10 +196,63 @@ func TestParseURI(t *testing.T) {
 	}
 }
 
+func TestParseURL_BypassCases(t *testing.T) {
+	cases := []struct {
+		name string
+		uri  *url.URL
+	}{
+		{
+			name: "nil URL",
+			uri:  nil,
+		},
+		{
+			name: "percent-encoded slash decoded by url.Parse",
+			uri:  mustParseURL(t, "spiffe://cluster.local/ns/kube-objectfs-system%2Fsa%2Fobjectfs-admin"),
+		},
+		{
+			name: "percent-encoded letter decoded by url.Parse",
+			uri:  mustParseURL(t, "spiffe://cluster.local/ns/kube-objectfs-system/sa/objectfs-%61dmin"),
+		},
+		{
+			name: "opaque URI",
+			uri:  mustParseURL(t, "spiffe:cluster.local/ns/default/sa/app"),
+		},
+		{
+			name: "raw fragment set",
+			uri: &url.URL{
+				Scheme:      "spiffe",
+				Host:        "cluster.local",
+				Path:        "/ns/default/sa/app",
+				RawFragment: "frag",
+			},
+		},
+		{
+			name: "uppercase trust domain",
+			uri:  mustParseURL(t, "spiffe://CLUSTER.LOCAL/ns/default/sa/app"),
+		},
+		{
+			name: "exceeds max SPIFFE ID length",
+			uri: &url.URL{
+				Scheme: "spiffe",
+				Host:   "cluster.local",
+				Path:   "/ns/default/sa/" + strings.Repeat("a", 2020),
+			},
+		},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			if _, err := ParseURL(testCase.uri); err == nil {
+				t.Errorf("ParseURL(%v) succeeded, want error", testCase.uri)
+			}
+		})
+	}
+}
+
 func TestFromCertificate(t *testing.T) {
-	validURI, _ := url.Parse("spiffe://cluster.local/ns/default/sa/objectfs-controller")
-	secondURI, _ := url.Parse("spiffe://cluster.local/ns/default/sa/objectfs-admin")
-	otherSchemeURI, _ := url.Parse("https://example.com/workload")
+	validURI := mustParseURL(t, "spiffe://cluster.local/ns/default/sa/objectfs-controller")
+	secondURI := mustParseURL(t, "spiffe://cluster.local/ns/default/sa/objectfs-admin")
+	otherSchemeURI := mustParseURL(t, "https://example.com/workload")
 
 	if _, err := FromCertificate(nil); err == nil {
 		t.Error("expected error for nil certificate")
@@ -155,6 +268,18 @@ func TestFromCertificate(t *testing.T) {
 
 	if _, err := FromCertificate(&x509.Certificate{URIs: []*url.URL{validURI, secondURI}}); err == nil {
 		t.Error("expected error for certificate with multiple spiffe:// URI SANs")
+	}
+
+	if _, err := FromCertificate(&x509.Certificate{IsCA: true, URIs: []*url.URL{validURI}}); err == nil {
+		t.Error("expected error for CA certificate")
+	}
+
+	if _, err := FromCertificate(&x509.Certificate{KeyUsage: x509.KeyUsageCertSign, URIs: []*url.URL{validURI}}); err == nil {
+		t.Error("expected error for certificate with KeyUsageCertSign")
+	}
+
+	if _, err := FromCertificate(&x509.Certificate{KeyUsage: x509.KeyUsageCRLSign, URIs: []*url.URL{validURI}}); err == nil {
+		t.Error("expected error for certificate with KeyUsageCRLSign")
 	}
 
 	got, err := FromCertificate(&x509.Certificate{URIs: []*url.URL{otherSchemeURI, validURI}})
@@ -186,7 +311,7 @@ func (f *fakeServerStream) Context() context.Context {
 }
 
 func TestServerAuthInterceptor(t *testing.T) {
-	validURI, _ := url.Parse("spiffe://cluster.local/ns/default/sa/objectfs-controller")
+	validURI := mustParseURL(t, "spiffe://cluster.local/ns/default/sa/objectfs-controller")
 	validCertificate := &x509.Certificate{URIs: []*url.URL{validURI}}
 	badCertificate := &x509.Certificate{}
 
@@ -212,6 +337,15 @@ func TestServerAuthInterceptor(t *testing.T) {
 	})
 	if status.Code(err) != codes.Unauthenticated {
 		t.Errorf("missing SPIFFE SAN: got %v, want Unauthenticated", err)
+	}
+
+	// Nil authorizer fails closed with PermissionDenied.
+	nilAuthInterceptor := NewServerAuthInterceptor(false, nil)
+	_, err = nilAuthInterceptor.UnaryServerInterceptor()(contextWithPeerCertificate(t.Context(), validCertificate), nil, &grpc.UnaryServerInfo{FullMethod: "/svc/Method"}, func(ctx context.Context, request any) (any, error) {
+		return nil, nil
+	})
+	if status.Code(err) != codes.PermissionDenied {
+		t.Errorf("nil authorizer: got %v, want PermissionDenied", err)
 	}
 
 	// Valid unary call attaches SPIFFE ID and authorizer context values.
@@ -249,7 +383,7 @@ func TestServerAuthInterceptor(t *testing.T) {
 	}
 
 	// Authorizer rejection propagates PermissionDenied.
-	otherURI, _ := url.Parse("spiffe://cluster.local/ns/default/sa/other")
+	otherURI := mustParseURL(t, "spiffe://cluster.local/ns/default/sa/other")
 	otherCertificate := &x509.Certificate{URIs: []*url.URL{otherURI}}
 	err = interceptor.StreamServerInterceptor()(nil, &fakeServerStream{ctx: contextWithPeerCertificate(t.Context(), otherCertificate)}, &grpc.StreamServerInfo{FullMethod: "/svc/Stream"}, func(server any, serverStream grpc.ServerStream) error {
 		return nil
