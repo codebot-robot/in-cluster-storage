@@ -1,0 +1,164 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package objectfs.v1alpha1;
+
+option go_package = "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1";
+
+import "google/protobuf/timestamp.proto";
+import "proto/objectfs.proto";
+import "proto/sds.proto";
+
+service ObjectFSMeta {
+  rpc CreateVolume(CreateVolumeRequest) returns (CreateVolumeResponse);
+  rpc GetVolume(GetVolumeRequest) returns (GetVolumeResponse);
+  rpc ListVolumes(MetaListVolumesRequest) returns (MetaListVolumesResponse);
+  rpc DeleteVolume(MetaDeleteVolumeRequest) returns (MetaDeleteVolumeResponse);
+
+  rpc RegisterVolumeController(RegisterVolumeControllerRequest) returns (RegisterVolumeControllerResponse);
+  rpc ResolveVolume(ResolveVolumeRequest) returns (ResolveVolumeResponse);
+
+  rpc AcquireLease(AcquireLeaseRequest) returns (AcquireLeaseResponse);
+  rpc RenewLease(RenewLeaseRequest) returns (RenewLeaseResponse);
+  rpc ReleaseLease(ReleaseLeaseRequest) returns (ReleaseLeaseResponse);
+  rpc GetLease(GetLeaseRequest) returns (GetLeaseResponse);
+}
+
+// VolumeLease stores durable lease ownership and monotonic generation state in the meta SDS stream.
+message VolumeLease {
+  option (sds.v1.primary_key) = { fields: [1, 2] };
+
+  string volume_id = 1;
+  string name = 2;
+  string holder_node_id = 3;
+  string holder_mount_id = 4;
+  uint64 generation = 5;
+  google.protobuf.Timestamp acquired_at = 6;
+  bool released = 7;
+  // RPC-only: populated from in-memory TTL, never persisted to the meta stream.
+  google.protobuf.Timestamp lease_expiry = 8;
+}
+
+// VolumeAssignment records which volume controller owns a volume and its replication buddies.
+message VolumeAssignment {
+  option (sds.v1.primary_key) = { fields: [1] };
+
+  string volume_id = 1;
+  string controller_id = 2;
+  string controller_endpoint = 3;
+  repeated string replication_buddies = 4;
+  google.protobuf.Timestamp assigned_at = 5;
+}
+
+message CreateVolumeRequest {
+  string volume_id = 1;
+  string stream_id = 2;
+  BlobDurability blob_durability = 3;
+  MetadataDurability metadata_durability = 4;
+  WalDurability wal_durability = 5;
+  ConsistencyMode consistency_mode = 6;
+  optional int32 retention = 7;
+}
+
+message CreateVolumeResponse {
+  VolumeInfo volume = 1;
+}
+
+message GetVolumeRequest {
+  string volume_id = 1;
+  bool include_deleted = 2;
+}
+
+message GetVolumeResponse {
+  VolumeInfo volume = 1;
+}
+
+message MetaListVolumesRequest {
+  bool include_deleted = 1;
+}
+
+message MetaListVolumesResponse {
+  repeated VolumeInfo volumes = 1;
+}
+
+message MetaDeleteVolumeRequest {
+  string volume_id = 1;
+}
+
+message MetaDeleteVolumeResponse {
+}
+
+message RegisterVolumeControllerRequest {
+  string controller_id = 1;
+  string endpoint = 2;
+  string node_id = 3;
+  int32 max_volumes = 4;
+}
+
+message RegisterVolumeControllerResponse {
+}
+
+message ResolveVolumeRequest {
+  string volume_id = 1;
+}
+
+message ResolveVolumeResponse {
+  VolumeInfo volume = 1;
+  VolumeAssignment assignment = 2;
+}
+
+message AcquireLeaseRequest {
+  string volume_id = 1;
+  string name = 2;
+  string holder_node_id = 3;
+  string holder_mount_id = 4;
+}
+
+message AcquireLeaseResponse {
+  VolumeLease lease = 1;
+}
+
+message RenewLeaseRequest {
+  string volume_id = 1;
+  string name = 2;
+  string holder_node_id = 3;
+  string holder_mount_id = 4;
+  uint64 generation = 5;
+}
+
+message RenewLeaseResponse {
+  VolumeLease lease = 1;
+}
+
+message ReleaseLeaseRequest {
+  string volume_id = 1;
+  string name = 2;
+  string holder_node_id = 3;
+  string holder_mount_id = 4;
+  uint64 generation = 5;
+}
+
+message ReleaseLeaseResponse {
+}
+
+message GetLeaseRequest {
+  string volume_id = 1;
+  string name = 2;
+}
+
+message GetLeaseResponse {
+  VolumeLease lease = 1;
+}
