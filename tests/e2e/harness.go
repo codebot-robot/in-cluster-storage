@@ -420,9 +420,12 @@ func resolveApCommand() (string, []string) {
 	return apPath, nil
 }
 
-const externalSnapshotterCRDRelativePath = "tests/e2e/testdata/external-snapshotter-v8.7.1-crds.yaml"
+const (
+	externalSnapshotterCRDRelativePath        = "tests/e2e/testdata/external-snapshotter-v8.7.1-crds.yaml"
+	externalSnapshotterControllerRelativePath = "tests/e2e/testdata/external-snapshotter-v8.7.1-controller.yaml"
+)
 
-func (h *Harness) ensureVolumeSnapshotCRDs(t *testing.T) {
+func (h *Harness) ensureVolumeSnapshotSupport(t *testing.T) {
 	t.Helper()
 	crdPath := filepath.Join(h.GetGitRoot(), externalSnapshotterCRDRelativePath)
 	output, err := exec.Command("kubectl", "apply", "-f", crdPath).CombinedOutput()
@@ -436,6 +439,14 @@ func (h *Harness) ensureVolumeSnapshotCRDs(t *testing.T) {
 		"--timeout=60s").CombinedOutput()
 	if err != nil {
 		t.Fatalf("VolumeSnapshot CRDs did not become established: %v\nOutput: %s", err, string(output))
+	}
+	controllerPath := filepath.Join(h.GetGitRoot(), externalSnapshotterControllerRelativePath)
+	output, err = exec.Command("kubectl", "apply", "-f", controllerPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("failed to apply snapshot-controller from %s: %v\nOutput: %s", controllerPath, err, string(output))
+	}
+	if err := h.WaitForDeployment("snapshot-controller", "kube-system", 2*time.Minute); err != nil {
+		t.Fatalf("snapshot-controller deployment failed to become ready: %v", err)
 	}
 }
 
@@ -463,10 +474,10 @@ func (h *Harness) ApDeploy(t *testing.T, manifests map[string]string) {
 		t.Fatalf("failed to create scratch directory %s: %v", k8sDirectory, err)
 	}
 
-	needsVolumeSnapshotCRDs := false
+	needsVolumeSnapshotSupport := false
 	for name, content := range manifests {
 		if strings.Contains(content, "kind: VolumeSnapshotClass") {
-			needsVolumeSnapshotCRDs = true
+			needsVolumeSnapshotSupport = true
 		}
 		manifestFileName := name
 		if !strings.HasSuffix(manifestFileName, ".yaml") && !strings.HasSuffix(manifestFileName, ".yml") {
@@ -478,8 +489,8 @@ func (h *Harness) ApDeploy(t *testing.T, manifests map[string]string) {
 		}
 	}
 
-	if needsVolumeSnapshotCRDs {
-		h.ensureVolumeSnapshotCRDs(t)
+	if needsVolumeSnapshotSupport {
+		h.ensureVolumeSnapshotSupport(t)
 	}
 
 	commandName, initialArguments := resolveApCommand()

@@ -400,6 +400,10 @@ enum WatchEventType {
   // commit sequence when it was sent. The first message on every WatchVolume
   // stream is a bookmark, sent only after the subscription exists.
   EVENT_BOOKMARK = 6;
+  // EVENT_RESTORED reports that the volume was restored in-place to a prior
+  // snapshot; mounted clients must invalidate cached dentries, attributes,
+  // manifests, and page caches.
+  EVENT_RESTORED = 7;
 }
 
 message WatchVolumeResponse {

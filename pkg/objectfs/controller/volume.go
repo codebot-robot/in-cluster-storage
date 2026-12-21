@@ -7876,6 +7876,12 @@ func (v *Volume) RestoreSnapshot(ctx context.Context, snapshotName string) (*pb.
 		return nil, fmt.Errorf("failed to wait for restore record durability: %w", err)
 	}
 	v.trimStreamHistory(ctx, snapshotInfo.GetPosition())
+	if v.broadcaster != nil {
+		v.broadcaster.Broadcast(v.volumeID, &pb.WatchVolumeResponse{
+			EventType:      pb.WatchEventType_EVENT_RESTORED,
+			StreamPosition: restoreSequence,
+		})
+	}
 	return snapshotInfo, nil
 }
 

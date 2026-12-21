@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1452,6 +1453,265 @@ spec:
 	if !strings.HasPrefix(strings.TrimSpace(fileStat), "2000 ") {
 		t.Fatalf("expected /data/testdir/testfile.txt group 2000, got %q", strings.TrimSpace(fileStat))
 	}
+}
+
+func runObjectFSAdmin(harness *Harness, arguments ...string) (string, error) {
+	commandArguments := append([]string{
+		"objectfsctl",
+		"--server", "objectfs-controller:50051",
+		"--client-cert-dir", "/etc/objectfs/certs/client",
+	}, arguments...)
+	return harness.RunInPod("objectfs-admin-pod", "default", commandArguments...)
+}
+
+func createStandardPVCAndPod(t *testing.T, harness *Harness, namespace, claimName, podName, dataSourceSnapshot string) {
+	t.Helper()
+
+	dataSourceBlock := ""
+	if dataSourceSnapshot != "" {
+		dataSourceBlock = fmt.Sprintf(`
+  dataSource:
+    apiGroup: snapshot.storage.k8s.io
+    kind: VolumeSnapshot
+    name: %s`, dataSourceSnapshot)
+	}
+	claimManifest := fmt.Sprintf(`apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: %s
+  namespace: %s
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: objectfs-standard
+  resources:
+    requests:
+      storage: 1Gi%s`, claimName, namespace, dataSourceBlock)
+	harness.KubectlApplyContent(claimName, claimManifest)
+
+	podManifest := fmt.Sprintf(`apiVersion: v1
+kind: Pod
+metadata:
+  name: %s
+  namespace: %s
+spec:
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 1
+  containers:
+    - name: app
+      image: alpine
+      command: ["/bin/sh", "-c", "sleep 3600"]
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: %s`, podName, namespace, claimName)
+	harness.KubectlApplyContent(podName, podManifest)
+	if err := harness.WaitForPodReady(podName, namespace, 2*time.Minute); err != nil {
+		t.Fatalf("pod %s failed to become ready: %v", podName, err)
+	}
+}
+
+func writePayloadAndHash(t *testing.T, harness *Harness, namespace, podName, shellCommand string) string {
+	t.Helper()
+	output, err := harness.RunInPod(podName, namespace, "/bin/sh", "-c", shellCommand)
+	if err != nil {
+		t.Fatalf("failed to populate volume in pod %s: %v (output: %s)", podName, err, output)
+	}
+	fields := strings.Fields(output)
+	if len(fields) == 0 || len(fields[0]) != 64 {
+		t.Fatalf("unexpected payload sha256sum output from pod %s: %q", podName, output)
+	}
+	return fields[0]
+}
+
+func createAndWaitVolumeSnapshot(t *testing.T, harness *Harness, namespace, snapshotObjectName, sourceClaim, sourceVolumeID string) string {
+	t.Helper()
+	snapshotManifest := fmt.Sprintf(`apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshot
+metadata:
+  name: %s
+  namespace: %s
+spec:
+  volumeSnapshotClassName: objectfs
+  source:
+    persistentVolumeClaimName: %s`, snapshotObjectName, namespace, sourceClaim)
+	harness.KubectlApplyContent(snapshotObjectName, snapshotManifest)
+
+	readyDeadline := time.Now().Add(2 * time.Minute)
+	snapshotReady := false
+	for time.Now().Before(readyDeadline) {
+		readyOutput, readyErr := exec.Command("kubectl", "get", "volumesnapshot", snapshotObjectName, "-n", namespace, "-o", "jsonpath={.status.readyToUse}").CombinedOutput()
+		if readyErr == nil && strings.TrimSpace(string(readyOutput)) == "true" {
+			snapshotReady = true
+			break
+		}
+		time.Sleep(time.Second)
+	}
+	if !snapshotReady {
+		t.Fatalf("VolumeSnapshot %s did not become readyToUse within timeout", snapshotObjectName)
+	}
+
+	contentNameOutput, err := exec.Command("kubectl", "get", "volumesnapshot", snapshotObjectName, "-n", namespace, "-o", "jsonpath={.status.boundVolumeSnapshotContentName}").CombinedOutput()
+	if err != nil {
+		t.Fatalf("failed to get bound VolumeSnapshotContent for %s: %v (%s)", snapshotObjectName, err, string(contentNameOutput))
+	}
+	contentName := strings.TrimSpace(string(contentNameOutput))
+	handleOutput, err := exec.Command("kubectl", "get", "volumesnapshotcontent", contentName, "-o", "jsonpath={.status.snapshotHandle}").CombinedOutput()
+	if err != nil {
+		t.Fatalf("failed to get snapshotHandle from %s: %v (%s)", contentName, err, string(handleOutput))
+	}
+	snapshotHandle := strings.TrimSpace(string(handleOutput))
+	handleVolumeID, objectFSSnapshotName, hasSeparator := strings.Cut(snapshotHandle, "/")
+	if !hasSeparator || handleVolumeID != sourceVolumeID || objectFSSnapshotName == "" {
+		t.Fatalf("unexpected snapshotHandle %q for source volume %q", snapshotHandle, sourceVolumeID)
+	}
+	return objectFSSnapshotName
+}
+
+func deleteVolumeSnapshotAndWaitRemoved(t *testing.T, harness *Harness, namespace, snapshotObjectName, sourceVolumeID, objectFSSnapshotName string) {
+	t.Helper()
+	if output, err := exec.Command("kubectl", "delete", "volumesnapshot", snapshotObjectName, "-n", namespace).CombinedOutput(); err != nil {
+		t.Fatalf("failed to delete VolumeSnapshot %s: %v (%s)", snapshotObjectName, err, string(output))
+	}
+	deleteDeadline := time.Now().Add(time.Minute)
+	for time.Now().Before(deleteDeadline) {
+		listOutput, listErr := runObjectFSAdmin(harness, "snapshots", "list", sourceVolumeID)
+		if listErr == nil && !slices.Contains(strings.Fields(listOutput), objectFSSnapshotName) {
+			return
+		}
+		time.Sleep(time.Second)
+	}
+	listOutput, listErr := runObjectFSAdmin(harness, "snapshots", "list", sourceVolumeID)
+	t.Fatalf("objectfs snapshot %q still present on %s after VolumeSnapshot deletion (err=%v, list=%q)", objectFSSnapshotName, sourceVolumeID, listErr, listOutput)
+}
+
+func waitForRestoredMountState(t *testing.T, harness *Harness, namespace, podName, expectedState, expectedPayloadHash string) {
+	t.Helper()
+	restoreDeadline := time.Now().Add(15 * time.Second)
+	var lastOutput string
+	var lastErr error
+	for time.Now().Before(restoreDeadline) {
+		lastOutput, lastErr = harness.RunInPod(podName, namespace, "/bin/sh", "-c", "test ! -e /data/after.txt && cat /data/state.txt && sha256sum /data/payload.bin")
+		if lastErr == nil {
+			lines := strings.Split(strings.TrimSpace(lastOutput), "\n")
+			if len(lines) == 2 && strings.TrimSpace(lines[0]) == expectedState && strings.HasPrefix(strings.TrimSpace(lines[1]), expectedPayloadHash) {
+				return
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Fatalf("expected restored %s and payload hash %s from same mount without /data/after.txt, got err=%v output=%q", expectedState, expectedPayloadHash, lastErr, lastOutput)
+}
+
+func verifyVolumeSnapshotIsolation(t *testing.T, harness *Harness, namespace, sourcePod, clonePod string) {
+	t.Helper()
+	if output, err := harness.RunInPod(sourcePod, namespace, "/bin/sh", "-c", "printf 'source-diverged\\n' > /data/note.txt && printf 'source-only\\n' > /data/source-only.txt && sync"); err != nil {
+		t.Fatalf("failed writing to source pod: %v (output: %s)", err, output)
+	}
+	if output, err := harness.RunInPod(clonePod, namespace, "/bin/sh", "-c", "printf 'clone-diverged\\n' > /data/note.txt && printf 'clone-only\\n' > /data/clone-only.txt && sync"); err != nil {
+		t.Fatalf("failed writing to clone pod: %v (output: %s)", err, output)
+	}
+	sourceCheck, err := harness.RunInPod(sourcePod, namespace, "/bin/sh", "-c", "cat /data/note.txt && test ! -e /data/clone-only.txt")
+	if err != nil || strings.TrimSpace(sourceCheck) != "source-diverged" {
+		t.Fatalf("source isolation check failed: err=%v output=%q", err, sourceCheck)
+	}
+	cloneCheck, err := harness.RunInPod(clonePod, namespace, "/bin/sh", "-c", "cat /data/note.txt && test ! -e /data/source-only.txt")
+	if err != nil || strings.TrimSpace(cloneCheck) != "clone-diverged" {
+		t.Fatalf("clone isolation check failed: err=%v output=%q", err, cloneCheck)
+	}
+}
+
+func TestObjectFSVolumeSnapshotE2E(t *testing.T) {
+	requireE2EGroup(t, "core")
+
+	harness, namespace := setupSharedObjectFSCluster(t)
+	sourceClaim, sourcePod := "snapshot-source-pvc", "snapshot-source-pod"
+	cloneClaim, clonePod := "snapshot-clone-pvc", "snapshot-clone-pod"
+	snapshotObjectName := "snapshot-roundtrip"
+
+	t.Cleanup(func() {
+		if t.Failed() {
+			harness.DumpDiagnosticLogs(t)
+			t.Logf("snapshot-controller logs:\n%s\n", harness.GetPodLogs("app.kubernetes.io/name=snapshot-controller", "kube-system"))
+		}
+	})
+
+	createStandardPVCAndPod(t, harness, namespace, sourceClaim, sourcePod, "")
+	defer harness.DeletePVC(sourceClaim, namespace)
+	defer harness.DeletePod(sourcePod, namespace)
+
+	sourceVolumeID, err := harness.GetPVForPVC(sourceClaim, namespace)
+	if err != nil {
+		t.Fatalf("failed to get PV for %s: %v", sourceClaim, err)
+	}
+	expectedPayloadHash := writePayloadAndHash(t, harness, namespace, sourcePod,
+		"mkdir -p /data/nested && printf 'initial-note\\n' > /data/note.txt && dd if=/dev/zero bs=8192 count=1 2>/dev/null | tr '\\0' 'a' > /data/nested/payload.bin && sync && sha256sum /data/nested/payload.bin")
+
+	objectFSSnapshotName := createAndWaitVolumeSnapshot(t, harness, namespace, snapshotObjectName, sourceClaim, sourceVolumeID)
+
+	createStandardPVCAndPod(t, harness, namespace, cloneClaim, clonePod, snapshotObjectName)
+	defer harness.DeletePVC(cloneClaim, namespace)
+	defer harness.DeletePod(clonePod, namespace)
+
+	cloneNote, err := harness.RunInPod(clonePod, namespace, "cat", "/data/note.txt")
+	if err != nil || strings.TrimSpace(cloneNote) != "initial-note" {
+		t.Fatalf("clone /data/note.txt mismatch: err=%v output=%q", err, cloneNote)
+	}
+	clonePayloadHash, err := harness.RunInPod(clonePod, namespace, "sha256sum", "/data/nested/payload.bin")
+	if err != nil || !strings.HasPrefix(strings.TrimSpace(clonePayloadHash), expectedPayloadHash) {
+		t.Fatalf("clone /data/nested/payload.bin hash mismatch: err=%v output=%q want=%s", err, clonePayloadHash, expectedPayloadHash)
+	}
+	verifyVolumeSnapshotIsolation(t, harness, namespace, sourcePod, clonePod)
+
+	// Publish a newer snapshot so the VolumeSnapshot is no longer the newest (recovery-protected) snapshot.
+	if output, err := runObjectFSAdmin(harness, "snapshots", "create", sourceVolumeID); err != nil {
+		t.Fatalf("failed to create superseding snapshot on %s: %v (output: %s)", sourceVolumeID, err, output)
+	}
+	deleteVolumeSnapshotAndWaitRemoved(t, harness, namespace, snapshotObjectName, sourceVolumeID, objectFSSnapshotName)
+}
+
+func TestObjectFSSnapshotRestoreE2E(t *testing.T) {
+	requireE2EGroup(t, "core")
+
+	harness, namespace := setupSharedObjectFSCluster(t)
+	claimName, podName := "restore-inplace-pvc", "restore-inplace-pod"
+
+	t.Cleanup(func() {
+		if t.Failed() {
+			harness.DumpDiagnosticLogs(t)
+		}
+	})
+
+	createStandardPVCAndPod(t, harness, namespace, claimName, podName, "")
+	defer harness.DeletePVC(claimName, namespace)
+	defer harness.DeletePod(podName, namespace)
+
+	volumeID, err := harness.GetPVForPVC(claimName, namespace)
+	if err != nil {
+		t.Fatalf("failed to get PV for %s: %v", claimName, err)
+	}
+	expectedPayloadHash := writePayloadAndHash(t, harness, namespace, podName,
+		"printf 'first-state\\n' > /data/state.txt && dd if=/dev/zero bs=8192 count=1 2>/dev/null | tr '\\0' 'x' > /data/payload.bin && sync && sha256sum /data/payload.bin")
+
+	snapshotOutput, err := runObjectFSAdmin(harness, "snapshots", "create", volumeID)
+	if err != nil {
+		t.Fatalf("snapshots create failed: %v (output: %s)", err, snapshotOutput)
+	}
+	snapshotName := strings.TrimSpace(snapshotOutput)
+	if snapshotName == "" {
+		t.Fatalf("snapshots create returned empty snapshot name")
+	}
+
+	secondPayloadCommand := "printf 'second-state-modified\\n' > /data/state.txt && dd if=/dev/zero bs=8192 count=1 2>/dev/null | tr '\\0' 'y' > /data/payload.bin && printf 'extra\\n' > /data/after.txt && sync && cat /data/state.txt /data/after.txt > /dev/null"
+	if output, err := harness.RunInPod(podName, namespace, "/bin/sh", "-c", secondPayloadCommand); err != nil {
+		t.Fatalf("failed to write second state: %v (output: %s)", err, output)
+	}
+	if restoreOutput, err := runObjectFSAdmin(harness, "snapshots", "restore", volumeID, snapshotName); err != nil {
+		t.Fatalf("snapshots restore failed: %v (output: %s)", err, restoreOutput)
+	}
+	waitForRestoredMountState(t, harness, namespace, podName, "first-state", expectedPayloadHash)
 }
 
 var (
