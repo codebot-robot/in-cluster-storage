@@ -458,9 +458,10 @@ func TestGetBlobByPackTime(t *testing.T) {
 	}
 
 	// Range hit with in-memory map emptied for payload1's pack.
+	payload1Digest := sha256.Sum256(payload1)
 	store.mu.Lock()
-	pack1Key := store.shaToLocation[shaHex(payload1)].PackKey
-	delete(store.shaToLocation, shaHex(payload1))
+	pack1Key := store.shaToLocation[payload1Digest].PackKey
+	delete(store.shaToLocation, payload1Digest)
 	delete(store.packIndexes, pack1Key)
 	store.mu.Unlock()
 	assertRead(store, shaHex(payload1), t1.UnixNano(), payload1, lookupOutcomeRange)

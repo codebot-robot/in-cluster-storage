@@ -2192,8 +2192,8 @@ func TestStore_RemoveLocalOnlyPack(t *testing.T) {
 	_, inPackIndexes := store.packIndexes[localPackKey]
 	_, inLocalPacks := store.localPacks[localPackKey]
 	_, inVolumePacks := store.volumePacks["vol-none"]
-	restoredLocation, hasShared := store.shaToLocation[sharedEntry.SHA256Hex()]
-	_, hasUnique := store.shaToLocation[uniqueEntry.SHA256Hex()]
+	restoredLocation, hasShared := store.shaToLocation[sharedEntry.SHA256]
+	_, hasUnique := store.shaToLocation[uniqueEntry.SHA256]
 	store.mu.RUnlock()
 	if inPackIndexes || inLocalPacks || inVolumePacks || hasUnique {
 		t.Fatalf("local-only pack leaked state: packIndexes=%v localPacks=%v volumePacks=%v uniqueSHA=%v", inPackIndexes, inLocalPacks, inVolumePacks, hasUnique)
@@ -2411,5 +2411,27 @@ func TestStore_OpenLocalPackRemoveLocalOnlyRestoresShared(t *testing.T) {
 	got, readErr := io.ReadAll(stream)
 	if closeErr := stream.Close(); readErr != nil || closeErr != nil || !bytes.Equal(got, shared) {
 		t.Fatalf("GetBlob(shared) mismatch: read=%v close=%v got=%q", readErr, closeErr, got)
+	}
+}
+
+func TestStore_GetBlobInvalidSHA256(t *testing.T) {
+	ctx := t.Context()
+	store := NewStore(newTestMemoryBackend(), DefaultLargeBlobThreshold)
+	packTime := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC).UnixNano()
+
+	invalidInputs := []string{
+		"",
+		"abcd",
+		strings.Repeat("a", 63),
+		strings.Repeat("a", 65),
+		strings.Repeat("z", 64),
+	}
+	for _, input := range invalidInputs {
+		if _, err := store.GetBlob(ctx, input); err == nil || errors.Is(err, ErrNotFound) {
+			t.Errorf("GetBlob(%q) err = %v, want non-ErrNotFound error", input, err)
+		}
+		if _, err := store.GetBlobByPackTime(ctx, "vol-invalid", input, packTime); err == nil || errors.Is(err, ErrNotFound) {
+			t.Errorf("GetBlobByPackTime(%q) err = %v, want non-ErrNotFound error", input, err)
+		}
 	}
 }
