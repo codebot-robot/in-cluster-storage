@@ -34,6 +34,7 @@ import (
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	walpb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/crypto/aead"
 	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/lifecycle"
@@ -336,6 +337,8 @@ type Server struct {
 	acceptUnversioned bool
 	// defaultBlobDurability configures the default blob durability level for volumes whose catalogue info leaves it unspecified.
 	defaultBlobDurability pb.BlobDurability
+	// keyProvider wraps and unwraps per-volume root keys (K_vol); nil disables encryption.
+	keyProvider aead.KeyProvider
 
 	// diskLimits groups configuration, accounting, and synchronization for controller-wide local pack limits.
 	diskLimits serverDiskLimits
@@ -378,6 +381,13 @@ type ServerOption func(*Server)
 func WithServerClock(clock blob.Clock) ServerOption {
 	return func(s *Server) {
 		s.clock = clock
+	}
+}
+
+// WithServerKeyProvider sets the KeyProvider used to wrap and unwrap per-volume root keys.
+func WithServerKeyProvider(provider aead.KeyProvider) ServerOption {
+	return func(s *Server) {
+		s.keyProvider = provider
 	}
 }
 
@@ -787,7 +797,14 @@ func (s *Server) createVolumeInstance(ctx context.Context, volumeID string, volu
 	if err != nil {
 		return nil, err
 	}
+	volumeKey, encrypted, err := meta.UnwrapVolumeKey(s.keyProvider, volumeInfo)
+	if err != nil {
+		return nil, err
+	}
 	var volumeOptions []VolumeOption
+	if encrypted {
+		volumeOptions = append(volumeOptions, WithVolumeKey(volumeKey))
+	}
 	stream, err := s.openStreamForVolume(ctx, volumeID, streamID, s.walDirectory())
 	if err != nil {
 		return nil, fmt.Errorf("failed to open stream for volume %s: %w", volumeID, err)
@@ -2366,6 +2383,7 @@ func (s *Server) ListVolumes(ctx context.Context, req *pb.ListVolumesRequest) (r
 
 	s.mu.RLock()
 	for _, info := range volumeInfos {
+		info.WrappedVolumeKey = nil
 		if state := s.volumes[info.GetVolumeId()]; state != nil && state.done == nil && state.volume != nil {
 			if degraded := state.volume.Degraded(); degraded != nil {
 				info.Degraded = &pb.Degraded{
@@ -2555,6 +2573,10 @@ func validateVolumeInfo(info *pb.VolumeInfo) error {
 		if err := validateBlobDurability(durability); err != nil {
 			return err
 		}
+	}
+	if (len(info.GetWrappedVolumeKey()) == 0) != (info.GetKekId() == "") {
+		return fmt.Errorf("incomplete encryption metadata: kek_id=%q wrapped_volume_key=%d bytes",
+			info.GetKekId(), len(info.GetWrappedVolumeKey()))
 	}
 	return nil
 }

@@ -270,6 +270,7 @@ type Volume struct {
 
 	stream   walclient.Stream
 	streamID uuid.UUID
+	keyRing  *volumeKeyRing
 
 	metadataStream *sds.Writer
 	// lastCommitSeq holds the highest committed stream sequence number for this volume.
@@ -1534,6 +1535,7 @@ var metadataStreamTypes = []metadataStreamType{
 	{message: &pb.FileChunk{}, keyFields: pb.FileChunkPrimaryKey.FieldNumbers()},
 	{message: &pb.VolumeStats{}, keyFields: []int32{1}},
 	{message: &pb.XAttr{}, keyFields: pb.XAttrPrimaryKey.FieldNumbers()},
+	{message: &pb.EncryptionKey{}, keyFields: pb.EncryptionKeyPrimaryKey.FieldNumbers()},
 }
 
 func registerMetadataTypes(writer *sds.Writer) error {
@@ -2188,6 +2190,10 @@ func (v *Volume) Close() error {
 
 	v.assertStatsMatchLocked("at Close")
 
+	if v.keyRing != nil {
+		v.keyRing.close()
+	}
+
 	if err := v.stream.Close(); err != nil && firstErr == nil {
 		firstErr = err
 	}
@@ -2527,6 +2533,8 @@ func (v *Volume) scanLimitSQLiteRowsLocked(ctx context.Context, tx *sds.Tx, type
 				pk = pb.FileChunkPrimaryKey
 			case "objectfs.v1alpha1.XAttr":
 				pk = pb.XAttrPrimaryKey
+			case EncryptionKeyTypeName:
+				pk = pb.EncryptionKeyPrimaryKey
 			}
 			if pk != nil {
 				k, err := pk.Extract(msg)

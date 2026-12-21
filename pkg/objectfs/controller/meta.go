@@ -107,6 +107,7 @@ func (s *Server) getMetaController(ctx context.Context) (*meta.Controller, error
 		LeaseTTL:              s.exclusiveLeaseTTL,
 		Clock:                 s.clock,
 		DisableWALHistoryTrim: !s.wal.trimHistory,
+		KeyProvider:           s.keyProvider,
 	})
 	if err != nil {
 		if closeErr := stream.Close(); closeErr != nil {
