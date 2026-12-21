@@ -18,9 +18,14 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"path"
+	"slices"
+	"strings"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	sdsv1 "github.com/gke-labs/in-cluster-storage/pkg/api/sds/v1"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/consistency"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/meta"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/metadatadurability"
@@ -30,15 +35,21 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const (
 	spanCSIControllerPublish   = "objectfs.csi.controller_publish_volume"
 	spanCSIControllerUnpublish = "objectfs.csi.controller_unpublish_volume"
+	spanCSICreateSnapshot      = "objectfs.csi.create_snapshot"
+	spanCSIDeleteSnapshot      = "objectfs.csi.delete_snapshot"
+	spanCSIListSnapshots       = "objectfs.csi.list_snapshots"
 
 	attributeCSINodeID             = "objectfs.csi.node_id"
 	attributeCSIAccessMode         = "objectfs.csi.access_mode"
 	attributeCSIControllerEndpoint = "objectfs.csi.controller_endpoint"
+	attributeCSISnapshotID         = "objectfs.csi.snapshot_id"
+	attributeCSISnapshotName       = "objectfs.csi.snapshot_name"
 
 	publishContextControllerEndpoint = "controller_endpoint"
 )
@@ -125,6 +136,11 @@ func (c *CSIController) CreateVolume(ctx context.Context, req *csi.CreateVolumeR
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
+	contentSource, err := c.prepareVolumeFromContentSource(ctx, volumeID, req.GetVolumeContentSource())
+	if err != nil {
+		return nil, err
+	}
+
 	// Initialize the volume in the server
 	volume, release, err := c.server.borrowVolume(ctx, volumeID)
 	if err != nil {
@@ -172,6 +188,7 @@ func (c *CSIController) CreateVolume(ctx context.Context, req *csi.CreateVolumeR
 			VolumeId:      volumeID,
 			CapacityBytes: reqBytes,
 			VolumeContext: volParams,
+			ContentSource: contentSource,
 		},
 	}, nil
 }
@@ -212,8 +229,337 @@ func (c *CSIController) ControllerGetCapabilities(ctx context.Context, req *csi.
 					},
 				},
 			},
+			{
+				Type: &csi.ControllerServiceCapability_Rpc{
+					Rpc: &csi.ControllerServiceCapability_RPC{
+						Type: csi.ControllerServiceCapability_RPC_CREATE_DELETE_SNAPSHOT,
+					},
+				},
+			},
+			{
+				Type: &csi.ControllerServiceCapability_Rpc{
+					Rpc: &csi.ControllerServiceCapability_RPC{
+						Type: csi.ControllerServiceCapability_RPC_LIST_SNAPSHOTS,
+					},
+				},
+			},
 		},
 	}, nil
+}
+
+// CreateSnapshot publishes a named objectfs snapshot and returns a CSI snapshot
+// whose ID is "<volume id>/<snapshot name>". Snapshot name idempotency is scoped
+// per source volume to avoid scanning idle volumes on every create: repeating a
+// name on the same source volume returns the existing snapshot, whereas reusing
+// the same name on a different source volume creates a distinct snapshot rather
+// than returning AlreadyExists. Kubernetes csi-snapshotter generates globally
+// unique snapshot-<uid> names per VolumeSnapshotContent.
+func (c *CSIController) CreateSnapshot(ctx context.Context, request *csi.CreateSnapshotRequest) (*csi.CreateSnapshotResponse, error) {
+	sourceVolumeID := request.GetSourceVolumeId()
+	if !isValidVolumeID(sourceVolumeID) {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid source volume ID %q", sourceVolumeID)
+	}
+	snapshotName := request.GetName()
+	if !isValidSnapshotName(snapshotName) {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid snapshot name %q", snapshotName)
+	}
+
+	ctx, span := scoped.StartSpan(ctx, spanCSICreateSnapshot,
+		scoped.VolumeID(sourceVolumeID),
+		attribute.String(attributeCSISnapshotName, snapshotName),
+	)
+	response, err := c.createSnapshot(ctx, sourceVolumeID, snapshotName)
+	scoped.EndSpan(span, &err)
+	if err == nil {
+		scoped.Log(ctx).Info("created CSI snapshot",
+			"volume", sourceVolumeID,
+			"snapshot", snapshotName,
+			"snapshotID", response.GetSnapshot().GetSnapshotId(),
+		)
+	}
+	return response, err
+}
+
+func (c *CSIController) createSnapshot(ctx context.Context, sourceVolumeID, snapshotName string) (*csi.CreateSnapshotResponse, error) {
+	volume, release, err := c.server.findVolume(ctx, sourceVolumeID)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	pointer, err := volume.LookupSnapshot(ctx, snapshotName)
+	if errors.Is(err, ErrSnapshotNotFound) {
+		if _, createErr := volume.CreateSnapshot(ctx, snapshotName); createErr != nil && !errors.Is(createErr, ErrSnapshotAlreadyExists) {
+			return nil, csiSnapshotError(createErr, "failed to create snapshot")
+		}
+		pointer, err = volume.LookupSnapshot(ctx, snapshotName)
+	}
+	if err != nil {
+		return nil, csiSnapshotError(err, "failed to load snapshot")
+	}
+	return &csi.CreateSnapshotResponse{Snapshot: csiSnapshotFromPointer(sourceVolumeID, pointer)}, nil
+}
+
+func (c *CSIController) DeleteSnapshot(ctx context.Context, request *csi.DeleteSnapshotRequest) (*csi.DeleteSnapshotResponse, error) {
+	snapshotID := request.GetSnapshotId()
+	if snapshotID == "" {
+		return nil, status.Error(codes.InvalidArgument, "snapshot ID is required")
+	}
+	volumeID, snapshotName, ok := parseCSISnapshotID(snapshotID)
+	attributes := []attribute.KeyValue{attribute.String(attributeCSISnapshotID, snapshotID)}
+	if ok {
+		attributes = append(attributes, scoped.VolumeID(volumeID), attribute.String(attributeCSISnapshotName, snapshotName))
+	}
+	ctx, span := scoped.StartSpan(ctx, spanCSIDeleteSnapshot, attributes...)
+	response, err := c.deleteSnapshot(ctx, volumeID, snapshotName, ok)
+	scoped.EndSpan(span, &err)
+	if err == nil {
+		scoped.Log(ctx).Info("deleted CSI snapshot",
+			"snapshotID", snapshotID,
+			"volume", volumeID,
+			"snapshot", snapshotName,
+		)
+	}
+	return response, err
+}
+
+func (c *CSIController) deleteSnapshot(ctx context.Context, volumeID, snapshotName string, validID bool) (*csi.DeleteSnapshotResponse, error) {
+	if !validID {
+		return &csi.DeleteSnapshotResponse{}, nil
+	}
+	if _, err := c.server.DeleteSnapshot(ctx, &pb.DeleteSnapshotRequest{
+		VolumeId:     volumeID,
+		SnapshotName: snapshotName,
+	}); err != nil && status.Code(err) != codes.NotFound {
+		return nil, err
+	}
+	return &csi.DeleteSnapshotResponse{}, nil
+}
+
+func (c *CSIController) ListSnapshots(ctx context.Context, request *csi.ListSnapshotsRequest) (*csi.ListSnapshotsResponse, error) {
+	if request.GetMaxEntries() < 0 {
+		return nil, status.Error(codes.InvalidArgument, "max_entries must not be negative")
+	}
+	startingToken := request.GetStartingToken()
+	if startingToken != "" {
+		if _, _, ok := parseCSISnapshotID(startingToken); !ok {
+			return nil, status.Errorf(codes.Aborted, "invalid starting token %q", startingToken)
+		}
+	}
+
+	var attributes []attribute.KeyValue
+	if snapshotID := request.GetSnapshotId(); snapshotID != "" {
+		attributes = append(attributes, attribute.String(attributeCSISnapshotID, snapshotID))
+		if volumeID, snapshotName, ok := parseCSISnapshotID(snapshotID); ok {
+			attributes = append(attributes, scoped.VolumeID(volumeID), attribute.String(attributeCSISnapshotName, snapshotName))
+		}
+	} else if sourceVolumeID := request.GetSourceVolumeId(); sourceVolumeID != "" {
+		attributes = append(attributes, scoped.VolumeID(sourceVolumeID))
+	}
+
+	ctx, span := scoped.StartSpan(ctx, spanCSIListSnapshots, attributes...)
+	response, err := c.listSnapshots(ctx, request, startingToken)
+	scoped.EndSpan(span, &err)
+	return response, err
+}
+
+func (c *CSIController) listSnapshots(ctx context.Context, request *csi.ListSnapshotsRequest, startingToken string) (*csi.ListSnapshotsResponse, error) {
+	snapshots, err := c.collectCSISnapshots(ctx, request.GetSnapshotId(), request.GetSourceVolumeId())
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(snapshots, func(left, right *csi.Snapshot) int {
+		return strings.Compare(left.GetSnapshotId(), right.GetSnapshotId())
+	})
+	if startingToken != "" {
+		snapshots = slices.DeleteFunc(snapshots, func(snapshot *csi.Snapshot) bool {
+			return snapshot.GetSnapshotId() <= startingToken
+		})
+	}
+
+	nextToken := ""
+	if maxEntries := int(request.GetMaxEntries()); maxEntries > 0 && len(snapshots) > maxEntries {
+		snapshots = snapshots[:maxEntries]
+		nextToken = snapshots[len(snapshots)-1].GetSnapshotId()
+	}
+	entries := make([]*csi.ListSnapshotsResponse_Entry, 0, len(snapshots))
+	for _, snapshot := range snapshots {
+		entries = append(entries, &csi.ListSnapshotsResponse_Entry{Snapshot: snapshot})
+	}
+	return &csi.ListSnapshotsResponse{Entries: entries, NextToken: nextToken}, nil
+}
+
+func (c *CSIController) prepareVolumeFromContentSource(ctx context.Context, volumeID string, contentSource *csi.VolumeContentSource) (*csi.VolumeContentSource, error) {
+	if contentSource == nil {
+		return nil, nil
+	}
+	snapshotSource := contentSource.GetSnapshot()
+	if snapshotSource == nil {
+		return nil, status.Error(codes.InvalidArgument, "unsupported volume content source: only snapshot source is supported")
+	}
+	snapshotID := snapshotSource.GetSnapshotId()
+	if snapshotID == "" {
+		return nil, status.Error(codes.InvalidArgument, "snapshot ID is required in volume content source")
+	}
+	sourceVolumeID, snapshotName, ok := parseCSISnapshotID(snapshotID)
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "snapshot %q not found", snapshotID)
+	}
+
+	// Verify the source volume exists so CreateVolumeFromSnapshot does not auto-create it.
+	_, releaseSource, err := c.server.findVolume(ctx, sourceVolumeID)
+	if err != nil {
+		return nil, err
+	}
+	releaseSource()
+
+	responseSource := &csi.VolumeContentSource{
+		Type: &csi.VolumeContentSource_Snapshot{
+			Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: snapshotID},
+		},
+	}
+	err = c.server.CreateVolumeFromSnapshot(ctx, volumeID, sourceVolumeID, snapshotName)
+	if err == nil {
+		return responseSource, nil
+	}
+	if status.Code(err) == codes.AlreadyExists {
+		matches, checkErr := c.volumeMatchesSnapshotSource(ctx, volumeID, snapshotID)
+		if checkErr != nil {
+			return nil, checkErr
+		}
+		if matches {
+			return responseSource, nil
+		}
+		return nil, status.Errorf(codes.AlreadyExists, "volume %q already exists with different content source", volumeID)
+	}
+	return nil, csiSnapshotError(err, "failed to create volume from snapshot")
+}
+
+func (c *CSIController) volumeMatchesSnapshotSource(ctx context.Context, volumeID, snapshotID string) (bool, error) {
+	volume, release, err := c.server.borrowVolume(ctx, volumeID)
+	if err != nil {
+		return false, csiSnapshotError(err, "failed to inspect existing volume")
+	}
+	defer release()
+
+	pointers, err := volume.ListSnapshots(ctx)
+	if err != nil {
+		return false, csiSnapshotError(err, "failed to list snapshots for volume")
+	}
+	for _, pointer := range pointers {
+		if pointer.GetClonedFrom() == snapshotID {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (c *CSIController) collectCSISnapshots(ctx context.Context, snapshotID, sourceVolumeID string) ([]*csi.Snapshot, error) {
+	if snapshotID != "" {
+		volumeID, snapshotName, ok := parseCSISnapshotID(snapshotID)
+		if !ok || (sourceVolumeID != "" && sourceVolumeID != volumeID) {
+			return nil, nil
+		}
+		volume, release, err := c.server.findVolume(ctx, volumeID)
+		if err != nil {
+			if status.Code(err) == codes.NotFound {
+				return nil, nil
+			}
+			return nil, err
+		}
+		defer release()
+
+		pointer, err := volume.LookupSnapshot(ctx, snapshotName)
+		if errors.Is(err, ErrSnapshotNotFound) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, csiSnapshotError(err, "failed to look up snapshot")
+		}
+		return []*csi.Snapshot{csiSnapshotFromPointer(volumeID, pointer)}, nil
+	}
+
+	if sourceVolumeID != "" {
+		if !isValidVolumeID(sourceVolumeID) {
+			return nil, nil
+		}
+		return c.listVolumeCSISnapshots(ctx, sourceVolumeID)
+	}
+
+	volumesResponse, err := c.server.ListVolumes(ctx, &pb.ListVolumesRequest{})
+	if err != nil {
+		return nil, err
+	}
+	var snapshots []*csi.Snapshot
+	for _, volumeInfo := range volumesResponse.GetVolumes() {
+		volumeSnapshots, err := c.listVolumeCSISnapshots(ctx, volumeInfo.GetVolumeId())
+		if err != nil {
+			return nil, err
+		}
+		snapshots = append(snapshots, volumeSnapshots...)
+	}
+	return snapshots, nil
+}
+
+func (c *CSIController) listVolumeCSISnapshots(ctx context.Context, volumeID string) ([]*csi.Snapshot, error) {
+	volume, release, err := c.server.findVolume(ctx, volumeID)
+	if err != nil {
+		if status.Code(err) == codes.NotFound {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer release()
+
+	pointers, err := volume.ListSnapshots(ctx)
+	if err != nil {
+		return nil, csiSnapshotError(err, "failed to list snapshots for volume")
+	}
+	snapshots := make([]*csi.Snapshot, 0, len(pointers))
+	for _, pointer := range pointers {
+		snapshots = append(snapshots, csiSnapshotFromPointer(volumeID, pointer))
+	}
+	return snapshots, nil
+}
+
+func csiSnapshotError(err error, contextMessage string) error {
+	if _, ok := status.FromError(err); ok {
+		return err
+	}
+	if errors.Is(err, ErrInvalidSnapshotName) {
+		return status.Errorf(codes.InvalidArgument, "%v", err)
+	}
+	if errors.Is(err, ErrSnapshotUnsupported) || errors.Is(err, ErrSnapshotObjectMissing) {
+		return status.Errorf(codes.FailedPrecondition, "%v", err)
+	}
+	return status.Errorf(codes.Internal, "%s: %v", contextMessage, err)
+}
+
+func parseCSISnapshotID(snapshotID string) (string, string, bool) {
+	volumeID, snapshotName, found := strings.Cut(snapshotID, "/")
+	if !found || !isValidVolumeID(volumeID) || !isValidSnapshotName(snapshotName) {
+		return "", "", false
+	}
+	return volumeID, snapshotName, true
+}
+
+func csiSnapshotFromPointer(sourceVolumeID string, pointer *sdsv1.SnapshotPointer) *csi.Snapshot {
+	snapshotName := pointer.GetName()
+	if snapshotName == "" {
+		snapshotName = path.Base(pointer.GetLocation())
+	}
+	creationTime := pointer.GetCreatedAt()
+	if creationTime == nil {
+		if parsed := parseSnapshotTime(snapshotName); !parsed.IsZero() {
+			creationTime = timestamppb.New(parsed)
+		}
+	}
+	return &csi.Snapshot{
+		SnapshotId:     sourceVolumeID + "/" + snapshotName,
+		SourceVolumeId: sourceVolumeID,
+		CreationTime:   creationTime,
+		ReadyToUse:     true,
+	}
 }
 
 func (c *CSIController) ControllerPublishVolume(ctx context.Context, request *csi.ControllerPublishVolumeRequest) (response *csi.ControllerPublishVolumeResponse, err error) {

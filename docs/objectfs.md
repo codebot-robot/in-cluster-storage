@@ -561,6 +561,51 @@ The gRPC contract between `objectfs-node-daemon` and `objectfs-controller` is de
 
 ---
 
+## Kubernetes VolumeSnapshots
+
+ObjectFS implements the CSI snapshot RPCs (`CreateSnapshot`, `DeleteSnapshot`, `ListSnapshots`) and `CreateVolume` from a `VolumeContentSource.Snapshot`. `k8s/objectfs.yaml` deploys the `csi-snapshotter` sidecar alongside `objectfs-controller` and defines the `objectfs` `VolumeSnapshotClass` with `deletionPolicy: Delete`. Your cluster must have the Kubernetes `VolumeSnapshot` CRDs and `snapshot-controller` installed.
+
+CSI snapshot IDs take the form `<volume id>/<snapshot name>`. Snapshot name idempotency is scoped per source volume: calling `CreateSnapshot` with the same name and source volume returns the existing snapshot, whereas reusing a name across different source volumes creates distinct `<volume id>/<snapshot name>` snapshots rather than returning `AlreadyExists` (Kubernetes `csi-snapshotter` generates globally unique `snapshot-<uid>` names).
+
+### Snapshot a PVC
+
+```yaml
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshot
+metadata:
+  name: my-data-snap
+spec:
+  volumeSnapshotClassName: objectfs
+  source:
+    persistentVolumeClaimName: my-data-pvc
+```
+
+Wait until `status.readyToUse` is `true` before provisioning from the snapshot (`kubectl get volumesnapshot my-data-snap`).
+
+### Create a PVC from a VolumeSnapshot
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: my-restored-pvc
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: objectfs-standard
+  resources:
+    requests:
+      storage: 10Gi
+  dataSource:
+    apiGroup: snapshot.storage.k8s.io
+    kind: VolumeSnapshot
+    name: my-data-snap
+```
+
+The new volume starts with the point-in-time state of the snapshot and shares content-addressed blobs without copying payload data; subsequent writes to the clone and source volumes remain isolated.
+
+---
+
 ## Degraded Volumes & Recovery Runbook
 
 When a volume's underlying write-ahead log (WAL) stream encounters an unrecoverable local storage error (such as a read-only filesystem, out-of-space condition, or permission denial during stream divergence reconciliation), the stream marks itself as **degraded** (`DegradedError`) and stops replication.

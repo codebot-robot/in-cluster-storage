@@ -200,7 +200,7 @@ func (h *Harness) DumpDiagnosticLogs(t *testing.T) {
 		ctrlPods = []string{"objectfs-controller-0"}
 	}
 	for _, pod := range ctrlPods {
-		for _, container := range []string{"objectfs-controller", "csi-provisioner", "csi-attacher"} {
+		for _, container := range []string{"objectfs-controller", "csi-provisioner", "csi-attacher", "csi-snapshotter"} {
 			if logs := h.getContainerLogs(pod, container, "default", false); logs != "" {
 				t.Logf("ObjectFS Controller (%s / %s) Logs:\n%s\n", pod, container, logs)
 			}
@@ -420,6 +420,25 @@ func resolveApCommand() (string, []string) {
 	return apPath, nil
 }
 
+const externalSnapshotterCRDRelativePath = "tests/e2e/testdata/external-snapshotter-v8.7.1-crds.yaml"
+
+func (h *Harness) ensureVolumeSnapshotCRDs(t *testing.T) {
+	t.Helper()
+	crdPath := filepath.Join(h.GetGitRoot(), externalSnapshotterCRDRelativePath)
+	output, err := exec.Command("kubectl", "apply", "-f", crdPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("failed to apply VolumeSnapshot CRDs from %s: %v\nOutput: %s", crdPath, err, string(output))
+	}
+	output, err = exec.Command("kubectl", "wait", "--for=condition=Established",
+		"crd/volumesnapshotclasses.snapshot.storage.k8s.io",
+		"crd/volumesnapshotcontents.snapshot.storage.k8s.io",
+		"crd/volumesnapshots.snapshot.storage.k8s.io",
+		"--timeout=60s").CombinedOutput()
+	if err != nil {
+		t.Fatalf("VolumeSnapshot CRDs did not become established: %v\nOutput: %s", err, string(output))
+	}
+}
+
 // ApDeploy writes the provided manifest contents into a scratch directory inside
 // the repository checkout (under a k8s/ path segment), invokes "ap deploy" to build,
 // kind-load, rewrite, and apply the manifests, and removes the scratch directory
@@ -444,7 +463,11 @@ func (h *Harness) ApDeploy(t *testing.T, manifests map[string]string) {
 		t.Fatalf("failed to create scratch directory %s: %v", k8sDirectory, err)
 	}
 
+	needsVolumeSnapshotCRDs := false
 	for name, content := range manifests {
+		if strings.Contains(content, "kind: VolumeSnapshotClass") {
+			needsVolumeSnapshotCRDs = true
+		}
 		manifestFileName := name
 		if !strings.HasSuffix(manifestFileName, ".yaml") && !strings.HasSuffix(manifestFileName, ".yml") {
 			manifestFileName += ".yaml"
@@ -453,6 +476,10 @@ func (h *Harness) ApDeploy(t *testing.T, manifests map[string]string) {
 		if err := os.WriteFile(manifestPath, []byte(content), 0644); err != nil {
 			t.Fatalf("failed to write manifest %s: %v", manifestPath, err)
 		}
+	}
+
+	if needsVolumeSnapshotCRDs {
+		h.ensureVolumeSnapshotCRDs(t)
 	}
 
 	commandName, initialArguments := resolveApCommand()
