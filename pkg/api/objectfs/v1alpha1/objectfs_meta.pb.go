@@ -37,16 +37,15 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
-// VolumeLease stores durable lease ownership and monotonic generation state in the meta SDS stream.
+// VolumeLease stores durable lease ownership and opaque lease_id state in the meta SDS stream.
 type VolumeLease struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	VolumeId      string                 `protobuf:"bytes,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
 	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
 	HolderNodeId  string                 `protobuf:"bytes,3,opt,name=holder_node_id,json=holderNodeId,proto3" json:"holder_node_id,omitempty"`
 	HolderMountId string                 `protobuf:"bytes,4,opt,name=holder_mount_id,json=holderMountId,proto3" json:"holder_mount_id,omitempty"`
-	Generation    uint64                 `protobuf:"varint,5,opt,name=generation,proto3" json:"generation,omitempty"`
+	LeaseId       string                 `protobuf:"bytes,5,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
 	AcquiredAt    *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=acquired_at,json=acquiredAt,proto3" json:"acquired_at,omitempty"`
-	Released      bool                   `protobuf:"varint,7,opt,name=released,proto3" json:"released,omitempty"`
 	// RPC-only: populated from in-memory TTL, never persisted to the meta stream.
 	LeaseExpiry   *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=lease_expiry,json=leaseExpiry,proto3" json:"lease_expiry,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -111,11 +110,11 @@ func (x *VolumeLease) GetHolderMountId() string {
 	return ""
 }
 
-func (x *VolumeLease) GetGeneration() uint64 {
+func (x *VolumeLease) GetLeaseId() string {
 	if x != nil {
-		return x.Generation
+		return x.LeaseId
 	}
-	return 0
+	return ""
 }
 
 func (x *VolumeLease) GetAcquiredAt() *timestamppb.Timestamp {
@@ -123,13 +122,6 @@ func (x *VolumeLease) GetAcquiredAt() *timestamppb.Timestamp {
 		return x.AcquiredAt
 	}
 	return nil
-}
-
-func (x *VolumeLease) GetReleased() bool {
-	if x != nil {
-		return x.Released
-	}
-	return false
 }
 
 func (x *VolumeLease) GetLeaseExpiry() *timestamppb.Timestamp {
@@ -934,7 +926,7 @@ type RenewLeaseRequest struct {
 	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
 	HolderNodeId  string                 `protobuf:"bytes,3,opt,name=holder_node_id,json=holderNodeId,proto3" json:"holder_node_id,omitempty"`
 	HolderMountId string                 `protobuf:"bytes,4,opt,name=holder_mount_id,json=holderMountId,proto3" json:"holder_mount_id,omitempty"`
-	Generation    uint64                 `protobuf:"varint,5,opt,name=generation,proto3" json:"generation,omitempty"`
+	LeaseId       string                 `protobuf:"bytes,5,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -997,11 +989,11 @@ func (x *RenewLeaseRequest) GetHolderMountId() string {
 	return ""
 }
 
-func (x *RenewLeaseRequest) GetGeneration() uint64 {
+func (x *RenewLeaseRequest) GetLeaseId() string {
 	if x != nil {
-		return x.Generation
+		return x.LeaseId
 	}
-	return 0
+	return ""
 }
 
 type RenewLeaseResponse struct {
@@ -1054,7 +1046,7 @@ type ReleaseLeaseRequest struct {
 	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
 	HolderNodeId  string                 `protobuf:"bytes,3,opt,name=holder_node_id,json=holderNodeId,proto3" json:"holder_node_id,omitempty"`
 	HolderMountId string                 `protobuf:"bytes,4,opt,name=holder_mount_id,json=holderMountId,proto3" json:"holder_mount_id,omitempty"`
-	Generation    uint64                 `protobuf:"varint,5,opt,name=generation,proto3" json:"generation,omitempty"`
+	LeaseId       string                 `protobuf:"bytes,5,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1117,11 +1109,11 @@ func (x *ReleaseLeaseRequest) GetHolderMountId() string {
 	return ""
 }
 
-func (x *ReleaseLeaseRequest) GetGeneration() uint64 {
+func (x *ReleaseLeaseRequest) GetLeaseId() string {
 	if x != nil {
-		return x.Generation
+		return x.LeaseId
 	}
-	return 0
+	return ""
 }
 
 type ReleaseLeaseResponse struct {
@@ -1260,18 +1252,15 @@ var File_proto_objectfs_meta_proto protoreflect.FileDescriptor
 
 const file_proto_objectfs_meta_proto_rawDesc = "" +
 	"\n" +
-	"\x19proto/objectfs_meta.proto\x12\x11objectfs.v1alpha1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x14proto/objectfs.proto\x1a\x0fproto/sds.proto\"\xce\x02\n" +
+	"\x19proto/objectfs_meta.proto\x12\x11objectfs.v1alpha1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x14proto/objectfs.proto\x1a\x0fproto/sds.proto\"\xad\x02\n" +
 	"\vVolumeLease\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12$\n" +
 	"\x0eholder_node_id\x18\x03 \x01(\tR\fholderNodeId\x12&\n" +
-	"\x0fholder_mount_id\x18\x04 \x01(\tR\rholderMountId\x12\x1e\n" +
-	"\n" +
-	"generation\x18\x05 \x01(\x04R\n" +
-	"generation\x12;\n" +
+	"\x0fholder_mount_id\x18\x04 \x01(\tR\rholderMountId\x12\x19\n" +
+	"\blease_id\x18\x05 \x01(\tR\aleaseId\x12;\n" +
 	"\vacquired_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"acquiredAt\x12\x1a\n" +
-	"\breleased\x18\a \x01(\bR\breleased\x12=\n" +
+	"acquiredAt\x12=\n" +
 	"\flease_expiry\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\vleaseExpiry:\b\x82\xb5\x18\x04\n" +
 	"\x02\x01\x02\"\xfc\x01\n" +
 	"\x10VolumeAssignment\x12\x1b\n" +
@@ -1326,25 +1315,21 @@ const file_proto_objectfs_meta_proto_rawDesc = "" +
 	"\x0eholder_node_id\x18\x03 \x01(\tR\fholderNodeId\x12&\n" +
 	"\x0fholder_mount_id\x18\x04 \x01(\tR\rholderMountId\"L\n" +
 	"\x14AcquireLeaseResponse\x124\n" +
-	"\x05lease\x18\x01 \x01(\v2\x1e.objectfs.v1alpha1.VolumeLeaseR\x05lease\"\xb2\x01\n" +
+	"\x05lease\x18\x01 \x01(\v2\x1e.objectfs.v1alpha1.VolumeLeaseR\x05lease\"\xad\x01\n" +
 	"\x11RenewLeaseRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12$\n" +
 	"\x0eholder_node_id\x18\x03 \x01(\tR\fholderNodeId\x12&\n" +
-	"\x0fholder_mount_id\x18\x04 \x01(\tR\rholderMountId\x12\x1e\n" +
-	"\n" +
-	"generation\x18\x05 \x01(\x04R\n" +
-	"generation\"J\n" +
+	"\x0fholder_mount_id\x18\x04 \x01(\tR\rholderMountId\x12\x19\n" +
+	"\blease_id\x18\x05 \x01(\tR\aleaseId\"J\n" +
 	"\x12RenewLeaseResponse\x124\n" +
-	"\x05lease\x18\x01 \x01(\v2\x1e.objectfs.v1alpha1.VolumeLeaseR\x05lease\"\xb4\x01\n" +
+	"\x05lease\x18\x01 \x01(\v2\x1e.objectfs.v1alpha1.VolumeLeaseR\x05lease\"\xaf\x01\n" +
 	"\x13ReleaseLeaseRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12$\n" +
 	"\x0eholder_node_id\x18\x03 \x01(\tR\fholderNodeId\x12&\n" +
-	"\x0fholder_mount_id\x18\x04 \x01(\tR\rholderMountId\x12\x1e\n" +
-	"\n" +
-	"generation\x18\x05 \x01(\x04R\n" +
-	"generation\"\x16\n" +
+	"\x0fholder_mount_id\x18\x04 \x01(\tR\rholderMountId\x12\x19\n" +
+	"\blease_id\x18\x05 \x01(\tR\aleaseId\"\x16\n" +
 	"\x14ReleaseLeaseResponse\"B\n" +
 	"\x0fGetLeaseRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x12\n" +
