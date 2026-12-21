@@ -123,18 +123,6 @@ func newFakeMountSocketPair(t *testing.T) (int, int) {
 	return descriptors[0], descriptors[1]
 }
 
-func TestNodePublishVolume_InvalidWriteModeFails(t *testing.T) {
-	driver := setupTestDriver(t)
-	_, err := driver.NodePublishVolume(t.Context(), &csi.NodePublishVolumeRequest{
-		VolumeId:      "test-vol",
-		TargetPath:    t.TempDir(),
-		VolumeContext: map[string]string{"writeMode": "writethrough"},
-	})
-	if status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("got status %v, want InvalidArgument", status.Code(err))
-	}
-}
-
 func TestPluginInfo(t *testing.T) {
 	driver := setupTestDriver(t)
 	ctx := t.Context()
@@ -260,7 +248,6 @@ func newFakeHeldMount(target, volumeID, consistency string, mountDescriptor, pee
 			MaxRead:  128 * 1024,
 			Attributes: map[string]string{
 				"consistency": consistency,
-				"writeMode":   "fsync",
 			},
 		},
 		mountDescriptor: mountDescriptor,
@@ -558,7 +545,6 @@ func TestStartupReattach_ServesHeldMountsAndDuplicatePublishDoesNotMount(t *test
 					Mode:     volumemode.String(pb.VolumeMode_FUSE),
 					Attributes: map[string]string{
 						"consistency": "invalid-consistency",
-						"writeMode":   "fsync",
 					},
 				},
 			},
@@ -674,9 +660,6 @@ func TestStartupReattach_CloseToOpen(t *testing.T) {
 	}
 	if mount.consistencyMode != pb.ConsistencyMode_CLOSE_TO_OPEN {
 		t.Errorf("expected consistencyMode CLOSE_TO_OPEN, got %v", mount.consistencyMode)
-	}
-	if mount.writeMode != pb.WriteMode_FSYNC {
-		t.Errorf("expected writeMode FSYNC, got %v", mount.writeMode)
 	}
 }
 

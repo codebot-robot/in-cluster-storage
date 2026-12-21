@@ -172,7 +172,7 @@ func writeFileContent(t *testing.T, ctx context.Context, server *Server, volumeI
 		}
 		return
 	}
-	if _, err := testWriteFile(ctx, server, volumeID, filePath, 0, []byte(content), pb.WriteMode_WRITE_MODE_UNSPECIFIED); err != nil {
+	if _, err := testWriteFile(ctx, server, volumeID, filePath, 0, []byte(content)); err != nil {
 		t.Fatalf("testWriteFile(%s, %s) failed: %v", volumeID, filePath, err)
 	}
 }

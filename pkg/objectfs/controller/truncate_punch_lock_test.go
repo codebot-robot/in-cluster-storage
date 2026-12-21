@@ -88,7 +88,7 @@ func checkRPCError(name string, code int32, err error) error {
 }
 
 func writeTestFile(ctx context.Context, server *Server, volumeID string, inode uint64, offset int64, data []byte, fsync bool) error {
-	response, err := server.WriteFile(ctx, &pb.WriteFileRequest{VolumeId: volumeID, Inode: inode, Offset: offset, Data: data, WriteMode: pb.WriteMode_LAZY})
+	response, err := server.WriteFile(ctx, &pb.WriteFileRequest{VolumeId: volumeID, Inode: inode, Offset: offset, Data: data})
 	if err := checkRPCError("WriteFile", response.GetError(), err); err != nil || !fsync {
 		return err
 	}

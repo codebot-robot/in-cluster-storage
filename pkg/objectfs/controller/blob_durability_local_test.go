@@ -91,11 +91,10 @@ func createWriteAndFsyncFile(t *testing.T, ctx context.Context, server *Server, 
 	}
 	inodeID := createResponse.GetAttr().GetInode().GetIno()
 	writeResponse, err := server.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId:  volumeID,
-		Inode:     inodeID,
-		Offset:    0,
-		Data:      payload,
-		WriteMode: pb.WriteMode_LAZY,
+		VolumeId: volumeID,
+		Inode:    inodeID,
+		Offset:   0,
+		Data:     payload,
 	})
 	if err != nil || writeResponse.GetError() != 0 {
 		t.Fatalf("WriteFile(%s) failed: err=%v code=%d", filePath, err, writeResponse.GetError())
@@ -240,11 +239,10 @@ func TestBlobDurabilityLocal_SyncDuringOutageAndBackgroundRecovery(t *testing.T)
 	}
 	overflowInode := secondCreate.GetAttr().GetInode().GetIno()
 	overflowWrite, err := server.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId:  volumeID,
-		Inode:     overflowInode,
-		Offset:    0,
-		Data:      makeIncompressiblePayload(128*1024, 2),
-		WriteMode: pb.WriteMode_LAZY,
+		VolumeId: volumeID,
+		Inode:    overflowInode,
+		Offset:   0,
+		Data:     makeIncompressiblePayload(128*1024, 2),
 	})
 	if err != nil {
 		t.Fatalf("WriteFile overflow RPC error: %v", err)
@@ -274,11 +272,10 @@ func TestBlobDurabilityLocal_SyncDuringOutageAndBackgroundRecovery(t *testing.T)
 
 	// Previously rejected write now succeeds once staging budget is released.
 	retryWrite, err := server.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId:  volumeID,
-		Inode:     overflowInode,
-		Offset:    0,
-		Data:      makeIncompressiblePayload(128*1024, 2),
-		WriteMode: pb.WriteMode_LAZY,
+		VolumeId: volumeID,
+		Inode:    overflowInode,
+		Offset:   0,
+		Data:     makeIncompressiblePayload(128*1024, 2),
 	})
 	if err != nil || retryWrite.GetError() != 0 {
 		t.Fatalf("WriteFile after recovery failed: err=%v code=%d", err, retryWrite.GetError())
@@ -479,11 +476,10 @@ func TestBlobDurabilityLocal_ExplicitFsyncWaitsForObjectStoreUpload(t *testing.T
 	inodeID := createResponse.GetAttr().GetInode().GetIno()
 
 	writeResponse, err := server.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId:  volumeID,
-		Inode:     inodeID,
-		Offset:    0,
-		Data:      payload,
-		WriteMode: pb.WriteMode_LAZY,
+		VolumeId: volumeID,
+		Inode:    inodeID,
+		Offset:   0,
+		Data:     payload,
 	})
 	if err != nil || writeResponse.GetError() != 0 {
 		t.Fatalf("WriteFile failed: err=%v code=%d", err, writeResponse.GetError())
@@ -609,11 +605,10 @@ func TestBlobDurabilityLocal_ExplicitFsyncWaitsForObjectStoreUpload(t *testing.T
 	// waits for those packs once unblocked.
 	backend.blockPackPuts()
 	punchWriteResponse, err := server.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId:  volumeID,
-		Inode:     inodeID,
-		Offset:    0,
-		Data:      makeIncompressiblePayload(8*1024, 325),
-		WriteMode: pb.WriteMode_LAZY,
+		VolumeId: volumeID,
+		Inode:    inodeID,
+		Offset:   0,
+		Data:     makeIncompressiblePayload(8*1024, 325),
 	})
 	if err != nil || punchWriteResponse.GetError() != 0 {
 		t.Fatalf("WriteFile before PunchHole failed: err=%v code=%d", err, punchWriteResponse.GetError())
@@ -659,11 +654,10 @@ func TestBlobDurabilityLocal_ExplicitFsyncWaitsForObjectStoreUpload(t *testing.T
 	}
 	directInodeID := directCreateResponse.GetAttr().GetInode().GetIno()
 	directWriteResponse, err := server.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId:  volumeID,
-		Inode:     directInodeID,
-		Offset:    0,
-		Data:      makeIncompressiblePayload(128*1024, 350),
-		WriteMode: pb.WriteMode_LAZY,
+		VolumeId: volumeID,
+		Inode:    directInodeID,
+		Offset:   0,
+		Data:     makeIncompressiblePayload(128*1024, 350),
 	})
 	if err != nil || directWriteResponse.GetError() != 0 {
 		t.Fatalf("WriteFile(/direct.bin) failed: err=%v code=%d", err, directWriteResponse.GetError())
@@ -721,11 +715,10 @@ func TestBlobDurabilityLocal_CreateSnapshotWaitsForUploadsAndRestoresCleanly(t *
 	inodeID := createResponse.GetAttr().GetInode().GetIno()
 
 	writeResponse, err := server1.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId:  volumeID,
-		Inode:     inodeID,
-		Offset:    0,
-		Data:      payload,
-		WriteMode: pb.WriteMode_LAZY,
+		VolumeId: volumeID,
+		Inode:    inodeID,
+		Offset:   0,
+		Data:     payload,
 	})
 	if err != nil || writeResponse.GetError() != 0 {
 		t.Fatalf("WriteFile failed: err=%v code=%d", err, writeResponse.GetError())
@@ -804,11 +797,10 @@ func TestBlobDurabilityLocal_FlushToBackendWaitsForUploads(t *testing.T) {
 	inodeID := createResponse.GetAttr().GetInode().GetIno()
 
 	writeResponse, err := server1.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId:  volumeID,
-		Inode:     inodeID,
-		Offset:    0,
-		Data:      payload,
-		WriteMode: pb.WriteMode_LAZY,
+		VolumeId: volumeID,
+		Inode:    inodeID,
+		Offset:   0,
+		Data:     payload,
 	})
 	if err != nil || writeResponse.GetError() != 0 {
 		t.Fatalf("WriteFile failed: err=%v code=%d", err, writeResponse.GetError())
@@ -920,11 +912,10 @@ func TestBlobDurabilityLocal_StopDrainsPendingUploads(t *testing.T) {
 	inodeID := createResponse.GetAttr().GetInode().GetIno()
 
 	writeResponse, err := server.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId:  volumeID,
-		Inode:     inodeID,
-		Offset:    0,
-		Data:      payload,
-		WriteMode: pb.WriteMode_LAZY,
+		VolumeId: volumeID,
+		Inode:    inodeID,
+		Offset:   0,
+		Data:     payload,
 	})
 	if err != nil || writeResponse.GetError() != 0 {
 		t.Fatalf("WriteFile failed: err=%v code=%d", err, writeResponse.GetError())

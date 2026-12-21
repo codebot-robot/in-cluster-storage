@@ -92,12 +92,12 @@ func testReadFile(ctx context.Context, server *Server, volumeID, p string, offse
 	return server.ReadFile(ctx, &pb.ReadFileRequest{VolumeId: volumeID, Inode: ino, Offset: offset, Size: size})
 }
 
-func testWriteFile(ctx context.Context, server *Server, volumeID, p string, offset int64, data []byte, mode pb.WriteMode) (*pb.WriteFileResponse, error) {
+func testWriteFile(ctx context.Context, server *Server, volumeID, p string, offset int64, data []byte) (*pb.WriteFileResponse, error) {
 	ino, err := resolvePath(ctx, server, volumeID, p)
 	if err != nil {
 		return &pb.WriteFileResponse{Error: volErrToSyscall(err)}, nil
 	}
-	return server.WriteFile(ctx, &pb.WriteFileRequest{VolumeId: volumeID, Inode: ino, Offset: offset, Data: data, WriteMode: mode})
+	return server.WriteFile(ctx, &pb.WriteFileRequest{VolumeId: volumeID, Inode: ino, Offset: offset, Data: data})
 }
 
 func testTruncateFile(ctx context.Context, server *Server, volumeID, p string, size int64) (*pb.TruncateFileResponse, error) {
@@ -256,7 +256,7 @@ func volReadFile(ctx context.Context, vol *Volume, p string, offset, length int6
 	return vol.ReadFile(ctx, ino, offset, length)
 }
 
-func volWriteFile(ctx context.Context, vol *Volume, p string, offset int64, data []byte, mode pb.WriteMode) (int64, int64, time.Time, error) {
+func volWriteFile(ctx context.Context, vol *Volume, p string, offset int64, data []byte) (int64, int64, time.Time, error) {
 	ino, err := vol.ResolvePath(ctx, p)
 	if err != nil {
 		return 0, 0, time.Time{}, err
@@ -451,11 +451,10 @@ func TestControllerServiceOperations(t *testing.T) {
 
 	// 6. Write file
 	writeResp, err := server.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId:  volumeID,
-		Inode:     fileIno,
-		Offset:    int64(len("initial ")),
-		Data:      []byte("objectfs!"),
-		WriteMode: pb.WriteMode_FSYNC,
+		VolumeId: volumeID,
+		Inode:    fileIno,
+		Offset:   int64(len("initial ")),
+		Data:     []byte("objectfs!"),
 	})
 	if err != nil {
 		t.Fatalf("Failed to write file: %v", err)
@@ -687,7 +686,7 @@ func TestBackendPeriodicAndIncrementalFlush(t *testing.T) {
 	}
 
 	// Incremental write: modify only file2
-	_, err = testWriteFile(ctx, server, volumeID, "/file2.txt", 0, []byte("file 2 updated content!"), pb.WriteMode_WRITE_MODE_UNSPECIFIED)
+	_, err = testWriteFile(ctx, server, volumeID, "/file2.txt", 0, []byte("file 2 updated content!"))
 	if err != nil {
 		t.Fatalf("Failed to update file2: %v", err)
 	}
@@ -792,7 +791,7 @@ func TestControllerPushNotifications(t *testing.T) {
 	}
 
 	// Trigger modify and sync
-	_, err = testWriteFile(ctx, server, volumeID, "/event-test.txt", 0, []byte("more data"), pb.WriteMode_WRITE_MODE_UNSPECIFIED)
+	_, err = testWriteFile(ctx, server, volumeID, "/event-test.txt", 0, []byte("more data"))
 	if err != nil {
 		t.Fatalf("Failed to write file: %v", err)
 	}
@@ -1001,11 +1000,10 @@ func TestConcurrentAttributeMutationAndReadRace(t *testing.T) {
 
 					data := []byte(fmt.Sprintf("write-payload-%d-%d", writerID, counter))
 					writeResp, err := server.WriteFile(ctx, &pb.WriteFileRequest{
-						VolumeId:  volumeID,
-						Inode:     ino,
-						Offset:    0,
-						Data:      data,
-						WriteMode: pb.WriteMode_WRITE_MODE_UNSPECIFIED,
+						VolumeId: volumeID,
+						Inode:    ino,
+						Offset:   0,
+						Data:     data,
 					})
 					if err == nil {
 						_, _ = proto.Marshal(writeResp)
@@ -1315,7 +1313,7 @@ func TestSnapshotRollback(t *testing.T) {
 	time.Sleep(10 * time.Millisecond)
 
 	// State 2: modify doc.txt and add doc2.txt
-	_, err = testWriteFile(ctx, server, volumeID, "/doc.txt", 0, []byte("version 2 data overwritten"), pb.WriteMode_WRITE_MODE_UNSPECIFIED)
+	_, err = testWriteFile(ctx, server, volumeID, "/doc.txt", 0, []byte("version 2 data overwritten"))
 	if err != nil {
 		t.Fatalf("WriteFile failed: %v", err)
 	}
@@ -1503,7 +1501,7 @@ func TestSnapshotRestoreDurableAcrossRestart(t *testing.T) {
 	s1 := snapResp1.GetSnapshotName()
 
 	// write /doc.txt "version 2 data overwritten"; CreateSnapshot s2
-	_, err = testWriteFile(ctx, server1, volumeID, "/doc.txt", 0, []byte("version 2 data overwritten"), pb.WriteMode_WRITE_MODE_UNSPECIFIED)
+	_, err = testWriteFile(ctx, server1, volumeID, "/doc.txt", 0, []byte("version 2 data overwritten"))
 	if err != nil {
 		t.Fatalf("WriteFile failed: %v", err)
 	}
@@ -1564,7 +1562,7 @@ func TestSnapshotRestoreWriteThenRestart(t *testing.T) {
 	s1 := s1Resp.GetSnapshotName()
 
 	// Write pre-restore overwrite & create second doc
-	_, err = testWriteFile(ctx, server1, volumeID, "/doc.txt", 0, []byte("version 2 data overwritten"), pb.WriteMode_WRITE_MODE_UNSPECIFIED)
+	_, err = testWriteFile(ctx, server1, volumeID, "/doc.txt", 0, []byte("version 2 data overwritten"))
 	if err != nil {
 		t.Fatalf("WriteFile failed: %v", err)
 	}
@@ -1590,7 +1588,7 @@ func TestSnapshotRestoreWriteThenRestart(t *testing.T) {
 	}
 
 	// Post-restore write: modify doc.txt and create post_restore.txt
-	_, err = testWriteFile(ctx, server1, volumeID, "/doc.txt", 0, []byte("version 3 data post-restore"), pb.WriteMode_WRITE_MODE_UNSPECIFIED)
+	_, err = testWriteFile(ctx, server1, volumeID, "/doc.txt", 0, []byte("version 3 data post-restore"))
 	if err != nil {
 		t.Fatalf("WriteFile post-restore failed: %v", err)
 	}
@@ -1656,7 +1654,7 @@ func TestSnapshotRestoreRebuildFromLog(t *testing.T) {
 	s1 := s1Resp.GetSnapshotName()
 
 	// 2. Pre-restore write & snapshot s2
-	_, err = testWriteFile(ctx, server1, volumeID, "/file1.txt", 0, []byte("file 1 overwritten in s2"), pb.WriteMode_WRITE_MODE_UNSPECIFIED)
+	_, err = testWriteFile(ctx, server1, volumeID, "/file1.txt", 0, []byte("file 1 overwritten in s2"))
 	if err != nil {
 		t.Fatalf("WriteFile failed: %v", err)
 	}
@@ -1682,7 +1680,7 @@ func TestSnapshotRestoreRebuildFromLog(t *testing.T) {
 	}
 
 	// 4. Post-restore writes
-	_, err = testWriteFile(ctx, server1, volumeID, "/file1.txt", 0, []byte("file 1 post-restore write"), pb.WriteMode_WRITE_MODE_UNSPECIFIED)
+	_, err = testWriteFile(ctx, server1, volumeID, "/file1.txt", 0, []byte("file 1 post-restore write"))
 	if err != nil {
 		t.Fatalf("WriteFile post-restore failed: %v", err)
 	}
@@ -1957,7 +1955,7 @@ func TestCSIControllerOperations(t *testing.T) {
 			},
 		},
 		Parameters: map[string]string{
-			"writeMode": "lazy",
+			"consistency": "standard",
 		},
 	})
 	if err != nil {
@@ -1969,8 +1967,8 @@ func TestCSIControllerOperations(t *testing.T) {
 	if createVolResp.GetVolume().GetCapacityBytes() != 5*1024*1024*1024 {
 		t.Fatalf("Unexpected capacity bytes: %d", createVolResp.GetVolume().GetCapacityBytes())
 	}
-	if createVolResp.GetVolume().GetVolumeContext()["writeMode"] != "lazy" {
-		t.Fatalf("Unexpected volume context writeMode: %s", createVolResp.GetVolume().GetVolumeContext()["writeMode"])
+	if createVolResp.GetVolume().GetVolumeContext()["consistency"] != "standard" {
+		t.Fatalf("Unexpected volume context consistency: %s", createVolResp.GetVolume().GetVolumeContext()["consistency"])
 	}
 
 	// 6. ValidateVolumeCapabilities
@@ -2760,7 +2758,7 @@ func TestStreamsChangeLogLogging(t *testing.T) {
 	}
 
 	// 3. WriteFile should log to stream
-	writeResp, err := testWriteFile(ctx, server, volumeID, "/testdir/data.txt", 5, []byte(" world!"), pb.WriteMode_WRITE_MODE_UNSPECIFIED)
+	writeResp, err := testWriteFile(ctx, server, volumeID, "/testdir/data.txt", 5, []byte(" world!"))
 	if err != nil {
 		t.Fatalf("WriteFile failed: %v", err)
 	}
@@ -2922,7 +2920,7 @@ func TestStreamsDurabilityModes(t *testing.T) {
 		t.Fatalf("CreateFile failed: %v", err)
 	}
 
-	_, err = testWriteFile(ctx, server, volumeID, "/witness_dir/file.bin", 4, []byte("more"), pb.WriteMode_FSYNC)
+	_, err = testWriteFile(ctx, server, volumeID, "/witness_dir/file.bin", 4, []byte("more"))
 	if err != nil {
 		t.Fatalf("WriteFile with FSYNC failed: %v", err)
 	}
@@ -3171,28 +3169,28 @@ func TestTargetlessWALDurabilityLocalOnly(t *testing.T) {
 	// requests wait for the strongest level supported, bounded by what was asked for.
 	// Write-through and eager replication succeed at local durability.
 	vol := mustGetVolume(t, server, volumeID)
-	_, _, _, err = volWriteFile(ctx, vol, "/test.txt", 0, []byte("data-permanent"), pb.WriteMode_FSYNC)
+	_, _, _, err = volWriteFile(ctx, vol, "/test.txt", 0, []byte("data-permanent"))
 	if err != nil {
 		t.Fatalf("vol.WriteFile(FSYNC) failed: %v", err)
 	}
 
-	writeResp, err := testWriteFile(ctx, server, volumeID, "/test.txt", 0, []byte("data-permanent"), pb.WriteMode_FSYNC)
+	writeResp, err := testWriteFile(ctx, server, volumeID, "/test.txt", 0, []byte("data-permanent"))
 	if err != nil || writeResp.GetError() != 0 {
 		t.Fatalf("expected WriteFile(FSYNC) to succeed on target-less WAL at local durability, got: err=%v, resp=%v", err, writeResp)
 	}
 
-	_, _, _, err = volWriteFile(ctx, vol, "/test.txt", 0, []byte("data-witness"), pb.WriteMode_EAGER)
+	_, _, _, err = volWriteFile(ctx, vol, "/test.txt", 0, []byte("data-witness"))
 	if err != nil {
 		t.Fatalf("vol.WriteFile(EAGER) failed: %v", err)
 	}
 
-	writeResp, err = testWriteFile(ctx, server, volumeID, "/test.txt", 0, []byte("data-witness"), pb.WriteMode_EAGER)
+	writeResp, err = testWriteFile(ctx, server, volumeID, "/test.txt", 0, []byte("data-witness"))
 	if err != nil || writeResp.GetError() != 0 {
 		t.Fatalf("expected WriteFile(EAGER) to succeed on target-less WAL at local durability, got: err=%v, resp=%v", err, writeResp)
 	}
 
 	// WriteFile with LAZY (Local) should succeed
-	writeResp, err = testWriteFile(ctx, server, volumeID, "/test.txt", 0, []byte("data-local"), pb.WriteMode_LAZY)
+	writeResp, err = testWriteFile(ctx, server, volumeID, "/test.txt", 0, []byte("data-local"))
 	if err != nil || writeResp.GetError() != 0 {
 		t.Fatalf("WriteFile(LAZY) failed: err=%v, resp.Error=%d", err, writeResp.GetError())
 	}
@@ -3497,7 +3495,7 @@ func TestStreamsDurabilityConcurrencyAllMutations(t *testing.T) {
 
 	// 2. WriteFile + Fsync
 	runMutationTest("WriteFile", func() {
-		_, wErr := testWriteFile(ctx, server, volumeID, "/test_file.txt", 7, []byte("-appended"), pb.WriteMode_FSYNC)
+		_, wErr := testWriteFile(ctx, server, volumeID, "/test_file.txt", 7, []byte("-appended"))
 		if wErr != nil {
 			t.Errorf("WriteFile failed: %v", wErr)
 		}
@@ -3640,7 +3638,7 @@ func TestVolumeFixedBoundaryChunking(t *testing.T) {
 	// 4. Random write touching chunk 1 (offset 20 KiB, length 4 KiB)
 	patch := []byte("random patch in chunk 1")
 	copy(largeData[20*1024:], patch)
-	_, newSize, _, err := volWriteFile(ctx, vol, "/large.bin", 20*1024, patch, pb.WriteMode_LAZY)
+	_, newSize, _, err := volWriteFile(ctx, vol, "/large.bin", 20*1024, patch)
 	if err != nil {
 		t.Fatalf("WriteFile random write failed: %v", err)
 	}
@@ -3677,7 +3675,7 @@ func TestVolumeFixedBoundaryChunking(t *testing.T) {
 	for i := range growData {
 		growData[i] = 'G'
 	}
-	_, _, _, err = volWriteFile(ctx, vol, "/small.txt", 100, growData, pb.WriteMode_LAZY)
+	_, _, _, err = volWriteFile(ctx, vol, "/small.txt", 100, growData)
 	if err != nil {
 		t.Fatalf("WriteFile growing small file failed: %v", err)
 	}
@@ -3856,7 +3854,7 @@ func TestSDSStepReplayScratch(t *testing.T) {
 	}
 
 	// 2. Write, Truncate, Rename, Unlink
-	_, err = testWriteFile(ctx, server, volumeID, "/hello.txt", 8, []byte("world!"), pb.WriteMode_WRITE_MODE_UNSPECIFIED)
+	_, err = testWriteFile(ctx, server, volumeID, "/hello.txt", 8, []byte("world!"))
 	if err != nil {
 		t.Fatalf("WriteFile failed: %v", err)
 	}
@@ -4121,19 +4119,19 @@ func TestLargeFileBlobFirstAndSparseWrite(t *testing.T) {
 	endOffset := targetSize - int64(64*1024)
 
 	// Write at chunk 0
-	w0, err := testWriteFile(ctx, server, volumeID, "/large-1gb.bin", 0, chunk0, pb.WriteMode_WRITE_MODE_UNSPECIFIED)
+	w0, err := testWriteFile(ctx, server, volumeID, "/large-1gb.bin", 0, chunk0)
 	if err != nil || w0.GetError() != 0 {
 		t.Fatalf("WriteFile chunk 0 failed: %v (err=%d)", err, w0.GetError())
 	}
 
 	// Write at 512 MiB
-	wMid, err := testWriteFile(ctx, server, volumeID, "/large-1gb.bin", midOffset, chunkMid, pb.WriteMode_WRITE_MODE_UNSPECIFIED)
+	wMid, err := testWriteFile(ctx, server, volumeID, "/large-1gb.bin", midOffset, chunkMid)
 	if err != nil || wMid.GetError() != 0 {
 		t.Fatalf("WriteFile mid chunk failed: %v (err=%d)", err, wMid.GetError())
 	}
 
 	// Write at 1 GiB - 64 KiB
-	wEnd, err := testWriteFile(ctx, server, volumeID, "/large-1gb.bin", endOffset, chunkEnd, pb.WriteMode_WRITE_MODE_UNSPECIFIED)
+	wEnd, err := testWriteFile(ctx, server, volumeID, "/large-1gb.bin", endOffset, chunkEnd)
 	if err != nil || wEnd.GetError() != 0 {
 		t.Fatalf("WriteFile end chunk failed: %v (err=%d)", err, wEnd.GetError())
 	}
@@ -4195,7 +4193,7 @@ func TestWriteThenTruncateAndUnlinkOrdering(t *testing.T) {
 	}
 
 	data128k := bytes.Repeat([]byte("T"), 128*1024)
-	wResp, err := testWriteFile(ctx, server, volumeID, "/truncate-test.bin", 0, data128k, pb.WriteMode_WRITE_MODE_UNSPECIFIED)
+	wResp, err := testWriteFile(ctx, server, volumeID, "/truncate-test.bin", 0, data128k)
 	if err != nil || wResp.GetError() != 0 {
 		t.Fatalf("WriteFile failed: %v", err)
 	}
@@ -4230,7 +4228,7 @@ func TestWriteThenTruncateAndUnlinkOrdering(t *testing.T) {
 		t.Fatalf("CreateFile failed: %v", err)
 	}
 
-	wResp2, err := testWriteFile(ctx, server, volumeID, "/unlink-test.bin", 0, data128k, pb.WriteMode_WRITE_MODE_UNSPECIFIED)
+	wResp2, err := testWriteFile(ctx, server, volumeID, "/unlink-test.bin", 0, data128k)
 	if err != nil || wResp2.GetError() != 0 {
 		t.Fatalf("WriteFile failed: %v", err)
 	}
@@ -4648,7 +4646,7 @@ func TestSnapshotRestartRecoveryFromSnapshotPlusStream(t *testing.T) {
 		t.Fatalf("CreateFile after snapshot failed: %v", err)
 	}
 
-	_, err = testWriteFile(ctx, server1, volumeID, "/base/snapfile.txt", 0, []byte("modified snapshot file content!"), pb.WriteMode_WRITE_MODE_UNSPECIFIED)
+	_, err = testWriteFile(ctx, server1, volumeID, "/base/snapfile.txt", 0, []byte("modified snapshot file content!"))
 	if err != nil {
 		t.Fatalf("WriteFile failed: %v", err)
 	}
@@ -5637,58 +5635,6 @@ func TestChunkFetchFailurePropagated(t *testing.T) {
 	}
 	backend.setFailAll(false)
 
-	// 7. Legacy whole-file fallback:
-	// A file with Sha256 set on the Inode row but no chunk rows.
-	legacyData := []byte("legacy-whole-file-content")
-	legacySha := fmt.Sprintf("%x", sha256.Sum256(legacyData))
-	vol.mu.Lock()
-	err = vol.blobStore.PutBlobs(ctx, vol.volumeID, vol.blobStore.Now(), map[string]blob.ByteStream{
-		legacySha: blob.NewByteStreamFromBytes(legacyData),
-	})
-	vol.mu.Unlock()
-	if err != nil {
-		t.Fatalf("PutBlobs for legacy blob failed: %v", err)
-	}
-
-	vol.mu.Lock()
-	legacyTx := vol.beginTxLocked("legacy-insert")
-	legacyIno := vol.allocInode(legacyTx)
-	_, err = legacyTx.Insert(ctx, &pb.Inode{
-		Ino:           proto.Uint64(legacyIno),
-		Size:          int64(len(legacyData)),
-		Sha256:        legacySha,
-		ContentSha256: legacySha,
-		Nlink:         1,
-	})
-	if err != nil {
-		vol.mu.Unlock()
-		t.Fatalf("Insert legacy Inode failed: %v", err)
-	}
-	commitSeq, err := legacyTx.Commit(ctx)
-	if err != nil {
-		vol.mu.Unlock()
-		t.Fatalf("Commit legacy Inode failed: %v", err)
-	}
-	vol.applyTxChangesLocked(ctx, legacyTx)
-	waitFn := vol.makeWaitFn(commitSeq, vol.effective.walDurability)
-	vol.mu.Unlock()
-	if waitFn != nil {
-		_ = waitFn(ctx)
-	}
-
-	// When backend fails, ReadFile must return an error rather than zeros:
-	backend.setFailAll(true)
-	_, _, _, err = vol.ReadFile(ctx, legacyIno, 0, int64(len(legacyData)))
-	if err == nil {
-		t.Fatalf("expected ReadFile on legacy blob to return error when backend fails, got nil")
-	}
-	backend.setFailAll(false)
-
-	// When backend succeeds, ReadFile returns the legacy content:
-	legacyRead, _, _, err := vol.ReadFile(ctx, legacyIno, 0, int64(len(legacyData)))
-	if err != nil || !bytes.Equal(legacyRead, legacyData) {
-		t.Fatalf("expected ReadFile on legacy blob to return data, got err=%v, data=%q", err, string(legacyRead))
-	}
 }
 
 func TestServerEIOOnError(t *testing.T) {
@@ -5720,11 +5666,10 @@ func TestServerEIOOnError(t *testing.T) {
 
 	// Write chunk 1 and flush
 	write1Resp, err := server.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId:  volumeID,
-		Inode:     ino,
-		Offset:    int64(chunkSize),
-		Data:      chunk1Data,
-		WriteMode: pb.WriteMode_LAZY,
+		VolumeId: volumeID,
+		Inode:    ino,
+		Offset:   int64(chunkSize),
+		Data:     chunk1Data,
 	})
 	if err != nil || write1Resp.GetError() != 0 {
 		t.Fatalf("server WriteFile chunk 1 failed: %v (err %d)", err, write1Resp.GetError())
@@ -5759,11 +5704,10 @@ func TestServerEIOOnError(t *testing.T) {
 
 	// WriteFile via server on chunk 1 should return EIO
 	writeResp, err := server.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId:  volumeID,
-		Inode:     ino,
-		Offset:    int64(chunkSize) + 50,
-		Data:      []byte("mod"),
-		WriteMode: pb.WriteMode_LAZY,
+		VolumeId: volumeID,
+		Inode:    ino,
+		Offset:   int64(chunkSize) + 50,
+		Data:     []byte("mod"),
 	})
 	if err != nil {
 		t.Fatalf("Server WriteFile RPC error: %v", err)
@@ -5846,11 +5790,10 @@ func TestInlineToChunkedTransitionUploadsChunk0OnRestart(t *testing.T) {
 	chunk2Offset := int64(2 * 64 * 1024)
 	chunk2Data := []byte("chunk-2-data")
 	writeResp, err := server1.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId:  volumeID,
-		Inode:     ino,
-		Offset:    chunk2Offset,
-		Data:      chunk2Data,
-		WriteMode: pb.WriteMode_LAZY,
+		VolumeId: volumeID,
+		Inode:    ino,
+		Offset:   chunk2Offset,
+		Data:     chunk2Data,
 	})
 	if err != nil || writeResp.GetError() != 0 {
 		var code int32
@@ -5928,7 +5871,7 @@ func TestGetManifest(t *testing.T) {
 	inoMulti := cfMulti.GetAttr().GetInode().GetIno()
 
 	for i := 0; i < 3; i++ {
-		wResp, err := testWriteFile(ctx, server, volumeID, "/multi.bin", int64(i*chunkSize), contentMulti[i*chunkSize:(i+1)*chunkSize], pb.WriteMode_FSYNC)
+		wResp, err := testWriteFile(ctx, server, volumeID, "/multi.bin", int64(i*chunkSize), contentMulti[i*chunkSize:(i+1)*chunkSize])
 		if err != nil || wResp.GetError() != 0 {
 			t.Fatalf("testWriteFile chunk %d failed: %v", i, err)
 		}
@@ -5983,7 +5926,7 @@ func TestPunchHoleWholeChunks(t *testing.T) {
 	ino := cf.GetAttr().GetInode().GetIno()
 
 	for i := 0; i < 3; i++ {
-		wResp, err := testWriteFile(ctx, server, volumeID, "/hole.bin", int64(i*chunkSize), content[i*chunkSize:(i+1)*chunkSize], pb.WriteMode_FSYNC)
+		wResp, err := testWriteFile(ctx, server, volumeID, "/hole.bin", int64(i*chunkSize), content[i*chunkSize:(i+1)*chunkSize])
 		if err != nil || wResp.GetError() != 0 {
 			t.Fatalf("testWriteFile %d failed: %v", i, err)
 		}
@@ -6063,7 +6006,7 @@ func TestPunchHolePartialEdgesAndGrowSize(t *testing.T) {
 	ino := cf.GetAttr().GetInode().GetIno()
 
 	// Write and fsync
-	wResp, err := testWriteFile(ctx, server, volumeID, "/edges.bin", 0, content, pb.WriteMode_FSYNC)
+	wResp, err := testWriteFile(ctx, server, volumeID, "/edges.bin", 0, content)
 	if err != nil || wResp.GetError() != 0 {
 		t.Fatalf("WriteFile failed: %v", err)
 	}
@@ -6143,7 +6086,7 @@ func TestPunchHoleStagedChunks(t *testing.T) {
 	ino := cf.GetAttr().GetInode().GetIno()
 
 	// Write using LAZY (staged in server memory)
-	wResp, err := testWriteFile(ctx, server, volumeID, "/staged.bin", 0, content, pb.WriteMode_LAZY)
+	wResp, err := testWriteFile(ctx, server, volumeID, "/staged.bin", 0, content)
 	if err != nil || wResp.GetError() != 0 {
 		t.Fatalf("WriteFile LAZY failed: %v", err)
 	}
@@ -6197,7 +6140,7 @@ func TestPunchHoleChunkBoundaryCases(t *testing.T) {
 		t.Fatalf("testCreateFile /c1.bin failed: %v", err)
 	}
 	ino1 := cf1.GetAttr().GetInode().GetIno()
-	if _, err := testWriteFile(ctx, server, volumeID, "/c1.bin", 0, content128, pb.WriteMode_FSYNC); err != nil {
+	if _, err := testWriteFile(ctx, server, volumeID, "/c1.bin", 0, content128); err != nil {
 		t.Fatalf("Write /c1.bin failed: %v", err)
 	}
 	if _, err := server.Fsync(ctx, &pb.FsyncRequest{VolumeId: volumeID, Inode: ino1, Blocking: true}); err != nil {
@@ -6234,7 +6177,7 @@ func TestPunchHoleChunkBoundaryCases(t *testing.T) {
 		t.Fatalf("testCreateFile /c2.bin failed: %v", err)
 	}
 	ino2 := cf2.GetAttr().GetInode().GetIno()
-	if _, err := testWriteFile(ctx, server, volumeID, "/c2.bin", 0, content100, pb.WriteMode_FSYNC); err != nil {
+	if _, err := testWriteFile(ctx, server, volumeID, "/c2.bin", 0, content100); err != nil {
 		t.Fatalf("Write /c2.bin failed: %v", err)
 	}
 	if _, err := server.Fsync(ctx, &pb.FsyncRequest{VolumeId: volumeID, Inode: ino2, Blocking: true}); err != nil {
@@ -6271,7 +6214,7 @@ func TestPunchHoleChunkBoundaryCases(t *testing.T) {
 		t.Fatalf("testCreateFile /c3.bin failed: %v", err)
 	}
 	ino3 := cf3.GetAttr().GetInode().GetIno()
-	if _, err := testWriteFile(ctx, server, volumeID, "/c3.bin", 0, content200, pb.WriteMode_FSYNC); err != nil {
+	if _, err := testWriteFile(ctx, server, volumeID, "/c3.bin", 0, content200); err != nil {
 		t.Fatalf("Write /c3.bin failed: %v", err)
 	}
 	if _, err := server.Fsync(ctx, &pb.FsyncRequest{VolumeId: volumeID, Inode: ino3, Blocking: true}); err != nil {
@@ -6318,7 +6261,7 @@ func TestPunchHoleStagedWriteKeepsSize(t *testing.T) {
 	ino := cf.GetAttr().GetInode().GetIno()
 
 	// WriteFile 64 KiB into empty file (no fsync, staged in server memory)
-	wResp, err := testWriteFile(ctx, server, volumeID, "/staged_size.bin", 0, content, pb.WriteMode_LAZY)
+	wResp, err := testWriteFile(ctx, server, volumeID, "/staged_size.bin", 0, content)
 	if err != nil || wResp.GetError() != 0 {
 		t.Fatalf("WriteFile LAZY failed: %v", err)
 	}

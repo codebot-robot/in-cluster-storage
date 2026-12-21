@@ -43,11 +43,10 @@ func setupExistingRegularFile(t *testing.T, volumeID string) (*Server, *Volume, 
 	ino := created.GetAttr().GetInode().GetIno()
 	payload := bytes.Repeat([]byte("abcdefgh"), 1024) // 8 KiB
 	written, err := server.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId:  volumeID,
-		Inode:     ino,
-		Offset:    0,
-		Data:      payload,
-		WriteMode: pb.WriteMode_FSYNC,
+		VolumeId: volumeID,
+		Inode:    ino,
+		Offset:   0,
+		Data:     payload,
 	})
 	if err != nil || written.GetError() != 0 {
 		t.Fatalf("WriteFile: err=%v errno=%d", err, written.GetError())
@@ -181,11 +180,10 @@ func TestCreateFile_ExistingRegularFile_TruncateDrainsStagedChunks(t *testing.T)
 
 	stagedPayload := bytes.Repeat([]byte("STAGED!!"), 1024)
 	written, err := server.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId:  volumeID,
-		Inode:     originalInode,
-		Offset:    0,
-		Data:      stagedPayload,
-		WriteMode: pb.WriteMode_FSYNC,
+		VolumeId: volumeID,
+		Inode:    originalInode,
+		Offset:   0,
+		Data:     stagedPayload,
 	})
 	if err != nil || written.GetError() != 0 {
 		t.Fatalf("WriteFile: err=%v errno=%d", err, written.GetError())

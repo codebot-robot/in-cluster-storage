@@ -36,7 +36,6 @@ import (
 	objectfuse "github.com/gke-labs/in-cluster-storage/pkg/objectfs/fuse"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/fuseholder"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/volumemode"
-	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/writemode"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped/otlp"
 	gofuse "github.com/hanwen/go-fuse/v2/fuse"
@@ -209,9 +208,8 @@ type activeMount struct {
 	mountID     string
 	leaseID     string
 
-	// consistencyMode and writeMode record the published modes for tests verifying re-attach.
+	// consistencyMode records the published mode for tests verifying re-attach.
 	consistencyMode pb.ConsistencyMode
-	writeMode       pb.WriteMode
 }
 
 type fuseHolderClient interface {
@@ -324,24 +322,14 @@ func (d *objectFSDriver) unmountFUSEViaHolder(ctx context.Context, targetPath st
 
 const (
 	volumeAttributeConsistency = "consistency"
-	volumeAttributeWriteMode   = "writeMode"
 )
 
-func parseMountModes(values map[string]string) (pb.WriteMode, pb.ConsistencyMode, error) {
+func parseConsistencyMode(values map[string]string) (pb.ConsistencyMode, error) {
 	consistencyMode, err := consistency.Parse(values[volumeAttributeConsistency])
 	if err != nil {
-		return pb.WriteMode_WRITE_MODE_UNSPECIFIED, pb.ConsistencyMode_CONSISTENCY_MODE_UNSPECIFIED, fmt.Errorf("invalid consistency: %w", err)
+		return pb.ConsistencyMode_CONSISTENCY_MODE_UNSPECIFIED, fmt.Errorf("invalid consistency: %w", err)
 	}
-
-	writeMode, err := writemode.Parse(values[volumeAttributeWriteMode])
-	if err != nil {
-		return pb.WriteMode_WRITE_MODE_UNSPECIFIED, pb.ConsistencyMode_CONSISTENCY_MODE_UNSPECIFIED, fmt.Errorf("invalid writeMode: %w", err)
-	}
-	if writeMode == pb.WriteMode_WRITE_MODE_UNSPECIFIED {
-		writeMode = pb.WriteMode_FSYNC
-	}
-
-	return writeMode, consistencyMode, nil
+	return consistencyMode, nil
 }
 
 // reattachHeldMounts queries the FUSE holder for active mounts and re-serves them.
@@ -376,7 +364,7 @@ func (d *objectFSDriver) reattachHeldMounts(ctx context.Context) (err error) {
 			mountLogger.Info("skipping held mount: missing attributes")
 			continue
 		}
-		writeMode, consistencyMode, err := parseMountModes(entry.Attributes)
+		consistencyMode, err := parseConsistencyMode(entry.Attributes)
 		if err != nil {
 			mountLogger.Error(err, "skipping held mount: invalid mount modes")
 			continue
@@ -392,7 +380,7 @@ func (d *objectFSDriver) reattachHeldMounts(ctx context.Context) (err error) {
 			maxWrite = 128 * 1024
 		}
 		mountCtx := scoped.WithLog(ctx, mountLogger)
-		if err := d.serveFUSE(mountCtx, entry.Target, entry.VolumeID, descriptor, maxWrite, writeMode, consistencyMode); err != nil {
+		if err := d.serveFUSE(mountCtx, entry.Target, entry.VolumeID, descriptor, maxWrite, consistencyMode); err != nil {
 			mountLogger.Error(err, "failed to serve reattached mount")
 			continue
 		}
@@ -419,7 +407,7 @@ func (d *objectFSDriver) newObjectFS(ctx context.Context, volumeID string, consi
 }
 
 // serveFUSE creates and serves a go-fuse server for the volume mounted at targetPath.
-func (d *objectFSDriver) serveFUSE(ctx context.Context, targetPath, volumeID string, descriptor int, maxWrite int, writeMode pb.WriteMode, consistencyMode pb.ConsistencyMode) error {
+func (d *objectFSDriver) serveFUSE(ctx context.Context, targetPath, volumeID string, descriptor int, maxWrite int, consistencyMode pb.ConsistencyMode) error {
 	client, nodeCache, rawFS, err := d.newObjectFS(ctx, volumeID, consistencyMode)
 	if err != nil {
 		if closeErr := unix.Close(descriptor); closeErr != nil {
@@ -480,7 +468,6 @@ func (d *objectFSDriver) serveFUSE(ctx context.Context, targetPath, volumeID str
 		mode:            volumemode.String(pb.VolumeMode_FUSE),
 		volumeDir:       filepath.Join(d.cacheDir, volumeID),
 		consistencyMode: consistencyMode,
-		writeMode:       writeMode,
 	}
 	d.mu.Unlock()
 
@@ -673,7 +660,7 @@ func (d *objectFSDriver) NodePublishVolume(ctx context.Context, req *csi.NodePub
 		return d.publishExclusiveLocal(ctx, req, volumeID)
 	}
 
-	writeMode, consistencyMode, err := parseMountModes(req.GetVolumeContext())
+	consistencyMode, err := parseConsistencyMode(req.GetVolumeContext())
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -683,7 +670,7 @@ func (d *objectFSDriver) NodePublishVolume(ctx context.Context, req *csi.NodePub
 		return nil, err
 	}
 
-	log.Info("publishing ObjectFS volume", "target", targetPath, "writeMode", writeMode, "consistency", consistencyMode, "mountGroup", req.GetVolumeCapability().GetMount().GetVolumeMountGroup())
+	log.Info("publishing ObjectFS volume", "target", targetPath, "consistency", consistencyMode, "mountGroup", req.GetVolumeCapability().GetMount().GetVolumeMountGroup())
 
 	d.mu.Lock()
 	if active, ok := d.mounts[targetPath]; ok {
@@ -730,7 +717,6 @@ func (d *objectFSDriver) NodePublishVolume(ctx context.Context, req *csi.NodePub
 				Options:  []string{"default_permissions", "allow_other"},
 				Attributes: map[string]string{
 					volumeAttributeConsistency: consistency.String(consistencyMode),
-					volumeAttributeWriteMode:   writemode.String(writeMode),
 				},
 			},
 		})
@@ -748,7 +734,7 @@ func (d *objectFSDriver) NodePublishVolume(ctx context.Context, req *csi.NodePub
 		maxWrite = heldEntry.MaxRead
 	}
 
-	if err := d.serveFUSE(scoped.WithLog(ctx, log), targetPath, volumeID, descriptor, maxWrite, writeMode, consistencyMode); err != nil {
+	if err := d.serveFUSE(scoped.WithLog(ctx, log), targetPath, volumeID, descriptor, maxWrite, consistencyMode); err != nil {
 		if unmountErr := holder.Unmount(targetPath, false); unmountErr != nil {
 			log.Info("failed to unmount via holder after serve error", "target", targetPath, "err", unmountErr)
 		}

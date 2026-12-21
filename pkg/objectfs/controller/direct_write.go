@@ -716,7 +716,6 @@ func (v *Volume) writeFileDirectInline(ctx context.Context, inodeID uint64, offs
 			row.Ctime = timestamppb.New(ctime)
 			row.Size = calculatedSize
 			row.ContentSha256 = fmt.Sprintf("%x", sha256.Sum256(inlineData))
-			row.Sha256 = ""
 			row.ManifestSha256 = ""
 		})
 		return calculatedSize, nil, nil
@@ -756,7 +755,6 @@ func (v *Volume) commitDirectChunkedWrite(ctx context.Context, inodeID uint64, p
 			row.Ctime = timestamppb.New(ctime)
 			row.Size = plan.calculatedSize
 			row.ContentSha256 = ""
-			row.Sha256 = ""
 			if manifestHex != "" {
 				row.ManifestSha256 = manifestHex
 			}

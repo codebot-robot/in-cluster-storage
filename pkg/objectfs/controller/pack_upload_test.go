@@ -641,7 +641,7 @@ func TestManifestAndGetBlob_CarryPackTime(t *testing.T) {
 		t.Fatalf("ReadFile err=%v code=%d outcomes=%v", err, readResponse.GetError(), spanOutcomes("test.readfile"))
 	}
 	writeCtx, writeSpan := scoped.StartSpan(ctx, "test.partialwrite")
-	writeResponse, err := server.WriteFile(writeCtx, &pb.WriteFileRequest{VolumeId: volumeID, Inode: ino, Offset: chunkSize, Data: []byte("patch"), WriteMode: pb.WriteMode_LAZY})
+	writeResponse, err := server.WriteFile(writeCtx, &pb.WriteFileRequest{VolumeId: volumeID, Inode: ino, Offset: chunkSize, Data: []byte("patch")})
 	scoped.EndSpan(writeSpan, &err)
 	if err != nil || writeResponse.GetError() != 0 || !slices.Equal(spanOutcomes("test.partialwrite"), []string{"range"}) {
 		t.Fatalf("partial WriteFile err=%v code=%d outcomes=%v", err, writeResponse.GetError(), spanOutcomes("test.partialwrite"))

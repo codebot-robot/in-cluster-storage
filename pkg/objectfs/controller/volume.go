@@ -1488,7 +1488,6 @@ var metadataStreamTypes = []metadataStreamType{
 	{message: &pb.Inode{}, keyFields: pb.InodePrimaryKey.FieldNumbers()},
 	{message: &pb.DirEntry{}, keyFields: pb.DirEntryPrimaryKey.FieldNumbers()},
 	{message: &pb.FileChunk{}, keyFields: pb.FileChunkPrimaryKey.FieldNumbers()},
-	{message: &pb.Content{}, keyFields: []int32{1}},
 	{message: &pb.VolumeStats{}, keyFields: []int32{1}},
 	{message: &pb.XAttr{}, keyFields: pb.XAttrPrimaryKey.FieldNumbers()},
 }
@@ -1631,12 +1630,8 @@ func (v *Volume) resolveChunkSourceLocked(ctx context.Context, tx *sds.Tx, node 
 		return nil, chunk, nil
 	}
 
-	if chunkIdx == 0 && (node.Row.GetSha256() != "" || node.Row.GetContentSha256() != "") && len(node.Chunks) == 0 {
-		sha := node.Row.GetSha256()
-		if sha == "" {
-			sha = node.Row.GetContentSha256()
-		}
-		return nil, CachedChunk{Sha256: sha}, nil
+	if chunkIdx == 0 && node.Row.GetContentSha256() != "" && len(node.Chunks) == 0 {
+		return nil, CachedChunk{Sha256: node.Row.GetContentSha256()}, nil
 	}
 
 	if node.Data != nil && node.Row.GetChunkSize() > 0 {
@@ -1742,12 +1737,8 @@ func (v *Volume) resolveChunkRowLocked(ctx context.Context, tx *sds.Tx, inodeRow
 		}
 	}
 
-	if chunkIndex == 0 && (inodeRow.GetSha256() != "" || inodeRow.GetContentSha256() != "") {
-		sha := inodeRow.GetSha256()
-		if sha == "" {
-			sha = inodeRow.GetContentSha256()
-		}
-		return nil, CachedChunk{Sha256: sha}, nil
+	if chunkIndex == 0 && inodeRow.GetContentSha256() != "" {
+		return nil, CachedChunk{Sha256: inodeRow.GetContentSha256()}, nil
 	}
 
 	return nil, CachedChunk{}, nil
@@ -3583,7 +3574,6 @@ func (v *Volume) createFileAttempt(ctx context.Context, request *pb.CreateFileRe
 			row.Ctime = timestamppb.New(now)
 			row.ChunkSize = effectiveChunkSize
 			row.ContentSha256 = hashStr
-			row.Sha256 = ""
 			if len(dataCopy) <= int(v.maxInlineLen) {
 				row.ManifestSha256 = ""
 			}
@@ -4261,28 +4251,6 @@ func (v *Volume) ReadFile(ctx context.Context, inodeID uint64, offset, length in
 		return res, total, "", nil
 	}
 
-	// Lazy load data from blob store if not currently in memory
-	if node.Data == nil && node.Row.GetSize() > 0 {
-		sha := node.Row.GetSha256()
-		if sha != "" {
-			blobStore := v.blobStore
-			ino := node.Row.GetIno()
-			v.mu.Unlock()
-			stream, err := blobStore.GetBlob(ctx, sha)
-			if err != nil {
-				return nil, 0, "", fmt.Errorf("read inode %d blob %s: %w", ino, sha, err)
-			}
-			v.mu.Lock()
-			if node.Data == nil {
-				node.Data = stream
-			} else {
-				if cErr := stream.Close(); cErr != nil {
-					klog.V(4).Infof("failed to close redundant stream: %v", cErr)
-				}
-			}
-		}
-	}
-
 	if node.Data == nil {
 		v.mu.Unlock()
 		return make([]byte, readLen), total, "", nil
@@ -4352,11 +4320,7 @@ func (v *Volume) GetManifest(ctx context.Context, inodeID uint64) (*pb.GetManife
 				chunkSHAs[i] = chunk.Sha256
 				chunkPackTimes[i] = chunk.PackTimeUnixNano
 			} else if i == 0 && numChunks == 1 && len(node.Chunks) == 0 {
-				sha := node.Row.GetSha256()
-				if sha == "" {
-					sha = node.Row.GetContentSha256()
-				}
-				chunkSHAs[0] = sha
+				chunkSHAs[0] = node.Row.GetContentSha256()
 			}
 		}
 	}
@@ -5214,7 +5178,6 @@ func (v *Volume) truncateFileAttempt(ctx context.Context, inodeID uint64, size i
 				row.Size = 0
 				row.ManifestSha256 = ""
 				row.ContentSha256 = ""
-				row.Sha256 = ""
 			})
 			node.Chunks = nil
 			node.DirtyChunks = nil
@@ -5255,7 +5218,6 @@ func (v *Volume) truncateFileAttempt(ctx context.Context, inodeID uint64, size i
 				row.Ctime = timestamppb.New(now)
 				row.Size = size
 				row.ContentSha256 = ""
-				row.Sha256 = ""
 			})
 
 			for i := range oldChunks {
@@ -5333,7 +5295,6 @@ func (v *Volume) truncateFileAttempt(ctx context.Context, inodeID uint64, size i
 				row.ChunkSize = uint32(cs)
 				row.Size = size
 				row.ContentSha256 = ""
-				row.Sha256 = ""
 			})
 		}
 
@@ -5463,7 +5424,6 @@ func (v *Volume) punchHoleAttempt(ctx context.Context, inodeID uint64, offset, l
 					row.Ctime = timestamppb.New(now)
 					row.Size = newSize
 					row.ContentSha256 = fmt.Sprintf("%x", sha256.Sum256(node.InlineData))
-					row.Sha256 = ""
 					row.ManifestSha256 = ""
 				})
 				if _, err := tx.Insert(ctx, &pb.FileChunk{
@@ -5508,7 +5468,6 @@ func (v *Volume) punchHoleAttempt(ctx context.Context, inodeID uint64, offset, l
 					row.ChunkSize = uint32(cs)
 					row.Size = newSize
 					row.ContentSha256 = ""
-					row.Sha256 = ""
 					row.ManifestSha256 = ""
 				})
 				if _, err := tx.Insert(ctx, &pb.FileChunk{
@@ -5609,7 +5568,6 @@ func (v *Volume) punchHoleAttempt(ctx context.Context, inodeID uint64, offset, l
 				row.ChunkSize = uint32(cs)
 				row.Size = newSize
 				row.ContentSha256 = ""
-				row.Sha256 = ""
 				row.ManifestSha256 = ""
 			})
 		} else {
@@ -5619,7 +5577,6 @@ func (v *Volume) punchHoleAttempt(ctx context.Context, inodeID uint64, offset, l
 				row.ChunkSize = uint32(cs)
 				row.Size = newSize
 				row.ContentSha256 = ""
-				row.Sha256 = ""
 				row.ManifestSha256 = ""
 			})
 		}

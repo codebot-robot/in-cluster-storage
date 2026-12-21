@@ -57,11 +57,10 @@ func TestControllerStagedBytesAccounting(t *testing.T) {
 	// Volume 1 stages 50 KiB.
 	data50K := make([]byte, 50*1024)
 	writeResponse1, err := server.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId:  volume1ID,
-		Inode:     inode1,
-		Offset:    0,
-		Data:      data50K,
-		WriteMode: pb.WriteMode_LAZY,
+		VolumeId: volume1ID,
+		Inode:    inode1,
+		Offset:   0,
+		Data:     data50K,
 	})
 	if err != nil || writeResponse1.GetError() != 0 {
 		t.Fatalf("WriteFile volume 1 failed: %v", err)
@@ -80,11 +79,10 @@ func TestControllerStagedBytesAccounting(t *testing.T) {
 	// Volume 2 stages 30 KiB (total 80 KiB across volumes).
 	data30K := make([]byte, 30*1024)
 	writeResponse2, err := server.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId:  volume2ID,
-		Inode:     inode2,
-		Offset:    0,
-		Data:      data30K,
-		WriteMode: pb.WriteMode_LAZY,
+		VolumeId: volume2ID,
+		Inode:    inode2,
+		Offset:   0,
+		Data:     data30K,
 	})
 	if err != nil || writeResponse2.GetError() != 0 {
 		t.Fatalf("WriteFile volume 2 failed: %v", err)
@@ -120,11 +118,10 @@ func TestControllerStagedBytesAccounting(t *testing.T) {
 
 	data20K := make([]byte, 20*1024)
 	writeResponse3, err := server.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId:  volume1ID,
-		Inode:     inode3,
-		Offset:    0,
-		Data:      data20K,
-		WriteMode: pb.WriteMode_LAZY,
+		VolumeId: volume1ID,
+		Inode:    inode3,
+		Offset:   0,
+		Data:     data20K,
 	})
 	if err != nil || writeResponse3.GetError() != 0 {
 		t.Fatalf("WriteFile volume 1 second file failed: %v", err)
@@ -226,11 +223,10 @@ func TestControllerStagedBytesAccounting_CloseVolumeWithInFlightSync(t *testing.
 	// Two chunks ensure appendSyncRecords does not attempt inline read from deleted staging packs.
 	data1Part1 := make([]byte, 128)
 	writeResp1a, err := server.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId:  volume1ID,
-		Inode:     inode1,
-		Offset:    0,
-		Data:      data1Part1,
-		WriteMode: pb.WriteMode_LAZY,
+		VolumeId: volume1ID,
+		Inode:    inode1,
+		Offset:   0,
+		Data:     data1Part1,
 	})
 	if err != nil || writeResp1a.GetError() != 0 {
 		t.Fatalf("WriteFile vol1 chunk 0 failed: %v", err)
@@ -238,11 +234,10 @@ func TestControllerStagedBytesAccounting_CloseVolumeWithInFlightSync(t *testing.
 
 	data1Part2 := make([]byte, 128)
 	writeResp1b, err := server.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId:  volume1ID,
-		Inode:     inode1,
-		Offset:    64 * 1024,
-		Data:      data1Part2,
-		WriteMode: pb.WriteMode_LAZY,
+		VolumeId: volume1ID,
+		Inode:    inode1,
+		Offset:   64 * 1024,
+		Data:     data1Part2,
 	})
 	if err != nil || writeResp1b.GetError() != 0 {
 		t.Fatalf("WriteFile vol1 chunk 1 failed: %v", err)
@@ -250,11 +245,10 @@ func TestControllerStagedBytesAccounting_CloseVolumeWithInFlightSync(t *testing.
 
 	data2 := make([]byte, 8*1024)
 	writeResp2, err := server.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId:  volume2ID,
-		Inode:     inode2,
-		Offset:    0,
-		Data:      data2,
-		WriteMode: pb.WriteMode_LAZY,
+		VolumeId: volume2ID,
+		Inode:    inode2,
+		Offset:   0,
+		Data:     data2,
 	})
 	if err != nil || writeResp2.GetError() != 0 {
 		t.Fatalf("WriteFile vol2 failed: %v", err)

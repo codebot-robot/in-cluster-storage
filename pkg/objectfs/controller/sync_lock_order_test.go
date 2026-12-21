@@ -115,11 +115,10 @@ func TestSyncAndCloseFsyncLockOrder(t *testing.T) {
 		for i := 0; i < rounds && ctx.Err() == nil; i++ {
 			payload[0] = byte(i)
 			writeResponse, err := server.WriteFile(ctx, &pb.WriteFileRequest{
-				VolumeId:  primaryVolumeID,
-				Inode:     inlineInode,
-				Offset:    0,
-				Data:      payload,
-				WriteMode: pb.WriteMode_LAZY,
+				VolumeId: primaryVolumeID,
+				Inode:    inlineInode,
+				Offset:   0,
+				Data:     payload,
 			})
 			if err != nil || writeResponse.GetError() != 0 {
 				workerErrors <- fmt.Errorf("WriteFile round %d failed: err=%v code=%d", i, err, writeResponse.GetError())
@@ -178,11 +177,10 @@ func TestSyncAndCloseFsyncLockOrder(t *testing.T) {
 			}
 			openPayload[0] = byte(iteration)
 			writeResponse, err := server.WriteFile(ctx, &pb.WriteFileRequest{
-				VolumeId:  primaryVolumeID,
-				Inode:     openInode,
-				Offset:    0,
-				Data:      openPayload,
-				WriteMode: pb.WriteMode_LAZY,
+				VolumeId: primaryVolumeID,
+				Inode:    openInode,
+				Offset:   0,
+				Data:     openPayload,
 			})
 			if err != nil || writeResponse.GetError() != 0 {
 				if ctx.Err() == nil {

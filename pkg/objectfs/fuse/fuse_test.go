@@ -4041,11 +4041,10 @@ func testPushDirtyChunksToStagingDrainAndRetryOnInitialENOSPC(t *testing.T, gate
 	// 1. Stage 64 KiB on File A directly via client.WriteFile without fsyncing,
 	// filling the controller's 64 KiB staging cap completely.
 	wResp, err := client.WriteFile(t.Context(), &pb.WriteFileRequest{
-		VolumeId:  volumeID,
-		Inode:     fileA,
-		Offset:    0,
-		Data:      make([]byte, 64*1024),
-		WriteMode: pb.WriteMode_LAZY,
+		VolumeId: volumeID,
+		Inode:    fileA,
+		Offset:   0,
+		Data:     make([]byte, 64*1024),
 	})
 	if err != nil || wResp.GetError() != 0 {
 		t.Fatalf("WriteFile A failed: %v, errCode=%d", err, wResp.GetError())
@@ -4548,11 +4547,10 @@ func TestTwoClientsCrossNodeWriteVisibleViaWatcher(t *testing.T) {
 	// Client B (simulating another node) writes and fsyncs version 2 directly to controller
 	dataV2 := []byte("version-2-updated-content-from-client-B")
 	wResp, err := clientB.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId:  volumeID,
-		Inode:     inode,
-		Offset:    0,
-		Data:      dataV2,
-		WriteMode: pb.WriteMode_FSYNC,
+		VolumeId: volumeID,
+		Inode:    inode,
+		Offset:   0,
+		Data:     dataV2,
 	})
 	if err != nil || wResp.GetError() != 0 {
 		t.Fatalf("Client B WriteFile failed: %v, code=%d", err, wResp.GetError())
@@ -5075,11 +5073,10 @@ func TestFUSEFallocateStaleCacheAndConcurrentGrow(t *testing.T) {
 	// 3. Another client stages an unsynced write growing the file to 700 bytes on the controller.
 	dataC := bytes.Repeat([]byte("C"), 200)
 	writeResponse, err := client.WriteFile(t.Context(), &pb.WriteFileRequest{
-		VolumeId:  volumeID,
-		Inode:     fileID,
-		Offset:    500,
-		Data:      dataC,
-		WriteMode: pb.WriteMode_FSYNC,
+		VolumeId: volumeID,
+		Inode:    fileID,
+		Offset:   500,
+		Data:     dataC,
 	})
 	if err != nil || writeResponse.GetError() != 0 {
 		t.Fatalf("staged WriteFile failed: err=%v errno=%d", err, writeResponse.GetError())
@@ -7968,11 +7965,10 @@ func TestWriteAcrossTwoChunksPreservesBase(t *testing.T) {
 			interleave: func(t *testing.T, baseClient pb.ObjectFSControllerClient, volumeID string, _ *ObjectFS, cache *NodeCache, fileA, _ uint64, expected []byte) {
 				remoteUpdate := bytes.Repeat([]byte{0x5a}, 4096)
 				writeResponse, err := baseClient.WriteFile(t.Context(), &pb.WriteFileRequest{
-					VolumeId:  volumeID,
-					Inode:     fileA,
-					Offset:    0,
-					Data:      remoteUpdate,
-					WriteMode: pb.WriteMode_FSYNC,
+					VolumeId: volumeID,
+					Inode:    fileA,
+					Offset:   0,
+					Data:     remoteUpdate,
 				})
 				if err != nil || writeResponse.GetError() != 0 {
 					t.Errorf("remote WriteFile failed: err=%v errno=%d", err, writeResponse.GetError())

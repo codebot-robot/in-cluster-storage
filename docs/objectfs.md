@@ -223,7 +223,7 @@ Every filesystem operation that mutates state—such as `mkdir`, `create`, `writ
 To provide bounded memory consumption, fast indexing, and ACID transaction safety when serving millions of files and directories, ObjectFS uses an embedded metadata store configured via the controller's `--metadata-index` flag (accepts `sqlite` and `table`, defaulting to `sqlite`; `memory` is test-only and rejected by the flag) with an asynchronous write-behind applier and an in-memory LRU read cache:
 
 1. **Relational Schema Architecture (Inodes, DirEntries & FileChunks):**
-   - **`objectfs.v1alpha1.Inode`:** Stores inode metadata (`ino`, `mode`, `size`, `mtime`, `atime`, `ctime`, `uid`, `gid`, `is_dir`, `sha256`, `etag`, `content_sha256`, `chunk_size`, `manifest_sha256`).
+   - **`objectfs.v1alpha1.Inode`:** Stores inode metadata (`ino`, `mode`, `size`, `mtime`, `atime`, `ctime`, `uid`, `gid`, `is_dir`, `content_sha256`, `chunk_size`).
    - **`objectfs.v1alpha1.DirEntry`:** Stores directory hierarchy (`parent_ino`, `name`, `ino`, `is_dir`, `mode`), enabling sub-millisecond single-entry lookups (`WHERE parent_ino = ? AND name = ?`) and sorted range scans for directory listings (`WHERE parent_ino = ?`).
    - **`objectfs.v1alpha1.FileChunk`:** Stores content block mappings (`ino`, `index`, `sha256`, `inline_data`) for chunked files and inline data.
 
@@ -414,7 +414,7 @@ ObjectFS enforces network isolation, transport encryption, and role-based mutual
 
 ### 4. Trying It Locally
 
-`dev/tasks/fuse-start` runs the whole stack on one machine with no cloud credentials: it starts `objectfs-controller` against a `file://` object store in a temp directory and mounts a volume there with `objectfsctl mount`. On Linux it runs natively; on macOS it cross-compiles Linux binaries and runs them in a Docker container with `/dev/fuse`, opening a shell inside the container where the mount is visible. See the header of the script for the environment variables it accepts (volume ID, write mode, data directory, extra `objectfsctl mount` flags such as `--debug`).
+`dev/tasks/fuse-start` runs the whole stack on one machine with no cloud credentials: it starts `objectfs-controller` against a `file://` object store in a temp directory and mounts a volume there with `objectfsctl mount`. On Linux it runs natively; on macOS it cross-compiles Linux binaries and runs them in a Docker container with `/dev/fuse`, opening a shell inside the container where the mount is visible. See the header of the script for the environment variables it accepts (volume ID, data directory, extra `objectfsctl mount` flags such as `--debug`).
 
 ### 5. FUSE/Controller Model, Flush vs. Fsync & Durability
 
@@ -484,10 +484,6 @@ When `--wal-durability=witness` is used, metadata transactions are acknowledged 
 - The default deployment manifest (`k8s/wal.yaml`) configures a `PersistentVolumeClaim` via `volumeClaimTemplates` for `data-dir` (using the cluster's default `StorageClass`), ensuring the volume re-attaches across pod restarts and rescheduling.
 - If using `hostPath` storage for local development instead of PVCs, `wal-buffer` **must be node-pinned** (via `nodeSelector: kubernetes.io/hostname: <node>`). Otherwise, rescheduling the pod to a different node mounts an empty directory, regressing the local witness watermark to the last object-store flush and violating witness durability.
 
-##### Legacy `WriteMode` (`FSYNC` / `LAZY` / `EAGER`)
-
-The `WriteMode` enum in [`proto/objectfs.proto`](../proto/objectfs.proto) (`FSYNC`, `LAZY`, `EAGER`) and `WriteFileRequest.write_mode` are preserved only for wire compatibility and are ignored by both the FUSE driver (`pkg/objectfs/fuse`) and the controller (`pkg/objectfs/controller`). Use `blob-durability`, `metadata-durability`, `wal-durability`, and `consistency` to configure durability and visibility behavior.
-
 #### 5. Consistency Modes (`parameters: consistency`)
 
 ObjectFS provides two cross-node visibility modes configured per StorageClass via `parameters: consistency`:
@@ -548,7 +544,7 @@ The gRPC contract between `objectfs-node-daemon` and `objectfs-controller` is de
 | | `WatchVolume` | Server-streaming RPC pushing real-time filesystem change events to nodes. |
 | **Data Operations** | `CreateFile` | Creates a new regular file with optional initial content. |
 | | `ReadFile` | Reads byte slices or obtains direct download redirect URLs. |
-| | `WriteFile` | Writes byte slices at specified offsets (legacy `write_mode` field is ignored). |
+| | `WriteFile` | Writes byte slices at specified offsets. |
 | | `TruncateFile` | Resizes a file to a specified length. |
 | | `Fsync` | Enforces the durability barrier: commits pending writes and waits for configured WAL durability and object-store blob uploads (for `local` and `object-store` blob durability). |
 | **Blob & Snapshot APIs**| `ListBlobs` | Enumerates available content-addressable blob SHAs. |
@@ -566,8 +562,6 @@ The gRPC contract between `objectfs-node-daemon` and `objectfs-controller` is de
 ## Degraded Volumes & Recovery Runbook
 
 When a volume's underlying write-ahead log (WAL) stream encounters an unrecoverable local storage error (such as a read-only filesystem, out-of-space condition, or permission denial during stream divergence reconciliation), the stream marks itself as **degraded** (`DegradedError`) and stops replication.
-
-A volume whose catalogue object (`volumes/<id>/volumeinfo.json`) cannot be decoded is listed by `ListVolumes` with code `CATALOG_UNREADABLE` without affecting other volumes. Such a volume cannot be opened, deleted, or reconfigured until the object is corrected. The operational characteristics and recovery runbook below apply to `WAL_STREAM_DEGRADED` only (`RepairVolume` does not help). When a volume has both conditions, `ListVolumes` reports `CATALOG_UNREADABLE`.
 
 ### Operational Characteristics
 

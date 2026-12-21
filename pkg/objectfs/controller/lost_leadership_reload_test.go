@@ -479,11 +479,10 @@ func TestServer_Shutdown_DropsLostLeadershipVolumeAndDrainsHealthyVolume(t *test
 				t.Fatalf("controllerA CreateFile(/staged.txt) failed: err=%v code=%d", err, createdStaged.GetError())
 			}
 			writtenStaged, err := controllerA.WriteFile(ctx, &pb.WriteFileRequest{
-				VolumeId:  healthyVolumeID,
-				Inode:     createdStaged.GetAttr().GetInode().GetIno(),
-				Offset:    0,
-				Data:      stagedPayload,
-				WriteMode: pb.WriteMode_FSYNC,
+				VolumeId: healthyVolumeID,
+				Inode:    createdStaged.GetAttr().GetInode().GetIno(),
+				Offset:   0,
+				Data:     stagedPayload,
 			})
 			if err != nil || writtenStaged.GetError() != 0 {
 				t.Fatalf("controllerA WriteFile(/staged.txt) failed: err=%v code=%d", err, writtenStaged.GetError())
