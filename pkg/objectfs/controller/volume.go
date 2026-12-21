@@ -299,6 +299,7 @@ type Volume struct {
 	openInodes map[uint64]int
 
 	acceptUnversioned bool
+	trimWALHistory    bool
 }
 
 // VolumeOption configures a Volume instance.
@@ -559,6 +560,14 @@ func WithLocalStorageDir(dir string) VolumeOption {
 	}
 }
 
+// WithTrimWALHistory configures whether covered sealed WAL stream files are
+// trimmed after durable volume snapshots. Defaults to true.
+func WithTrimWALHistory(enabled bool) VolumeOption {
+	return func(v *Volume) {
+		v.trimWALHistory = enabled
+	}
+}
+
 // WithMaxBufferFiles is deprecated and kept for backwards compatibility.
 func WithMaxBufferFiles(count int) VolumeOption {
 	return func(v *Volume) {}
@@ -668,6 +677,7 @@ func NewVolume(volumeID string, backend ObjectStorageBackend, broadcaster *Event
 		openInodes:      make(map[uint64]int),
 		packs:           make(map[uint64]*packInfo),
 		uploadSemaphore: make(chan struct{}, 2),
+		trimWALHistory:  true,
 	}
 	uploadContext, cancelUpload := context.WithCancel(context.Background())
 	v.uploadContext = uploadContext
@@ -6298,7 +6308,26 @@ func (v *Volume) ResolvePath(ctx context.Context, p string) (uint64, error) {
 	return inodeID, err
 }
 
-func (v *Volume) flushToBackendLocked(ctx context.Context) error {
+func (v *Volume) trimStreamHistory(ctx context.Context, snapshotPosition uint64) {
+	if !v.trimWALHistory || snapshotPosition == 0 {
+		return
+	}
+	v.mu.RLock()
+	stream := v.stream
+	v.mu.RUnlock()
+	if stream == nil {
+		return
+	}
+	if err := stream.TrimHistory(ctx, snapshotPosition, snapshotPosition); err != nil {
+		scoped.Log(ctx).Error(err, "failed to trim volume WAL stream history",
+			"volume", v.volumeID,
+			"stream", v.streamID,
+			"snapshotPosition", snapshotPosition,
+		)
+	}
+}
+
+func (v *Volume) flushToBackendLocked(ctx context.Context) (uint64, error) {
 	if v.stream.ReplicationLevel() == walclient.Permanent {
 		flushCtx := ctx
 		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
@@ -6311,21 +6340,22 @@ func (v *Volume) flushToBackendLocked(ctx context.Context) error {
 			defer cancel()
 		}
 		if err := v.stream.Flush(flushCtx); err != nil {
-			return fmt.Errorf("failed to flush WAL stream: %w", err)
+			return 0, fmt.Errorf("failed to flush WAL stream: %w", err)
 		}
 	}
 
 	if v.effective.blobDurability == pb.BlobDurability_BLOB_DURABILITY_NONE {
-		return nil
+		return 0, nil
 	}
 
+	var snapshotPosition uint64
 	if snap, ok := v.metadataView.Index().(sds.Snapshotter); ok {
 		if err := v.flushOverlayLocked(ctx); err != nil {
-			return err
+			return 0, err
 		}
 		snapKey, actualPos, err := snap.PublishSnapshot(ctx, v.backend)
 		if err != nil {
-			return fmt.Errorf("failed to publish index snapshot: %w", err)
+			return 0, fmt.Errorf("failed to publish index snapshot: %w", err)
 		}
 		if v.metadataStream != nil && snapKey != "" {
 			ptr := &sdsv1.SnapshotPointer{
@@ -6336,13 +6366,14 @@ func (v *Volume) flushToBackendLocked(ctx context.Context) error {
 				CreatedAt: timestamppb.Now(),
 			}
 			if _, err := v.metadataStream.AppendSnapshotPointer(ctx, ptr); err != nil {
-				return fmt.Errorf("failed to append snapshot pointer: %w", err)
+				return 0, fmt.Errorf("failed to append snapshot pointer: %w", err)
 			}
 			v.snapshotPointers = append(v.snapshotPointers, ptr)
+			snapshotPosition = actualPos
 		}
 	}
 
-	return nil
+	return snapshotPosition, nil
 }
 
 func (v *Volume) FlushToBackend(ctx context.Context) error {
@@ -6360,13 +6391,18 @@ func (v *Volume) FlushToBackend(ctx context.Context) error {
 	}
 
 	v.snapshotMu.Lock()
-	defer v.snapshotMu.Unlock()
-
 	if err := v.lockForSnapshotPublishLocked(ctx, false); err != nil {
+		v.snapshotMu.Unlock()
 		return err
 	}
-	defer v.mu.Unlock()
-	return v.flushToBackendLocked(ctx)
+	snapshotPosition, err := v.flushToBackendLocked(ctx)
+	v.mu.Unlock()
+	v.snapshotMu.Unlock()
+	if err != nil {
+		return err
+	}
+	v.trimStreamHistory(ctx, snapshotPosition)
+	return nil
 }
 
 // ApplySDSChangeLocked applies a single committed SDS change to the metadata index.
@@ -7265,7 +7301,7 @@ func (v *Volume) LoadFromBackend(ctx context.Context) error {
 // CreateSnapshot creates and returns a new index snapshot of the current volume state,
 // waiting until the appended SnapshotPointer record reaches the volume's durability level.
 func (v *Volume) CreateSnapshot(ctx context.Context, name string) (string, error) {
-	snapshotName, sequence, err := v.writeSnapshotPointer(ctx, name)
+	snapshotName, snapshotPosition, sequence, err := v.writeSnapshotPointer(ctx, name)
 	if err != nil {
 		return "", err
 	}
@@ -7275,6 +7311,7 @@ func (v *Volume) CreateSnapshot(ctx context.Context, name string) (string, error
 	if err := v.waitForSequence(ctx, sequence); err != nil {
 		return "", fmt.Errorf("failed to wait for snapshot pointer durability: %w", err)
 	}
+	v.trimStreamHistory(ctx, snapshotPosition)
 	return snapshotName, nil
 }
 
@@ -7344,45 +7381,45 @@ func (v *Volume) lockForSnapshotPublishLocked(ctx context.Context, uploadLocalOn
 
 // writeSnapshotPointer publishes a snapshot to backend and records its pointer under locks.
 // Takes snapshotMu and v.mu.
-func (v *Volume) writeSnapshotPointer(ctx context.Context, name string) (string, uint64, error) {
+func (v *Volume) writeSnapshotPointer(ctx context.Context, name string) (string, uint64, uint64, error) {
 	if name != "" && !isValidSnapshotName(name) {
-		return "", 0, fmt.Errorf("%w: %q (must match [A-Za-z0-9._-] and not be '.' or '..')", ErrInvalidSnapshotName, name)
+		return "", 0, 0, fmt.Errorf("%w: %q (must match [A-Za-z0-9._-] and not be '.' or '..')", ErrInvalidSnapshotName, name)
 	}
 
 	if err := v.Fsync(ctx, v.rootInodeID); err != nil {
-		return "", 0, fmt.Errorf("failed to sync volume before snapshot: %w", err)
+		return "", 0, 0, fmt.Errorf("failed to sync volume before snapshot: %w", err)
 	}
 
 	v.snapshotMu.Lock()
 	defer v.snapshotMu.Unlock()
 
 	if err := v.lockForSnapshotPublishLocked(ctx, true); err != nil {
-		return "", 0, err
+		return "", 0, 0, err
 	}
 	defer v.mu.Unlock()
 
 	snap, ok := v.metadataView.Index().(sds.Snapshotter)
 	if !ok {
-		return "", 0, fmt.Errorf("volume metadata index does not support snapshots")
+		return "", 0, 0, fmt.Errorf("volume metadata index does not support snapshots")
 	}
 
 	if name != "" {
 		existing, err := v.getSnapshotCatalogEntryLocked(ctx, name)
 		if err != nil && !errors.Is(err, objectstore.ErrNotFound) {
-			return "", 0, err
+			return "", 0, 0, err
 		}
 		if existing != nil {
-			return "", 0, fmt.Errorf("%w: %q", ErrSnapshotAlreadyExists, name)
+			return "", 0, 0, fmt.Errorf("%w: %q", ErrSnapshotAlreadyExists, name)
 		}
 	}
 
 	if err := v.flushOverlayLocked(ctx); err != nil {
-		return "", 0, fmt.Errorf("failed to flush overlay before snapshot: %w", err)
+		return "", 0, 0, fmt.Errorf("failed to flush overlay before snapshot: %w", err)
 	}
 
 	snapKey, actualPos, err := snap.PublishSnapshot(ctx, v.backend)
 	if err != nil {
-		return "", 0, fmt.Errorf("failed to publish index snapshot: %w", err)
+		return "", 0, 0, fmt.Errorf("failed to publish index snapshot: %w", err)
 	}
 
 	snapshotName := name
@@ -7399,21 +7436,23 @@ func (v *Volume) writeSnapshotPointer(ctx context.Context, name string) (string,
 	}
 
 	var sequence uint64
+	var snapshotPosition uint64
 	if v.metadataStream != nil && snapKey != "" {
 		appendedSequence, err := v.metadataStream.AppendSnapshotPointer(ctx, ptr)
 		if err != nil {
-			return "", 0, fmt.Errorf("failed to append snapshot pointer: %w", err)
+			return "", 0, 0, fmt.Errorf("failed to append snapshot pointer: %w", err)
 		}
 		sequence = appendedSequence
+		snapshotPosition = actualPos
 	}
 	if name != "" && snapKey != "" {
 		if err := v.putSnapshotCatalogEntryLocked(ctx, ptr); err != nil {
-			return "", 0, err
+			return "", 0, 0, err
 		}
 	}
 	v.snapshotPointers = append(v.snapshotPointers, ptr)
 
-	return snapshotName, sequence, nil
+	return snapshotName, snapshotPosition, sequence, nil
 }
 
 func (v *Volume) snapshotCatalogPrefixLocked() string {
@@ -7769,6 +7808,7 @@ func (v *Volume) RestoreSnapshot(ctx context.Context, snapshotName string) (*pb.
 	if err := v.waitForSequence(ctx, restoreSequence); err != nil {
 		return nil, fmt.Errorf("failed to wait for restore record durability: %w", err)
 	}
+	v.trimStreamHistory(ctx, snapshotInfo.GetPosition())
 	return snapshotInfo, nil
 }
 

@@ -181,6 +181,8 @@ type serverWAL struct {
 	err error
 	// defaultDurability is the default sync durability level requested for volume WAL streams.
 	defaultDurability walclient.Level
+	// trimHistory controls whether covered sealed WAL stream files are trimmed after durable snapshots.
+	trimHistory bool
 	// streamFactory overrides stream creation with a custom factory function (useful for testing).
 	streamFactory func(volumeID string) (walclient.Stream, error)
 }
@@ -519,6 +521,14 @@ func WithServerAcceptUnversioned(accept bool) ServerOption {
 	}
 }
 
+// WithServerTrimWALHistory configures whether covered sealed WAL stream files are
+// trimmed after durable volume and meta snapshots. Defaults to true.
+func WithServerTrimWALHistory(enabled bool) ServerOption {
+	return func(s *Server) {
+		s.wal.trimHistory = enabled
+	}
+}
+
 // WithServerBlobDurability configures the default blob durability level for volumes on this server.
 func WithServerBlobDurability(durability pb.BlobDurability) ServerOption {
 	return func(s *Server) {
@@ -575,6 +585,7 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) (*Server, err
 		compactDeleteGracePeriod: DefaultCompactDeleteGracePeriod,
 		wal: serverWAL{
 			defaultDurability: walclient.Local,
+			trimHistory:       true,
 		},
 		metadata: serverMetadataConfig{
 			defaultDurability: pb.MetadataDurability_OPERATION,
@@ -742,6 +753,7 @@ func (s *Server) createVolumeInstanceLocked(ctx context.Context, volumeID string
 	if s.acceptUnversioned {
 		volumeOptions = append(volumeOptions, WithAcceptUnversioned(true))
 	}
+	volumeOptions = append(volumeOptions, WithTrimWALHistory(s.wal.trimHistory))
 	volumeOptions = append(volumeOptions, WithBlobStore(s.blobStore), WithServer(s))
 
 	return NewVolume(volumeID, s.backend, s.broadcaster, volumeOptions...)

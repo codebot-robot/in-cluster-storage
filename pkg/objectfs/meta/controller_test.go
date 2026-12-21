@@ -16,15 +16,18 @@ package meta
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	walpb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/inmemorystorage"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
@@ -1053,4 +1056,132 @@ func TestSnapshotAndRestoreReplaysOnlyPostSnapshotRecords(t *testing.T) {
 		t.Fatalf("Snapshot(2) = (%q, %d, %v), want position > %d", location2, snapshotPosition2, err, snapshotPosition1)
 	}
 	assertNoOp("second Snapshot(2)", controller2)
+}
+
+type failingTrimStream struct {
+	walclient.Stream
+	trimCalls int
+	trimErr   error
+}
+
+func (s *failingTrimStream) TrimHistory(ctx context.Context, trimSeq, snapshotSeq uint64) error {
+	s.trimCalls++
+	return s.trimErr
+}
+
+func listSealedStreamKeys(t *testing.T, ctx context.Context, backend objectstore.Backend, streamID uuid.UUID) []string {
+	t.Helper()
+	prefix := fmt.Sprintf("streams/%s/", streamID.String())
+	var keys []string
+	for entry, err := range backend.ListObjects(ctx, "", prefix) {
+		if err != nil {
+			t.Fatalf("ListObjects(%s) failed: %v", prefix, err)
+		}
+		if strings.HasSuffix(entry.Key, ".wal") {
+			keys = append(keys, entry.Key)
+		}
+	}
+	return keys
+}
+
+func TestSnapshotTrimsCoveredWALHistory(t *testing.T) {
+	ctx := t.Context()
+	backend := inmemorystorage.New()
+	serverTest1, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
+
+	// Default behavior: Snapshot trims older covered sealed per-stream files while
+	// retaining the newest uploaded sealed file as the durable watermark anchor.
+	stream1 := openMetaStream(ctx, t, serverTest1, serverTest1.Client)
+	controller1, err := New(ctx, Config{Stream: stream1, Backend: backend})
+	if err != nil {
+		t.Fatalf("meta.New(1) failed: %v", err)
+	}
+	if _, err := controller1.CreateVolume(ctx, &pb.CreateVolumeRequest{VolumeId: "vol-a"}); err != nil {
+		t.Fatalf("CreateVolume(vol-a) failed: %v", err)
+	}
+	if err := serverTest1.Server.SealStream(ctx, MetaStreamID); err != nil {
+		t.Fatalf("SealStream(1) failed: %v", err)
+	}
+	if _, err := controller1.CreateVolume(ctx, &pb.CreateVolumeRequest{VolumeId: "vol-b"}); err != nil {
+		t.Fatalf("CreateVolume(vol-b) failed: %v", err)
+	}
+	if err := serverTest1.Server.SealStream(ctx, MetaStreamID); err != nil {
+		t.Fatalf("SealStream(2) failed: %v", err)
+	}
+	sealedBefore := listSealedStreamKeys(t, ctx, backend, MetaStreamID)
+	slices.Sort(sealedBefore)
+	if len(sealedBefore) != 2 {
+		t.Fatalf("sealed stream files before snapshot = %v, want 2", sealedBefore)
+	}
+
+	if location, position, err := controller1.Snapshot(ctx); err != nil || location == "" || position == 0 {
+		t.Fatalf("Snapshot(1) = (%q, %d, %v), want non-empty location and position > 0", location, position, err)
+	}
+	sealedAfter := listSealedStreamKeys(t, ctx, backend, MetaStreamID)
+	if len(sealedAfter) != 1 || sealedAfter[0] != sealedBefore[1] {
+		t.Fatalf("sealed stream files after snapshot = %v, want newest anchor [%s]", sealedAfter, sealedBefore[1])
+	}
+	if err := stream1.Close(); err != nil {
+		t.Fatalf("stream1.Close failed: %v", err)
+	}
+
+	// Start a fresh wal-buffer on an empty local disk immediately after trimming
+	// (with only the retained newest sealed file in object storage) and verify
+	// witnessHead stays non-zero so meta.New restores the published snapshot.
+	serverTest2, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
+
+	// DisableWALHistoryTrim preserves older sealed files after Snapshot.
+	stream2 := openMetaStream(ctx, t, serverTest2, serverTest2.Client)
+	controller2, err := New(ctx, Config{Stream: stream2, Backend: backend, DisableWALHistoryTrim: true})
+	if err != nil {
+		t.Fatalf("meta.New(2) failed: %v", err)
+	}
+	for _, volumeID := range []string{"vol-a", "vol-b"} {
+		if _, err := controller2.GetVolume(ctx, &pb.GetVolumeRequest{VolumeId: volumeID}); err != nil {
+			t.Fatalf("GetVolume(%s) after trim+wal-buffer restart failed: %v", volumeID, err)
+		}
+	}
+	if _, err := controller2.CreateVolume(ctx, &pb.CreateVolumeRequest{VolumeId: "vol-d"}); err != nil {
+		t.Fatalf("CreateVolume(vol-d) failed: %v", err)
+	}
+	if err := serverTest2.Server.SealStream(ctx, MetaStreamID); err != nil {
+		t.Fatalf("SealStream(4) failed: %v", err)
+	}
+	sealedBeforeDisabled := listSealedStreamKeys(t, ctx, backend, MetaStreamID)
+	if len(sealedBeforeDisabled) < 2 {
+		t.Fatalf("expected >=2 sealed files before disabled trim, got %v", sealedBeforeDisabled)
+	}
+	if location, _, err := controller2.Snapshot(ctx); err != nil || location == "" {
+		t.Fatalf("Snapshot(2) with trim disabled failed: location=%q err=%v", location, err)
+	}
+	if sealed := listSealedStreamKeys(t, ctx, backend, MetaStreamID); len(sealed) != len(sealedBeforeDisabled) {
+		t.Fatalf("expected all %d sealed stream files to remain when DisableWALHistoryTrim is true, got %v", len(sealedBeforeDisabled), sealed)
+	}
+	if err := stream2.Close(); err != nil {
+		t.Fatalf("stream2.Close failed: %v", err)
+	}
+
+	// Best-effort trim: a TrimHistory error does not fail Snapshot.
+	failingStream := &failingTrimStream{
+		Stream:  openMetaStream(ctx, t, serverTest2, serverTest2.Client),
+		trimErr: errors.New("injected trim failure"),
+	}
+	t.Cleanup(func() {
+		if closeErr := failingStream.Close(); closeErr != nil {
+			t.Logf("failingStream.Close error: %v", closeErr)
+		}
+	})
+	controller3, err := New(ctx, Config{Stream: failingStream, Backend: backend})
+	if err != nil {
+		t.Fatalf("meta.New(3) failed: %v", err)
+	}
+	if _, err := controller3.CreateVolume(ctx, &pb.CreateVolumeRequest{VolumeId: "vol-e"}); err != nil {
+		t.Fatalf("CreateVolume(vol-e) failed: %v", err)
+	}
+	if location, position, err := controller3.Snapshot(ctx); err != nil || location == "" || position == 0 {
+		t.Fatalf("Snapshot(3) should succeed despite trim error, got (%q, %d, %v)", location, position, err)
+	}
+	if failingStream.trimCalls != 1 {
+		t.Fatalf("expected 1 TrimHistory call, got %d", failingStream.trimCalls)
+	}
 }
