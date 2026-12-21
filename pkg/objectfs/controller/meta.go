@@ -24,6 +24,7 @@ import (
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/crypto/aead"
 	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/meta"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
@@ -37,6 +38,9 @@ const exclusiveLeaseName = meta.ExclusiveLeaseName
 
 func (s *Server) dropLostLeadershipMetaLocked(ctx context.Context) error {
 	log := scoped.Log(ctx)
+	if s.metaController != nil {
+		s.metaController.Close()
+	}
 	if err := s.metaStream.Close(); err != nil {
 		log.Error(err, "failed to close superseded meta WAL stream")
 	}
@@ -52,7 +56,7 @@ func (s *Server) dropLostLeadershipMetaLocked(ctx context.Context) error {
 	return nil
 }
 
-func (s *Server) openMetaStream(ctx context.Context) (walclient.Stream, error) {
+func (s *Server) openMetaStream(ctx context.Context, streamKey *[aead.KeySize]byte) (walclient.Stream, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, status.FromContextError(err).Err()
 	}
@@ -67,7 +71,11 @@ func (s *Server) openMetaStream(ctx context.Context) (walclient.Stream, error) {
 	}
 
 	metaDirectory := filepath.Join(s.wal.dir, "meta")
-	stream, err := walclient.Open(ctx, metaDirectory, meta.MetaStreamID, s.wal.target, s.walClientOptions()...)
+	options := s.walClientOptions()
+	if streamKey != nil {
+		options = append(options, walEncryptionOption(*streamKey))
+	}
+	stream, err := walclient.Open(ctx, metaDirectory, meta.MetaStreamID, s.wal.target, options...)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, status.FromContextError(ctx.Err()).Err()
@@ -96,7 +104,30 @@ func (s *Server) getMetaController(ctx context.Context) (*meta.Controller, error
 		}
 	}
 
-	stream, err := s.openMetaStream(ctx)
+	metaKey, encrypted, err := meta.LoadOrCreateMetaKey(ctx, s.backend, s.keyProvider)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, status.FromContextError(ctx.Err()).Err()
+		}
+		if errors.Is(err, objectstore.ErrUnavailable) {
+			return nil, fmt.Errorf("%w: %w", grpcutil.ResendStatus("object store unavailable", time.Second), err)
+		}
+		return nil, status.Errorf(codes.FailedPrecondition, "load meta encryption key: %v", err)
+	}
+	var metaKeyPointer *[aead.KeySize]byte
+	var metaStreamKeyPointer *[aead.KeySize]byte
+	if encrypted {
+		defer clear(metaKey[:])
+		metaStreamKey, deriveErr := deriveStreamKey(metaKey, meta.MetaStreamID)
+		if deriveErr != nil {
+			return nil, status.Errorf(codes.Internal, "derive meta stream key: %v", deriveErr)
+		}
+		defer clear(metaStreamKey[:])
+		metaKeyPointer = &metaKey
+		metaStreamKeyPointer = &metaStreamKey
+	}
+
+	stream, err := s.openMetaStream(ctx, metaStreamKeyPointer)
 	if err != nil {
 		return nil, err
 	}
@@ -108,6 +139,7 @@ func (s *Server) getMetaController(ctx context.Context) (*meta.Controller, error
 		Clock:                 s.clock,
 		DisableWALHistoryTrim: !s.wal.trimHistory,
 		KeyProvider:           s.keyProvider,
+		MetaKey:               metaKeyPointer,
 	})
 	if err != nil {
 		if closeErr := stream.Close(); closeErr != nil {
@@ -145,7 +177,11 @@ func (s *Server) closeMetaController() error {
 	defer s.metaMu.Unlock()
 
 	s.metaClosed = true
+	if s.metaController != nil {
+		s.metaController.Close()
+	}
 	if s.metaStream == nil {
+		s.metaController = nil
 		return nil
 	}
 	lostLeadership := s.metaController != nil && s.metaController.LostLeadership()

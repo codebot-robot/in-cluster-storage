@@ -17,7 +17,9 @@ limitations under the License.
 package main
 
 import (
+	"bytes"
 	"crypto/x509"
+	"encoding/base64"
 	"flag"
 	"io"
 	"math"
@@ -475,5 +477,62 @@ func TestCheckStagingDiskSpace(t *testing.T) {
 		options.LocalPackCacheTargetBytes = int64(1) << 60
 		_, err := startup(t.Context(), *options)
 		assertRefusal(t, err, "insufficient disk space", "--max-local-staging-bytes", "--local-pack-cache-target-bytes")
+	})
+}
+
+func TestStartupEncryptionKeyFile(t *testing.T) {
+	tempDirectory := t.TempDir()
+
+	baseOptions := func(keyFile string) Options {
+		options := *NewOptions()
+		options.Insecure = true
+		options.Port = 0
+		options.Backend = "memory://"
+		options.MetadataDir = filepath.Join(tempDirectory, "meta")
+		options.WALDir = filepath.Join(tempDirectory, "wal")
+		options.WALTarget = "127.0.0.1:1"
+		options.MaxLocalStagingBytes = 0
+		options.LocalPackCacheTargetBytes = 0
+		options.EncryptionKeyFile = keyFile
+		return options
+	}
+
+	t.Run("missing file fails fast", func(t *testing.T) {
+		if _, err := startup(t.Context(), baseOptions(filepath.Join(tempDirectory, "does-not-exist.json"))); err == nil || !strings.Contains(err.Error(), "--encryption-key-file") {
+			t.Fatalf("startup(missing key file) = %v, want --encryption-key-file error", err)
+		}
+	})
+
+	t.Run("invalid JSON fails fast", func(t *testing.T) {
+		badPath := filepath.Join(tempDirectory, "bad.json")
+		if err := os.WriteFile(badPath, []byte(`{"primary_key_id":"kek-1","keys":{"kek-1":"not-base64!!!"}}`), 0600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if _, err := startup(t.Context(), baseOptions(badPath)); err == nil || !strings.Contains(err.Error(), "--encryption-key-file") {
+			t.Fatalf("startup(invalid key file) = %v, want --encryption-key-file error", err)
+		}
+	})
+
+	t.Run("valid key file loads cleanly", func(t *testing.T) {
+		validPath := filepath.Join(tempDirectory, "valid.json")
+		encodedKey := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x42}, 32))
+		if err := os.WriteFile(validPath, []byte(`{"primary_key_id":"kek-1","keys":{"kek-1":"`+encodedKey+`"}}`), 0600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		result, err := startup(t.Context(), baseOptions(validPath))
+		if err != nil {
+			t.Fatalf("startup(valid key file): %v", err)
+		}
+		if err := result.server.Close(); err != nil {
+			t.Fatalf("server.Close: %v", err)
+		}
+		if result.listener != nil {
+			if err := result.listener.Close(); err != nil {
+				t.Fatalf("listener.Close: %v", err)
+			}
+		}
+		if result.tableCache != nil {
+			result.tableCache.Unref()
+		}
 	})
 }
