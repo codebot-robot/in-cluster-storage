@@ -53,13 +53,13 @@ type GeneratedSecret struct {
 
 // Config specifies the configuration for issuing per-directory SPIFFE X.509-SVID Secrets.
 type Config struct {
-	Namespace        string
-	TrustDomain      string
-	ServiceName      string
-	ControllerSecret string
-	NodeDaemonSecret string
-	AdminSecret      string
-	WALBufferSecret  string
+	Namespace          string
+	TrustDomain        string
+	ServiceName        string
+	ControllerSecret   string
+	NodeDaemonSecret   string
+	AdminSecret        string
+	StreamServerSecret string
 }
 
 // DefaultConfig returns Config populated from standard in-cluster environment variables and paths.
@@ -78,13 +78,13 @@ func DefaultConfig() Config {
 	}
 
 	return Config{
-		Namespace:        namespace,
-		TrustDomain:      DefaultTrustDomain,
-		ServiceName:      "objectfs-controller",
-		ControllerSecret: "objectfs-controller-server",
-		NodeDaemonSecret: "objectfs-node-daemon-client",
-		AdminSecret:      "objectfs-admin-client",
-		WALBufferSecret:  "wal-buffer-server",
+		Namespace:          namespace,
+		TrustDomain:        DefaultTrustDomain,
+		ServiceName:        "objectfs-controller",
+		ControllerSecret:   "objectfs-controller-server",
+		NodeDaemonSecret:   "objectfs-node-daemon-client",
+		AdminSecret:        "objectfs-admin-client",
+		StreamServerSecret: "streamserver-server",
 	}
 }
 
@@ -92,8 +92,8 @@ func normalizeConfig(config Config) Config {
 	if config.TrustDomain == "" {
 		config.TrustDomain = DefaultTrustDomain
 	}
-	if config.WALBufferSecret == "" {
-		config.WALBufferSecret = "wal-buffer-server"
+	if config.StreamServerSecret == "" {
+		config.StreamServerSecret = "streamserver-server"
 	}
 	return config
 }
@@ -176,7 +176,7 @@ func issueWorkloadSVID(
 
 // GenerateCertificates generates an in-memory self-signed CA (10-year validity, key never stored)
 // and creates SPIFFE X.509-SVID leaf certificates (1-year validity) for the controller, node daemon,
-// admin client, and WAL buffer workloads.
+// admin client, and streamserver workloads.
 // If previousCA is provided, the CA trust bundle (ca.crt) contains the current CA followed by
 // the previous CA (keeping two; dropping older); if previousCA is empty, ca.crt contains only
 // the current CA.
@@ -249,20 +249,20 @@ func GenerateCertificates(config Config, previousCA []byte) ([]GeneratedSecret, 
 			commonName:     "objectfs-admin",
 		},
 		{
-			secretName:     config.WALBufferSecret,
-			serviceAccount: "wal-buffer",
-			commonName:     "wal-buffer",
+			secretName:     config.StreamServerSecret,
+			serviceAccount: "streamserver",
+			commonName:     "streamserver",
 			dnsNames: []string{
-				"wal-buffer",
-				fmt.Sprintf("wal-buffer.%s", config.Namespace),
-				fmt.Sprintf("wal-buffer.%s.svc", config.Namespace),
-				fmt.Sprintf("wal-buffer.%s.svc.cluster.local", config.Namespace),
-				fmt.Sprintf("*.wal-buffer.%s.svc", config.Namespace),
-				fmt.Sprintf("*.wal-buffer.%s.svc.cluster.local", config.Namespace),
-				"wal-buffer-client",
-				fmt.Sprintf("wal-buffer-client.%s", config.Namespace),
-				fmt.Sprintf("wal-buffer-client.%s.svc", config.Namespace),
-				fmt.Sprintf("wal-buffer-client.%s.svc.cluster.local", config.Namespace),
+				"streamserver",
+				fmt.Sprintf("streamserver.%s", config.Namespace),
+				fmt.Sprintf("streamserver.%s.svc", config.Namespace),
+				fmt.Sprintf("streamserver.%s.svc.cluster.local", config.Namespace),
+				fmt.Sprintf("*.streamserver.%s.svc", config.Namespace),
+				fmt.Sprintf("*.streamserver.%s.svc.cluster.local", config.Namespace),
+				"streamserver-client",
+				fmt.Sprintf("streamserver-client.%s", config.Namespace),
+				fmt.Sprintf("streamserver-client.%s.svc", config.Namespace),
+				fmt.Sprintf("streamserver-client.%s.svc.cluster.local", config.Namespace),
 				"localhost",
 			},
 			ipAddresses: loopback,
@@ -316,7 +316,7 @@ func EnsureSecrets(ctx context.Context, client kubernetes.Interface, config Conf
 		config.ControllerSecret,
 		config.NodeDaemonSecret,
 		config.AdminSecret,
-		config.WALBufferSecret,
+		config.StreamServerSecret,
 	}
 
 	var previousCA []byte
