@@ -15,7 +15,6 @@
 package sds
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -23,9 +22,9 @@ import (
 	"iter"
 
 	"github.com/gke-labs/in-cluster-storage/pkg/crypto/aead"
-	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
+	"github.com/gke-labs/in-cluster-storage/pkg/tempfile"
 )
 
 // SnapshotKeyFunc resolves the 256-bit key used to encrypt or decrypt SDS snapshots.
@@ -61,23 +60,37 @@ func (b *encryptedSnapshotBackend) PutObject(ctx context.Context, volumeID, key 
 	if err := stream.Rewind(); err != nil {
 		return objectstore.ObjectVersion{}, fmt.Errorf("rewind snapshot stream %q: %w", key, err)
 	}
-	plaintext, err := io.ReadAll(stream)
-	if err != nil {
-		return objectstore.ObjectVersion{}, fmt.Errorf("read snapshot stream %q: %w", key, err)
-	}
 	encryptionKey, err := b.keyFunc()
 	if err != nil {
 		return objectstore.ObjectVersion{}, err
 	}
 	defer clear(encryptionKey[:])
 
+	tempFile, err := tempfile.Create("", "sds-encrypted-snapshot-*")
+	if err != nil {
+		return objectstore.ObjectVersion{}, fmt.Errorf("create encrypted snapshot temp file: %w", err)
+	}
+	defer tempFile.CloseAndLog(ctx)
+
 	objectKey := objectstore.StorageKey(volumeID, key)
-	ciphertext, err := aead.EncryptObject(encryptionKey, b.keyID, objectKey, plaintext)
+	encryptWriter, err := aead.NewEncryptWriter(tempFile, encryptionKey, b.keyID, objectKey, aead.DefaultChunkSize)
 	if err != nil {
 		return objectstore.ObjectVersion{}, fmt.Errorf("encrypt snapshot %q: %w", objectKey, err)
 	}
-	encryptedStream := blob.NewByteStreamFromBytes(ciphertext)
-	defer errutil.CloseAndLog(encryptedStream, "encrypted snapshot stream")
+	if _, err := io.Copy(encryptWriter, stream); err != nil {
+		return objectstore.ObjectVersion{}, fmt.Errorf("encrypt snapshot %q: %w", objectKey, err)
+	}
+	if err := encryptWriter.Close(); err != nil {
+		return objectstore.ObjectVersion{}, fmt.Errorf("finalize encrypted snapshot %q: %w", objectKey, err)
+	}
+	ciphertextSize, err := tempFile.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return objectstore.ObjectVersion{}, fmt.Errorf("measure encrypted snapshot %q: %w", objectKey, err)
+	}
+	if _, err := tempFile.Seek(0, io.SeekStart); err != nil {
+		return objectstore.ObjectVersion{}, fmt.Errorf("rewind encrypted snapshot %q: %w", objectKey, err)
+	}
+	encryptedStream := blob.NewByteStreamFromReadSeekCloser(tempFile, ciphertextSize)
 	return b.backend.PutObject(ctx, volumeID, key, encryptedStream)
 }
 
@@ -89,31 +102,56 @@ func (b *encryptedSnapshotBackend) GetObject(ctx context.Context, volumeID, key 
 	if b.keyFunc == nil {
 		return objectstore.ObjectVersion{}, errors.New("encrypted snapshot backend: nil key function")
 	}
-	var ciphertextBuffer bytes.Buffer
-	version, err := b.backend.GetObject(ctx, volumeID, key, 0, 0, &ciphertextBuffer)
-	if err != nil {
-		return objectstore.ObjectVersion{}, err
+
+	pipeReader, pipeWriter := io.Pipe()
+	getCtx, cancelGet := context.WithCancel(ctx)
+	defer cancelGet()
+
+	type getResult struct {
+		version objectstore.ObjectVersion
+		err     error
 	}
-	encryptionKey, err := b.keyFunc()
-	if err != nil {
-		return objectstore.ObjectVersion{}, err
-	}
-	defer clear(encryptionKey[:])
+	resultChannel := make(chan getResult, 1)
+	go func() {
+		version, getErr := b.backend.GetObject(getCtx, volumeID, key, 0, 0, pipeWriter)
+		closeErr := pipeWriter.CloseWithError(getErr)
+		resultChannel <- getResult{version: version, err: errors.Join(getErr, closeErr)}
+	}()
 
 	resolveKey := func(headerKeyID string) ([aead.KeySize]byte, error) {
 		if headerKeyID != b.keyID {
 			return [aead.KeySize]byte{}, fmt.Errorf("unexpected snapshot key id %q, want %q", headerKeyID, b.keyID)
 		}
-		return encryptionKey, nil
+		return b.keyFunc()
 	}
-	plaintext, err := aead.DecryptObject(resolveKey, objectKey, ciphertextBuffer.Bytes())
+
+	var decryptErr error
+	decryptReader, err := aead.NewDecryptReader(pipeReader, resolveKey, objectKey)
 	if err != nil {
-		return objectstore.ObjectVersion{}, fmt.Errorf("decrypt snapshot %q: %w", objectKey, err)
+		decryptErr = fmt.Errorf("decrypt snapshot %q: %w", objectKey, err)
+	} else if _, err := io.Copy(writer, decryptReader); err != nil {
+		decryptErr = fmt.Errorf("decrypt snapshot %q: %w", objectKey, err)
 	}
-	if _, err := writer.Write(plaintext); err != nil {
-		return objectstore.ObjectVersion{}, fmt.Errorf("write decrypted snapshot %q: %w", objectKey, err)
+
+	closeReaderErr := pipeReader.CloseWithError(decryptErr)
+	if decryptErr != nil {
+		cancelGet()
 	}
-	return version, nil
+	result := <-resultChannel
+
+	if decryptErr != nil {
+		if result.err != nil && errors.Is(decryptErr, result.err) {
+			return objectstore.ObjectVersion{}, result.err
+		}
+		return objectstore.ObjectVersion{}, errors.Join(decryptErr, closeReaderErr)
+	}
+	if result.err != nil {
+		return objectstore.ObjectVersion{}, result.err
+	}
+	if closeReaderErr != nil {
+		return objectstore.ObjectVersion{}, closeReaderErr
+	}
+	return result.version, nil
 }
 
 func (b *encryptedSnapshotBackend) DeleteObject(ctx context.Context, volumeID, key string) error {

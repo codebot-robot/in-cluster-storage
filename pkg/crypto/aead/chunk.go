@@ -295,6 +295,7 @@ func NewEncryptWriter(writer io.Writer, dek [KeySize]byte, keyID, objectKey stri
 	if err != nil {
 		return nil, err
 	}
+	defer clear(objectSecret[:])
 	aeadCipher, err := newAES256GCM(objectSecret)
 	if err != nil {
 		return nil, err
@@ -461,10 +462,12 @@ func deriveChunkCipher(resolveDEK func(keyID string) ([KeySize]byte, error), hea
 	if err != nil {
 		return nil, fmt.Errorf("resolve dek %q: %w", header.KeyID, err)
 	}
+	defer clear(dek[:])
 	objectSecret, err := DeriveKey(dek[:], header.Salt[:], chunkHKDFInfo)
 	if err != nil {
 		return nil, err
 	}
+	defer clear(objectSecret[:])
 	return newAES256GCM(objectSecret)
 }
 

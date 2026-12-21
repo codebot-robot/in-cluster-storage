@@ -16,7 +16,9 @@ package sds
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"io"
 	"testing"
 
 	"github.com/gke-labs/in-cluster-storage/pkg/crypto/aead"
@@ -24,6 +26,41 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/inmemorystorage"
 )
+
+type failingWriter struct {
+	failAfter int
+	written   int
+	err       error
+}
+
+func (w *failingWriter) Write(data []byte) (int, error) {
+	if w.written >= w.failAfter {
+		return 0, w.err
+	}
+	remaining := w.failAfter - w.written
+	if len(data) <= remaining {
+		w.written += len(data)
+		return len(data), nil
+	}
+	w.written += remaining
+	return remaining, w.err
+}
+
+type rewindCheckBackend struct {
+	objectstore.Backend
+	putRewindCount int
+}
+
+func (b *rewindCheckBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (objectstore.ObjectVersion, error) {
+	if _, err := io.Copy(io.Discard, stream); err != nil {
+		return objectstore.ObjectVersion{}, err
+	}
+	if err := stream.Rewind(); err != nil {
+		return objectstore.ObjectVersion{}, err
+	}
+	b.putRewindCount++
+	return b.Backend.PutObject(ctx, volumeID, key, stream)
+}
 
 func TestEncryptedSnapshotBackend(t *testing.T) {
 	ctx := t.Context()
@@ -77,5 +114,43 @@ func TestEncryptedSnapshotBackend(t *testing.T) {
 	}
 	if _, err := encryptedA.GetRedirectURL(ctx, "", objectKey); !errors.Is(err, objectstore.ErrNotSupported) {
 		t.Fatalf("GetRedirectURL err = %v, want ErrNotSupported", err)
+	}
+}
+
+func TestEncryptedSnapshotBackend_StreamingMultiChunkAndErrors(t *testing.T) {
+	ctx := t.Context()
+	rawBackend := &rewindCheckBackend{Backend: inmemorystorage.New()}
+	key := [aead.KeySize]byte{0x42}
+	encrypted := NewEncryptedSnapshotBackend(rawBackend, "volume-v1", func() ([aead.KeySize]byte, error) { return key, nil })
+
+	const objectKey = "streams/33333333-3333-3333-3333-333333333333/snapshots/table/00000000000000000001.sst"
+	plaintext := bytes.Repeat([]byte("multi-chunk-snapshot-marker-"), 12000) // ~336 KiB (> 5 chunks)
+	inputStream := blob.NewByteStreamFromBytes(plaintext)
+	if _, err := encrypted.PutObject(ctx, "", objectKey, inputStream); err != nil {
+		t.Fatalf("PutObject: %v", err)
+	}
+	if err := inputStream.Close(); err != nil {
+		t.Fatalf("close input stream: %v", err)
+	}
+	if rawBackend.putRewindCount != 1 {
+		t.Fatalf("putRewindCount = %d, want 1", rawBackend.putRewindCount)
+	}
+
+	var decrypted bytes.Buffer
+	if _, err := encrypted.GetObject(ctx, "", objectKey, 0, 0, &decrypted); err != nil {
+		t.Fatalf("GetObject: %v", err)
+	}
+	if !bytes.Equal(decrypted.Bytes(), plaintext) {
+		t.Fatalf("decrypted multi-chunk snapshot mismatch: got %d bytes, want %d", decrypted.Len(), len(plaintext))
+	}
+
+	var missing bytes.Buffer
+	if _, err := encrypted.GetObject(ctx, "", "streams/missing/snapshots/x", 0, 0, &missing); !errors.Is(err, objectstore.ErrNotFound) {
+		t.Fatalf("missing GetObject err = %v, want ErrNotFound", err)
+	}
+
+	writerErr := errors.New("disk full")
+	if _, err := encrypted.GetObject(ctx, "", objectKey, 0, 0, &failingWriter{failAfter: 70000, err: writerErr}); !errors.Is(err, writerErr) {
+		t.Fatalf("failing writer GetObject err = %v, want %v", err, writerErr)
 	}
 }
