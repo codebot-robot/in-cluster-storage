@@ -193,6 +193,7 @@ type options struct {
 	degradedRetryInitialBackoff time.Duration
 	degradedRetryMaxBackoff     time.Duration
 	clientID                    string
+	encryption                  *encryptionOptions
 }
 
 // Option configures Stream options.
@@ -438,6 +439,9 @@ func openStream(ctx context.Context, dir string, streamID uuid.UUID, target stri
 	if opt.grpcClient == nil && target == "" {
 		return nil, errors.New("walclient: target or WithGRPCClient required")
 	}
+	if err := opt.encryption.validateForOpen(); err != nil {
+		return nil, err
+	}
 
 	var scanOpts []wal.ScanOption
 	if opt.acceptUnversioned {
@@ -459,6 +463,19 @@ func openStream(ctx context.Context, dir string, streamID uuid.UUID, target stri
 		}
 		store = realStore
 		recovered = recs
+	}
+
+	if opt.encryption != nil {
+		for _, recoveredRecord := range recovered {
+			if recoveredRecord.StreamID != streamID {
+				errutil.CloseAndLog(store, "client segment store")
+				return nil, fmt.Errorf("recovered WAL record %d belongs to stream %s, want %s", recoveredRecord.StreamSeq, recoveredRecord.StreamID, streamID)
+			}
+			if _, err := openRecordPayload(opt.encryption.resolveKey, streamID, recoveredRecord.StreamSeq, recoveredRecord.Payload); err != nil {
+				errutil.CloseAndLog(store, "client segment store")
+				return nil, fmt.Errorf("decrypt recovered WAL record %d: %w", recoveredRecord.StreamSeq, err)
+			}
+		}
 	}
 
 	var highestLocalSeq uint64
@@ -582,6 +599,9 @@ func (s *streamImpl) Append(ctx context.Context, payload []byte) (uint64, error)
 	}
 
 	recordSize := int64(wal.ClientHeaderSize + len(payload))
+	if s.opts.encryption != nil {
+		recordSize += recordEnvelopeOverhead
+	}
 
 	// Degraded mode / backpressure / divergence-reconciliation check: block if retained bytes exceed maxRetainedBytes or while the state is verifying
 	needsWaitLocked := func() bool {
@@ -621,10 +641,30 @@ func (s *streamImpl) Append(ctx context.Context, payload []byte) (uint64, error)
 	s.retainedBytes += recordSize
 	s.mu.Unlock()
 
+	storedPayload := payload
+	if s.opts.encryption != nil {
+		var sealErr error
+		storedPayload, sealErr = sealRecordPayload(s.opts.encryption, s.streamID, seq, payload)
+		if sealErr != nil {
+			s.mu.Lock()
+			s.retainedBytes -= recordSize
+			s.localSeq--
+			s.mu.Unlock()
+			return 0, fmt.Errorf("encrypt WAL record %d: %w", seq, sealErr)
+		}
+		actualRecordSize := int64(wal.ClientHeaderSize + len(storedPayload))
+		if actualRecordSize != recordSize {
+			s.mu.Lock()
+			s.retainedBytes += actualRecordSize - recordSize
+			s.mu.Unlock()
+			recordSize = actualRecordSize
+		}
+	}
+
 	rec := &wal.ClientRecord{
 		StreamID:  s.streamID,
 		StreamSeq: seq,
-		Payload:   payload,
+		Payload:   storedPayload,
 	}
 
 	// 1. Write locally first (fsync is deferred to Wait/Flush at commit time)
@@ -894,10 +934,28 @@ func (s *streamImpl) Watermarks() (local, witness, permanent uint64) {
 // RecoveredRecords returns any existing records scanned from local segment files at open time.
 func (s *streamImpl) RecoveredRecords() []*wal.ClientRecord {
 	s.retainedMu.RLock()
-	defer s.retainedMu.RUnlock()
-	recs := make([]*wal.ClientRecord, len(s.retainedRecords))
-	copy(recs, s.retainedRecords)
-	return recs
+	retained := make([]*wal.ClientRecord, len(s.retainedRecords))
+	copy(retained, s.retainedRecords)
+	s.retainedMu.RUnlock()
+
+	if s.opts.encryption == nil {
+		return retained
+	}
+
+	decryptedRecords := make([]*wal.ClientRecord, 0, len(retained))
+	for _, record := range retained {
+		plaintext, err := openRecordPayload(s.opts.encryption.resolveKey, s.streamID, record.StreamSeq, record.Payload)
+		if err != nil {
+			scoped.Log(s.cancelCtx).Error(err, "failed to decrypt retained WAL record", "stream", s.streamID, "seq", record.StreamSeq)
+			continue
+		}
+		decryptedRecords = append(decryptedRecords, &wal.ClientRecord{
+			StreamID:  record.StreamID,
+			StreamSeq: record.StreamSeq,
+			Payload:   plaintext,
+		})
+	}
+	return decryptedRecords
 }
 
 // Degraded returns any fatal, unrecoverable stream error encountered by the stream.
@@ -1550,27 +1608,44 @@ func (s *streamImpl) handleHelloAck(ctx context.Context, helloAck *pb.HelloAck) 
 			// Query buffer for record at witnessHead.
 			// Release s.mu while tailing buffer to avoid blocking callers/cond.
 			s.mu.Unlock()
-			tailIter, err := s.Tail(s.cancelCtx, witnessHead-1)
+			tailRecords, err := TailStreamRecords(s.cancelCtx, s.target, s.streamID, witnessHead-1, s.tailOptions()...)
 			if err != nil {
 				s.mu.Lock()
 				return fmt.Errorf("failed to tail buffer at witness head %d: %w", witnessHead, err)
 			}
 			var bufferPayload []byte
 			var found bool
-			for seq, payload := range tailIter {
-				if seq == witnessHead {
-					bufferPayload = payload
+			var tailErr error
+			for record, recordErr := range tailRecords {
+				if recordErr != nil {
+					tailErr = recordErr
+					break
+				}
+				if record.StreamSeq == witnessHead {
+					bufferPayload = record.Payload
 					found = true
 					break
 				}
 			}
 			s.mu.Lock()
+			if tailErr != nil {
+				return fmt.Errorf("failed to tail buffer at witness head %d: %w", witnessHead, tailErr)
+			}
 			if !found {
 				return fmt.Errorf("record at witness head %d not found in buffer stream tail", witnessHead)
 			}
 
+			localPayload := localRecAtHead.Payload
+			if s.opts.encryption != nil {
+				decryptedLocal, err := openRecordPayload(s.opts.encryption.resolveKey, s.streamID, witnessHead, localRecAtHead.Payload)
+				if err != nil {
+					return fmt.Errorf("failed to decrypt local record at witness head %d: %w", witnessHead, err)
+				}
+				localPayload = decryptedLocal
+			}
+
 			// Only discard if buffer returns a record at witnessHead and its content differs
-			if !bytes.Equal(localRecAtHead.Payload, bufferPayload) {
+			if !bytes.Equal(localPayload, bufferPayload) {
 				// 1. Order on-disk truncate before the memory mutation so that a failure
 				// leaves memory and disk consistent, allowing divergence to be re-detected on retry.
 				if s.store != nil {
@@ -1682,9 +1757,20 @@ func (s *streamImpl) cleanupS3AckedLocked(ctx context.Context, s3AckedSeq uint64
 	s.retainedBytes = newRetainedBytes
 }
 
+func (s *streamImpl) tailOptions() []Option {
+	tailOptions := []Option{
+		WithGRPCClient(s.grpcClient),
+		WithDialOptions(s.opts.dialOpts...),
+	}
+	if s.opts.encryption != nil {
+		tailOptions = append(tailOptions, WithTailEncryption(s.opts.encryption.resolveKey))
+	}
+	return tailOptions
+}
+
 // Tail returns an iterator yielding (stream_seq, payload) pairs from the remote buffer service starting after fromSeq.
 func (s *streamImpl) Tail(ctx context.Context, fromSeq uint64) (iter.Seq2[uint64, []byte], error) {
-	return TailStream(ctx, s.target, s.streamID, fromSeq, WithGRPCClient(s.grpcClient), WithDialOptions(s.opts.dialOpts...))
+	return TailStream(ctx, s.target, s.streamID, fromSeq, s.tailOptions()...)
 }
 
 // TrimHistory asks the stream server to delete sealed per-stream WAL files whose records
@@ -1727,9 +1813,23 @@ func (s *streamImpl) TrimHistory(ctx context.Context, trimSeq, snapshotSeq uint6
 	return nil
 }
 
-// TailStream tails records belonging to a specific stream starting after fromSeq (stream_seq > fromSeq).
-// It returns an iterator yielding (stream_seq, payload) pairs.
-func TailStream(ctx context.Context, target string, streamID uuid.UUID, fromSeq uint64, opts ...Option) (iter.Seq2[uint64, []byte], error) {
+// TailRecord is a single stream record yielded by TailStreamRecords.
+type TailRecord struct {
+	StreamSeq uint64
+	Payload   []byte
+}
+
+func isTailTerminationError(err error) bool {
+	if errors.Is(err, io.EOF) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	code := status.Code(err)
+	return code == codes.Canceled || code == codes.DeadlineExceeded
+}
+
+// TailStreamRecords tails records belonging to a specific stream starting after fromSeq (stream_seq > fromSeq).
+// Unlike TailStream, it yields (TailRecord, error) so decryption, authentication, and stream errors are returned to callers.
+func TailStreamRecords(ctx context.Context, target string, streamID uuid.UUID, fromSeq uint64, opts ...Option) (iter.Seq2[TailRecord, error], error) {
 	var opt options
 	for _, o := range opts {
 		o(&opt)
@@ -1738,15 +1838,18 @@ func TailStream(ctx context.Context, target string, streamID uuid.UUID, fromSeq 
 	if opt.grpcClient == nil && target == "" {
 		return nil, errors.New("target or WithGRPCClient must be provided")
 	}
+	if err := opt.encryption.validateForTail(); err != nil {
+		return nil, err
+	}
 
-	iterator := func(yield func(uint64, []byte) bool) {
+	iterator := func(yield func(TailRecord, error) bool) {
 		var localConn *grpc.ClientConn
 		grpcClient := opt.grpcClient
 		if grpcClient == nil {
 			dialOpts := append(grpcutil.DialOptions(grpc.WithTransportCredentials(insecure.NewCredentials())), opt.dialOpts...)
 			conn, err := grpc.NewClient(target, dialOpts...)
 			if err != nil {
-				scoped.Log(ctx).Error(err, "TailStream failed to dial target", "target", target, "stream", streamID)
+				yield(TailRecord{}, fmt.Errorf("dial target %s: %w", target, err))
 				return
 			}
 			localConn = conn
@@ -1762,20 +1865,57 @@ func TailStream(ctx context.Context, target string, streamID uuid.UUID, fromSeq 
 			FromStreamSeq: fromSeq,
 		})
 		if err != nil {
-			scoped.Log(tailCtx).V(4).Info("TailStream RPC failed", "stream", streamID, "err", err)
+			if !isTailTerminationError(err) {
+				yield(TailRecord{}, fmt.Errorf("tail stream %s: %w", streamID, err))
+			}
 			return
 		}
 
 		for {
 			resp, err := tailStream.Recv()
 			if err != nil {
+				if !isTailTerminationError(err) {
+					yield(TailRecord{}, fmt.Errorf("receive tail record for stream %s: %w", streamID, err))
+				}
 				return
 			}
 			rec := resp.GetRecord()
 			if rec == nil {
 				continue
 			}
-			if !yield(rec.StreamSeq, rec.Payload) {
+			payload := rec.Payload
+			if opt.encryption != nil {
+				decrypted, err := openRecordPayload(opt.encryption.resolveKey, streamID, rec.StreamSeq, rec.Payload)
+				if err != nil {
+					yield(TailRecord{}, err)
+					return
+				}
+				payload = decrypted
+			}
+			if !yield(TailRecord{StreamSeq: rec.StreamSeq, Payload: payload}, nil) {
+				return
+			}
+		}
+	}
+
+	return iterator, nil
+}
+
+// TailStream tails records belonging to a specific stream starting after fromSeq (stream_seq > fromSeq).
+// It returns an iterator yielding (stream_seq, payload) pairs.
+func TailStream(ctx context.Context, target string, streamID uuid.UUID, fromSeq uint64, opts ...Option) (iter.Seq2[uint64, []byte], error) {
+	records, err := TailStreamRecords(ctx, target, streamID, fromSeq, opts...)
+	if err != nil {
+		return nil, err
+	}
+
+	iterator := func(yield func(uint64, []byte) bool) {
+		for record, recordErr := range records {
+			if recordErr != nil {
+				scoped.Log(ctx).Error(recordErr, "TailStream failed", "stream", streamID)
+				return
+			}
+			if !yield(record.StreamSeq, record.Payload) {
 				return
 			}
 		}

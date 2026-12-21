@@ -261,6 +261,14 @@ streams/wal/segments/000000000501-000000001000.wal
 - **Manifest-Free Discovery:** The buffer service and tail readers discover existing streamserver log segments and calculate the current durable watermarks (`last_flushed_position` and per-stream `s3_acked_stream_seq`) via object storage prefix listing (`streams/wal/segments/`) and segment record recovery.
 - **Skew Prevention & Contention Free:** Eliminating the separate central manifest file (`streams/wal/manifest.json`) avoids dual-write consistency skew (where one file succeeds but the other fails) and removes single-object write contention/bottlenecks in cloud object storage.
 
+### 4. Optional Client-Side Per-Record Encryption (`XChaCha20-Poly1305`)
+
+`pkg/wal/client` supports optional client-side per-record encryption via `WithEncryption(EncryptionConfig)` (for `Open` and `TailStream`/`TailStreamRecords`) and `WithTailEncryption(resolveKey)` (for read-only tailing):
+
+- **Envelope & AAD:** Before writing a record to the local client segment file or sending it to `streamserver`, the client seals the payload with `pkg/crypto/aead.SealRecord` using a random 24-byte nonce (`Version(1B) | Algorithm(1B) | KeyVersion(2B BE) | Nonce(24B) | Ciphertext || Tag(16B)`). Associated data binds the envelope header together with `streamID (16B) || streamSeq (8B BE)`, preventing cross-stream or cross-sequence record swapping as well as payload tampering.
+- **Key-free `streamserver`:** `streamserver`, its local segments, aggregated segments, and sealed per-stream files in object storage remain completely key-free—CRC32C checksums and replication operate over the opaque sealed payload bytes.
+- **Transparent decryption & rotation:** Local recovery (`Open` / `RecoveredRecords`), divergence comparison, `Stream.Tail`, `TailStream`, and `TailStreamRecords` authenticate and open each record via `resolveKey(keyVersion)`, allowing seamless key-version rotation while decrypting older records.
+
 ---
 
 ## Permanent Object Storage Archiving (GCS / S3)
