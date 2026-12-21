@@ -72,13 +72,13 @@ func hasDNSName(names []string, target string) bool {
 
 func TestGenerateCertificates(t *testing.T) {
 	config := Config{
-		Namespace:        "test-ns",
-		TrustDomain:      "example.local",
-		ServiceName:      "test-controller",
-		ControllerSecret: "test-controller-server",
-		NodeDaemonSecret: "test-node-daemon-client",
-		AdminSecret:      "test-admin-client",
-		WALBufferSecret:  "test-wal-buffer-server",
+		Namespace:          "test-ns",
+		TrustDomain:        "example.local",
+		ServiceName:        "test-controller",
+		ControllerSecret:   "test-controller-server",
+		NodeDaemonSecret:   "test-node-daemon-client",
+		AdminSecret:        "test-admin-client",
+		StreamServerSecret: "test-streamserver-server",
 	}
 
 	secrets, err := GenerateCertificates(config, nil)
@@ -127,10 +127,10 @@ func TestGenerateCertificates(t *testing.T) {
 	}
 
 	expectedSPIFFE := map[string]string{
-		config.ControllerSecret: "spiffe://example.local/ns/test-ns/sa/objectfs-controller",
-		config.NodeDaemonSecret: "spiffe://example.local/ns/test-ns/sa/objectfs-node-daemon",
-		config.AdminSecret:      "spiffe://example.local/ns/test-ns/sa/objectfs-admin",
-		config.WALBufferSecret:  "spiffe://example.local/ns/test-ns/sa/wal-buffer",
+		config.ControllerSecret:   "spiffe://example.local/ns/test-ns/sa/objectfs-controller",
+		config.NodeDaemonSecret:   "spiffe://example.local/ns/test-ns/sa/objectfs-node-daemon",
+		config.AdminSecret:        "spiffe://example.local/ns/test-ns/sa/objectfs-admin",
+		config.StreamServerSecret: "spiffe://example.local/ns/test-ns/sa/streamserver",
 	}
 
 	roots := x509.NewCertPool()
@@ -152,27 +152,27 @@ func TestGenerateCertificates(t *testing.T) {
 		}
 	}
 
-	walCertificate := parseCert(t, secretByName[config.WALBufferSecret].Data["tls.crt"])
+	streamServerCertificate := parseCert(t, secretByName[config.StreamServerSecret].Data["tls.crt"])
 	for _, wantDNS := range []string{
-		"wal-buffer",
-		"wal-buffer-client",
-		"*.wal-buffer.test-ns.svc.cluster.local",
+		"streamserver",
+		"streamserver-client",
+		"*.streamserver.test-ns.svc.cluster.local",
 		"localhost",
 	} {
-		if !hasDNSName(walCertificate.DNSNames, wantDNS) {
-			t.Errorf("wal-buffer cert missing DNS SAN %q: %v", wantDNS, walCertificate.DNSNames)
+		if !hasDNSName(streamServerCertificate.DNSNames, wantDNS) {
+			t.Errorf("streamserver cert missing DNS SAN %q: %v", wantDNS, streamServerCertificate.DNSNames)
 		}
 	}
 }
 
 func TestGenerateCertificates_PreviousCA(t *testing.T) {
 	config := Config{
-		Namespace:        "test-ns",
-		ServiceName:      "test-controller",
-		ControllerSecret: "test-controller-server",
-		NodeDaemonSecret: "test-node-daemon-client",
-		AdminSecret:      "test-admin-client",
-		WALBufferSecret:  "test-wal-buffer-server",
+		Namespace:          "test-ns",
+		ServiceName:        "test-controller",
+		ControllerSecret:   "test-controller-server",
+		NodeDaemonSecret:   "test-node-daemon-client",
+		AdminSecret:        "test-admin-client",
+		StreamServerSecret: "test-streamserver-server",
 	}
 
 	initialSecrets, err := GenerateCertificates(config, nil)
@@ -242,12 +242,12 @@ func TestGenerateCertificates_PreviousCA(t *testing.T) {
 
 func TestEnsureSecrets_Rotate(t *testing.T) {
 	config := Config{
-		Namespace:        "test-ns",
-		ServiceName:      "test-controller",
-		ControllerSecret: "server-sec",
-		NodeDaemonSecret: "node-sec",
-		AdminSecret:      "admin-sec",
-		WALBufferSecret:  "wal-sec",
+		Namespace:          "test-ns",
+		ServiceName:        "test-controller",
+		ControllerSecret:   "server-sec",
+		NodeDaemonSecret:   "node-sec",
+		AdminSecret:        "admin-sec",
+		StreamServerSecret: "streamserver-sec",
 	}
 
 	initialSecrets, err := GenerateCertificates(config, nil)
@@ -279,7 +279,7 @@ func TestEnsureSecrets_Rotate(t *testing.T) {
 		t.Fatalf("EnsureSecrets rotation failed: %v", err)
 	}
 
-	for _, name := range []string{"server-sec", "node-sec", "admin-sec", "wal-sec"} {
+	for _, name := range []string{"server-sec", "node-sec", "admin-sec", "streamserver-sec"} {
 		sec, err := client.CoreV1().Secrets(config.Namespace).Get(t.Context(), name, metav1.GetOptions{})
 		if err != nil {
 			t.Fatalf("failed to get rotated secret %s: %v", name, err)
@@ -299,12 +299,12 @@ func TestEnsureSecrets_Rotate(t *testing.T) {
 
 func TestEnsureSecrets_Create(t *testing.T) {
 	config := Config{
-		Namespace:        "test-ns",
-		ServiceName:      "test-controller",
-		ControllerSecret: "server-sec",
-		NodeDaemonSecret: "node-sec",
-		AdminSecret:      "admin-sec",
-		WALBufferSecret:  "wal-sec",
+		Namespace:          "test-ns",
+		ServiceName:        "test-controller",
+		ControllerSecret:   "server-sec",
+		NodeDaemonSecret:   "node-sec",
+		AdminSecret:        "admin-sec",
+		StreamServerSecret: "streamserver-sec",
 	}
 
 	client := fake.NewClientset()
@@ -312,7 +312,7 @@ func TestEnsureSecrets_Create(t *testing.T) {
 		t.Fatalf("EnsureSecrets failed: %v", err)
 	}
 
-	expected := []string{"server-sec", "node-sec", "admin-sec", "wal-sec"}
+	expected := []string{"server-sec", "node-sec", "admin-sec", "streamserver-sec"}
 	for _, exp := range expected {
 		sec, err := client.CoreV1().Secrets(config.Namespace).Get(t.Context(), exp, metav1.GetOptions{})
 		if err != nil {
@@ -373,13 +373,13 @@ func TestGenerateCertificates_InvalidConfig(t *testing.T) {
 	for _, testCase := range tests {
 		t.Run(testCase.name, func(t *testing.T) {
 			config := Config{
-				Namespace:        testCase.namespace,
-				TrustDomain:      testCase.trustDomain,
-				ServiceName:      "test-controller",
-				ControllerSecret: "server-sec",
-				NodeDaemonSecret: "node-sec",
-				AdminSecret:      "admin-sec",
-				WALBufferSecret:  "wal-sec",
+				Namespace:          testCase.namespace,
+				TrustDomain:        testCase.trustDomain,
+				ServiceName:        "test-controller",
+				ControllerSecret:   "server-sec",
+				NodeDaemonSecret:   "node-sec",
+				AdminSecret:        "admin-sec",
+				StreamServerSecret: "streamserver-sec",
 			}
 			if _, err := GenerateCertificates(config, nil); err == nil {
 				t.Errorf("GenerateCertificates(%+v) succeeded, want error", config)
@@ -390,12 +390,12 @@ func TestGenerateCertificates_InvalidConfig(t *testing.T) {
 
 func TestEnsureSecrets_NilClient(t *testing.T) {
 	config := Config{
-		Namespace:        "test-ns",
-		ServiceName:      "test-controller",
-		ControllerSecret: "server-sec",
-		NodeDaemonSecret: "node-sec",
-		AdminSecret:      "admin-sec",
-		WALBufferSecret:  "wal-sec",
+		Namespace:          "test-ns",
+		ServiceName:        "test-controller",
+		ControllerSecret:   "server-sec",
+		NodeDaemonSecret:   "node-sec",
+		AdminSecret:        "admin-sec",
+		StreamServerSecret: "streamserver-sec",
 	}
 	err := EnsureSecrets(t.Context(), nil, config)
 	if err == nil {
