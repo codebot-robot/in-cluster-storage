@@ -397,7 +397,9 @@ func WithMetadataIndex(indexType string) VolumeOption {
 // WithIndexFactory sets the local index factory for the volume.
 func WithIndexFactory(f sds.IndexFactory) VolumeOption {
 	return func(v *Volume) {
-		v.indexFactory = f
+		if f != nil {
+			v.indexFactory = f
+		}
 	}
 }
 
@@ -575,13 +577,6 @@ func StreamIDForVolume(volumeID string) uuid.UUID {
 func (v *Volume) initMetadataViewLocked(ctx context.Context, customIndex sds.LocalIndex) error {
 	var index sds.LocalIndex = customIndex
 	if index == nil {
-		if v.indexFactory == nil {
-			f, err := sds.GetIndexFactory("sqlite")
-			if err != nil {
-				return err
-			}
-			v.indexFactory = f
-		}
 		if v.localStorageDir == "" {
 			v.localStorageDir = path.Join(os.TempDir(), fmt.Sprintf("objectfs-local-%s-%d", v.volumeID, time.Now().UnixNano()))
 		}
@@ -738,11 +733,11 @@ func (v *Volume) deletePackLocked(ctx context.Context, packID uint64) {
 			}
 		}
 	}
-	if info.openKey != "" && v.blobStore != nil {
+	if info.openKey != "" {
 		v.blobStore.RemoveLocalOnlyPack(info.openKey)
 		info.openKey = ""
 	}
-	if info.key != "" && v.blobStore != nil {
+	if info.key != "" {
 		if survivingDuplicate != nil {
 			if survivingDuplicate.pack != nil {
 				v.blobStore.RegisterLocalPack(info.key, survivingDuplicate.pack.Entries(), survivingDuplicate.pack)
@@ -835,14 +830,11 @@ func (v *Volume) FsyncWithTrigger(ctx context.Context, inodeID uint64, blocking 
 }
 
 func (v *Volume) now() time.Time {
-	if v.blobStore != nil {
-		return v.blobStore.Now()
-	}
-	return time.Now()
+	return v.blobStore.Now()
 }
 
 // putBlobs stores blobs with a single pack seal time and returns that time in
-// Unix nanoseconds (or 0 when no blob store is configured or blobs is empty).
+// Unix nanoseconds (or 0 when blobs is empty).
 // On BLOB_DURABILITY_NONE volumes, blobs are written to a local sealed pack
 // and registered without uploading to object storage. On BLOB_DURABILITY_LOCAL
 // volumes, blobs are fsynced to a local sealed pack, registered immediately,
@@ -851,7 +843,7 @@ func (v *Volume) now() time.Time {
 // uploaded to object storage, and retained in the local pack cache.
 // Requires v.mu held.
 func (v *Volume) putBlobs(ctx context.Context, blobs map[string]blob.ByteStream) (int64, error) {
-	if v.blobStore == nil || len(blobs) == 0 {
+	if len(blobs) == 0 {
 		return 0, nil
 	}
 	packTime := v.now()
@@ -874,7 +866,7 @@ func (v *Volume) putBlobs(ctx context.Context, blobs map[string]blob.ByteStream)
 // Server's local pack cache for LRU eviction.
 // Safe to call with or without v.mu held; must be called without v.stagingMu held.
 func (v *Volume) putBlobsObjectStore(ctx context.Context, packTime time.Time, blobs map[string]blob.ByteStream) error {
-	if v.blobStore == nil || len(blobs) == 0 {
+	if len(blobs) == 0 {
 		return nil
 	}
 	if packTime.UnixNano() < 0 {
@@ -1279,7 +1271,7 @@ func (v *Volume) watchSyncCancel(ctx context.Context) func() {
 // atomically promoting info.openKey when the pack was previously registered
 // while open. Requires v.stagingMu held.
 func (v *Volume) registerSealedPackInBlobStoreLocked(info *packInfo, sealedPackKey string) {
-	if v.blobStore == nil || info == nil || info.pack == nil {
+	if info == nil || info.pack == nil {
 		return
 	}
 	if info.openKey != "" {
@@ -1713,9 +1705,6 @@ func (v *Volume) fetchChunkBlobs(ctx context.Context, requests []chunkBlobReques
 	for _, request := range requests {
 		if _, ok := prefetchedBlobs[request.sha256]; ok {
 			continue
-		}
-		if v.blobStore == nil {
-			return fmt.Errorf("read chunk: inode %d chunk %d: blob store not configured", request.inodeID, request.chunkIndex)
 		}
 		stream, err := v.blobStore.GetBlobByPackTime(ctx, v.volumeID, request.sha256, request.packTimeUnixNano)
 		if err != nil {
@@ -4170,12 +4159,6 @@ func (v *Volume) ReadFile(ctx context.Context, inodeID uint64, offset, length in
 		blobStore := v.blobStore
 		v.mu.Unlock()
 
-		for _, p := range plans {
-			if p.chunk.Sha256 != "" && blobStore == nil {
-				return nil, 0, "", fmt.Errorf("read chunk: inode %d chunk %d: blob store not configured", ino, p.idx)
-			}
-		}
-
 		var missingCount int
 		for _, p := range plans {
 			if p.chunk.Sha256 != "" && p.data == nil {
@@ -4281,7 +4264,7 @@ func (v *Volume) ReadFile(ctx context.Context, inodeID uint64, offset, length in
 	// Lazy load data from blob store if not currently in memory
 	if node.Data == nil && node.Row.GetSize() > 0 {
 		sha := node.Row.GetSha256()
-		if sha != "" && v.blobStore != nil {
+		if sha != "" {
 			blobStore := v.blobStore
 			ino := node.Row.GetIno()
 			v.mu.Unlock()
@@ -4430,11 +4413,11 @@ func (v *Volume) closeStagingPacksLocked(ctx context.Context, blobDurability pb.
 			v.server.subLocalPackCacheBytes(ctx, info.pack.ByteSize())
 		}
 		wasOpen := info.openKey != ""
-		if info.openKey != "" && v.blobStore != nil {
+		if info.openKey != "" {
 			v.blobStore.RemoveLocalOnlyPack(info.openKey)
 			info.openKey = ""
 		}
-		if info.key != "" && v.blobStore != nil {
+		if info.key != "" {
 			if uploadedKeys[info.key] {
 				v.blobStore.UnregisterLocalPack(info.key)
 			} else {
@@ -4538,9 +4521,7 @@ func (v *Volume) registerRecoveredPackLocked(ctx context.Context, pack *blob.Inc
 		localDurable:    isLocalDurability,
 	}
 	v.packs[packID] = info
-	if v.blobStore != nil {
-		v.blobStore.RegisterLocalPack(packKey, pack.Entries(), pack)
-	}
+	v.blobStore.RegisterLocalPack(packKey, pack.Entries(), pack)
 	if isLocalDurability {
 		v.reconcilePackUnuploadedBytesLocked(info)
 	} else if v.server != nil {
@@ -4648,9 +4629,6 @@ func (v *Volume) resetStagingDirLocked(ctx context.Context) error {
 }
 
 func (v *Volume) uploadPackFile(ctx context.Context, packID uint64, blobDurability pb.BlobDurability) (string, error) {
-	if v.blobStore == nil {
-		return "", nil
-	}
 	prepared, err := v.prepareSealedPack(packID, blobDurability)
 	if err != nil {
 		return "", err
@@ -4710,11 +4688,6 @@ func (v *Volume) uploadPackFile(ctx context.Context, packID uint64, blobDurabili
 func (v *Volume) startPackUploadLocked(packID uint64, blobDurability pb.BlobDurability) {
 	info, ok := v.packs[packID]
 	if !ok {
-		return
-	}
-	if v.blobStore == nil {
-		info.state = packUploaded
-		v.reconcilePackUnuploadedBytesLocked(info)
 		return
 	}
 	if info.state == packUploading || info.state == packUploaded || info.state == packLocalOnly {
@@ -4917,7 +4890,7 @@ func (v *Volume) unuploadedNonePackIDsLocked() []uint64 {
 // background retry loop is started.
 // Requires v.snapshotMu held and neither v.mu nor v.stagingMu held.
 func (v *Volume) uploadNonePacksForSnapshot(ctx context.Context, packIDs []uint64) error {
-	if len(packIDs) == 0 || v.blobStore == nil {
+	if len(packIDs) == 0 {
 		return nil
 	}
 
@@ -4977,7 +4950,7 @@ func (v *Volume) uploadNonePacksForSnapshot(ctx context.Context, packIDs []uint6
 // ctx cancellation/deadline and volume close.
 // Requires no locks held.
 func (v *Volume) waitForLocalPackUploads(ctx context.Context, packIDs []uint64) error {
-	if len(packIDs) == 0 || v.blobStore == nil {
+	if len(packIDs) == 0 {
 		return nil
 	}
 
@@ -5062,7 +5035,7 @@ func (v *Volume) waitForLocalPackUploads(ctx context.Context, packIDs []uint64) 
 }
 
 func (v *Volume) drainLocalPackUploads(ctx context.Context) error {
-	if v.BlobDurability() != pb.BlobDurability_BLOB_DURABILITY_LOCAL || v.blobStore == nil {
+	if v.BlobDurability() != pb.BlobDurability_BLOB_DURABILITY_LOCAL {
 		return nil
 	}
 	for {
@@ -6392,13 +6365,9 @@ func (v *Volume) flushToBackendLocked(ctx context.Context) error {
 			return fmt.Errorf("failed to publish index snapshot: %w", err)
 		}
 		if v.metadataStream != nil && snapKey != "" {
-			format := ""
-			if v.indexFactory != nil {
-				format = v.indexFactory.Format()
-			}
 			ptr := &sdsv1.SnapshotPointer{
 				Position:  actualPos,
-				Format:    format,
+				Format:    v.indexFactory.Format(),
 				Location:  snapKey,
 				Name:      path.Base(snapKey),
 				CreatedAt: timestamppb.Now(),
@@ -6684,14 +6653,6 @@ func (v *Volume) applyRestoreRecordLocked(ctx context.Context, ptr *sdsv1.Snapsh
 }
 
 func (v *Volume) rebuildIndex(ctx context.Context) (sds.LocalIndex, uint64, error) {
-	if v.indexFactory == nil {
-		f, err := sds.GetIndexFactory("sqlite")
-		if err != nil {
-			return nil, 0, err
-		}
-		v.indexFactory = f
-	}
-
 	var (
 		rebuiltIdx  sds.LocalIndex
 		snapPos     uint64
@@ -7021,25 +6982,16 @@ func (v *Volume) restoreSnapshotLocked(ctx context.Context) (initialized bool, e
 		span.SetAttributes(attribute.String(attributeOpenSnapshotSource, source), attribute.Int64(attributeOpenSnapshotPosition, int64(snapPos)))
 		scoped.EndSpan(span, &err)
 	}()
-	if v.indexFactory == nil {
-		f, err := sds.GetIndexFactory("sqlite")
-		if err != nil {
-			return false, err
-		}
-		v.indexFactory = f
-	}
 
 	var remoteSnapKey string
 	var remoteSnapPos uint64
-	if v.indexFactory != nil {
-		snapKey, rPos, err := v.indexFactory.FindLatestSnapshot(ctx, v.backend, v.streamID.String(), 0)
-		if err != nil {
-			return false, fmt.Errorf("failed to find latest snapshot: %w", err)
-		}
-		if snapKey != "" {
-			remoteSnapKey = snapKey
-			remoteSnapPos = rPos
-		}
+	snapKey, rPos, err := v.indexFactory.FindLatestSnapshot(ctx, v.backend, v.streamID.String(), 0)
+	if err != nil {
+		return false, fmt.Errorf("failed to find latest snapshot: %w", err)
+	}
+	if snapKey != "" {
+		remoteSnapKey = snapKey
+		remoteSnapPos = rPos
 	}
 
 	// 1. Check if local index is already open or existing, and not stale compared to remote snapshot
@@ -7413,10 +7365,7 @@ func (v *Volume) lockForSnapshotPublishLocked(ctx context.Context, uploadLocalOn
 			}
 			v.stagingMu.Lock()
 			hasOpenPack := v.activePack != nil && v.activePack.Count() > 0
-			var pendingPackIDs []uint64
-			if v.blobStore != nil {
-				pendingPackIDs = v.unuploadedNonePackIDsLocked()
-			}
+			pendingPackIDs := v.unuploadedNonePackIDsLocked()
 			v.stagingMu.Unlock()
 			if !hasOpenPack && len(pendingPackIDs) == 0 {
 				return nil
@@ -7481,11 +7430,6 @@ func (v *Volume) writeSnapshotPointer(ctx context.Context, name string) (string,
 		return "", 0, fmt.Errorf("failed to publish index snapshot: %w", err)
 	}
 
-	format := ""
-	if v.indexFactory != nil {
-		format = v.indexFactory.Format()
-	}
-
 	snapshotName := name
 	if snapshotName == "" {
 		snapshotName = path.Base(snapKey)
@@ -7493,7 +7437,7 @@ func (v *Volume) writeSnapshotPointer(ctx context.Context, name string) (string,
 
 	ptr := &sdsv1.SnapshotPointer{
 		Position:  actualPos,
-		Format:    format,
+		Format:    v.indexFactory.Format(),
 		Location:  snapKey,
 		Name:      snapshotName,
 		CreatedAt: timestamppb.Now(),
@@ -7610,66 +7554,62 @@ func (v *Volume) listSnapshotsWithMissingLocked(ctx context.Context) ([]*sdsv1.S
 	}
 
 	var res []*sdsv1.SnapshotPointer
-	var catalog map[string]*sdsv1.SnapshotPointer
-	if v.indexFactory != nil {
-		format := v.indexFactory.Format()
-		prefix := fmt.Sprintf("streams/%s/snapshots/%s/", v.streamID.String(), format)
-		var entries []objectstore.ObjectEntry
-		for entry, listErr := range v.backend.ListObjects(ctx, "", prefix) {
-			if listErr != nil {
-				return nil, nil, nil, fmt.Errorf("failed to list snapshot objects from backend: %w", listErr)
-			}
-			entries = append(entries, entry)
+	format := v.indexFactory.Format()
+	prefix := fmt.Sprintf("streams/%s/snapshots/%s/", v.streamID.String(), format)
+	var entries []objectstore.ObjectEntry
+	for entry, listErr := range v.backend.ListObjects(ctx, "", prefix) {
+		if listErr != nil {
+			return nil, nil, nil, fmt.Errorf("failed to list snapshot objects from backend: %w", listErr)
 		}
-		existingKeys := make(map[string]bool, len(entries))
-		for _, entry := range entries {
-			existingKeys[entry.Key] = true
-		}
-		for location := range pointersByLoc {
-			if strings.HasPrefix(location, prefix) && !existingKeys[location] {
-				delete(pointersByLoc, location)
-			}
-		}
-		for _, entry := range entries {
-			key := entry.Key
-			if _, ok := pointersByLoc[key]; !ok {
-				var pos uint64
-				var parseErr error
-				if format == "sqlite" {
-					_, pos, parseErr = sqlite.ParseSnapshotKey(key)
-				} else if format == "memory" {
-					_, pos, parseErr = memtable.ParseSnapshotKey(key)
-				} else if format == "table" {
-					_, pos, parseErr = table.ParseSnapshotKey(key)
-				}
-				if parseErr != nil {
-					return nil, nil, nil, fmt.Errorf("failed to parse snapshot key %q: %w", key, parseErr)
-				}
-				ptr := &sdsv1.SnapshotPointer{
-					Position: pos,
-					Format:   format,
-					Location: key,
-					Name:     path.Base(key),
-				}
-				pointersByLoc[key] = ptr
-			}
-		}
-
-		var err error
-		catalog, err = v.readSnapshotCatalogLocked(ctx)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		for _, pointer := range catalog {
-			location := pointer.GetLocation()
-			if !existingKeys[location] {
-				missing[location] = true
-				scoped.Log(ctx).Error(objectstore.ErrNotFound, "snapshot in catalogue has no snapshot object",
-					"volume", v.volumeID, "snapshot", pointer.GetName(), "location", location)
-			}
+		entries = append(entries, entry)
+	}
+	existingKeys := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		existingKeys[entry.Key] = true
+	}
+	for location := range pointersByLoc {
+		if strings.HasPrefix(location, prefix) && !existingKeys[location] {
 			delete(pointersByLoc, location)
-			res = append(res, pointer)
 		}
+	}
+	for _, entry := range entries {
+		key := entry.Key
+		if _, ok := pointersByLoc[key]; !ok {
+			var pos uint64
+			var parseErr error
+			if format == "sqlite" {
+				_, pos, parseErr = sqlite.ParseSnapshotKey(key)
+			} else if format == "memory" {
+				_, pos, parseErr = memtable.ParseSnapshotKey(key)
+			} else if format == "table" {
+				_, pos, parseErr = table.ParseSnapshotKey(key)
+			}
+			if parseErr != nil {
+				return nil, nil, nil, fmt.Errorf("failed to parse snapshot key %q: %w", key, parseErr)
+			}
+			ptr := &sdsv1.SnapshotPointer{
+				Position: pos,
+				Format:   format,
+				Location: key,
+				Name:     path.Base(key),
+			}
+			pointersByLoc[key] = ptr
+		}
+	}
+
+	catalog, err := v.readSnapshotCatalogLocked(ctx)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	for _, pointer := range catalog {
+		location := pointer.GetLocation()
+		if !existingKeys[location] {
+			missing[location] = true
+			scoped.Log(ctx).Error(objectstore.ErrNotFound, "snapshot in catalogue has no snapshot object",
+				"volume", v.volumeID, "snapshot", pointer.GetName(), "location", location)
+		}
+		delete(pointersByLoc, location)
+		res = append(res, pointer)
 	}
 
 	for _, ptr := range pointersByLoc {
@@ -7895,10 +7835,6 @@ func (v *Volume) writeRestoreRecord(ctx context.Context, snapshotName string) (*
 	v.contentGenEpoch++
 	v.inodeContentGen = nil
 
-	if v.indexFactory == nil {
-		return nil, 0, fmt.Errorf("no index factory configured")
-	}
-
 	targetPtr, err := v.lookupSnapshotLocked(ctx, snapshotName, true)
 	if err != nil {
 		return nil, 0, err
@@ -7981,14 +7917,9 @@ func (v *Volume) writeRestoreRecord(ctx context.Context, snapshotName string) (*
 		return nil, 0, fmt.Errorf("failed to publish fresh index snapshot after restore: %w", err)
 	}
 
-	format := ""
-	if v.indexFactory != nil {
-		format = v.indexFactory.Format()
-	}
-
 	freshPtr := &sdsv1.SnapshotPointer{
 		Position:  freshPos,
-		Format:    format,
+		Format:    v.indexFactory.Format(),
 		Location:  freshKey,
 		Name:      path.Base(freshKey),
 		CreatedAt: timestamppb.Now(),
@@ -8015,10 +7946,6 @@ func (v *Volume) InitFromSnapshot(ctx context.Context, sourceVolumeID, snapshotN
 
 	v.mu.Lock()
 	defer v.mu.Unlock()
-
-	if v.indexFactory == nil {
-		return fmt.Errorf("no index factory configured")
-	}
 
 	if v.stream != nil {
 		localHead, witnessHead, permanentHead := v.stream.Watermarks()
