@@ -656,8 +656,12 @@ spec:
 	if netpolErr == nil {
 		t.Fatalf("expected NetworkPolicy to drop traffic from unlabelled pod, but command succeeded: %s", netpolOut)
 	}
+	walNetpolOut, walNetpolErr := h.RunInPod(unauthPod, "default", "timeout", "5", "bash", "-c", "exec 3<>/dev/tcp/wal-buffer-client/50051")
+	if walNetpolErr == nil {
+		t.Fatalf("expected wal-buffer NetworkPolicy to drop traffic from unlabelled pod, but TCP connect succeeded: %s", walNetpolOut)
+	}
 	h.DeletePod(unauthPod, "default")
-	t.Logf("NetworkPolicy correctly blocked unlabelled pod at network level: %v (%s)", netpolErr, strings.TrimSpace(netpolOut))
+	t.Logf("NetworkPolicy correctly blocked unlabelled pod from controller (%v) and wal-buffer (%v)", netpolErr, walNetpolErr)
 
 	// Step 5: Live reload for certificate rotation without restart
 	controllerRestartsCmd := exec.Command("kubectl", "get", "pod", "objectfs-controller-0", "-n", "default", "-o", "jsonpath={.status.containerStatuses[0].restartCount}")

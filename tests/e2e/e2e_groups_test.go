@@ -420,6 +420,48 @@ func TestRBAC_TLSInitSecurity(t *testing.T) {
 	if !foundCertsignerRole {
 		t.Errorf("k8s/objectfs.yaml missing Role objectfs-certsigner-role")
 	}
+
+	walManifestPath := filepath.Clean(filepath.Join(".", "..", "..", "k8s", "wal.yaml"))
+	walData, err := os.ReadFile(walManifestPath)
+	if err != nil {
+		t.Fatalf("failed to read %s: %v", walManifestPath, err)
+	}
+	walDocs := strings.Split(string(walData), "---")
+	foundWALNetworkPolicy := false
+	foundWALStatefulSet := false
+	for _, doc := range walDocs {
+		if strings.Contains(doc, "kind: NetworkPolicy") && strings.Contains(doc, "name: wal-buffer") {
+			foundWALNetworkPolicy = true
+			for _, required := range []string{"app: wal-buffer", "app: objectfs-controller", "app: objectfs-admin", "port: 50051"} {
+				if !strings.Contains(doc, required) {
+					t.Errorf("wal-buffer NetworkPolicy missing %q", required)
+				}
+			}
+		}
+		if strings.Contains(doc, "kind: StatefulSet") && strings.Contains(doc, "name: wal-buffer") {
+			foundWALStatefulSet = true
+			for _, required := range []string{
+				"secretName: wal-buffer-server",
+				"--server-cert-dir=/etc/objectfs/certs/server",
+				"name: POD_NAMESPACE",
+			} {
+				if !strings.Contains(doc, required) {
+					t.Errorf("wal-buffer StatefulSet missing %q", required)
+				}
+			}
+			for _, forbidden := range []string{"objectfs-controller-server", "objectfs-admin-client", "objectfs-node-daemon-client"} {
+				if strings.Contains(doc, forbidden) {
+					t.Errorf("wal-buffer StatefulSet must not mount %q", forbidden)
+				}
+			}
+		}
+	}
+	if !foundWALNetworkPolicy {
+		t.Errorf("k8s/wal.yaml missing NetworkPolicy wal-buffer")
+	}
+	if !foundWALStatefulSet {
+		t.Errorf("k8s/wal.yaml missing StatefulSet wal-buffer")
+	}
 }
 
 func TestSharedClusterSystemPodRetention(t *testing.T) {
