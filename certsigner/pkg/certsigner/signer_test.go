@@ -61,117 +61,121 @@ func parseCertificates(t *testing.T, pemData string) []*x509.Certificate {
 	return certs
 }
 
+func hasDNSName(names []string, target string) bool {
+	for _, name := range names {
+		if name == target {
+			return true
+		}
+	}
+	return false
+}
+
 func TestGenerateCertificates(t *testing.T) {
-	cfg := Config{
+	config := Config{
 		Namespace:        "test-ns",
+		TrustDomain:      "example.local",
 		ServiceName:      "test-controller",
 		ControllerSecret: "test-controller-server",
 		NodeDaemonSecret: "test-node-daemon-client",
 		AdminSecret:      "test-admin-client",
+		WALBufferSecret:  "test-wal-buffer-server",
 	}
 
-	secrets, err := GenerateCertificates(cfg, nil)
+	secrets, err := GenerateCertificates(config, nil)
 	if err != nil {
 		t.Fatalf("GenerateCertificates failed: %v", err)
 	}
 
-	if len(secrets) != 3 {
-		t.Fatalf("expected 3 secrets, got %d", len(secrets))
+	if len(secrets) != 4 {
+		t.Fatalf("expected 4 secrets, got %d", len(secrets))
 	}
 
-	secMap := make(map[string]GeneratedSecret)
-	for _, s := range secrets {
-		secMap[s.Name] = s
+	secretByName := make(map[string]GeneratedSecret, len(secrets))
+	for _, generated := range secrets {
+		secretByName[generated.Name] = generated
 	}
 
-	// Verify server secret
-	serverSec, ok := secMap[cfg.ControllerSecret]
+	serverSecret, ok := secretByName[config.ControllerSecret]
 	if !ok {
-		t.Fatalf("missing server secret %s", cfg.ControllerSecret)
+		t.Fatalf("missing server secret %s", config.ControllerSecret)
 	}
-	serverCert := parseCert(t, serverSec.Data["tls.crt"])
-	caCerts := parseCertificates(t, serverSec.Data["ca.crt"])
-	if len(caCerts) != 1 {
-		t.Fatalf("expected 1 CA cert in bundle on initial generation, got %d", len(caCerts))
+	serverCertificate := parseCert(t, serverSecret.Data["tls.crt"])
+	caCertificates := parseCertificates(t, serverSecret.Data["ca.crt"])
+	if len(caCertificates) != 1 {
+		t.Fatalf("expected 1 CA cert in bundle on initial generation, got %d", len(caCertificates))
 	}
-	caCert := caCerts[0]
+	caCertificate := caCertificates[0]
 
-	if !caCert.IsCA {
-		t.Errorf("expected caCert.IsCA to be true")
+	if !caCertificate.IsCA {
+		t.Errorf("expected caCertificate.IsCA to be true")
 	}
-	if caCert.Subject.CommonName != "objectfs-ca" {
-		t.Errorf("expected CA CN objectfs-ca, got %q", caCert.Subject.CommonName)
+	if caCertificate.Subject.CommonName != "objectfs-ca" {
+		t.Errorf("expected CA CN objectfs-ca, got %q", caCertificate.Subject.CommonName)
 	}
-	if _, ok := serverSec.Data["ca-previous.crt"]; ok {
+	if _, ok := serverSecret.Data["ca-previous.crt"]; ok {
 		t.Errorf("ca-previous.crt should not be present; bundle is in ca.crt")
 	}
 
-	if serverCert.Subject.CommonName != cfg.ServiceName {
-		t.Errorf("expected server CN %q, got %q", cfg.ServiceName, serverCert.Subject.CommonName)
+	if serverCertificate.Subject.CommonName != config.ServiceName {
+		t.Errorf("expected server CN %q, got %q", config.ServiceName, serverCertificate.Subject.CommonName)
 	}
-	dnsFound := false
-	for _, dns := range serverCert.DNSNames {
-		if dns == "test-controller.test-ns.svc.cluster.local" {
-			dnsFound = true
-			break
+	if !hasDNSName(serverCertificate.DNSNames, "test-controller.test-ns.svc.cluster.local") {
+		t.Errorf("expected full cluster DNS name in server cert DNS names: %v", serverCertificate.DNSNames)
+	}
+	if !hasDNSName(serverCertificate.DNSNames, "localhost") {
+		t.Errorf("expected localhost in server cert DNS names: %v", serverCertificate.DNSNames)
+	}
+
+	expectedSPIFFE := map[string]string{
+		config.ControllerSecret: "spiffe://example.local/ns/test-ns/sa/objectfs-controller",
+		config.NodeDaemonSecret: "spiffe://example.local/ns/test-ns/sa/objectfs-node-daemon",
+		config.AdminSecret:      "spiffe://example.local/ns/test-ns/sa/objectfs-admin",
+		config.WALBufferSecret:  "spiffe://example.local/ns/test-ns/sa/wal-buffer",
+	}
+
+	roots := x509.NewCertPool()
+	roots.AddCert(caCertificate)
+
+	for secretName, wantURI := range expectedSPIFFE {
+		generated, ok := secretByName[secretName]
+		if !ok {
+			t.Fatalf("missing secret %s", secretName)
+		}
+		certificate := parseCert(t, generated.Data["tls.crt"])
+		if len(certificate.URIs) != 1 || certificate.URIs[0].String() != wantURI {
+			t.Errorf("secret %s: expected SPIFFE URI %q, got %v", secretName, wantURI, certificate.URIs)
+		}
+		for _, usage := range []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth} {
+			if _, err := certificate.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{usage}}); err != nil {
+				t.Errorf("secret %s failed verification for EKU %v: %v", secretName, usage, err)
+			}
 		}
 	}
-	if !dnsFound {
-		t.Errorf("expected full cluster DNS name in server cert DNS names: %v", serverCert.DNSNames)
-	}
 
-	// Verify node-daemon client secret
-	nodeSec, ok := secMap[cfg.NodeDaemonSecret]
-	if !ok {
-		t.Fatalf("missing node secret %s", cfg.NodeDaemonSecret)
-	}
-	nodeCert := parseCert(t, nodeSec.Data["tls.crt"])
-	if nodeCert.Subject.CommonName != "objectfs-node-daemon" {
-		t.Errorf("expected node CN objectfs-node-daemon, got %q", nodeCert.Subject.CommonName)
-	}
-	if len(nodeCert.URIs) != 1 || nodeCert.URIs[0].String() != "objectfs://node-daemon/test-ns/objectfs-node-daemon" {
-		t.Errorf("expected node URI objectfs://node-daemon/test-ns/objectfs-node-daemon, got %v", nodeCert.URIs)
-	}
-
-	// Verify admin client secret
-	adminSec, ok := secMap[cfg.AdminSecret]
-	if !ok {
-		t.Fatalf("missing admin secret %s", cfg.AdminSecret)
-	}
-	adminCert := parseCert(t, adminSec.Data["tls.crt"])
-	if adminCert.Subject.CommonName != "objectfs-admin" {
-		t.Errorf("expected admin CN objectfs-admin, got %q", adminCert.Subject.CommonName)
-	}
-	if len(adminCert.URIs) != 1 || adminCert.URIs[0].String() != "objectfs://admin/test-ns/objectfs-admin" {
-		t.Errorf("expected admin URI objectfs://admin/test-ns/objectfs-admin, got %v", adminCert.URIs)
-	}
-
-	// Verify server cert is signed by the CA
-	roots := x509.NewCertPool()
-	roots.AddCert(caCert)
-
-	if _, err := serverCert.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}); err != nil {
-		t.Errorf("server certificate failed verification against CA: %v", err)
-	}
-
-	// Verify client certs are signed by the CA
-	for _, cert := range []*x509.Certificate{nodeCert, adminCert} {
-		if _, err := cert.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
-			t.Errorf("certificate %q failed verification against CA: %v", cert.Subject.CommonName, err)
+	walCertificate := parseCert(t, secretByName[config.WALBufferSecret].Data["tls.crt"])
+	for _, wantDNS := range []string{
+		"wal-buffer",
+		"wal-buffer-client",
+		"*.wal-buffer.test-ns.svc.cluster.local",
+		"localhost",
+	} {
+		if !hasDNSName(walCertificate.DNSNames, wantDNS) {
+			t.Errorf("wal-buffer cert missing DNS SAN %q: %v", wantDNS, walCertificate.DNSNames)
 		}
 	}
 }
 
 func TestGenerateCertificates_PreviousCA(t *testing.T) {
-	cfg := Config{
+	config := Config{
 		Namespace:        "test-ns",
 		ServiceName:      "test-controller",
 		ControllerSecret: "test-controller-server",
 		NodeDaemonSecret: "test-node-daemon-client",
 		AdminSecret:      "test-admin-client",
+		WALBufferSecret:  "test-wal-buffer-server",
 	}
 
-	initialSecrets, err := GenerateCertificates(cfg, nil)
+	initialSecrets, err := GenerateCertificates(config, nil)
 	if err != nil {
 		t.Fatalf("initial GenerateCertificates failed: %v", err)
 	}
@@ -179,7 +183,7 @@ func TestGenerateCertificates_PreviousCA(t *testing.T) {
 	initialCACert := parseCert(t, initialCA)
 
 	// First rotation: previous CA provided
-	rotated1, err := GenerateCertificates(cfg, []byte(initialCA))
+	rotated1, err := GenerateCertificates(config, []byte(initialCA))
 	if err != nil {
 		t.Fatalf("first rotated GenerateCertificates failed: %v", err)
 	}
@@ -214,7 +218,7 @@ func TestGenerateCertificates_PreviousCA(t *testing.T) {
 	}
 
 	// Second rotation: keep 2, drop older
-	rotated2, err := GenerateCertificates(cfg, []byte(rotated1[0].Data["ca.crt"]))
+	rotated2, err := GenerateCertificates(config, []byte(rotated1[0].Data["ca.crt"]))
 	if err != nil {
 		t.Fatalf("second rotated GenerateCertificates failed: %v", err)
 	}
@@ -237,15 +241,16 @@ func TestGenerateCertificates_PreviousCA(t *testing.T) {
 }
 
 func TestEnsureSecrets_Rotate(t *testing.T) {
-	cfg := Config{
+	config := Config{
 		Namespace:        "test-ns",
 		ServiceName:      "test-controller",
 		ControllerSecret: "server-sec",
 		NodeDaemonSecret: "node-sec",
 		AdminSecret:      "admin-sec",
+		WALBufferSecret:  "wal-sec",
 	}
 
-	initialSecrets, err := GenerateCertificates(cfg, nil)
+	initialSecrets, err := GenerateCertificates(config, nil)
 	if err != nil {
 		t.Fatalf("initial cert generation failed: %v", err)
 	}
@@ -260,22 +265,22 @@ func TestEnsureSecrets_Rotate(t *testing.T) {
 		sec := &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      s.Name,
-				Namespace: cfg.Namespace,
+				Namespace: config.Namespace,
 			},
 			Type: corev1.SecretTypeTLS,
 			Data: dataBytes,
 		}
-		if _, err := client.CoreV1().Secrets(cfg.Namespace).Create(t.Context(), sec, metav1.CreateOptions{}); err != nil {
+		if _, err := client.CoreV1().Secrets(config.Namespace).Create(t.Context(), sec, metav1.CreateOptions{}); err != nil {
 			t.Fatalf("failed to seed initial secret %s: %v", s.Name, err)
 		}
 	}
 
-	if err := EnsureSecrets(t.Context(), client, cfg); err != nil {
+	if err := EnsureSecrets(t.Context(), client, config); err != nil {
 		t.Fatalf("EnsureSecrets rotation failed: %v", err)
 	}
 
-	for _, name := range []string{"server-sec", "node-sec", "admin-sec"} {
-		sec, err := client.CoreV1().Secrets(cfg.Namespace).Get(t.Context(), name, metav1.GetOptions{})
+	for _, name := range []string{"server-sec", "node-sec", "admin-sec", "wal-sec"} {
+		sec, err := client.CoreV1().Secrets(config.Namespace).Get(t.Context(), name, metav1.GetOptions{})
 		if err != nil {
 			t.Fatalf("failed to get rotated secret %s: %v", name, err)
 		}
@@ -293,22 +298,23 @@ func TestEnsureSecrets_Rotate(t *testing.T) {
 }
 
 func TestEnsureSecrets_Create(t *testing.T) {
-	cfg := Config{
+	config := Config{
 		Namespace:        "test-ns",
 		ServiceName:      "test-controller",
 		ControllerSecret: "server-sec",
 		NodeDaemonSecret: "node-sec",
 		AdminSecret:      "admin-sec",
+		WALBufferSecret:  "wal-sec",
 	}
 
 	client := fake.NewClientset()
-	if err := EnsureSecrets(t.Context(), client, cfg); err != nil {
+	if err := EnsureSecrets(t.Context(), client, config); err != nil {
 		t.Fatalf("EnsureSecrets failed: %v", err)
 	}
 
-	expected := []string{"server-sec", "node-sec", "admin-sec"}
+	expected := []string{"server-sec", "node-sec", "admin-sec", "wal-sec"}
 	for _, exp := range expected {
-		sec, err := client.CoreV1().Secrets(cfg.Namespace).Get(t.Context(), exp, metav1.GetOptions{})
+		sec, err := client.CoreV1().Secrets(config.Namespace).Get(t.Context(), exp, metav1.GetOptions{})
 		if err != nil {
 			t.Errorf("expected secret %s was not created: %v", exp, err)
 			continue
@@ -327,14 +333,15 @@ func TestEnsureSecrets_Create(t *testing.T) {
 }
 
 func TestEnsureSecrets_NilClient(t *testing.T) {
-	cfg := Config{
+	config := Config{
 		Namespace:        "test-ns",
 		ServiceName:      "test-controller",
 		ControllerSecret: "server-sec",
 		NodeDaemonSecret: "node-sec",
 		AdminSecret:      "admin-sec",
+		WALBufferSecret:  "wal-sec",
 	}
-	err := EnsureSecrets(t.Context(), nil, cfg)
+	err := EnsureSecrets(t.Context(), nil, config)
 	if err == nil {
 		t.Fatalf("expected error when running outside cluster with nil client, got nil")
 	}

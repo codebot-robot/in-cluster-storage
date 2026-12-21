@@ -29,10 +29,11 @@ import (
 )
 
 func main() {
-	cfg := certsigner.DefaultConfig()
+	config := certsigner.DefaultConfig()
 
-	flag.StringVar(&cfg.Namespace, "namespace", cfg.Namespace, "Kubernetes namespace for TLS secrets")
-	flag.StringVar(&cfg.ServiceName, "service-name", cfg.ServiceName, "Service name for controller server TLS SANs")
+	flag.StringVar(&config.Namespace, "namespace", config.Namespace, "Kubernetes namespace for TLS secrets")
+	flag.StringVar(&config.TrustDomain, "trust-domain", config.TrustDomain, "SPIFFE trust domain for workload X.509-SVIDs")
+	flag.StringVar(&config.ServiceName, "service-name", config.ServiceName, "Service name for controller server TLS SANs")
 	flag.Parse()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -47,8 +48,8 @@ func main() {
 		log.Fatalf("failed to create kubernetes client: %v", err)
 	}
 
-	log.Printf("Starting certsigner for namespace %s, service %s", cfg.Namespace, cfg.ServiceName)
-	if err := certsigner.EnsureSecrets(ctx, client, cfg); err != nil {
+	log.Printf("Starting certsigner for namespace %s, trust domain %s, service %s", config.Namespace, config.TrustDomain, config.ServiceName)
+	if err := certsigner.EnsureSecrets(ctx, client, config); err != nil {
 		log.Fatalf("certsigner failed: %v", err)
 	}
 	log.Println("certsigner completed successfully")
