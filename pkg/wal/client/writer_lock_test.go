@@ -94,7 +94,7 @@ func (r *recordingBuffer) allIDs() []string {
 func serveAppendFunc(t *testing.T, appendFunc func(pb.WalBuffer_AppendServer) error) (*bufconn.Listener, []grpc.DialOption) {
 	t.Helper()
 	listener := bufconn.Listen(4 * 1024 * 1024)
-	grpcServer := grpc.NewServer()
+	grpcServer := grpc.NewServer(grpcutil.ServerKeepaliveOptions()...)
 	pb.RegisterWalBufferServer(grpcServer, &appendFuncServer{appendFunc: appendFunc})
 	go func() { _ = grpcServer.Serve(listener) }()
 	t.Cleanup(func() {

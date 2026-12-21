@@ -26,6 +26,7 @@ import (
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/inmemorystorage"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver"
@@ -240,7 +241,7 @@ func Start(ctx context.Context, t testing.TB, opts ...Option) (*BufferTest, func
 	}
 
 	lis := bufconn.Listen(cfg.bufSize)
-	grpcServer := grpc.NewServer()
+	grpcServer := grpc.NewServer(grpcutil.ServerKeepaliveOptions()...)
 	pb.RegisterWalBufferServer(grpcServer, srv)
 
 	go func() {

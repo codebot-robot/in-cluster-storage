@@ -30,6 +30,7 @@ import (
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/inmemorystorage"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal"
@@ -99,7 +100,7 @@ func startBufferServer(t *testing.T, backend objectstore.Backend, dataDir string
 		runDone <- srv.Run(runCtx)
 	}()
 
-	grpcServer := grpc.NewServer()
+	grpcServer := grpc.NewServer(grpcutil.ServerKeepaliveOptions()...)
 	pb.RegisterWalBufferServer(grpcServer, srv)
 
 	go func() {
@@ -1474,7 +1475,7 @@ func startBufferServerOnAddr(t *testing.T, backend objectstore.Backend, dataDir 
 		runDone <- srv.Run(runCtx)
 	}()
 
-	grpcServer := grpc.NewServer()
+	grpcServer := grpc.NewServer(grpcutil.ServerKeepaliveOptions()...)
 	pb.RegisterWalBufferServer(grpcServer, srv)
 
 	go func() {

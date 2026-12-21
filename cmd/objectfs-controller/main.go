@@ -467,10 +467,12 @@ func startup(ctx context.Context, options Options) (started *startedController, 
 	}, nil
 }
 
-// newGRPCServer constructs a gRPC server with WaitForHandlers enabled so Stop
-// does not return or unblock Serve until all active RPC handlers have exited.
+// newGRPCServer constructs a gRPC server with WaitForHandlers and keepalive
+// options enabled so Stop does not return or unblock Serve until all active RPC
+// handlers have exited and client keepalive pings are accepted.
 func newGRPCServer(options ...grpc.ServerOption) *grpc.Server {
-	return grpc.NewServer(append([]grpc.ServerOption{grpc.WaitForHandlers(true)}, options...)...)
+	baseOptions := append([]grpc.ServerOption{grpc.WaitForHandlers(true)}, grpcutil.ServerKeepaliveOptions()...)
+	return grpc.NewServer(append(baseOptions, options...)...)
 }
 
 func run(ctx context.Context, options Options) error {

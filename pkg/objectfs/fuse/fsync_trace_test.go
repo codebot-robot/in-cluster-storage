@@ -83,8 +83,10 @@ func TestFUSEFsyncTracing(t *testing.T) {
 	})
 
 	grpcServer := grpc.NewServer(
-		grpc.StatsHandler(otelgrpc.NewServerHandler(otelgrpc.WithMeterProvider(noop.NewMeterProvider()))),
-		grpc.UnaryInterceptor(grpcutil.UnaryServerInterceptor()),
+		append(grpcutil.ServerKeepaliveOptions(),
+			grpc.StatsHandler(otelgrpc.NewServerHandler(otelgrpc.WithMeterProvider(noop.NewMeterProvider()))),
+			grpc.UnaryInterceptor(grpcutil.UnaryServerInterceptor()),
+		)...,
 	)
 	wrapper := newRetryFaultControllerServer(controllertest.NewTestServer(controller.NewMemoryBackend()))
 	pb.RegisterObjectFSControllerServer(grpcServer, wrapper)
