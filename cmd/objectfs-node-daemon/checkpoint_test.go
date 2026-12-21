@@ -301,7 +301,7 @@ func TestStartExclusiveLocalSync_ExplicitTrigger(t *testing.T) {
 		syncWg.Wait()
 	}()
 
-	driver.startExclusiveLocalSync(watchCtx, &syncWg, nil, nil, client, volumeID, volumeDir, "/mnt/test-target", 0, "")
+	driver.startExclusiveLocalSync(watchCtx, cancel, &syncWg, nil, nil, nil, client, volumeID, volumeDir, "/mnt/test-target", 0, "")
 
 	// Write file in upper
 	testData := []byte("content to checkpoint explicitly")
@@ -385,7 +385,7 @@ func TestStartExclusiveLocalSync_IntervalTrigger(t *testing.T) {
 	}()
 
 	// 25ms interval with daemon-lifetime context
-	driver.startExclusiveLocalSync(daemonCtx, &syncWg, nil, nil, client, volumeID, volumeDir, "/mnt/test-target", 25*time.Millisecond, "")
+	driver.startExclusiveLocalSync(daemonCtx, daemonCancel, &syncWg, nil, nil, nil, client, volumeID, volumeDir, "/mnt/test-target", 25*time.Millisecond, "")
 
 	// Write file in upper
 	testData := []byte("interval periodic data")
