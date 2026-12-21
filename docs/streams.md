@@ -35,7 +35,7 @@ The storage stack is divided into five layers:
 | 4 | **Structured data stream** | A convention inside the record payload: a type id plus a protobuf body, and above that the change log and snapshots. The stream server never looks inside a payload. | `pkg/sds` |
 | 5 | **Application** | The ObjectFS controller, with one metadata stream per volume. | `pkg/objectfs/controller` |
 
-Layer 3 has two ends: the **stream client** is the library in the application's process (`pkg/wal/client`), and the **stream server** is the WAL buffer process (`cmd/wal-buffer`, `pkg/wal/streamserver`) that serves streams and implements the streamserver log. Layers 2 and 3 are distinct: the streamserver log is about batching and durability across multiple streams, while a stream is about ordered records identified by `stream_seq`.
+Layer 3 has two ends: the **stream client** is the library in the application's process (`pkg/wal/client`), and the **stream server** is the WAL buffer process (`cmd/streamserver`, `pkg/wal/streamserver`) that serves streams and implements the streamserver log. Layers 2 and 3 are distinct: the streamserver log is about batching and durability across multiple streams, while a stream is about ordered records identified by `stream_seq`.
 
 The stream client keeps its own copy of its records in its **local buffer** (records are kept in memory for sending and replay, and in segment files under the directory passed to `Open`), which belongs to layer 3, not the streamserver log; how much to keep locally is the client's trade of durability against speed. Each acknowledgement level defines where a record is placed: `Local` is the stream client's local buffer, `Witness` is the stream server's disk (the local part of the streamserver log), and `Permanent` is the object store.
 
@@ -106,7 +106,7 @@ volumes/<pvc>/stream.id       PVC to stream pointers
    - Maintains a background streaming gRPC connection to `wal-buffer`, replaying unacknowledged records after disconnections or server restarts.
    - Automatically cleans up local segment files once object storage acknowledges durability (`DeleteSegmentsBeforeS3Ack`).
 
-2. **Central Buffer Service (`cmd/wal-buffer`, `pkg/wal/streamserver`):**
+2. **Central Buffer Service (`cmd/streamserver`, `pkg/wal/streamserver`):**
    - Deployed as a Kubernetes `StatefulSet` or Service (`wal-buffer`).
    - Takes an exclusive advisory lock (`flock`) on its data directory, waiting a bounded time if another process holds it, to ensure only one stream server process serves from it at a time.
    - Merges concurrent appends from multiple independent streams into a single globally ordered sequence of log records identified by a monotonic 64-bit `position` (the streamserver log).
