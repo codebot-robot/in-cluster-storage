@@ -456,9 +456,9 @@ func TestServer_Close_ReturnsAllErrorsJoined(t *testing.T) {
 	volumeB.syncCond = sync.NewCond(&volumeB.stagingMu)
 
 	server := &Server{
-		volumes: map[string]*Volume{
-			"vol-a": volumeA,
-			"vol-b": volumeB,
+		volumes: map[string]*volumeState{
+			"vol-a": {volume: volumeA},
+			"vol-b": {volume: volumeB},
 		},
 	}
 

@@ -168,9 +168,7 @@ func TestServer_LostLeadershipVolumeDroppedSegmentsMovedAsideAndReloaded(t *test
 		t.Fatalf("controllerA Fsync(/initial.txt) failed: err=%v code=%d", err, fsyncA.GetError())
 	}
 
-	controllerA.mu.RLock()
-	volumeA := controllerA.volumes[volumeID]
-	controllerA.mu.RUnlock()
+	volumeA, _ := controllerA.loadedVolume(volumeID)
 	if volumeA == nil {
 		t.Fatalf("expected volume %s loaded on controllerA", volumeID)
 	}
@@ -336,9 +334,7 @@ func TestServer_LostLeadershipVolumeRetriesDropWhenMoveSegmentsAsideFails(t *tes
 		t.Fatalf("controllerA Fsync(/initial.txt) failed: err=%v code=%d", err, fsyncA.GetError())
 	}
 
-	controllerA.mu.RLock()
-	volumeA := controllerA.volumes[volumeID]
-	controllerA.mu.RUnlock()
+	volumeA, _ := controllerA.loadedVolume(volumeID)
 
 	clientA.Cut()
 	controllerB := startLeadershipTestController(t, backend, bufferTest, bufferTest.Client, t.TempDir(), "controller-b")
@@ -399,9 +395,7 @@ func TestServer_LostLeadershipVolumeRetriesDropWhenMoveSegmentsAsideFails(t *tes
 		if got := openCount.Load(); got != 1 {
 			t.Fatalf("attempt %d: openCount = %d, want 1 (must not reopen while MoveSegmentsAside fails)", attempt, got)
 		}
-		controllerA.mu.RLock()
-		loaded := controllerA.volumes[volumeID]
-		controllerA.mu.RUnlock()
+		loaded, _ := controllerA.loadedVolume(volumeID)
 		if loaded != volumeA {
 			t.Fatalf("attempt %d: expected volume to remain in s.volumes after MoveSegmentsAside failure", attempt)
 		}
@@ -488,9 +482,7 @@ func TestServer_Shutdown_DropsLostLeadershipVolumeAndDrainsHealthyVolume(t *test
 				t.Fatalf("controllerA WriteFile(/staged.txt) failed: err=%v code=%d", err, writtenStaged.GetError())
 			}
 
-			controllerA.mu.RLock()
-			supersededVolume := controllerA.volumes[supersededVolumeID]
-			controllerA.mu.RUnlock()
+			supersededVolume, _ := controllerA.loadedVolume(supersededVolumeID)
 			if controllerA.Stats().LocalStagingBytes == 0 {
 				t.Fatalf("expected pending local pack bytes on healthy volume before Shutdown")
 			}

@@ -264,11 +264,25 @@ const (
 	DefaultCompactDeleteGracePeriod = 15 * time.Minute
 )
 
+// volumeState tracks a volume's lifecycle in Server.volumes under Server.mu.
+// A loaded, idle volume has done == nil and volume != nil. While an open,
+// reload, snapshot initialization, or lost-leadership drop is in flight, done
+// is a non-nil channel closed when the transition finishes; once closed, the
+// entry is never mutated again and is replaced or removed from Server.volumes.
+type volumeState struct {
+	volume       *Volume
+	done         chan struct{}
+	err          error
+	deleted      bool
+	retryWaiters bool
+}
+
 type Server struct {
 	pb.UnimplementedObjectFSControllerServer
 	mu          sync.RWMutex
 	closeOnce   sync.Once
-	volumes     map[string]*Volume
+	closed      bool
+	volumes     map[string]*volumeState
 	backend     ObjectStorageBackend
 	blobStore   *blob.Store
 	clock       blob.Clock
@@ -565,7 +579,7 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) (*Server, err
 	}
 	s := &Server{
 		shuttingDown:             make(chan struct{}),
-		volumes:                  make(map[string]*Volume),
+		volumes:                  make(map[string]*volumeState),
 		backend:                  backend,
 		blobStore:                blob.NewStore(backend, 0),
 		broadcaster:              NewEventBroadcaster(),
@@ -639,6 +653,12 @@ func (s *Server) walClientOptions() []walclient.Option {
 	return options
 }
 
+func (s *Server) walDirectory() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.wal.dir
+}
+
 func (s *Server) openStreamForVolume(ctx context.Context, volumeID string, streamID uuid.UUID, directory string) (stream walclient.Stream, err error) {
 	_, span := scoped.StartSpan(ctx, spanVolumeOpenStream)
 	defer func() {
@@ -658,7 +678,7 @@ func (s *Server) openStreamForVolume(ctx context.Context, volumeID string, strea
 		return nil, fmt.Errorf("failed to initialize WAL directory: %w", s.wal.dirErr)
 	}
 	if directory == "" {
-		directory = s.wal.dir
+		directory = s.walDirectory()
 	}
 	if s.wal.err != nil {
 		return nil, fmt.Errorf("failed to connect to WAL buffer: %w", s.wal.err)
@@ -681,13 +701,13 @@ func parseVolumeStreamID(volumeID string, volumeInfo *pb.VolumeInfo) (uuid.UUID,
 	return streamID, nil
 }
 
-func (s *Server) createVolumeInstanceLocked(ctx context.Context, volumeID string, volumeInfo *pb.VolumeInfo) (*Volume, error) {
+func (s *Server) createVolumeInstance(ctx context.Context, volumeID string, volumeInfo *pb.VolumeInfo) (*Volume, error) {
 	streamID, err := parseVolumeStreamID(volumeID, volumeInfo)
 	if err != nil {
 		return nil, err
 	}
 	var volumeOptions []VolumeOption
-	stream, err := s.openStreamForVolume(ctx, volumeID, streamID, s.wal.dir)
+	stream, err := s.openStreamForVolume(ctx, volumeID, streamID, s.walDirectory())
 	if err != nil {
 		return nil, fmt.Errorf("failed to open stream for volume %s: %w", volumeID, err)
 	}
@@ -747,7 +767,7 @@ func (s *Server) createVolumeInstanceLocked(ctx context.Context, volumeID string
 	return NewVolume(volumeID, s.backend, s.broadcaster, volumeOptions...)
 }
 
-func (s *Server) openVolumeLocked(ctx context.Context, volumeID string) (volume *Volume, err error) {
+func (s *Server) openVolume(ctx context.Context, volumeID string) (volume *Volume, err error) {
 	openCtx, span := scoped.StartSpan(context.WithoutCancel(ctx), spanVolumeOpen, scoped.VolumeID(volumeID))
 	defer scoped.EndSpan(span, &err)
 
@@ -756,7 +776,7 @@ func (s *Server) openVolumeLocked(ctx context.Context, volumeID string) (volume 
 		return nil, err
 	}
 
-	volume, err = s.createVolumeInstanceLocked(openCtx, volumeID, volumeInfo)
+	volume, err = s.createVolumeInstance(openCtx, volumeID, volumeInfo)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create volume %s: %w", volumeID, err)
 	}
@@ -767,16 +787,15 @@ func (s *Server) openVolumeLocked(ctx context.Context, volumeID string) (volume 
 	return volume, nil
 }
 
-// dropLostLeadershipVolumeLocked tears down a volume for which this controller
-// is no longer the leader and isolates its local WAL segments before reload or
+// dropLostLeadershipVolume tears down a volume for which this controller is no
+// longer the leader and isolates its local WAL segments before reload or
 // shutdown. It uses Close rather than Stop because a controller that has lost
 // leadership must not attempt to flush or commit into a stream it no longer
-// owns. It removes volumeID from s.volumes only after MoveSegmentsAside
-// succeeds; because Close is idempotent and stateClosed preserves
-// LostLeadership, a move-aside failure leaves the closed entry in s.volumes so
-// the next lookup retries dropLostLeadershipVolumeLocked instead of reopening
-// over local segments from the superseded leader epoch.
-func (s *Server) dropLostLeadershipVolumeLocked(ctx context.Context, volumeID string, volume *Volume, lostLeadershipError *walclient.NotLeaderError, cause error, reason string) error {
+// owns. Callers keep the closed volume tracked in s.volumes if MoveSegmentsAside
+// fails; because Close is idempotent and stateClosed preserves LostLeadership,
+// a move-aside failure causes the next lookup to retry dropLostLeadershipVolume
+// instead of reopening over local segments from the superseded leader epoch.
+func (s *Server) dropLostLeadershipVolume(ctx context.Context, volumeID string, volume *Volume, lostLeadershipError *walclient.NotLeaderError, cause error, reason string) error {
 	log := scoped.Log(ctx)
 	if lostLeadershipError != nil {
 		log.Info("dropping volume after lost leadership",
@@ -795,15 +814,111 @@ func (s *Server) dropLostLeadershipVolumeLocked(ctx context.Context, volumeID st
 	if err := volume.Close(); err != nil {
 		log.Error(err, "failed to close volume after lost leadership", "volume", volumeID)
 	}
-	if s.wal.dir != "" {
-		movedPath, err := walclient.MoveSegmentsAside(s.wal.dir, volume.StreamID())
+	if walDirectory := s.walDirectory(); walDirectory != "" {
+		movedPath, err := walclient.MoveSegmentsAside(walDirectory, volume.StreamID())
 		if err != nil {
 			return fmt.Errorf("failed to move superseded WAL segments aside for volume %s: %w", volumeID, err)
 		}
 		log.Info("moved superseded volume WAL segments aside", "volume", volumeID, "path", movedPath)
 	}
-	delete(s.volumes, volumeID)
 	return nil
+}
+
+func (s *Server) loadedVolume(volumeID string) (*Volume, bool) {
+	s.mu.RLock()
+	var volume *Volume
+	if state := s.volumes[volumeID]; state != nil && state.done == nil {
+		volume = state.volume
+	}
+	s.mu.RUnlock()
+	return volume, volume != nil
+}
+
+func (s *Server) loadedVolumes() []*Volume {
+	s.mu.RLock()
+	volumes := make([]*Volume, 0, len(s.volumes))
+	for _, state := range s.volumes {
+		if state != nil && state.done == nil && state.volume != nil {
+			volumes = append(volumes, state.volume)
+		}
+	}
+	s.mu.RUnlock()
+	return volumes
+}
+
+func (s *Server) startTransitionLocked(volumeID string, retryWaiters bool) *volumeState {
+	if s.volumes == nil {
+		s.volumes = make(map[string]*volumeState)
+	}
+	state := &volumeState{done: make(chan struct{}), retryWaiters: retryWaiters}
+	s.volumes[volumeID] = state
+	return state
+}
+
+func (s *Server) transitionAbortedErrorLocked(volumeID string, state *volumeState) error {
+	if s.closed {
+		return status.Error(codes.Unavailable, "server is closed")
+	}
+	if state.deleted {
+		return status.Errorf(codes.NotFound, "volume %s has been deleted", volumeID)
+	}
+	return nil
+}
+
+// finishTransition completes an in-flight volumeState transition. If err == nil
+// and volume != nil, volume is published as an idle entry (unless the server
+// closed or the volume was deleted, in which case it is closed outside s.mu).
+// If err != nil and volume != nil (for example, a closed lost-leadership volume
+// whose MoveSegmentsAside failed), volume remains tracked in s.volumes while
+// coalesced callers receive err. Otherwise the map entry is deleted.
+func (s *Server) finishTransition(ctx context.Context, volumeID string, state *volumeState, volume *Volume, err error) {
+	s.mu.Lock()
+	var volumeToClose *Volume
+	if err == nil && volume != nil {
+		if abortErr := s.transitionAbortedErrorLocked(volumeID, state); abortErr != nil {
+			volumeToClose, volume, err = volume, nil, abortErr
+		}
+	}
+	if volumeToClose != nil {
+		s.mu.Unlock()
+		if closeError := volumeToClose.Close(); closeError != nil {
+			scoped.Log(ctx).Error(closeError, "failed to close discarded volume", "volume", volumeID)
+		}
+		s.mu.Lock()
+	}
+	if s.volumes[volumeID] == state {
+		if volume != nil {
+			s.volumes[volumeID] = &volumeState{volume: volume}
+		} else {
+			delete(s.volumes, volumeID)
+		}
+	}
+	if err == nil {
+		state.volume = volume
+	}
+	state.err = err
+	close(state.done)
+	s.mu.Unlock()
+}
+
+func (s *Server) openOrReloadVolume(ctx context.Context, volumeID string, state *volumeState, lostVolume *Volume, lostLeadershipError *walclient.NotLeaderError) {
+	var volume *Volume
+	var err error
+	defer func() { s.finishTransition(ctx, volumeID, state, volume, err) }()
+
+	if lostVolume != nil {
+		if err = s.dropLostLeadershipVolume(ctx, volumeID, lostVolume, lostLeadershipError, lostLeadershipError, "reload"); err != nil {
+			volume = lostVolume
+			return
+		}
+		s.mu.RLock()
+		err = s.transitionAbortedErrorLocked(volumeID, state)
+		s.mu.RUnlock()
+		if err != nil {
+			return
+		}
+	}
+	volume, err = s.openVolume(ctx, volumeID)
 }
 
 func (s *Server) getOrCreateVolume(ctx context.Context, volumeID string) (*Volume, error) {
@@ -811,27 +926,65 @@ func (s *Server) getOrCreateVolume(ctx context.Context, volumeID string) (*Volum
 		return nil, status.Errorf(codes.InvalidArgument, "invalid volume ID %q (must match [A-Za-z0-9._-] and not be '.' or '..')", volumeID)
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		return nil, status.Error(codes.Unavailable, "server is closed")
+	}
+	var volume *Volume
+	if state := s.volumes[volumeID]; state != nil && state.done == nil {
+		volume = state.volume
+	}
+	s.mu.RUnlock()
+	if volume != nil && volume.LostLeadership() == nil {
+		return volume, nil
+	}
 
-	volume, ok := s.volumes[volumeID]
-	if ok {
-		if lostLeadershipError := volume.LostLeadership(); lostLeadershipError != nil {
-			if err := s.dropLostLeadershipVolumeLocked(ctx, volumeID, volume, lostLeadershipError, lostLeadershipError, "reload"); err != nil {
-				return nil, err
+	for {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return nil, status.Error(codes.Unavailable, "server is closed")
+		}
+		state := s.volumes[volumeID]
+		if state == nil || state.done == nil {
+			var lostVolume *Volume
+			var lostLeadershipError *walclient.NotLeaderError
+			if state != nil && state.volume != nil {
+				lostLeadershipError = state.volume.LostLeadership()
+				if lostLeadershipError == nil {
+					loaded := state.volume
+					s.mu.Unlock()
+					return loaded, nil
+				}
+				lostVolume = state.volume
 			}
-			ok = false
+			if err := ctx.Err(); err != nil {
+				s.mu.Unlock()
+				return nil, status.FromContextError(err).Err()
+			}
+			state = s.startTransitionLocked(volumeID, false)
+			s.mu.Unlock()
+			go s.openOrReloadVolume(context.WithoutCancel(ctx), volumeID, state, lostVolume, lostLeadershipError)
+		} else {
+			s.mu.Unlock()
+		}
+
+		select {
+		case <-state.done:
+			if state.err != nil {
+				if state.retryWaiters {
+					continue
+				}
+				return nil, state.err
+			}
+			if state.volume != nil {
+				return state.volume, nil
+			}
+		case <-ctx.Done():
+			return nil, status.FromContextError(ctx.Err()).Err()
 		}
 	}
-	if !ok {
-		var err error
-		volume, err = s.openVolumeLocked(ctx, volumeID)
-		if err != nil {
-			return nil, err
-		}
-		s.volumes[volumeID] = volume
-	}
-	return volume, nil
 }
 
 // Start starts background loops tied to ctx lifecycle. Callers must call Server.Start
@@ -880,14 +1033,37 @@ func (s *Server) Close() error {
 		if err := s.StopPeriodicFlush(); err != nil {
 			errs = append(errs, err)
 		}
+
+		s.mu.Lock()
+		s.closed = true
+		s.mu.Unlock()
 		if err := s.closeMetaController(); err != nil {
 			errs = append(errs, err)
 		}
 		s.mu.Lock()
+		for {
+			var inFlight []*volumeState
+			for _, state := range s.volumes {
+				if state != nil && state.done != nil {
+					inFlight = append(inFlight, state)
+				}
+			}
+			if len(inFlight) == 0 {
+				break
+			}
+			s.mu.Unlock()
+			for _, state := range inFlight {
+				<-state.done
+			}
+			s.mu.Lock()
+		}
 		defer s.mu.Unlock()
+
 		volumes := make([]*Volume, 0, len(s.volumes))
-		for _, volume := range s.volumes {
-			volumes = append(volumes, volume)
+		for _, state := range s.volumes {
+			if state != nil && state.volume != nil {
+				volumes = append(volumes, state.volume)
+			}
 		}
 		errs = append(errs, s.closeVolumes(volumes)...)
 		clear(s.volumes)
@@ -940,14 +1116,33 @@ func lostLeadershipErrorForVolume(volume *Volume, err error) *walclient.NotLeade
 	return volume.LostLeadership()
 }
 
-func (s *Server) dropLostLeadershipVolumeForShutdown(ctx context.Context, volume *Volume, lostLeadershipError *walclient.NotLeaderError, cause error) error {
+func (s *Server) dropLostLeadershipVolumeForShutdown(ctx context.Context, volume *Volume, lostLeadershipError *walclient.NotLeaderError, cause error) (err error) {
 	volumeID := volume.VolumeID()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.volumes[volumeID] != volume {
-		return nil
+	var state *volumeState
+	for {
+		s.mu.Lock()
+		existing := s.volumes[volumeID]
+		if existing != nil && existing.done != nil {
+			s.mu.Unlock()
+			<-existing.done
+			continue
+		}
+		if existing == nil || existing.volume != volume {
+			s.mu.Unlock()
+			return nil
+		}
+		state = s.startTransitionLocked(volumeID, true)
+		s.mu.Unlock()
+		break
 	}
-	if err := s.dropLostLeadershipVolumeLocked(ctx, volumeID, volume, lostLeadershipError, cause, "shutdown"); err != nil {
+
+	var retainedVolume *Volume
+	defer func() {
+		s.finishTransition(ctx, volumeID, state, retainedVolume, err)
+	}()
+
+	if err = s.dropLostLeadershipVolume(ctx, volumeID, volume, lostLeadershipError, cause, "shutdown"); err != nil {
+		retainedVolume = volume
 		scoped.Log(ctx).Error(err, "failed to drop volume after lost leadership during shutdown", "volume", volumeID)
 		return err
 	}
@@ -1031,12 +1226,7 @@ func (s *Server) Shutdown(ctx context.Context, attemptTimeout, retryInterval tim
 	s.stopPeriodicFlushLoop()
 	s.background.Stop()
 
-	s.mu.RLock()
-	pending := make([]*Volume, 0, len(s.volumes))
-	for _, volume := range s.volumes {
-		pending = append(pending, volume)
-	}
-	s.mu.RUnlock()
+	pending := s.loadedVolumes()
 
 	var lastErrors []error
 	var lostLeadershipDropErrors []error
@@ -1077,15 +1267,8 @@ func (s *Server) Shutdown(ctx context.Context, attemptTimeout, retryInterval tim
 }
 
 func (s *Server) FlushAll(ctx context.Context) error {
-	s.mu.RLock()
-	vols := make([]*Volume, 0, len(s.volumes))
-	for _, v := range s.volumes {
-		vols = append(vols, v)
-	}
-	s.mu.RUnlock()
-
 	var firstErr error
-	for _, v := range vols {
+	for _, v := range s.loadedVolumes() {
 		if err := v.FlushToBackend(ctx); err != nil && firstErr == nil {
 			firstErr = err
 		}
@@ -1163,7 +1346,7 @@ func (s *Server) GetVolume(volumeID string) (*Volume, error) {
 }
 
 // CreateVolumeFromSnapshot creates a new volume initialized from a snapshot of a source volume.
-func (s *Server) CreateVolumeFromSnapshot(ctx context.Context, newVolumeID, sourceVolumeID, snapshotName string) error {
+func (s *Server) CreateVolumeFromSnapshot(ctx context.Context, newVolumeID, sourceVolumeID, snapshotName string) (err error) {
 	if !isValidVolumeID(newVolumeID) {
 		return status.Errorf(codes.InvalidArgument, "invalid new volume ID %q (must match [A-Za-z0-9._-] and not be '.' or '..')", newVolumeID)
 	}
@@ -1190,18 +1373,43 @@ func (s *Server) CreateVolumeFromSnapshot(ctx context.Context, newVolumeID, sour
 		return status.Errorf(codes.Internal, "failed to look up snapshot %q on source volume %s: %v", snapshotName, sourceVolumeID, err)
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if _, exists := s.volumes[newVolumeID]; exists {
-		return status.Errorf(codes.AlreadyExists, "volume %s already exists", newVolumeID)
+	var state *volumeState
+	for {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return status.Error(codes.Unavailable, "server is closed")
+		}
+		if existing := s.volumes[newVolumeID]; existing != nil {
+			if existing.done != nil {
+				s.mu.Unlock()
+				select {
+				case <-existing.done:
+					continue
+				case <-ctx.Done():
+					return status.FromContextError(ctx.Err()).Err()
+				}
+			}
+			s.mu.Unlock()
+			return status.Errorf(codes.AlreadyExists, "volume %s already exists", newVolumeID)
+		}
+		state = s.startTransitionLocked(newVolumeID, true)
+		s.mu.Unlock()
+		break
 	}
+
+	var publishedVolume *Volume
+	defer func() {
+		s.finishTransition(ctx, newVolumeID, state, publishedVolume, err)
+		err = state.err
+	}()
+
 	volumeInfo, err := s.readVolumeInfoForOpen(ctx, newVolumeID)
 	if err != nil {
 		return err
 	}
 
-	newVolume, err := s.createVolumeInstanceLocked(ctx, newVolumeID, volumeInfo)
+	newVolume, err := s.createVolumeInstance(ctx, newVolumeID, volumeInfo)
 	if err != nil {
 		return fmt.Errorf("failed to create volume %s: %w", newVolumeID, err)
 	}
@@ -1220,7 +1428,7 @@ func (s *Server) CreateVolumeFromSnapshot(ctx context.Context, newVolumeID, sour
 		return fmt.Errorf("failed to initialize volume %s from snapshot %s: %w", newVolumeID, snapshotName, err)
 	}
 
-	s.volumes[newVolumeID] = newVolume
+	publishedVolume = newVolume
 	return nil
 }
 
@@ -1783,10 +1991,7 @@ func (s *Server) CompactPacks(ctx context.Context, request *pb.CompactPacksReque
 	if !isValidVolumeID(volumeID) {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid volume ID %q (must match [A-Za-z0-9._-] and not be '.' or '..')", volumeID)
 	}
-	s.mu.RLock()
-	_, served := s.volumes[volumeID]
-	s.mu.RUnlock()
-	if !served {
+	if _, served := s.loadedVolume(volumeID); !served {
 		return nil, status.Errorf(codes.FailedPrecondition, "volume %s is not served by this controller", volumeID)
 	}
 
@@ -1969,8 +2174,8 @@ func (s *Server) ListVolumes(ctx context.Context, req *pb.ListVolumesRequest) (r
 
 	s.mu.RLock()
 	for _, info := range volumeInfos {
-		if volume, ok := s.volumes[info.GetVolumeId()]; ok {
-			if degraded := volume.Degraded(); degraded != nil {
+		if state := s.volumes[info.GetVolumeId()]; state != nil && state.done == nil && state.volume != nil {
+			if degraded := state.volume.Degraded(); degraded != nil {
 				info.Degraded = &pb.Degraded{
 					Code:    pb.Degraded_WAL_STREAM_DEGRADED,
 					Message: degraded.Error(),
@@ -2083,10 +2288,7 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *pb.CreateSnapshotReque
 }
 
 func (s *Server) findVolume(ctx context.Context, volumeID string) (*Volume, error) {
-	s.mu.RLock()
-	volume, exists := s.volumes[volumeID]
-	s.mu.RUnlock()
-	if exists {
+	if volume, exists := s.loadedVolume(volumeID); exists {
 		if volume.LostLeadership() == nil {
 			return volume, nil
 		}
@@ -2276,16 +2478,28 @@ func (s *Server) DeleteVolume(ctx context.Context, request *pb.DeleteVolumeReque
 }
 
 func (s *Server) unloadLoadedVolume(ctx context.Context, volumeID string) {
-	s.mu.Lock()
-	volume, loaded := s.volumes[volumeID]
-	if loaded {
-		delete(s.volumes, volumeID)
-	}
-	s.mu.Unlock()
-	if loaded {
-		if err := volume.Close(); err != nil {
-			scoped.Log(ctx).Error(err, "failed to close volume", "volume", volumeID)
+	for {
+		s.mu.Lock()
+		state := s.volumes[volumeID]
+		if state == nil {
+			s.mu.Unlock()
+			return
 		}
+		if state.done != nil {
+			state.deleted = true
+			s.mu.Unlock()
+			<-state.done
+			continue
+		}
+		volume := state.volume
+		delete(s.volumes, volumeID)
+		s.mu.Unlock()
+		if volume != nil {
+			if err := volume.Close(); err != nil {
+				scoped.Log(ctx).Error(err, "failed to close volume", "volume", volumeID)
+			}
+		}
+		return
 	}
 }
 
@@ -2445,9 +2659,7 @@ func (s *Server) RepairVolume(ctx context.Context, req *pb.RepairVolumeRequest) 
 		return nil, status.Errorf(codes.InvalidArgument, "invalid volume ID %q", volumeID)
 	}
 
-	s.mu.RLock()
-	vol, ok := s.volumes[volumeID]
-	s.mu.RUnlock()
+	vol, ok := s.loadedVolume(volumeID)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "volume %s not found", volumeID)
 	}
@@ -2466,15 +2678,16 @@ func (s *Server) RepairVolume(ctx context.Context, req *pb.RepairVolumeRequest) 
 	}
 
 	var oldPath string
-	if s.wal.dir != "" {
-		movedPath, err := walclient.MoveSegmentsAside(s.wal.dir, vol.StreamID())
+	walDirectory := s.walDirectory()
+	if walDirectory != "" {
+		movedPath, err := walclient.MoveSegmentsAside(walDirectory, vol.StreamID())
 		if err != nil {
 			return nil, status.Errorf(codes.Internal, "failed to move segment directory aside for volume %s: %v", volumeID, err)
 		}
 		oldPath = movedPath
 	}
 
-	newStream, err := s.openStreamForVolume(ctx, volumeID, vol.StreamID(), s.wal.dir)
+	newStream, err := s.openStreamForVolume(ctx, volumeID, vol.StreamID(), walDirectory)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to reopen stream for volume %s: %v", volumeID, err)
 	}
@@ -2678,12 +2891,7 @@ type volumeUnuploadedBytes struct {
 // Requires no locks held upon entry. Acquires s.mu for reading to snapshot
 // volumes and releases s.mu before acquiring each volume's stagingMu.
 func (s *Server) triggerLocalPackUploads() {
-	s.mu.RLock()
-	volumes := make([]*Volume, 0, len(s.volumes))
-	for _, volume := range s.volumes {
-		volumes = append(volumes, volume)
-	}
-	s.mu.RUnlock()
+	volumes := s.loadedVolumes()
 
 	candidates := make([]volumeUnuploadedBytes, 0, len(volumes))
 	for _, volume := range volumes {
