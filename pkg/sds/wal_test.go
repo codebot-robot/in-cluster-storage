@@ -23,8 +23,8 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/inmemorystorage"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds/record"
-	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
 	"github.com/google/uuid"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/descriptorpb"
@@ -32,7 +32,7 @@ import (
 )
 
 type testServerHandle struct {
-	bt   *buffertest.BufferTest
+	bt   *streamservertest.BufferTest
 	addr string
 }
 
@@ -55,7 +55,7 @@ func (h *testServerHandle) StreamReader(streamID uuid.UUID, opts ...StreamReader
 
 func startBufferServer(t *testing.T, backend objectstore.Backend, dataDir string) *testServerHandle {
 	t.Helper()
-	bt, _ := buffertest.Start(t.Context(), t, buffertest.WithBackend(backend), buffertest.WithDataDir(dataDir))
+	bt, _ := streamservertest.Start(t.Context(), t, streamservertest.WithBackend(backend), streamservertest.WithDataDir(dataDir))
 	return &testServerHandle{bt: bt, addr: bt.Target}
 }
 

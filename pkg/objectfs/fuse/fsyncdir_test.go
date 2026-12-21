@@ -29,8 +29,8 @@ import (
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	walpb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller"
-	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
 	"github.com/hanwen/go-fuse/v2/fuse"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -125,7 +125,7 @@ func (stream *gatedAppendStream) Send(request *walpb.AppendRequest) error {
 	return stream.BidiStreamingClient.Send(request)
 }
 
-func newDurabilityController(t *testing.T, backend *controller.MemoryBackend, bufferTest *buffertest.BufferTest, walClient walpb.WalBufferClient, durability pb.MetadataDurability) (*controller.Server, func()) {
+func newDurabilityController(t *testing.T, backend *controller.MemoryBackend, bufferTest *streamservertest.BufferTest, walClient walpb.WalBufferClient, durability pb.MetadataDurability) (*controller.Server, func()) {
 	t.Helper()
 	server, err := controller.NewServer(backend,
 		controller.WithServerWAL(t.TempDir(), bufferTest.Target, walclient.Witness),
@@ -187,7 +187,7 @@ func TestFsyncDir_BarrierModeRenameSurvivesControllerCrash(t *testing.T) {
 	runScenario := func(t *testing.T, volumeID string, syncDirectory bool) {
 		ctx := t.Context()
 		backend := controller.NewMemoryBackend()
-		bufferTest, _ := buffertest.Start(ctx, t, buffertest.WithBackend(backend))
+		bufferTest, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
 		gatedClient := newGatedWalBufferClient(bufferTest.Client)
 		t.Cleanup(func() { gatedClient.setHold(false) })
 
@@ -321,7 +321,7 @@ func TestFsyncDir_SendsRequestAndReturnsControllerStatus(t *testing.T) {
 func TestFsyncDir_PerOperationModeReturnsPromptly(t *testing.T) {
 	ctx := t.Context()
 	backend := controller.NewMemoryBackend()
-	bufferTest, _ := buffertest.Start(ctx, t, buffertest.WithBackend(backend))
+	bufferTest, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
 	gatedClient := newGatedWalBufferClient(bufferTest.Client)
 	t.Cleanup(func() { gatedClient.setHold(false) })
 

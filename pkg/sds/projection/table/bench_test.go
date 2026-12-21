@@ -32,8 +32,8 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/sds"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds/projection/sqlite"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds/projection/table"
-	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -73,7 +73,7 @@ func getObjectSize(ctx context.Context, backend *inmemorystorage.Backend, key st
 
 func testStream(t testing.TB, volID string) walclient.Stream {
 	t.Helper()
-	bt, _ := buffertest.Start(t.Context(), t)
+	bt, _ := streamservertest.Start(t.Context(), t)
 	s, err := walclient.Open(t.Context(), t.TempDir(), controller.StreamIDForVolume(volID), bt.Target,
 		walclient.WithGRPCClient(bt.Client),
 		walclient.WithDialOptions(bt.DialOpts...),

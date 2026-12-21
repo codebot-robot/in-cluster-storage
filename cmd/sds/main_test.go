@@ -34,8 +34,8 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/sds"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds/record"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal"
-	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver"
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
@@ -46,7 +46,7 @@ import (
 )
 
 type testServerHandle struct {
-	srv        *buffer.Server
+	srv        *streamserver.Server
 	addr       string
 	grpcServer *grpc.Server
 	listener   net.Listener
@@ -64,7 +64,7 @@ func (h *testServerHandle) StopGraceful() {
 func startBufferServer(t *testing.T, backend objectstore.Backend, dataDir string) *testServerHandle {
 	t.Helper()
 	ctx := t.Context()
-	srv, err := buffer.NewServer(ctx, buffer.ServerConfig{
+	srv, err := streamserver.NewServer(ctx, streamserver.ServerConfig{
 		Backend:       backend,
 		DataDir:       dataDir,
 		FlushInterval: 10 * time.Second,

@@ -26,8 +26,8 @@ import (
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
-	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
@@ -60,7 +60,7 @@ func newTestServerWithoutCleanup(t testing.TB, backend ObjectStorageBackend, opt
 		server, err = NewServer(backend, opts...)
 	} else {
 		ctx := t.Context()
-		bt, cleanup := buffertest.Start(ctx, t, buffertest.WithBackend(backend))
+		bt, cleanup := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
 		walDir, mkErr := os.MkdirTemp("", "controllertest-wal-*")
 		if mkErr != nil {
 			panic(mkErr)

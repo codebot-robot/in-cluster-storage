@@ -33,7 +33,7 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/inmemorystorage"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal"
-	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver"
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -43,7 +43,7 @@ import (
 
 type testServerHandle struct {
 	t          testing.TB
-	srv        *buffer.Server
+	srv        *streamserver.Server
 	addr       string
 	grpcServer *grpc.Server
 	listener   net.Listener
@@ -78,7 +78,7 @@ func (h *testServerHandle) StopWithoutClose() {
 
 func startBufferServer(t *testing.T, backend objectstore.Backend, dataDir string) *testServerHandle {
 	ctx := t.Context()
-	srv, err := buffer.NewServer(ctx, buffer.ServerConfig{
+	srv, err := streamserver.NewServer(ctx, streamserver.ServerConfig{
 		Backend:       backend,
 		DataDir:       dataDir,
 		FlushInterval: 10 * time.Second,
@@ -1453,7 +1453,7 @@ func TestWait_FailsWhenNotLeaderOnReconnect(t *testing.T) {
 
 func startBufferServerOnAddr(t *testing.T, backend objectstore.Backend, dataDir string, addr string) *testServerHandle {
 	ctx := t.Context()
-	srv, err := buffer.NewServer(ctx, buffer.ServerConfig{
+	srv, err := streamserver.NewServer(ctx, streamserver.ServerConfig{
 		Backend:       backend,
 		DataDir:       dataDir,
 		FlushInterval: 10 * time.Second,

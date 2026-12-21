@@ -33,7 +33,7 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped/otlp"
-	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver"
 	"google.golang.org/grpc"
 	"k8s.io/klog/v2"
 )
@@ -49,7 +49,7 @@ var (
 	batchMaxDelay             = flag.Duration("batch-max-delay", 5*time.Millisecond, "Maximum delay for group commit batching")
 	batchMaxSize              = flag.Int64("batch-max-size", 1024*1024, "Maximum byte size for group commit batching")
 	acceptUnversionedSegments = flag.Bool("accept-unversioned-segments", false, "Accept unversioned WAL segments and streams for one-time upgrade")
-	writerLockGrace           = flag.Duration("writer-lock-grace", buffer.DefaultWriterLockGrace, "Grace period for stream writer lock reservation after holder disconnects")
+	writerLockGrace           = flag.Duration("writer-lock-grace", streamserver.DefaultWriterLockGrace, "Grace period for stream writer lock reservation after holder disconnects")
 )
 
 const spanStartup = "wal.buffer.startup"
@@ -70,7 +70,7 @@ func main() {
 	}
 }
 
-func startup(ctx context.Context) (listener net.Listener, grpcServer *grpc.Server, srv *buffer.Server, err error) {
+func startup(ctx context.Context) (listener net.Listener, grpcServer *grpc.Server, srv *streamserver.Server, err error) {
 	startupCtx, span := scoped.StartStartupSpan(ctx, spanStartup)
 	defer scoped.EndSpan(span, &err)
 
@@ -80,7 +80,7 @@ func startup(ctx context.Context) (listener net.Listener, grpcServer *grpc.Serve
 	}
 	scoped.Log(startupCtx).Info("startup step complete", "step", "objectstore.open", "elapsed", time.Since(scoped.ProcessStartTime()))
 
-	cfg := buffer.ServerConfig{
+	cfg := streamserver.ServerConfig{
 		Backend:            backend,
 		DataDir:            *dataDir,
 		DataDirLockTimeout: *dataDirLockTimeout,
@@ -92,7 +92,7 @@ func startup(ctx context.Context) (listener net.Listener, grpcServer *grpc.Serve
 		WriterLockGrace:    *writerLockGrace,
 	}
 
-	srv, err = buffer.NewServerWithRetry(startupCtx, cfg)
+	srv, err = streamserver.NewServerWithRetry(startupCtx, cfg)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to initialize WAL buffer server: %w", err)
 	}

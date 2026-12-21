@@ -33,8 +33,8 @@ import (
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller/controllertest"
-	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -849,7 +849,7 @@ func TestVolumesRepairAndDegradedDisplay(t *testing.T) {
 	volHealthy := "vol-healthy"
 
 	walDir := t.TempDir()
-	bt, _ := buffertest.Start(ctx, t, buffertest.WithBackend(backend))
+	bt, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
 
 	streamRepair, err := walclient.Open(ctx, walDir, controller.StreamIDForVolume(volRepair), bt.Target,
 		walclient.WithGRPCClient(bt.Client),

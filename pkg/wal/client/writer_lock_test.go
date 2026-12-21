@@ -28,7 +28,7 @@ import (
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
-	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -64,7 +64,7 @@ func (s *helloRecordingStream) Recv() (*pb.AppendRequest, error) {
 }
 
 type recordingBuffer struct {
-	clock        *buffertest.FakeClock
+	clock        *streamservertest.FakeClock
 	dialOptions  []grpc.DialOption
 	listener     *bufconn.Listener
 	sessionEnded chan struct{}
@@ -110,8 +110,8 @@ func serveAppendFunc(t *testing.T, appendFunc func(pb.WalBuffer_AppendServer) er
 
 func startRecordingBuffer(t *testing.T) *recordingBuffer {
 	t.Helper()
-	clock := buffertest.NewFakeClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
-	bufferTest, _ := buffertest.Start(t.Context(), t, buffertest.WithWriterLockGrace(15*time.Second), buffertest.WithClock(clock))
+	clock := streamservertest.NewFakeClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	bufferTest, _ := streamservertest.Start(t.Context(), t, streamservertest.WithWriterLockGrace(15*time.Second), streamservertest.WithClock(clock))
 	recorder := &recordingBuffer{
 		clock:        clock,
 		sessionEnded: make(chan struct{}, 8),

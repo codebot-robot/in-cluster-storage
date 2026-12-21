@@ -22,8 +22,8 @@ import (
 	"testing"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
-	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -247,7 +247,7 @@ func TestMetadataDurability_BarrierMode_StopCollectsDurability(t *testing.T) {
 func runBenchmarkCreateFile(b *testing.B, mode pb.MetadataDurability) {
 	ctx := b.Context()
 	backend := NewMemoryBackend()
-	bufferServer, bufferCleanup := buffertest.Start(ctx, b, buffertest.WithBackend(backend))
+	bufferServer, bufferCleanup := streamservertest.Start(ctx, b, streamservertest.WithBackend(backend))
 	b.Cleanup(bufferCleanup)
 
 	walDirectory := b.TempDir()

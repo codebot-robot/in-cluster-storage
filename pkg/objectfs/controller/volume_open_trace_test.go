@@ -23,8 +23,8 @@ import (
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/inmemorystorage"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
-	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
 	"go.opentelemetry.io/otel"
 	otelcodes "go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/sdk/trace"
@@ -45,7 +45,7 @@ func TestVolumeOpenTracing(t *testing.T) {
 
 	ctx := t.Context()
 	backend := &snapshotFaultBackend{Backend: inmemorystorage.New()}
-	bufferTest, cleanup := buffertest.Start(ctx, t, buffertest.WithBackend(backend))
+	bufferTest, cleanup := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
 	t.Cleanup(cleanup)
 
 	server, err := NewServer(backend,

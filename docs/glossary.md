@@ -18,19 +18,19 @@ At most one active writer (for example, an `objectfs-controller` serving a volum
 *Prefer **"leader"**, **"not the leader"**, and **"superseded leader"** in prose, issues, comments, and identifiers (for example `wal.v1alpha1.NotLeader`, `wal/client.ErrNotLeader`, and `wal/client.NotLeaderError`) instead of "fenced".*
 
 ### Stream
-A named, append-only sequence of opaque byte records identified by a stream UUID (`stream_id`) and numbered by monotonically increasing per-stream sequence numbers (`stream_seq`), defined in `proto/wal.proto` and implemented across `pkg/wal/client` and `pkg/wal/buffer`. In ObjectFS, each volume has one metadata stream.
+A named, append-only sequence of opaque byte records identified by a stream UUID (`stream_id`) and numbered by monotonically increasing per-stream sequence numbers (`stream_seq`), defined in `proto/wal.proto` and implemented across `pkg/wal/client` and `pkg/wal/streamserver`. In ObjectFS, each volume has one metadata stream.
 
 ### Streamserver log
-The single multiplexed write-ahead log maintained by a `wal-buffer` process (`pkg/wal/buffer`). Records from all streams are interleaved into one globally ordered sequence numbered by a monotonic 64-bit `position`, written in micro-batched group commits to an active local file under `<data-dir>/segments/`, and rolled on flush into immutable closed `<first_pos>-<last_pos>.wal` files uploaded byte-identically to object storage (`streams/wal/segments/<first_pos>-<last_pos>.wal`).
+The single multiplexed write-ahead log maintained by a `wal-buffer` process (`pkg/wal/streamserver`). Records from all streams are interleaved into one globally ordered sequence numbered by a monotonic 64-bit `position`, written in micro-batched group commits to an active local file under `<data-dir>/segments/`, and rolled on flush into immutable closed `<first_pos>-<last_pos>.wal` files uploaded byte-identically to object storage (`streams/wal/segments/<first_pos>-<last_pos>.wal`).
 
 ### Stream server (`wal-buffer`)
-The central buffer service (`cmd/wal-buffer`, `pkg/wal/buffer`) implementing the `wal.v1alpha1.WalBuffer` gRPC service (`Append`, `Flush`, `Tail`). It manages stream leadership and writer epochs, writes records to the streamserver log on its witness disk, flushes streamserver log segments to object storage, and serves `Tail` readers across object storage, local disk, and live commits.
+The central buffer service (`cmd/wal-buffer`, `pkg/wal/streamserver`) implementing the `wal.v1alpha1.WalBuffer` gRPC service (`Append`, `Flush`, `Tail`). It manages stream leadership and writer epochs, writes records to the streamserver log on its witness disk, flushes streamserver log segments to object storage, and serves `Tail` readers across object storage, local disk, and live commits.
 
 ### Stream client (`pkg/wal/client`)
 The client library embedded in a writer process (such as `objectfs-controller`). It appends records to local segment files, tracks `local`, `witness`, and `permanent` watermarks (`Watermarks()`), maintains the bidirectional `Append` session to `wal-buffer`, replays unacknowledged records across reconnects, and exposes `Tail` for reading authoritative stream history.
 
 ### Writer epoch
-A monotonically increasing `uint64` issued and persisted per stream by `wal-buffer` (`Hello.epoch` / `HelloAck.epoch` in `proto/wal.proto`, persisted in `pkg/wal/buffer/writer_lock.go`). A fresh claim sends `epoch == 0`, causing `wal-buffer` to advance the stream's epoch (incrementing the persisted value, or seeding from `now.UnixNano()` when none was persisted so a wiped data directory cannot collide with earlier epochs). Reconnects on an existing handle present that issued epoch to confirm leadership; any mismatch is refused terminally.
+A monotonically increasing `uint64` issued and persisted per stream by `wal-buffer` (`Hello.epoch` / `HelloAck.epoch` in `proto/wal.proto`, persisted in `pkg/wal/streamserver/writer_lock.go`). A fresh claim sends `epoch == 0`, causing `wal-buffer` to advance the stream's epoch (incrementing the persisted value, or seeding from `now.UnixNano()` when none was persisted so a wiped data directory cannot collide with earlier epochs). Reconnects on an existing handle present that issued epoch to confirm leadership; any mismatch is refused terminally.
 
 ### Witness watermark (`witnessSeq`)
 The highest per-stream `stream_seq` committed and fsynced to local disk on `wal-buffer` (`witness_acked_stream_seq` in `HelloAck` and `Ack`). It defines the authoritative head for **witness** durability. Alongside it, the stream client tracks `localSeq` (fsynced to the writer's own local segments) and `s3Seq` (flushed to object storage).
@@ -38,12 +38,12 @@ The highest per-stream `stream_seq` committed and fsynced to local disk on `wal-
 ### Flushed watermark (`s3Seq` / `last_flushed_position`)
 The durable object-storage boundary, tracked at two granularities:
 - **Per-stream (`s3Seq`):** the highest `stream_seq` flushed to permanent object storage (`s3_acked_stream_seq` in `HelloAck` and `Ack`), after which the stream client may garbage-collect older local segments (`DeleteSegmentsBeforeS3Ack`).
-- **Streamserver log global (`last_flushed_position`):** the highest global streamserver log `position` flushed to permanent object storage (`Server.LastFlushedPosition()` in `pkg/wal/buffer`). Streamserver log positions above `last_flushed_position` are provisional and may be reassigned across a `wal-buffer` restart, so `WalBuffer.Tail` clamps requests above it back to `last_flushed_position + 1`.
+- **Streamserver log global (`last_flushed_position`):** the highest global streamserver log `position` flushed to permanent object storage (`Server.LastFlushedPosition()` in `pkg/wal/streamserver`). Streamserver log positions above `last_flushed_position` are provisional and may be reassigned across a `wal-buffer` restart, so `WalBuffer.Tail` clamps requests above it back to `last_flushed_position + 1`.
 
 ### Local segments
 On-disk WAL segment files stored locally before object-storage flush and cleanup:
 - **Client local segments** (`ClientSegmentStore` in `pkg/wal/client`): per-stream files (`stream-<stream_id>-*.wal`) under the writer's local WAL directory (`--wal-dir`) holding appended records until acknowledged as permanent in object storage.
-- **Streamserver log local segments** (`LogSegmentStore` in `pkg/wal/buffer`): multiplexed segment files under `<data-dir>/segments/` (one active `log-*.wal` append file plus closed `<first_pos>-<last_pos>.wal` files matching their uploaded objects until deleted by segment GC).
+- **Streamserver log local segments** (`LogSegmentStore` in `pkg/wal/streamserver`): multiplexed segment files under `<data-dir>/segments/` (one active `log-*.wal` append file plus closed `<first_pos>-<last_pos>.wal` files matching their uploaded objects until deleted by segment GC).
 
 ### Degraded stream / volume
 - **Degraded stream:** a `pkg/wal/client` stream that encountered an unrecoverable local storage error (such as failing to truncate local segments during divergence reconciliation due to a read-only filesystem, `ENOSPC`, or permissions) and records a `*walclient.DegradedError`. While degraded, `Append`, `Wait`, and `Flush` fail immediately while a background loop retries truncation with exponential backoff.

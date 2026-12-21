@@ -40,8 +40,8 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller/controllertest"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
-	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
 	"github.com/go-logr/logr/funcr"
 	"github.com/hanwen/go-fuse/v2/fuse"
 	"google.golang.org/grpc"
@@ -4718,7 +4718,7 @@ func TestDirtyReadSurvivesControllerRestartWhileSyncInFlight(t *testing.T) {
 	volumeID := "test-dirty-survive-vol"
 
 	bufDir := t.TempDir()
-	bt, cleanupBuf := buffertest.Start(ctx, t, buffertest.WithDataDir(bufDir), buffertest.WithBackend(backend))
+	bt, cleanupBuf := streamservertest.Start(ctx, t, streamservertest.WithDataDir(bufDir), streamservertest.WithBackend(backend))
 	defer cleanupBuf()
 
 	// 1. Controller 1 starts with Witness durability against wal-buffer
