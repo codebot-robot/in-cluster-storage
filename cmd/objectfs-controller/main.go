@@ -419,6 +419,7 @@ func startup(ctx context.Context, options Options) (started *startedController, 
 	}
 
 	pb.RegisterObjectFSControllerServer(grpcServer, server)
+	pb.RegisterObjectFSMetaServer(grpcServer, server.MetaServer())
 	csi.RegisterIdentityServer(grpcServer, csiController)
 	csi.RegisterControllerServer(grpcServer, csiController)
 

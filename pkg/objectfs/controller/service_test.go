@@ -7327,16 +7327,26 @@ func TestExclusiveHold_LeaseExpiry(t *testing.T) {
 	}
 }
 
-func TestExclusiveHold_ControllerRestart_RenewReestablishes(t *testing.T) {
+func TestExclusiveHold_ControllerRestart_SurvivesViaMetaStream(t *testing.T) {
 	ctx := t.Context()
 	backend := NewMemoryBackend()
-	// Server 1
-	server1 := NewTestServer(t, backend, WithExclusiveLeaseTTL(10*time.Second))
-	defer func() { _ = server1.Close() }()
+	bufferTest, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
+	clock := &testClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
 
+	newServer := func() *Server {
+		return NewTestServer(t, backend,
+			WithServerWAL(t.TempDir(), bufferTest.Target, walclient.Witness),
+			WithServerWALClient(bufferTest.Client),
+			WithServerWALDialOptions(bufferTest.DialOpts...),
+			WithExclusiveLeaseTTL(10*time.Second),
+			WithServerClock(clock),
+		)
+	}
+
+	server1 := newServer()
 	volumeID := "test-restart-vol"
 
-	_, err := server1.AcquireExclusive(ctx, &pb.AcquireExclusiveRequest{
+	acquired, err := server1.AcquireExclusive(ctx, &pb.AcquireExclusiveRequest{
 		VolumeId: volumeID,
 		NodeId:   "node-1",
 		MountId:  "/mnt/target1",
@@ -7344,32 +7354,158 @@ func TestExclusiveHold_ControllerRestart_RenewReestablishes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AcquireExclusive server1 failed: %v", err)
 	}
+	if acquired.GetHold().GetGeneration() != 1 {
+		t.Fatalf("expected generation 1 on initial acquire, got %d", acquired.GetHold().GetGeneration())
+	}
 
-	// Simulate controller restart: new server instance with same backend, but empty memory lease table
-	server2 := NewTestServer(t, backend, WithExclusiveLeaseTTL(10*time.Second))
-	defer func() { _ = server2.Close() }()
-
-	// Periodic renew from node-1 arrives at restarted controller: must re-establish hold
-	renewResp, err := server2.RenewExclusive(ctx, &pb.RenewExclusiveRequest{
+	// Verify the same lease is visible via the in-process ObjectFSMeta server.
+	metaLease, err := server1.MetaServer().GetLease(ctx, &pb.GetLeaseRequest{
 		VolumeId: volumeID,
-		NodeId:   "node-1",
-		MountId:  "/mnt/target1",
+		Name:     exclusiveLeaseName,
 	})
 	if err != nil {
-		t.Fatalf("RenewExclusive on restarted server failed: %v", err)
+		t.Fatalf("MetaServer.GetLease failed: %v", err)
 	}
-	if renewResp.GetHold().GetNodeId() != "node-1" {
-		t.Fatalf("Expected re-established hold for node-1, got: %v", renewResp.GetHold())
+	if metaLease.GetLease().GetGeneration() != 1 || metaLease.GetLease().GetHolderNodeId() != "node-1" {
+		t.Fatalf("unexpected meta lease: %+v", metaLease.GetLease())
 	}
 
-	// Node 2 must now be rejected by restarted controller because Node 1 re-established hold
+	if err := server1.Close(); err != nil {
+		t.Fatalf("server1.Close failed: %v", err)
+	}
+
+	// Simulate controller restart with a fresh local WAL dir sharing the same streamserver.
+	server2 := newServer()
+	defer func() { _ = server2.Close() }()
+
+	// Hold and generation must survive restart directly from the meta stream before any renew.
+	holdResponse, err := server2.GetExclusiveHold(ctx, &pb.GetExclusiveHoldRequest{VolumeId: volumeID})
+	if err != nil {
+		t.Fatalf("GetExclusiveHold on restarted server failed: %v", err)
+	}
+	if holdResponse.GetHold().GetNodeId() != "node-1" || holdResponse.GetHold().GetGeneration() != 1 {
+		t.Fatalf("expected node-1 generation 1 after restart, got: %+v", holdResponse.GetHold())
+	}
+
+	// Node 2 must be rejected immediately after restart.
 	_, err = server2.AcquireExclusive(ctx, &pb.AcquireExclusiveRequest{
 		VolumeId: volumeID,
 		NodeId:   "node-2",
 		MountId:  "/mnt/target2",
 	})
-	if err == nil {
-		t.Fatalf("Expected node-2 acquire to be rejected after renew re-established hold")
+	if status.Code(err) != codes.Aborted {
+		t.Fatalf("expected codes.Aborted for node-2 after restart, got: %v", err)
+	}
+
+	// Current holder can still renew after TTL lapse while nobody else took over, keeping generation 1.
+	clock.Advance(11 * time.Second)
+	renewResponse, err := server2.RenewExclusive(ctx, &pb.RenewExclusiveRequest{
+		VolumeId: volumeID,
+		NodeId:   "node-1",
+		MountId:  "/mnt/target1",
+	})
+	if err != nil {
+		t.Fatalf("RenewExclusive after TTL lapse failed: %v", err)
+	}
+	if renewResponse.GetHold().GetGeneration() != 1 {
+		t.Fatalf("expected generation 1 on renew after TTL lapse, got %d", renewResponse.GetHold().GetGeneration())
+	}
+
+	// After expiry without renewal, node-2 takes over at generation 2 and stale node-1 renew fails.
+	clock.Advance(11 * time.Second)
+	takeover, err := server2.AcquireExclusive(ctx, &pb.AcquireExclusiveRequest{
+		VolumeId: volumeID,
+		NodeId:   "node-2",
+		MountId:  "/mnt/target2",
+	})
+	if err != nil {
+		t.Fatalf("AcquireExclusive takeover by node-2 failed: %v", err)
+	}
+	if takeover.GetHold().GetNodeId() != "node-2" || takeover.GetHold().GetGeneration() != 2 {
+		t.Fatalf("expected node-2 generation 2 on takeover, got: %+v", takeover.GetHold())
+	}
+	_, err = server2.RenewExclusive(ctx, &pb.RenewExclusiveRequest{
+		VolumeId: volumeID,
+		NodeId:   "node-1",
+		MountId:  "/mnt/target1",
+	})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("expected FailedPrecondition for stale node-1 renew after takeover, got: %v", err)
+	}
+}
+
+func TestMetaController_ContextCancelAndLostLeadershipClose(t *testing.T) {
+	ctx := t.Context()
+	backend := NewMemoryBackend()
+	bufferTest, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
+
+	walDirectory1 := t.TempDir()
+	server1 := NewTestServer(t, backend,
+		WithServerWAL(walDirectory1, bufferTest.Target, walclient.Witness),
+		WithServerWALClient(bufferTest.Client),
+		WithServerWALDialOptions(bufferTest.DialOpts...),
+	)
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := server1.GetExclusiveHold(canceledCtx, &pb.GetExclusiveHoldRequest{VolumeId: "vol-cancel"}); status.Code(err) != codes.Canceled {
+		t.Fatalf("expected codes.Canceled on canceled context, got: %v", err)
+	}
+
+	if _, err := server1.AcquireExclusive(ctx, &pb.AcquireExclusiveRequest{
+		VolumeId: "vol-superseded",
+		NodeId:   "node-1",
+		MountId:  "/mnt/1",
+	}); err != nil {
+		t.Fatalf("server1 AcquireExclusive failed: %v", err)
+	}
+
+	// Second controller takes leadership of the shared meta stream without closing server1.
+	server2 := NewTestServer(t, backend,
+		WithServerWAL(t.TempDir(), bufferTest.Target, walclient.Witness),
+		WithServerWALClient(bufferTest.Client),
+		WithServerWALDialOptions(bufferTest.DialOpts...),
+	)
+	defer func() { _ = server2.Close() }()
+
+	if _, err := server2.GetExclusiveHold(ctx, &pb.GetExclusiveHoldRequest{VolumeId: "vol-superseded"}); err != nil {
+		t.Fatalf("server2 GetExclusiveHold failed: %v", err)
+	}
+
+	// Wait for server1's background replication loop to observe leadership loss,
+	// then close server1 before any reload RPC arrives.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		server1.metaMu.Lock()
+		lost := server1.metaController != nil && server1.metaController.LostLeadership()
+		server1.metaMu.Unlock()
+		if lost {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for server1 metaController to observe LostLeadership")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := server1.Close(); err != nil {
+		t.Fatalf("server1.Close failed: %v", err)
+	}
+
+	entries, err := os.ReadDir(filepath.Join(walDirectory1, "meta"))
+	if err != nil {
+		t.Fatalf("ReadDir meta WAL directory failed: %v", err)
+	}
+	var foundDegraded bool
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".wal") {
+			t.Errorf("expected superseded meta WAL segment %q to be moved aside on close", entry.Name())
+		}
+		if entry.IsDir() && strings.HasSuffix(entry.Name(), ".degraded") {
+			foundDegraded = true
+		}
+	}
+	if !foundDegraded {
+		t.Fatalf("expected degraded directory in %s after closing superseded meta controller", filepath.Join(walDirectory1, "meta"))
 	}
 }
 

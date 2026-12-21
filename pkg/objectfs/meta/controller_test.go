@@ -484,17 +484,21 @@ func TestLeasesMonotonicGenerationAcrossRestart(t *testing.T) {
 	})
 	assertStatusCode(t, err, codes.Aborted)
 
-	// Expire the lease: RenewLease must NOT silently re-establish, and node-2 can take over at generation 2.
+	// Expire the lease: while nobody else has acquired or released it, the current holder can still
+	// extend at the same generation. Once expired again without renewal, node-2 can take over at generation 2.
 	clock.Advance(11 * time.Second)
-	_, err = restarted.RenewLease(ctx, &pb.RenewLeaseRequest{
+	renewedAfterLapse, err := restarted.RenewLease(ctx, &pb.RenewLeaseRequest{
 		VolumeId:      "vol-1",
 		Name:          "exclusive",
 		HolderNodeId:  "node-1",
 		HolderMountId: "mount-1",
 		Generation:    1,
 	})
-	assertStatusCode(t, err, codes.FailedPrecondition)
+	if err != nil || renewedAfterLapse.GetLease().GetGeneration() != 1 {
+		t.Fatalf("RenewLease after TTL lapse: %+v, err=%v", renewedAfterLapse, err)
+	}
 
+	clock.Advance(leaseTTL + time.Second)
 	takeover, err := restarted.AcquireLease(ctx, &pb.AcquireLeaseRequest{
 		VolumeId:      "vol-1",
 		Name:          "exclusive",
@@ -509,6 +513,14 @@ func TestLeasesMonotonicGenerationAcrossRestart(t *testing.T) {
 	}
 
 	// Stale holder cannot renew or release after takeover.
+	_, err = restarted.RenewLease(ctx, &pb.RenewLeaseRequest{
+		VolumeId:      "vol-1",
+		Name:          "exclusive",
+		HolderNodeId:  "node-1",
+		HolderMountId: "mount-1",
+		Generation:    1,
+	})
+	assertStatusCode(t, err, codes.FailedPrecondition)
 	_, err = restarted.ReleaseLease(ctx, &pb.ReleaseLeaseRequest{
 		VolumeId:      "vol-1",
 		Name:          "exclusive",
