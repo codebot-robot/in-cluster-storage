@@ -794,6 +794,7 @@ func TestVolumesDescribeCommand(t *testing.T) {
 		VolumeId: volumeID,
 		NodeId:   "node-worker-1",
 		MountId:  "/var/lib/kubelet/pods/uuid-1/volumes/mount",
+		LeaseId:  leaseID,
 	})
 	if err != nil {
 		t.Fatalf("ReleaseExclusive failed: %v", err)
