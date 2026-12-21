@@ -465,17 +465,9 @@ func openStream(ctx context.Context, dir string, streamID uuid.UUID, target stri
 		recovered = recs
 	}
 
-	if opt.encryption != nil {
-		for _, recoveredRecord := range recovered {
-			if recoveredRecord.StreamID != streamID {
-				errutil.CloseAndLog(store, "client segment store")
-				return nil, fmt.Errorf("recovered WAL record %d belongs to stream %s, want %s", recoveredRecord.StreamSeq, recoveredRecord.StreamID, streamID)
-			}
-			if _, err := openRecordPayload(opt.encryption.resolveKey, streamID, recoveredRecord.StreamSeq, recoveredRecord.Payload); err != nil {
-				errutil.CloseAndLog(store, "client segment store")
-				return nil, fmt.Errorf("decrypt recovered WAL record %d: %w", recoveredRecord.StreamSeq, err)
-			}
-		}
+	if err := opt.encryption.verifyRecoveredRecords(streamID, recovered); err != nil {
+		errutil.CloseAndLog(store, "client segment store")
+		return nil, err
 	}
 
 	var highestLocalSeq uint64
@@ -651,13 +643,6 @@ func (s *streamImpl) Append(ctx context.Context, payload []byte) (uint64, error)
 			s.localSeq--
 			s.mu.Unlock()
 			return 0, fmt.Errorf("encrypt WAL record %d: %w", seq, sealErr)
-		}
-		actualRecordSize := int64(wal.ClientHeaderSize + len(storedPayload))
-		if actualRecordSize != recordSize {
-			s.mu.Lock()
-			s.retainedBytes += actualRecordSize - recordSize
-			s.mu.Unlock()
-			recordSize = actualRecordSize
 		}
 	}
 
@@ -944,7 +929,7 @@ func (s *streamImpl) RecoveredRecords() []*wal.ClientRecord {
 
 	decryptedRecords := make([]*wal.ClientRecord, 0, len(retained))
 	for _, record := range retained {
-		plaintext, err := openRecordPayload(s.opts.encryption.resolveKey, s.streamID, record.StreamSeq, record.Payload)
+		plaintext, err := openRecordPayload(s.opts.encryption.config.ResolveKey, s.streamID, record.StreamSeq, record.Payload)
 		if err != nil {
 			scoped.Log(s.cancelCtx).Error(err, "failed to decrypt retained WAL record", "stream", s.streamID, "seq", record.StreamSeq)
 			continue
@@ -1637,7 +1622,7 @@ func (s *streamImpl) handleHelloAck(ctx context.Context, helloAck *pb.HelloAck) 
 
 			localPayload := localRecAtHead.Payload
 			if s.opts.encryption != nil {
-				decryptedLocal, err := openRecordPayload(s.opts.encryption.resolveKey, s.streamID, witnessHead, localRecAtHead.Payload)
+				decryptedLocal, err := openRecordPayload(s.opts.encryption.config.ResolveKey, s.streamID, witnessHead, localRecAtHead.Payload)
 				if err != nil {
 					return fmt.Errorf("failed to decrypt local record at witness head %d: %w", witnessHead, err)
 				}
@@ -1763,7 +1748,7 @@ func (s *streamImpl) tailOptions() []Option {
 		WithDialOptions(s.opts.dialOpts...),
 	}
 	if s.opts.encryption != nil {
-		tailOptions = append(tailOptions, WithTailEncryption(s.opts.encryption.resolveKey))
+		tailOptions = append(tailOptions, WithTailEncryption(s.opts.encryption.config.ResolveKey))
 	}
 	return tailOptions
 }
@@ -1827,6 +1812,47 @@ func isTailTerminationError(err error) bool {
 	return code == codes.Canceled || code == codes.DeadlineExceeded
 }
 
+func dialTailClient(target string, opt options) (pb.StreamServerClient, func(), error) {
+	if opt.grpcClient != nil {
+		return opt.grpcClient, func() {}, nil
+	}
+	dialOpts := append(grpcutil.DialOptions(grpc.WithTransportCredentials(insecure.NewCredentials())), opt.dialOpts...)
+	conn, err := grpc.NewClient(target, dialOpts...)
+	if err != nil {
+		return nil, nil, fmt.Errorf("dial target %s: %w", target, err)
+	}
+	return pb.NewStreamServerClient(conn), func() {
+		errutil.CloseAndLog(conn, "grpc connection")
+	}, nil
+}
+
+func receiveTailRecords(tailStream pb.StreamServer_TailClient, streamID uuid.UUID, encryption *encryptionOptions, yield func(TailRecord, error) bool) {
+	for {
+		response, err := tailStream.Recv()
+		if err != nil {
+			if !isTailTerminationError(err) {
+				yield(TailRecord{}, fmt.Errorf("receive tail record for stream %s: %w", streamID, err))
+			}
+			return
+		}
+		record := response.GetRecord()
+		if record == nil {
+			continue
+		}
+		payload := record.Payload
+		if encryption != nil {
+			payload, err = openRecordPayload(encryption.config.ResolveKey, streamID, record.StreamSeq, record.Payload)
+			if err != nil {
+				yield(TailRecord{}, err)
+				return
+			}
+		}
+		if !yield(TailRecord{StreamSeq: record.StreamSeq, Payload: payload}, nil) {
+			return
+		}
+	}
+}
+
 // TailStreamRecords tails records belonging to a specific stream starting after fromSeq (stream_seq > fromSeq).
 // Unlike TailStream, it yields (TailRecord, error) so decryption, authentication, and stream errors are returned to callers.
 func TailStreamRecords(ctx context.Context, target string, streamID uuid.UUID, fromSeq uint64, opts ...Option) (iter.Seq2[TailRecord, error], error) {
@@ -1843,19 +1869,12 @@ func TailStreamRecords(ctx context.Context, target string, streamID uuid.UUID, f
 	}
 
 	iterator := func(yield func(TailRecord, error) bool) {
-		var localConn *grpc.ClientConn
-		grpcClient := opt.grpcClient
-		if grpcClient == nil {
-			dialOpts := append(grpcutil.DialOptions(grpc.WithTransportCredentials(insecure.NewCredentials())), opt.dialOpts...)
-			conn, err := grpc.NewClient(target, dialOpts...)
-			if err != nil {
-				yield(TailRecord{}, fmt.Errorf("dial target %s: %w", target, err))
-				return
-			}
-			localConn = conn
-			defer errutil.CloseAndLog(localConn, "grpc connection")
-			grpcClient = pb.NewStreamServerClient(conn)
+		grpcClient, closeConn, err := dialTailClient(target, opt)
+		if err != nil {
+			yield(TailRecord{}, err)
+			return
 		}
+		defer closeConn()
 
 		tailCtx, tailCancel := context.WithCancel(ctx)
 		defer tailCancel()
@@ -1870,32 +1889,7 @@ func TailStreamRecords(ctx context.Context, target string, streamID uuid.UUID, f
 			}
 			return
 		}
-
-		for {
-			resp, err := tailStream.Recv()
-			if err != nil {
-				if !isTailTerminationError(err) {
-					yield(TailRecord{}, fmt.Errorf("receive tail record for stream %s: %w", streamID, err))
-				}
-				return
-			}
-			rec := resp.GetRecord()
-			if rec == nil {
-				continue
-			}
-			payload := rec.Payload
-			if opt.encryption != nil {
-				decrypted, err := openRecordPayload(opt.encryption.resolveKey, streamID, rec.StreamSeq, rec.Payload)
-				if err != nil {
-					yield(TailRecord{}, err)
-					return
-				}
-				payload = decrypted
-			}
-			if !yield(TailRecord{StreamSeq: rec.StreamSeq, Payload: payload}, nil) {
-				return
-			}
-		}
+		receiveTailRecords(tailStream, streamID, opt.encryption, yield)
 	}
 
 	return iterator, nil

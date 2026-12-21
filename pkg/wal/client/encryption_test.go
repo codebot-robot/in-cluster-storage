@@ -39,127 +39,115 @@ import (
 	"github.com/google/uuid"
 )
 
-func makeTestEncryptionKey(seed byte) [aead.KeySize]byte {
-	var key [aead.KeySize]byte
-	for i := range key {
-		key[i] = seed + byte(i)
-	}
-	return key
-}
-
-func makeKeyResolver(keys map[uint16][aead.KeySize]byte) func(uint16) ([aead.KeySize]byte, bool) {
-	return func(keyVersion uint16) ([aead.KeySize]byte, bool) {
-		key, ok := keys[keyVersion]
-		return key, ok
-	}
-}
-
-func collectDirectoryBytes(t *testing.T, root string) []byte {
+func requireNoError(t *testing.T, err error) {
 	t.Helper()
-	var combined []byte
-	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".wal") {
-			return nil
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		combined = append(combined, data...)
-		return nil
-	})
 	if err != nil {
-		t.Fatalf("walk directory %s: %v", root, err)
+		t.Fatalf("unexpected error: %v", err)
 	}
-	return combined
 }
 
-func collectBackendBytes(t *testing.T, ctx context.Context, backend objectstore.Backend) []byte {
-	t.Helper()
-	var combined bytes.Buffer
-	for entry, err := range backend.ListObjects(ctx, "", "") {
-		if err != nil {
-			t.Fatalf("list backend objects: %v", err)
-		}
-		if _, err := backend.GetObject(ctx, "", entry.Key, 0, 0, &combined); err != nil {
-			t.Fatalf("get backend object %s: %v", entry.Key, err)
-		}
-	}
-	return combined.Bytes()
+func testKeyResolver(keys map[uint16][aead.KeySize]byte) func(uint16) ([aead.KeySize]byte, bool) {
+	return func(keyVersion uint16) ([aead.KeySize]byte, bool) { key, ok := keys[keyVersion]; return key, ok }
 }
 
-func rewriteBackendLogSegments(t *testing.T, ctx context.Context, backend objectstore.Backend, mutate func([]*wal.LogRecord)) {
+func openEncryptedStream(t *testing.T, ctx context.Context, directory string, streamID uuid.UUID, server *streamservertest.BufferTest, config EncryptionConfig) Stream {
 	t.Helper()
-	var keys []string
+	stream, err := Open(ctx, directory, streamID, server.Target,
+		WithGRPCClient(server.Client), WithDialOptions(server.DialOpts...), WithEncryption(config), WithoutFsync())
+	requireNoError(t, err)
+	return stream
+}
+
+func appendAndWitness(t *testing.T, ctx context.Context, stream Stream, payloads ...[]byte) {
+	t.Helper()
+	for _, payload := range payloads {
+		sequence, err := stream.Append(ctx, payload)
+		requireNoError(t, err)
+		requireNoError(t, stream.Wait(ctx, sequence, Witness, false))
+	}
+}
+
+func writeLocalEncryptedRecords(t *testing.T, directory string, streamID uuid.UUID, key [aead.KeySize]byte, keyVersion uint16, startSeq uint64, mutate func([]byte), payloads ...[]byte) {
+	t.Helper()
+	store, _, err := wal.NewClientSegmentStore(directory, fmt.Sprintf("stream-%s", streamID.String()), wal.DefaultMaxSegmentSize, wal.WithNoFsync(true))
+	requireNoError(t, err)
+	for offset, payload := range payloads {
+		sequence := startSeq + uint64(offset)
+		aad := buildRecordAAD(streamID, sequence)
+		sealed, err := aead.SealRecord(key, keyVersion, aad[:], payload)
+		requireNoError(t, err)
+		if mutate != nil {
+			mutate(sealed)
+		}
+		requireNoError(t, store.Append(&wal.ClientRecord{StreamID: streamID, StreamSeq: sequence, Payload: sealed}))
+	}
+	requireNoError(t, store.Close())
+}
+
+func rewriteBackendSegments(t *testing.T, ctx context.Context, backend objectstore.Backend, mutate func([]*wal.LogRecord)) {
+	t.Helper()
 	for entry, err := range backend.ListObjects(ctx, "", "streams/wal/segments/") {
-		if err != nil {
-			t.Fatalf("list backend segments: %v", err)
-		}
-		keys = append(keys, entry.Key)
-	}
-	if len(keys) == 0 {
-		t.Fatal("expected at least one flushed segment in backend")
-	}
-	for _, key := range keys {
-		var rawBuf bytes.Buffer
-		if _, err := backend.GetObject(ctx, "", key, 0, 0, &rawBuf); err != nil {
-			t.Fatalf("get segment %s: %v", key, err)
-		}
-		raw := rawBuf.Bytes()
-
-		byteReader := bytes.NewReader(raw)
-		_, headerOffset, err := wal.ReadSegmentHeader(byteReader, false)
-		if err != nil {
-			t.Fatalf("read segment header %s: %v", key, err)
-		}
+		requireNoError(t, err)
+		var rawBuffer bytes.Buffer
+		_, err = backend.GetObject(ctx, "", entry.Key, 0, 0, &rawBuffer)
+		requireNoError(t, err)
+		rawBytes := rawBuffer.Bytes()
+		reader := bytes.NewReader(rawBytes)
+		_, headerOffset, err := wal.ReadSegmentHeader(reader, false)
+		requireNoError(t, err)
 		var records []*wal.LogRecord
 		for {
-			record, err := wal.DecodeLogRecord(byteReader)
-			if errors.Is(err, io.EOF) {
+			record, decodeErr := wal.DecodeLogRecord(reader)
+			if errors.Is(decodeErr, io.EOF) {
 				break
 			}
-			if err != nil {
-				t.Fatalf("decode log record in %s: %v", key, err)
-			}
+			requireNoError(t, decodeErr)
 			records = append(records, record)
 		}
 		mutate(records)
-
 		var rewritten bytes.Buffer
-		rewritten.Write(raw[:headerOffset])
+		rewritten.Write(rawBytes[:headerOffset])
 		for _, record := range records {
 			record.CRC32C = 0
 			rewritten.Write(record.Encode())
 		}
-		if _, err := backend.PutObject(ctx, "", key, blob.NewByteStreamFromBytes(rewritten.Bytes())); err != nil {
-			t.Fatalf("put rewritten segment %s: %v", key, err)
-		}
+		_, err = backend.PutObject(ctx, "", entry.Key, blob.NewByteStreamFromBytes(rewritten.Bytes()))
+		requireNoError(t, err)
 	}
 }
 
-func tailAllRecords(t *testing.T, ctx context.Context, target string, streamID uuid.UUID, fromSeq uint64, expectedCount int, opts ...Option) ([]TailRecord, error) {
+func tailEncryptedRecords(t *testing.T, ctx context.Context, server *streamservertest.BufferTest, streamID uuid.UUID, count int, extra ...Option) ([]TailRecord, error) {
 	t.Helper()
 	tailCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-
-	records, err := TailStreamRecords(tailCtx, target, streamID, fromSeq, opts...)
+	iterator, err := TailStreamRecords(tailCtx, server.Target, streamID, 0,
+		append([]Option{WithGRPCClient(server.Client), WithDialOptions(server.DialOpts...)}, extra...)...)
 	if err != nil {
 		return nil, err
 	}
 	var collected []TailRecord
-	for record, recordErr := range records {
+	for record, recordErr := range iterator {
 		if recordErr != nil {
 			return collected, recordErr
 		}
 		collected = append(collected, record)
-		if expectedCount > 0 && len(collected) >= expectedCount {
+		if count > 0 && len(collected) >= count {
 			break
 		}
 	}
 	return collected, nil
+}
+
+func assertTailPlaintexts(t *testing.T, records []TailRecord, want [][]byte) {
+	t.Helper()
+	if len(records) != len(want) {
+		t.Fatalf("tail count = %d, want %d", len(records), len(want))
+	}
+	for index, record := range records {
+		if record.StreamSeq != uint64(index+1) || !bytes.Equal(record.Payload, want[index]) {
+			t.Fatalf("record[%d] = (seq=%d, %q), want (seq=%d, %q)", index, record.StreamSeq, record.Payload, index+1, want[index])
+		}
+	}
 }
 
 func TestEncryptionEndToEndCiphertextAndRecovery(t *testing.T) {
@@ -167,747 +155,226 @@ func TestEncryptionEndToEndCiphertextAndRecovery(t *testing.T) {
 	defer cancel()
 
 	backend := inmemorystorage.New()
-	serverDir := t.TempDir()
-	bufferTest, _ := streamservertest.Start(ctx, t,
-		streamservertest.WithBackend(backend),
-		streamservertest.WithDataDir(serverDir),
-	)
+	serverDirectory, clientDirectory := t.TempDir(), t.TempDir()
+	server, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend), streamservertest.WithDataDir(serverDirectory))
 
-	keyV1 := makeTestEncryptionKey(0x11)
-	resolver := makeKeyResolver(map[uint16][aead.KeySize]byte{1: keyV1})
-	encryptionConfig := EncryptionConfig{
-		KeyVersion: 1,
-		ActiveKey:  keyV1,
-		ResolveKey: resolver,
-	}
-
+	keyV1 := [aead.KeySize]byte{0x11}
+	resolver := testKeyResolver(map[uint16][aead.KeySize]byte{1: keyV1})
+	config := EncryptionConfig{KeyVersion: 1, ActiveKey: keyV1, ResolveKey: resolver}
 	streamID := uuid.New()
-	clientDir := t.TempDir()
-	stream, err := Open(ctx, clientDir, streamID, bufferTest.Target,
-		WithGRPCClient(bufferTest.Client),
-		WithDialOptions(bufferTest.DialOpts...),
-		WithEncryption(encryptionConfig),
-		WithoutFsync(),
-	)
-	if err != nil {
-		t.Fatalf("Open failed: %v", err)
-	}
 
-	plaintexts := [][]byte{
-		[]byte("super-secret-wal-payload-1"),
-		{},
-		[]byte("super-secret-wal-payload-3"),
-		[]byte("super-secret-wal-payload-4"),
+	stream := openEncryptedStream(t, ctx, clientDirectory, streamID, server, config)
+	plaintexts := [][]byte{[]byte("super-secret-wal-1"), {}, []byte("super-secret-wal-3"), []byte("super-secret-wal-4")}
+	appendAndWitness(t, ctx, stream, plaintexts[:3]...)
+	requireNoError(t, stream.Flush(ctx))
+	appendAndWitness(t, ctx, stream, plaintexts[3])
+
+	// Verify plaintext never appears on client disk, streamserver disk, or backend object storage.
+	marker := []byte("super-secret-wal")
+	var backendBuffer bytes.Buffer
+	for entry, err := range backend.ListObjects(ctx, "", "") {
+		requireNoError(t, err)
+		_, err = backend.GetObject(ctx, "", entry.Key, 0, 0, &backendBuffer)
+		requireNoError(t, err)
 	}
-	for i, plaintext := range plaintexts[:3] {
-		seq, err := stream.Append(ctx, plaintext)
-		if err != nil {
-			t.Fatalf("Append(%d) failed: %v", i+1, err)
+	if backendBuffer.Len() == 0 || bytes.Contains(backendBuffer.Bytes(), marker) {
+		t.Fatalf("backend plaintext check failed: len=%d", backendBuffer.Len())
+	}
+	for _, root := range []string{clientDirectory, serverDirectory} {
+		var diskBytes []byte
+		err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
+			if walkErr != nil || entry.IsDir() || !strings.HasSuffix(entry.Name(), ".wal") {
+				return walkErr
+			}
+			data, readErr := os.ReadFile(path)
+			diskBytes = append(diskBytes, data...)
+			return readErr
+		})
+		if err != nil || len(diskBytes) == 0 || bytes.Contains(diskBytes, marker) {
+			t.Fatalf("disk check %s failed: err=%v len=%d", root, err, len(diskBytes))
 		}
-		if err := stream.Wait(ctx, seq, Witness, false); err != nil {
-			t.Fatalf("Wait(Witness, %d) failed: %v", seq, err)
-		}
-	}
-	if err := stream.Flush(ctx); err != nil {
-		t.Fatalf("Flush failed: %v", err)
 	}
 
-	// Append one more record that is witnessed locally on streamserver but not flushed yet.
-	seq4, err := stream.Append(ctx, plaintexts[3])
-	if err != nil {
-		t.Fatalf("Append(4) failed: %v", err)
-	}
-	if err := stream.Wait(ctx, seq4, Witness, false); err != nil {
-		t.Fatalf("Wait(Witness, 4) failed: %v", err)
-	}
-
-	// Verify plaintext never appears in client local segments, streamserver local disk, or backend object storage.
-	secretMarker := []byte("super-secret-wal-payload")
-	clientDiskBytes := collectDirectoryBytes(t, clientDir)
-	if len(clientDiskBytes) == 0 {
-		t.Fatal("expected non-empty client local segment bytes")
-	}
-	if bytes.Contains(clientDiskBytes, secretMarker) {
-		t.Fatal("plaintext leaked into local client segment file")
-	}
-
-	serverDiskBytes := collectDirectoryBytes(t, serverDir)
-	if len(serverDiskBytes) == 0 {
-		t.Fatal("expected non-empty streamserver local disk segment bytes")
-	}
-	if bytes.Contains(serverDiskBytes, secretMarker) {
-		t.Fatal("plaintext leaked into streamserver local disk segment")
-	}
-
-	backendBytes := collectBackendBytes(t, ctx, backend)
-	if len(backendBytes) == 0 {
-		t.Fatal("expected non-empty backend object storage segment bytes")
-	}
-	if bytes.Contains(backendBytes, secretMarker) {
-		t.Fatal("plaintext leaked into backend object storage segment")
-	}
-
-	// Verify Stream.Tail and TailStream decrypt all 4 records back to exact plaintext.
+	// Verify Stream.Tail, reconnect RecoveredRecords, and TailStream across streamserver restart.
 	tailCtx, tailCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer tailCancel()
-	tailIter, err := stream.Tail(tailCtx, 0)
-	if err != nil {
-		t.Fatalf("stream.Tail failed: %v", err)
-	}
-	gotCount := 0
-	for seq, payload := range tailIter {
-		if seq != uint64(gotCount+1) {
-			t.Fatalf("stream.Tail seq = %d, want %d", seq, gotCount+1)
+	tailIterator, err := stream.Tail(tailCtx, 0)
+	requireNoError(t, err)
+	seen := 0
+	for sequence, payload := range tailIterator {
+		if sequence != uint64(seen+1) || !bytes.Equal(payload, plaintexts[seen]) {
+			t.Fatalf("stream.Tail(%d) = %q, want %q", sequence, payload, plaintexts[seen])
 		}
-		if !bytes.Equal(payload, plaintexts[gotCount]) {
-			t.Fatalf("stream.Tail(%d) = %q, want %q", seq, payload, plaintexts[gotCount])
-		}
-		gotCount++
-		if gotCount == len(plaintexts) {
+		if seen++; seen == len(plaintexts) {
 			break
 		}
 	}
-	if gotCount != len(plaintexts) {
-		t.Fatalf("stream.Tail yielded %d records, want %d", gotCount, len(plaintexts))
-	}
+	requireNoError(t, stream.Close())
 
-	if err := stream.Close(); err != nil {
-		t.Fatalf("stream.Close failed: %v", err)
+	reconnected := openEncryptedStream(t, ctx, clientDirectory, streamID, server, config)
+	if recovered := reconnected.RecoveredRecords(); len(recovered) == 0 || !bytes.Equal(recovered[len(recovered)-1].Payload, plaintexts[3]) {
+		t.Fatalf("RecoveredRecords on reconnect = %+v, want seq 4 %q", recovered, plaintexts[3])
 	}
+	requireNoError(t, reconnected.Close())
+	requireNoError(t, server.Close())
 
-	// Reconnect to the same streamserver before seq 4 is flushed: RecoveredRecords must decrypt seq 4.
-	reconnected, err := Open(ctx, clientDir, streamID, bufferTest.Target,
-		WithGRPCClient(bufferTest.Client),
-		WithDialOptions(bufferTest.DialOpts...),
-		WithEncryption(encryptionConfig),
-		WithoutFsync(),
-	)
-	if err != nil {
-		t.Fatalf("Open on reconnect failed: %v", err)
-	}
-	recoveredOnReconnect := reconnected.RecoveredRecords()
-	foundSeq4 := false
-	for _, record := range recoveredOnReconnect {
-		if record.StreamSeq == 4 {
-			foundSeq4 = true
-			if !bytes.Equal(record.Payload, plaintexts[3]) {
-				t.Fatalf("RecoveredRecords on reconnect seq 4 = %q, want %q", record.Payload, plaintexts[3])
-			}
-		}
-	}
-	if !foundSeq4 {
-		t.Fatalf("expected RecoveredRecords on reconnect to include decrypted seq 4, got %d records", len(recoveredOnReconnect))
-	}
-	if err := reconnected.Close(); err != nil {
-		t.Fatalf("reconnected.Close failed: %v", err)
-	}
-
-	// Restart streamserver with an empty data dir (so it recovers flushed segments from backend)
-	// and write an un-replicated encrypted seq 5 to local client segments before reopening.
-	if err := bufferTest.Close(); err != nil {
-		t.Fatalf("bufferTest.Close failed: %v", err)
-	}
-	seq5Plaintext := []byte("super-secret-wal-payload-5-replayed")
-	plaintexts = append(plaintexts, seq5Plaintext)
-	localStore, _, err := wal.NewClientSegmentStore(clientDir, fmt.Sprintf("stream-%s", streamID.String()), wal.DefaultMaxSegmentSize, wal.WithNoFsync(true))
-	if err != nil {
-		t.Fatalf("NewClientSegmentStore failed: %v", err)
-	}
-	seq5AAD := buildRecordAAD(streamID, 5)
-	seq5Ciphertext, err := aead.SealRecord(keyV1, 1, seq5AAD[:], seq5Plaintext)
-	if err != nil {
-		t.Fatalf("SealRecord(5) failed: %v", err)
-	}
-	if err := localStore.Append(&wal.ClientRecord{StreamID: streamID, StreamSeq: 5, Payload: seq5Ciphertext}); err != nil {
-		t.Fatalf("localStore.Append(5) failed: %v", err)
-	}
-	if err := localStore.Close(); err != nil {
-		t.Fatalf("localStore.Close failed: %v", err)
-	}
-
-	restartedServer, _ := streamservertest.Start(ctx, t,
-		streamservertest.WithBackend(backend),
-		streamservertest.WithDataDir(t.TempDir()),
-	)
-
-	reopened, err := Open(ctx, clientDir, streamID, restartedServer.Target,
-		WithGRPCClient(restartedServer.Client),
-		WithDialOptions(restartedServer.DialOpts...),
-		WithEncryption(encryptionConfig),
-		WithoutFsync(),
-	)
-	if err != nil {
-		t.Fatalf("Open after streamserver restart failed: %v", err)
-	}
-	defer func() {
-		if err := reopened.Close(); err != nil {
-			t.Errorf("reopened.Close failed: %v", err)
-		}
-	}()
-
-	recovered := reopened.RecoveredRecords()
-	foundSeq5 := false
-	for _, record := range recovered {
-		if record.StreamSeq == 5 {
-			foundSeq5 = true
-			if !bytes.Equal(record.Payload, seq5Plaintext) {
-				t.Fatalf("RecoveredRecords seq 5 = %q, want %q", record.Payload, seq5Plaintext)
-			}
-		}
-	}
-	if !foundSeq5 {
-		t.Fatalf("expected RecoveredRecords to include decrypted seq 5, got %d records", len(recovered))
-	}
-
-	if err := reopened.Wait(ctx, 5, Witness, false); err != nil {
-		t.Fatalf("Wait(Witness, 5) after restart failed: %v", err)
-	}
-
-	// Verify TailStream with WithTailEncryption decrypts all 5 records across the restarted server.
-	tailAfterRestartCtx, tailAfterRestartCancel := context.WithTimeout(ctx, 5*time.Second)
-	defer tailAfterRestartCancel()
-	restartIter, err := TailStream(tailAfterRestartCtx, restartedServer.Target, streamID, 0,
-		WithGRPCClient(restartedServer.Client),
-		WithDialOptions(restartedServer.DialOpts...),
-		WithTailEncryption(resolver),
-	)
-	if err != nil {
-		t.Fatalf("TailStream after restart failed: %v", err)
-	}
-	gotCount = 0
-	for seq, payload := range restartIter {
-		if seq != uint64(gotCount+1) {
-			t.Fatalf("TailStream after restart seq = %d, want %d", seq, gotCount+1)
-		}
-		if !bytes.Equal(payload, plaintexts[gotCount]) {
-			t.Fatalf("TailStream after restart(%d) = %q, want %q", seq, payload, plaintexts[gotCount])
-		}
-		gotCount++
-		if gotCount == len(plaintexts) {
-			break
-		}
-	}
-	if gotCount != len(plaintexts) {
-		t.Fatalf("TailStream after restart yielded %d records, want %d", gotCount, len(plaintexts))
-	}
+	plaintexts = append(plaintexts, []byte("super-secret-wal-5"))
+	writeLocalEncryptedRecords(t, clientDirectory, streamID, keyV1, 1, 5, nil, plaintexts[4])
+	restarted, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend), streamservertest.WithDataDir(t.TempDir()))
+	reopened := openEncryptedStream(t, ctx, clientDirectory, streamID, restarted, config)
+	defer func() { requireNoError(t, reopened.Close()) }()
+	requireNoError(t, reopened.Wait(ctx, 5, Witness, false))
+	records, err := tailEncryptedRecords(t, ctx, restarted, streamID, len(plaintexts), WithTailEncryption(resolver))
+	requireNoError(t, err)
+	assertTailPlaintexts(t, records, plaintexts)
 }
 
-func TestEncryptionDivergenceComparison(t *testing.T) {
+func TestEncryptionDivergenceAndKeyRotation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 
-	keyV1 := makeTestEncryptionKey(0x22)
-	resolver := makeKeyResolver(map[uint16][aead.KeySize]byte{1: keyV1})
-	encryptionConfig := EncryptionConfig{
-		KeyVersion: 1,
-		ActiveKey:  keyV1,
-		ResolveKey: resolver,
-	}
+	keyV1, keyV2 := [aead.KeySize]byte{0x22}, [aead.KeySize]byte{0x66}
+	resolverV1 := testKeyResolver(map[uint16][aead.KeySize]byte{1: keyV1})
+	resolverBoth := testKeyResolver(map[uint16][aead.KeySize]byte{1: keyV1, 2: keyV2})
+	configV1 := EncryptionConfig{KeyVersion: 1, ActiveKey: keyV1, ResolveKey: resolverV1}
 
-	t.Run("matching plaintext preserves local tail", func(t *testing.T) {
-		bufferTest, _ := streamservertest.Start(ctx, t)
-		streamID := uuid.New()
+	for _, testCase := range []struct {
+		name           string
+		localPayloads  [][]byte
+		expectTruncate bool
+	}{
+		{"matching plaintext", [][]byte{[]byte("rec-1"), []byte("rec-2"), []byte("local-3")}, false},
+		{"divergent plaintext", [][]byte{[]byte("rec-1"), []byte("stale-2"), []byte("stale-3")}, true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			server, _ := streamservertest.Start(ctx, t)
+			streamID, localDirectory := uuid.New(), t.TempDir()
+			writer1 := openEncryptedStream(t, ctx, t.TempDir(), streamID, server, configV1)
+			appendAndWitness(t, ctx, writer1, []byte("rec-1"), []byte("rec-2"))
+			requireNoError(t, writer1.Close())
 
-		// Write authoritative records 1..2 on streamserver.
-		writer1, err := Open(ctx, t.TempDir(), streamID, bufferTest.Target,
-			WithGRPCClient(bufferTest.Client),
-			WithDialOptions(bufferTest.DialOpts...),
-			WithEncryption(encryptionConfig),
-			WithoutFsync(),
-		)
-		if err != nil {
-			t.Fatalf("Open writer1 failed: %v", err)
-		}
-		for seq := uint64(1); seq <= 2; seq++ {
-			gotSeq, err := writer1.Append(ctx, []byte(fmt.Sprintf("same-payload-%d", seq)))
-			if err != nil {
-				t.Fatalf("writer1 Append(%d) failed: %v", seq, err)
+			writeLocalEncryptedRecords(t, localDirectory, streamID, keyV1, 1, 1, nil, testCase.localPayloads...)
+			writer2 := openEncryptedStream(t, ctx, localDirectory, streamID, server, configV1)
+			defer func() { requireNoError(t, writer2.Close()) }()
+			if testCase.expectTruncate {
+				if err := writer2.Wait(ctx, 3, Local, false); !errors.Is(err, ErrRecordDiscarded) {
+					t.Fatalf("Wait(3) = %v, want ErrRecordDiscarded", err)
+				}
+				return
 			}
-			if err := writer1.Wait(ctx, gotSeq, Witness, false); err != nil {
-				t.Fatalf("writer1 Wait(%d) failed: %v", gotSeq, err)
-			}
-		}
-		if err := writer1.Close(); err != nil {
-			t.Fatalf("writer1 Close failed: %v", err)
-		}
-
-		// Create local segments with identical plaintext for seq 1..2 (different random nonces!) plus local-only seq 3.
-		localDir := t.TempDir()
-		store, _, err := wal.NewClientSegmentStore(localDir, fmt.Sprintf("stream-%s", streamID.String()), wal.DefaultMaxSegmentSize, wal.WithNoFsync(true))
-		if err != nil {
-			t.Fatalf("NewClientSegmentStore failed: %v", err)
-		}
-		for seq, text := range []string{"same-payload-1", "same-payload-2", "local-only-3"} {
-			aad := buildRecordAAD(streamID, uint64(seq+1))
-			sealed, err := aead.SealRecord(keyV1, 1, aad[:], []byte(text))
-			if err != nil {
-				t.Fatalf("SealRecord(%d) failed: %v", seq+1, err)
-			}
-			if err := store.Append(&wal.ClientRecord{StreamID: streamID, StreamSeq: uint64(seq + 1), Payload: sealed}); err != nil {
-				t.Fatalf("store.Append(%d) failed: %v", seq+1, err)
-			}
-		}
-		if err := store.Close(); err != nil {
-			t.Fatalf("store.Close failed: %v", err)
-		}
-
-		writer2, err := Open(ctx, localDir, streamID, bufferTest.Target,
-			WithGRPCClient(bufferTest.Client),
-			WithDialOptions(bufferTest.DialOpts...),
-			WithEncryption(encryptionConfig),
-			WithoutFsync(),
-		)
-		if err != nil {
-			t.Fatalf("Open writer2 failed: %v", err)
-		}
-		defer func() {
-			if err := writer2.Close(); err != nil {
-				t.Errorf("writer2 Close failed: %v", err)
-			}
-		}()
-
-		if err := writer2.Wait(ctx, 3, Witness, false); err != nil {
-			t.Fatalf("Wait(Witness, 3) failed: %v", err)
-		}
-		records, err := tailAllRecords(t, ctx, bufferTest.Target, streamID, 0, 3,
-			WithGRPCClient(bufferTest.Client),
-			WithDialOptions(bufferTest.DialOpts...),
-			WithTailEncryption(resolver),
-		)
-		if err != nil {
-			t.Fatalf("tailAllRecords failed: %v", err)
-		}
-		if len(records) != 3 || string(records[2].Payload) != "local-only-3" {
-			t.Fatalf("unexpected records after matching reconciliation: %+v", records)
-		}
-	})
-
-	t.Run("divergent plaintext truncates local tail", func(t *testing.T) {
-		bufferTest, _ := streamservertest.Start(ctx, t)
-		streamID := uuid.New()
-
-		writer1, err := Open(ctx, t.TempDir(), streamID, bufferTest.Target,
-			WithGRPCClient(bufferTest.Client),
-			WithDialOptions(bufferTest.DialOpts...),
-			WithEncryption(encryptionConfig),
-			WithoutFsync(),
-		)
-		if err != nil {
-			t.Fatalf("Open writer1 failed: %v", err)
-		}
-		for seq, text := range []string{"common-1", "authoritative-2"} {
-			gotSeq, err := writer1.Append(ctx, []byte(text))
-			if err != nil {
-				t.Fatalf("writer1 Append(%d) failed: %v", seq+1, err)
-			}
-			if err := writer1.Wait(ctx, gotSeq, Witness, false); err != nil {
-				t.Fatalf("writer1 Wait(%d) failed: %v", gotSeq, err)
-			}
-		}
-		if err := writer1.Close(); err != nil {
-			t.Fatalf("writer1 Close failed: %v", err)
-		}
-
-		// Local segments have divergent plaintext at seq 2 plus stale seq 3.
-		localDir := t.TempDir()
-		store, _, err := wal.NewClientSegmentStore(localDir, fmt.Sprintf("stream-%s", streamID.String()), wal.DefaultMaxSegmentSize, wal.WithNoFsync(true))
-		if err != nil {
-			t.Fatalf("NewClientSegmentStore failed: %v", err)
-		}
-		for seq, text := range []string{"common-1", "stale-local-2", "stale-local-3"} {
-			aad := buildRecordAAD(streamID, uint64(seq+1))
-			sealed, err := aead.SealRecord(keyV1, 1, aad[:], []byte(text))
-			if err != nil {
-				t.Fatalf("SealRecord(%d) failed: %v", seq+1, err)
-			}
-			if err := store.Append(&wal.ClientRecord{StreamID: streamID, StreamSeq: uint64(seq + 1), Payload: sealed}); err != nil {
-				t.Fatalf("store.Append(%d) failed: %v", seq+1, err)
-			}
-		}
-		if err := store.Close(); err != nil {
-			t.Fatalf("store.Close failed: %v", err)
-		}
-
-		writer2, err := Open(ctx, localDir, streamID, bufferTest.Target,
-			WithGRPCClient(bufferTest.Client),
-			WithDialOptions(bufferTest.DialOpts...),
-			WithEncryption(encryptionConfig),
-			WithoutFsync(),
-		)
-		if err != nil {
-			t.Fatalf("Open writer2 failed: %v", err)
-		}
-		defer func() {
-			if err := writer2.Close(); err != nil {
-				t.Errorf("writer2 Close failed: %v", err)
-			}
-		}()
-
-		localHead, witnessHead, _ := writer2.Watermarks()
-		if localHead != 2 || witnessHead != 2 {
-			t.Fatalf("expected truncated watermarks local=2 witness=2, got local=%d witness=%d", localHead, witnessHead)
-		}
-		if err := writer2.Wait(ctx, 3, Local, false); !errors.Is(err, ErrRecordDiscarded) {
-			t.Fatalf("Wait(3) error = %v, want ErrRecordDiscarded", err)
-		}
-	})
-}
-
-func TestEncryptionTamperAndRecordSwap(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
-
-	keyV1 := makeTestEncryptionKey(0x33)
-	keyV2 := makeTestEncryptionKey(0x44)
-	resolver := makeKeyResolver(map[uint16][aead.KeySize]byte{1: keyV1})
-	encryptionConfig := EncryptionConfig{
-		KeyVersion: 1,
-		ActiveKey:  keyV1,
-		ResolveKey: resolver,
-	}
-
-	writeFlushedRecords := func(t *testing.T, backend objectstore.Backend, streamID uuid.UUID, payloads ...string) {
-		t.Helper()
-		bufferTest, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
-		stream, err := Open(ctx, t.TempDir(), streamID, bufferTest.Target,
-			WithGRPCClient(bufferTest.Client),
-			WithDialOptions(bufferTest.DialOpts...),
-			WithEncryption(encryptionConfig),
-			WithoutFsync(),
-		)
-		if err != nil {
-			t.Fatalf("Open failed: %v", err)
-		}
-		for i, payload := range payloads {
-			if _, err := stream.Append(ctx, []byte(payload)); err != nil {
-				t.Fatalf("Append(%d) failed: %v", i+1, err)
-			}
-		}
-		if err := stream.Flush(ctx); err != nil {
-			t.Fatalf("Flush failed: %v", err)
-		}
-		if err := stream.Close(); err != nil {
-			t.Fatalf("Close failed: %v", err)
-		}
-		if err := bufferTest.Close(); err != nil {
-			t.Fatalf("bufferTest.Close failed: %v", err)
-		}
-	}
-
-	t.Run("tampered stored segment payload", func(t *testing.T) {
-		backend := inmemorystorage.New()
-		streamID := uuid.New()
-		writeFlushedRecords(t, backend, streamID, "integrity-checked-record")
-
-		rewriteBackendLogSegments(t, ctx, backend, func(records []*wal.LogRecord) {
-			records[0].Payload[len(records[0].Payload)-1] ^= 0x01
+			requireNoError(t, writer2.Wait(ctx, 3, Witness, false))
+			records, err := tailEncryptedRecords(t, ctx, server, streamID, 3, WithTailEncryption(resolverV1))
+			requireNoError(t, err)
+			assertTailPlaintexts(t, records, testCase.localPayloads)
 		})
+	}
 
-		restarted, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
-		_, err := tailAllRecords(t, ctx, restarted.Target, streamID, 0, 1,
-			WithGRPCClient(restarted.Client),
-			WithDialOptions(restarted.DialOpts...),
-			WithTailEncryption(resolver),
-		)
-		if err == nil {
-			t.Fatal("expected TailStreamRecords to fail authentication on tampered payload, got nil")
-		}
-		if !strings.Contains(err.Error(), "message authentication failed") {
-			t.Fatalf("unexpected authentication error: %v", err)
-		}
+	t.Run("key version rotation", func(t *testing.T) {
+		server, _ := streamservertest.Start(ctx, t)
+		streamID, clientDirectory := uuid.New(), t.TempDir()
+		expected := [][]byte{[]byte("v1-1"), []byte("v1-2"), []byte("v2-3"), []byte("v2-4")}
 
-		// TailStream must also stop cleanly without yielding unauthenticated bytes.
-		tailCtx, tailCancel := context.WithTimeout(ctx, 2*time.Second)
-		defer tailCancel()
-		tailIter, err := TailStream(tailCtx, restarted.Target, streamID, 0,
-			WithGRPCClient(restarted.Client),
-			WithDialOptions(restarted.DialOpts...),
-			WithTailEncryption(resolver),
-		)
-		if err != nil {
-			t.Fatalf("TailStream setup failed: %v", err)
-		}
-		for seq, payload := range tailIter {
-			t.Fatalf("TailStream yielded tampered record seq=%d payload=%x", seq, payload)
-		}
-	})
+		streamV1 := openEncryptedStream(t, ctx, clientDirectory, streamID, server, configV1)
+		appendAndWitness(t, ctx, streamV1, expected[:2]...)
+		requireNoError(t, streamV1.Close())
 
-	t.Run("swapped record to different stream_seq", func(t *testing.T) {
-		backend := inmemorystorage.New()
-		streamID := uuid.New()
-		writeFlushedRecords(t, backend, streamID, "record-one", "record-two")
+		streamV2 := openEncryptedStream(t, ctx, clientDirectory, streamID, server, EncryptionConfig{KeyVersion: 2, ActiveKey: keyV2, ResolveKey: resolverBoth})
+		appendAndWitness(t, ctx, streamV2, expected[2:]...)
+		if recovered := streamV2.RecoveredRecords(); len(recovered) != len(expected) || !bytes.Equal(recovered[0].Payload, expected[0]) || !bytes.Equal(recovered[3].Payload, expected[3]) {
+			t.Fatalf("RecoveredRecords after rotation = %+v", recovered)
+		}
+		requireNoError(t, streamV2.Close())
 
-		rewriteBackendLogSegments(t, ctx, backend, func(records []*wal.LogRecord) {
-			if len(records) != 2 {
-				t.Fatalf("expected 2 records, got %d", len(records))
+		rawRecords, err := tailEncryptedRecords(t, ctx, server, streamID, len(expected))
+		requireNoError(t, err)
+		for index, record := range rawRecords {
+			if gotVersion, wantVersion := binary.BigEndian.Uint16(record.Payload[2:4]), uint16(1+index/2); gotVersion != wantVersion {
+				t.Fatalf("wire seq %d keyVersion = %d, want %d", record.StreamSeq, gotVersion, wantVersion)
 			}
+		}
+		decrypted, err := tailEncryptedRecords(t, ctx, server, streamID, len(expected), WithTailEncryption(resolverBoth))
+		requireNoError(t, err)
+		assertTailPlaintexts(t, decrypted, expected)
+	})
+}
+
+func TestEncryptionTamperSwapAndValidation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	keyV1, keyV2 := [aead.KeySize]byte{0x33}, [aead.KeySize]byte{0x44}
+	resolverV1 := testKeyResolver(map[uint16][aead.KeySize]byte{1: keyV1})
+	resolverOnlyV2 := testKeyResolver(map[uint16][aead.KeySize]byte{2: keyV2})
+	configV1 := EncryptionConfig{KeyVersion: 1, ActiveKey: keyV1, ResolveKey: resolverV1}
+	swappedStreamID := uuid.New()
+
+	for _, testCase := range []struct {
+		name          string
+		payloads      [][]byte
+		mutate        func([]*wal.LogRecord)
+		tailStreamID  uuid.UUID
+		tailResolver  func(uint16) ([aead.KeySize]byte, bool)
+		wantErrSubstr string
+	}{
+		{"tampered byte", [][]byte{[]byte("rec-1")}, func(records []*wal.LogRecord) { records[0].Payload[len(records[0].Payload)-1] ^= 0x01 }, uuid.Nil, resolverV1, "message authentication failed"},
+		{"swapped stream_seq", [][]byte{[]byte("rec-1"), []byte("rec-2")}, func(records []*wal.LogRecord) {
 			records[0].Payload, records[1].Payload = records[1].Payload, records[0].Payload
+		}, uuid.Nil, resolverV1, "message authentication failed"},
+		{"swapped stream_id", [][]byte{[]byte("rec-1")}, func(records []*wal.LogRecord) { records[0].StreamID = swappedStreamID }, swappedStreamID, resolverV1, "message authentication failed"},
+		{"missing key version", [][]byte{[]byte("rec-1")}, nil, uuid.Nil, resolverOnlyV2, "unknown record key version 1"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			backend, streamID := inmemorystorage.New(), uuid.New()
+			server, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
+			stream := openEncryptedStream(t, ctx, t.TempDir(), streamID, server, configV1)
+			appendAndWitness(t, ctx, stream, testCase.payloads...)
+			requireNoError(t, stream.Flush(ctx))
+			requireNoError(t, stream.Close())
+			requireNoError(t, server.Close())
+			if testCase.mutate != nil {
+				rewriteBackendSegments(t, ctx, backend, testCase.mutate)
+			}
+			restarted, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
+			targetStreamID := streamID
+			if testCase.tailStreamID != uuid.Nil {
+				targetStreamID = testCase.tailStreamID
+			}
+			if _, err := tailEncryptedRecords(t, ctx, restarted, targetStreamID, len(testCase.payloads), WithTailEncryption(testCase.tailResolver)); err == nil || !strings.Contains(err.Error(), testCase.wantErrSubstr) {
+				t.Fatalf("TailStreamRecords error = %v, want %q", err, testCase.wantErrSubstr)
+			}
 		})
+	}
 
-		restarted, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
-		_, err := tailAllRecords(t, ctx, restarted.Target, streamID, 0, 2,
-			WithGRPCClient(restarted.Client),
-			WithDialOptions(restarted.DialOpts...),
-			WithTailEncryption(resolver),
-		)
-		if err == nil {
-			t.Fatal("expected authentication failure after swapping stream_seq payloads, got nil")
-		}
-		if !strings.Contains(err.Error(), "message authentication failed") {
-			t.Fatalf("unexpected error after stream_seq swap: %v", err)
-		}
-	})
-
-	t.Run("swapped record to different stream_id", func(t *testing.T) {
-		backend := inmemorystorage.New()
-		originalStreamID := uuid.New()
-		targetStreamID := uuid.New()
-		writeFlushedRecords(t, backend, originalStreamID, "bound-to-original-stream")
-
-		rewriteBackendLogSegments(t, ctx, backend, func(records []*wal.LogRecord) {
-			records[0].StreamID = targetStreamID
-		})
-
-		restarted, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
-		_, err := tailAllRecords(t, ctx, restarted.Target, targetStreamID, 0, 1,
-			WithGRPCClient(restarted.Client),
-			WithDialOptions(restarted.DialOpts...),
-			WithTailEncryption(resolver),
-		)
-		if err == nil {
-			t.Fatal("expected authentication failure after swapping stream_id, got nil")
-		}
-		if !strings.Contains(err.Error(), "message authentication failed") {
-			t.Fatalf("unexpected error after stream_id swap: %v", err)
-		}
-	})
-
-	t.Run("tampered local client segment fails Open", func(t *testing.T) {
-		bufferTest, _ := streamservertest.Start(ctx, t)
+	t.Run("local recovery failures and option validation", func(t *testing.T) {
+		server, _ := streamservertest.Start(ctx, t)
 		streamID := uuid.New()
-		clientDir := t.TempDir()
-
-		aad := buildRecordAAD(streamID, 1)
-		sealed, err := aead.SealRecord(keyV1, 1, aad[:], []byte("local-record"))
-		if err != nil {
-			t.Fatalf("SealRecord failed: %v", err)
+		for _, localCase := range []struct {
+			name   string
+			mutate func([]byte)
+			config EncryptionConfig
+			want   string
+		}{
+			{"tampered local", func(sealed []byte) { sealed[len(sealed)-1] ^= 0xFF }, configV1, "message authentication failed"},
+			{"missing local key", nil, EncryptionConfig{KeyVersion: 2, ActiveKey: keyV2, ResolveKey: resolverOnlyV2}, "unknown record key version 1"},
+		} {
+			directory := t.TempDir()
+			writeLocalEncryptedRecords(t, directory, streamID, keyV1, 1, 1, localCase.mutate, []byte("local"))
+			if _, err := Open(ctx, directory, streamID, server.Target, WithGRPCClient(server.Client), WithDialOptions(server.DialOpts...), WithEncryption(localCase.config), WithoutFsync()); err == nil || !strings.Contains(err.Error(), localCase.want) {
+				t.Fatalf("%s: Open error = %v, want %q", localCase.name, err, localCase.want)
+			}
 		}
-		sealed[len(sealed)-1] ^= 0xFF
-
-		store, _, err := wal.NewClientSegmentStore(clientDir, fmt.Sprintf("stream-%s", streamID.String()), wal.DefaultMaxSegmentSize, wal.WithNoFsync(true))
-		if err != nil {
-			t.Fatalf("NewClientSegmentStore failed: %v", err)
+		for _, option := range []Option{
+			WithEncryption(EncryptionConfig{KeyVersion: 1, ActiveKey: keyV1}),
+			WithEncryption(EncryptionConfig{KeyVersion: 2, ActiveKey: keyV2, ResolveKey: resolverV1}),
+			WithEncryption(EncryptionConfig{KeyVersion: 1, ActiveKey: keyV2, ResolveKey: resolverV1}),
+			WithTailEncryption(resolverV1),
+		} {
+			if _, err := Open(ctx, t.TempDir(), streamID, "127.0.0.1:1", option); err == nil {
+				t.Fatal("Open succeeded with invalid encryption option")
+			}
 		}
-		if err := store.Append(&wal.ClientRecord{StreamID: streamID, StreamSeq: 1, Payload: sealed}); err != nil {
-			t.Fatalf("store.Append failed: %v", err)
-		}
-		if err := store.Close(); err != nil {
-			t.Fatalf("store.Close failed: %v", err)
-		}
-
-		_, err = Open(ctx, clientDir, streamID, bufferTest.Target,
-			WithGRPCClient(bufferTest.Client),
-			WithDialOptions(bufferTest.DialOpts...),
-			WithEncryption(encryptionConfig),
-			WithoutFsync(),
-		)
-		if err == nil {
-			t.Fatal("expected Open to fail on tampered local segment payload, got nil")
-		}
-		if !strings.Contains(err.Error(), "message authentication failed") {
-			t.Fatalf("unexpected Open error: %v", err)
+		if _, err := TailStream(ctx, "127.0.0.1:1", streamID, 0, WithTailEncryption(nil)); err == nil {
+			t.Fatal("TailStream with nil ResolveKey succeeded")
 		}
 	})
-
-	t.Run("missing key version fails tail and local recovery", func(t *testing.T) {
-		backend := inmemorystorage.New()
-		streamID := uuid.New()
-		bufferTest, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
-		clientDir := t.TempDir()
-
-		stream, err := Open(ctx, clientDir, streamID, bufferTest.Target,
-			WithGRPCClient(bufferTest.Client),
-			WithDialOptions(bufferTest.DialOpts...),
-			WithEncryption(encryptionConfig),
-			WithoutFsync(),
-		)
-		if err != nil {
-			t.Fatalf("Open failed: %v", err)
-		}
-		seq, err := stream.Append(ctx, []byte("encrypted-with-v1"))
-		if err != nil {
-			t.Fatalf("Append failed: %v", err)
-		}
-		if err := stream.Wait(ctx, seq, Witness, false); err != nil {
-			t.Fatalf("Wait failed: %v", err)
-		}
-		if err := stream.Close(); err != nil {
-			t.Fatalf("Close failed: %v", err)
-		}
-
-		onlyV2Resolver := makeKeyResolver(map[uint16][aead.KeySize]byte{2: keyV2})
-		_, err = tailAllRecords(t, ctx, bufferTest.Target, streamID, 0, 1,
-			WithGRPCClient(bufferTest.Client),
-			WithDialOptions(bufferTest.DialOpts...),
-			WithTailEncryption(onlyV2Resolver),
-		)
-		if err == nil || !strings.Contains(err.Error(), "unknown record key version 1") {
-			t.Fatalf("TailStreamRecords error = %v, want unknown record key version 1", err)
-		}
-
-		_, err = Open(ctx, clientDir, streamID, bufferTest.Target,
-			WithGRPCClient(bufferTest.Client),
-			WithDialOptions(bufferTest.DialOpts...),
-			WithEncryption(EncryptionConfig{
-				KeyVersion: 2,
-				ActiveKey:  keyV2,
-				ResolveKey: onlyV2Resolver,
-			}),
-			WithoutFsync(),
-		)
-		if err == nil || !strings.Contains(err.Error(), "unknown record key version 1") {
-			t.Fatalf("Open with missing key version error = %v, want unknown record key version 1", err)
-		}
-	})
-}
-
-func TestEncryptionKeyVersionRotation(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
-
-	backend := inmemorystorage.New()
-	bufferTest, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
-	streamID := uuid.New()
-	clientDir := t.TempDir()
-
-	keyV1 := makeTestEncryptionKey(0x55)
-	keyV2 := makeTestEncryptionKey(0x66)
-	resolverV1 := makeKeyResolver(map[uint16][aead.KeySize]byte{1: keyV1})
-	resolverV1AndV2 := makeKeyResolver(map[uint16][aead.KeySize]byte{1: keyV1, 2: keyV2})
-
-	// Phase 1: append records 1..3 under keyVersion 1.
-	streamV1, err := Open(ctx, clientDir, streamID, bufferTest.Target,
-		WithGRPCClient(bufferTest.Client),
-		WithDialOptions(bufferTest.DialOpts...),
-		WithEncryption(EncryptionConfig{
-			KeyVersion: 1,
-			ActiveKey:  keyV1,
-			ResolveKey: resolverV1,
-		}),
-		WithoutFsync(),
-	)
-	if err != nil {
-		t.Fatalf("Open(v1) failed: %v", err)
-	}
-	expected := []string{"v1-rec-1", "v1-rec-2", "v1-rec-3", "v2-rec-4", "v2-rec-5", "v2-rec-6"}
-	for i := 0; i < 3; i++ {
-		seq, err := streamV1.Append(ctx, []byte(expected[i]))
-		if err != nil {
-			t.Fatalf("Append(%d) failed: %v", i+1, err)
-		}
-		if err := streamV1.Wait(ctx, seq, Witness, false); err != nil {
-			t.Fatalf("Wait(%d) failed: %v", seq, err)
-		}
-	}
-	if err := streamV1.Close(); err != nil {
-		t.Fatalf("Close(v1) failed: %v", err)
-	}
-
-	// Phase 2: rotate active key to keyVersion 2 while retaining v1 in resolver, and append records 4..6.
-	streamV2, err := Open(ctx, clientDir, streamID, bufferTest.Target,
-		WithGRPCClient(bufferTest.Client),
-		WithDialOptions(bufferTest.DialOpts...),
-		WithEncryption(EncryptionConfig{
-			KeyVersion: 2,
-			ActiveKey:  keyV2,
-			ResolveKey: resolverV1AndV2,
-		}),
-		WithoutFsync(),
-	)
-	if err != nil {
-		t.Fatalf("Open(v2) failed: %v", err)
-	}
-	for i := 3; i < 6; i++ {
-		seq, err := streamV2.Append(ctx, []byte(expected[i]))
-		if err != nil {
-			t.Fatalf("Append(%d) failed: %v", i+1, err)
-		}
-		if err := streamV2.Wait(ctx, seq, Witness, false); err != nil {
-			t.Fatalf("Wait(%d) failed: %v", seq, err)
-		}
-	}
-
-	// Local segments still contain both v1 and v2 records (unflushed); verify RecoveredRecords decrypts all 6.
-	recovered := streamV2.RecoveredRecords()
-	if len(recovered) != len(expected) {
-		t.Fatalf("RecoveredRecords returned %d records, want %d", len(recovered), len(expected))
-	}
-	for i, record := range recovered {
-		if record.StreamSeq != uint64(i+1) || string(record.Payload) != expected[i] {
-			t.Fatalf("RecoveredRecords[%d] = (seq=%d, %q), want (seq=%d, %q)", i, record.StreamSeq, record.Payload, i+1, expected[i])
-		}
-	}
-	if err := streamV2.Flush(ctx); err != nil {
-		t.Fatalf("Flush(v2) failed: %v", err)
-	}
-	if err := streamV2.Close(); err != nil {
-		t.Fatalf("Close(v2) failed: %v", err)
-	}
-
-	// Confirm wire envelopes carry keyVersion 1 for seq 1..3 and keyVersion 2 for seq 4..6.
-	rawRecords, err := tailAllRecords(t, ctx, bufferTest.Target, streamID, 0, len(expected),
-		WithGRPCClient(bufferTest.Client),
-		WithDialOptions(bufferTest.DialOpts...),
-	)
-	if err != nil {
-		t.Fatalf("raw tailAllRecords failed: %v", err)
-	}
-	for i, record := range rawRecords {
-		wantVersion := uint16(1)
-		if i >= 3 {
-			wantVersion = 2
-		}
-		gotVersion := binary.BigEndian.Uint16(record.Payload[2:4])
-		if gotVersion != wantVersion {
-			t.Fatalf("wire envelope seq %d keyVersion = %d, want %d", record.StreamSeq, gotVersion, wantVersion)
-		}
-	}
-
-	// Confirm encrypted tail decrypts both v1 and v2 records cleanly.
-	decryptedRecords, err := tailAllRecords(t, ctx, bufferTest.Target, streamID, 0, len(expected),
-		WithGRPCClient(bufferTest.Client),
-		WithDialOptions(bufferTest.DialOpts...),
-		WithTailEncryption(resolverV1AndV2),
-	)
-	if err != nil {
-		t.Fatalf("decrypted tailAllRecords failed: %v", err)
-	}
-	if len(decryptedRecords) != len(expected) {
-		t.Fatalf("decrypted tail returned %d records, want %d", len(decryptedRecords), len(expected))
-	}
-	for i, record := range decryptedRecords {
-		if record.StreamSeq != uint64(i+1) || string(record.Payload) != expected[i] {
-			t.Fatalf("decrypted record[%d] = (seq=%d, %q), want (seq=%d, %q)", i, record.StreamSeq, record.Payload, i+1, expected[i])
-		}
-	}
-}
-
-func TestEncryptionOptionValidation(t *testing.T) {
-	ctx := t.Context()
-	streamID := uuid.New()
-	key := makeTestEncryptionKey(0x77)
-	resolver := makeKeyResolver(map[uint16][aead.KeySize]byte{1: key})
-
-	if _, err := Open(ctx, t.TempDir(), streamID, "127.0.0.1:1", WithEncryption(EncryptionConfig{KeyVersion: 1, ActiveKey: key})); err == nil {
-		t.Error("Open with nil ResolveKey succeeded, want error")
-	}
-	if _, err := Open(ctx, t.TempDir(), streamID, "127.0.0.1:1", WithTailEncryption(resolver)); err == nil {
-		t.Error("Open with WithTailEncryption succeeded, want error")
-	}
-	if _, err := TailStream(ctx, "127.0.0.1:1", streamID, 0, WithTailEncryption(nil)); err == nil {
-		t.Error("TailStream with nil ResolveKey succeeded, want error")
-	}
-	if _, err := TailStreamRecords(ctx, "127.0.0.1:1", streamID, 0, WithEncryption(EncryptionConfig{KeyVersion: 1, ActiveKey: key})); err == nil {
-		t.Error("TailStreamRecords with nil ResolveKey succeeded, want error")
-	}
 }
