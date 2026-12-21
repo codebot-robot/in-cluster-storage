@@ -19,7 +19,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -755,10 +754,9 @@ func TestLocalPackRead_NoBackendRoundTripOnCommittedRead(t *testing.T) {
 	}
 
 	// 2. Controller GetBlob RPC (used by FUSE disk cache fill)
-	hasher := sha256.New()
-	hasher.Write(payload)
+	digest := sha256.Sum256(payload)
 	stream := &testGetBlobServer{ctx: ctx}
-	if err := server.GetBlob(&pb.GetBlobRequest{Sha256: hex.EncodeToString(hasher.Sum(nil))}, stream); err != nil || !bytes.Equal(bytes.Join(stream.chunks, nil), payload) {
+	if err := server.GetBlob(&pb.GetBlobRequest{Sha256: digest[:]}, stream); err != nil || !bytes.Equal(bytes.Join(stream.chunks, nil), payload) {
 		t.Fatalf("GetBlob failed: %v", err)
 	}
 	if count := backend.getPackGetCount(); count != 0 {

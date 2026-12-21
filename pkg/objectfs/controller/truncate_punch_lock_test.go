@@ -325,13 +325,13 @@ func TestTruncateAndPunchHoleAttempts_NoMutationWhenBlobsMissing(t *testing.T) {
 		attempt     func(context.Context, *Volume, uint64) (*pb.EntryAttr, []chunkBlobRequest, error)
 	}{
 		{"TruncateInsideChunk", 2 * lockTestChunkSize, lockTestChunkSize + 500, func(ctx context.Context, volume *Volume, inode uint64) (*pb.EntryAttr, []chunkBlobRequest, error) {
-			return volume.truncateFileAttempt(ctx, inode, lockTestChunkSize+1000, false, map[string][]byte{})
+			return volume.truncateFileAttempt(ctx, inode, lockTestChunkSize+1000, false, map[[32]byte][]byte{})
 		}},
 		{"TruncateToInline", 10 * 1024, 500, func(ctx context.Context, volume *Volume, inode uint64) (*pb.EntryAttr, []chunkBlobRequest, error) {
-			return volume.truncateFileAttempt(ctx, inode, 2048, false, map[string][]byte{})
+			return volume.truncateFileAttempt(ctx, inode, 2048, false, map[[32]byte][]byte{})
 		}},
 		{"PunchHolePartialChunk", 2 * lockTestChunkSize, 0, func(ctx context.Context, volume *Volume, inode uint64) (*pb.EntryAttr, []chunkBlobRequest, error) {
-			return volume.punchHoleAttempt(ctx, inode, lockTestChunkSize+100, 100, true, map[string][]byte{})
+			return volume.punchHoleAttempt(ctx, inode, lockTestChunkSize+100, 100, true, map[[32]byte][]byte{})
 		}},
 	}
 

@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -474,7 +473,7 @@ func TestSealedPackRecovery_FailedObjectStoreUploadNotPreserved(t *testing.T) {
 	stream := &testGetBlobServer{ctx: ctx}
 	err = server2.GetBlob(&pb.GetBlobRequest{
 		VolumeId: volumeID,
-		Sha256:   hex.EncodeToString(firstChunkDigest[:]),
+		Sha256:   firstChunkDigest[:],
 	}, stream)
 	if status.Code(err) != codes.NotFound {
 		t.Fatalf("GetBlob for failed-upload chunk code = %v, want NotFound (err=%v)", status.Code(err), err)
@@ -568,15 +567,15 @@ func TestUnsealedPackRecovery_LocalVolumeRecoversAndUploads(t *testing.T) {
 
 	packGetsBefore := countingBackend.packGetCount.Load()
 	for _, item := range []struct {
-		sha  string
+		sha  [32]byte
 		want []byte
-	}{{entry1.SHA256Hex(), payload1}, {entry2.SHA256Hex(), payload2}} {
+	}{{entry1.SHA256, payload1}, {entry2.SHA256, payload2}} {
 		stream := &testGetBlobServer{ctx: ctx}
-		if err := server2.GetBlob(&pb.GetBlobRequest{VolumeId: volumeID, Sha256: item.sha}, stream); err != nil {
-			t.Fatalf("GetBlob(%s): %v", item.sha, err)
+		if err := server2.GetBlob(&pb.GetBlobRequest{VolumeId: volumeID, Sha256: item.sha[:]}, stream); err != nil {
+			t.Fatalf("GetBlob(%x): %v", item.sha, err)
 		}
 		if !bytes.Equal(bytes.Join(stream.chunks, nil), item.want) {
-			t.Fatalf("GetBlob(%s) payload mismatch", item.sha)
+			t.Fatalf("GetBlob(%x) payload mismatch", item.sha)
 		}
 	}
 	if got := countingBackend.packGetCount.Load() - packGetsBefore; got != 0 {
@@ -637,7 +636,7 @@ func TestOpenLocalPackPromotion_RecordsOpenedToSealedRange(t *testing.T) {
 	volume.stagingMu.Unlock()
 
 	stream := &testGetBlobServer{ctx: ctx}
-	if err := server.GetBlob(&pb.GetBlobRequest{VolumeId: volumeID, Sha256: entry.SHA256Hex(), PackTimeUnixNano: writeTime.UnixNano()}, stream); err != nil {
+	if err := server.GetBlob(&pb.GetBlobRequest{VolumeId: volumeID, Sha256: entry.SHA256[:], PackTimeUnixNano: writeTime.UnixNano()}, stream); err != nil {
 		t.Fatalf("GetBlob while open: %v", err)
 	}
 	if !bytes.Equal(bytes.Join(stream.chunks, nil), payload) {
@@ -668,7 +667,7 @@ func TestOpenLocalPackPromotion_RecordsOpenedToSealedRange(t *testing.T) {
 	}
 
 	waitForLocalUploadsComplete(t, volume)
-	coldStream, err := blob.NewStore(backend, blob.DefaultLargeBlobThreshold).GetBlobByPackTime(ctx, volumeID, entry.SHA256Hex(), writeTime.UnixNano())
+	coldStream, err := blob.NewStore(backend, blob.DefaultLargeBlobThreshold).GetBlobByPackTime(ctx, volumeID, entry.SHA256, writeTime.UnixNano())
 	if err != nil {
 		t.Fatalf("coldStore.GetBlobByPackTime: %v", err)
 	}

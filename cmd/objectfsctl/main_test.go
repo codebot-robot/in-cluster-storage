@@ -316,6 +316,14 @@ func TestBlobsListAndGet(t *testing.T) {
 		t.Fatalf("expected error for non-existent blob, got nil")
 	}
 
+	// 7b. Get invalid sha256 argument
+	for _, badSHA := range []string{"not-hex", "abcd"} {
+		_, err = executeCommand("--server", addr, "blobs", "get", badSHA)
+		if err == nil || !strings.Contains(err.Error(), "invalid sha256") {
+			t.Fatalf("blobs get %q err = %v, want invalid sha256 error", badSHA, err)
+		}
+	}
+
 	// 8. Missing arg for get
 	_, err = executeCommand("--server", addr, "blobs", "get")
 	if err == nil {

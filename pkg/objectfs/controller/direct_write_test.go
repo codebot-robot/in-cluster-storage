@@ -224,7 +224,7 @@ func TestDirectWrite_BarrierHandlersAndExplicitFsync(t *testing.T) {
 			if err != nil || len(manifest.GetChunkSha256()) != 2 || len(manifest.GetChunkPackTimeUnixNano()) != 2 {
 				t.Fatalf("GetManifest chunks=%d packTimes=%d err=%v", len(manifest.GetChunkSha256()), len(manifest.GetChunkPackTimeUnixNano()), err)
 			}
-			chunkSHAs := append([]string(nil), manifest.GetChunkSha256()...)
+			chunkSHAs := append([][]byte(nil), manifest.GetChunkSha256()...)
 			chunkPackTimes := append([]int64(nil), manifest.GetChunkPackTimeUnixNano()...)
 
 			assertReadFileMatches(t, ctx, server, volumeID, inodeID, payload)
@@ -272,7 +272,11 @@ func TestDirectWrite_BarrierHandlersAndExplicitFsync(t *testing.T) {
 					if chunkPackTimes[i] <= 0 {
 						t.Fatalf("chunk %d packTimeUnixNano = %d, want > 0", i, chunkPackTimes[i])
 					}
-					blobStream, getErr := coldStore.GetBlobByPackTime(ctx, volumeID, sha, chunkPackTimes[i])
+					digest, ok, shaErr := sha256FromBytes(sha)
+					if shaErr != nil || !ok {
+						t.Fatalf("chunk %d sha len = %d (ok=%v err=%v), want 32", i, len(sha), ok, shaErr)
+					}
+					blobStream, getErr := coldStore.GetBlobByPackTime(ctx, volumeID, digest, chunkPackTimes[i])
 					if getErr != nil {
 						t.Fatalf("cold GetBlobByPackTime(chunk %d) failed: %v", i, getErr)
 					}

@@ -21,7 +21,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"sort"
@@ -83,7 +82,7 @@ type fileManifest struct {
 	inode      uint64
 	chunkSize  uint32
 	totalSize  int64
-	chunkSHAs  []string
+	chunkSHAs  [][32]byte
 	packTimes  []int64
 	inlineData []byte
 	loadedAt   time.Time
@@ -283,11 +282,25 @@ func (fs *ObjectFS) getOrLoadManifest(ctx context.Context, inode uint64) (*fileM
 		cs = DefaultChunkSize
 	}
 
+	rawChunkSHAs := resp.GetChunkSha256()
+	chunkSHAs := make([][32]byte, len(rawChunkSHAs))
+	for i, raw := range rawChunkSHAs {
+		if len(raw) == 0 {
+			continue
+		}
+		if len(raw) != sha256.Size {
+			err := fmt.Errorf("invalid manifest for inode %d: chunk %d sha256 length %d, want %d", inode, i, len(raw), sha256.Size)
+			scoped.Error(ctx, err, "refusing manifest", "inode", inode)
+			return nil, err
+		}
+		copy(chunkSHAs[i][:], raw)
+	}
+
 	m = &fileManifest{
 		inode:      resp.GetInode(),
 		chunkSize:  cs,
 		totalSize:  resp.GetTotalSize(),
-		chunkSHAs:  resp.GetChunkSha256(),
+		chunkSHAs:  chunkSHAs,
 		packTimes:  resp.GetChunkPackTimeUnixNano(),
 		inlineData: resp.GetInlineData(),
 		loadedAt:   time.Now(),
@@ -366,8 +379,8 @@ func (fs *ObjectFS) prefetchChunks(ctx context.Context, manifest *fileManifest, 
 		default:
 		}
 
-		sha := manifest.chunkSHAs[i]
-		if sha == "" || fs.diskCache.HasBlob(sha) {
+		digest := manifest.chunkSHAs[i]
+		if digest == [32]byte{} || fs.diskCache.HasBlob(digest) {
 			continue
 		}
 		packTimeUnixNano := manifest.chunkPackTime(i)
@@ -379,15 +392,15 @@ func (fs *ObjectFS) prefetchChunks(ctx context.Context, manifest *fileManifest, 
 		}
 
 		wg.Add(1)
-		go func(chunkSHA string, chunkPackTime int64) {
+		go func(chunkSHA [32]byte, chunkPackTime int64) {
 			defer func() {
 				<-sem
 				wg.Done()
 			}()
 			if err := fs.diskCache.EnsureBlob(ctx, fs.client, fs.volumeID, chunkSHA, chunkPackTime); err != nil {
-				scoped.Log(ctx).V(4).Info("prefetch EnsureBlob failed", "sha", chunkSHA, "err", err)
+				scoped.Log(ctx).V(4).Info("prefetch EnsureBlob failed", "sha", fmt.Sprintf("%x", chunkSHA), "err", err)
 			}
-		}(sha, packTimeUnixNano)
+		}(digest, packTimeUnixNano)
 	}
 	wg.Wait()
 }
@@ -2095,7 +2108,7 @@ func (fs *ObjectFS) Read(cancel <-chan struct{}, input *fuse.ReadIn, buf []byte)
 		pIdx       int
 		chunkIdx   int
 		chunkStart int64
-		sha        string
+		sha        [32]byte
 		packTime   int64
 	}
 	var uncached []uncachedChunk
@@ -2116,19 +2129,19 @@ func (fs *ObjectFS) Read(cancel <-chan struct{}, input *fuse.ReadIn, buf []byte)
 		}
 
 		// Tier 3: Check on-disk blob cache by SHA
-		var chunkSHA string
+		var chunkSHA [32]byte
 		var chunkPackTime int64
 		if manifest != nil && i < len(manifest.chunkSHAs) {
 			chunkSHA = manifest.chunkSHAs[i]
 			chunkPackTime = manifest.chunkPackTime(i)
 		}
-		if fs.diskCache != nil && chunkSHA != "" && fs.diskCache.HasBlob(chunkSHA) {
+		if fs.diskCache != nil && chunkSHA != [32]byte{} && fs.diskCache.HasBlob(chunkSHA) {
 			data, err := fs.diskCache.ReadBlob(ctx, chunkSHA)
 			if err == nil {
 				slots[pIdx].data = data
 				continue
 			}
-			scoped.Log(ctx).V(4).Info("ReadBlob failed for cached sha", "sha", chunkSHA, "err", err)
+			scoped.Log(ctx).V(4).Info("ReadBlob failed for cached sha", "sha", fmt.Sprintf("%x", chunkSHA), "err", err)
 		}
 
 		uncached = append(uncached, uncachedChunk{
@@ -2142,12 +2155,12 @@ func (fs *ObjectFS) Read(cancel <-chan struct{}, input *fuse.ReadIn, buf []byte)
 
 	fetchChunk := func(fCtx context.Context, uc uncachedChunk) ([]byte, int64, fuse.Status, error) {
 		// Tier 3 (disk fetch): fetch into disk cache if SHA is available
-		if fs.diskCache != nil && uc.sha != "" {
+		if fs.diskCache != nil && uc.sha != [32]byte{} {
 			data, err := fs.diskCache.FetchBlob(fCtx, fs.client, fs.volumeID, uc.sha, uc.packTime)
 			if err == nil {
 				return data, totalSize, fuse.OK, nil
 			}
-			scoped.Log(fCtx).V(4).Info("FetchBlob failed, falling back to ReadFile", "sha", uc.sha, "err", err)
+			scoped.Log(fCtx).V(4).Info("FetchBlob failed, falling back to ReadFile", "sha", fmt.Sprintf("%x", uc.sha), "err", err)
 		}
 
 		// Tier 4: Fallback to controller ReadFile RPC
@@ -2172,9 +2185,7 @@ func (fs *ObjectFS) Read(cancel <-chan struct{}, input *fuse.ReadIn, buf []byte)
 			// When disk cache is configured, clean chunks live ONLY on disk (and kernel page cache)
 			// to avoid duplicating memory. In-memory NodeCache is only updated when disk cache is absent.
 			if fs.diskCache != nil {
-				sum := sha256.Sum256(fetchedData)
-				sha := hex.EncodeToString(sum[:])
-				if pErr := fs.diskCache.PutBlob(fCtx, sha, fetchedData); pErr != nil {
+				if pErr := fs.diskCache.PutBlob(fCtx, sha256.Sum256(fetchedData), fetchedData); pErr != nil {
 					scoped.Log(fCtx).V(4).Info("cache PutBlob failed", "err", pErr)
 				}
 			} else {
@@ -2572,9 +2583,7 @@ func (fs *ObjectFS) flushInodeToControllerLocked(ctx context.Context, inode uint
 		if fs.diskCache != nil {
 			for _, idx := range run {
 				cData := dirtyChunks[idx]
-				sum := sha256.Sum256(cData)
-				sha := hex.EncodeToString(sum[:])
-				if pErr := fs.diskCache.PutBlob(ctx, sha, cData); pErr != nil {
+				if pErr := fs.diskCache.PutBlob(ctx, sha256.Sum256(cData), cData); pErr != nil {
 					scoped.Log(ctx).V(4).Info("flush PutBlob failed", "err", pErr)
 				}
 			}

@@ -417,10 +417,10 @@ func TestSync_UploadsPackUnderVolumePrefix(t *testing.T) {
 	}
 
 	freshStore := blob.NewStore(backend, 0)
-	chunkSHA := fmt.Sprintf("%x", sha256.Sum256(payload))
+	chunkSHA := sha256.Sum256(payload)
 	stream, err := freshStore.GetBlob(ctx, chunkSHA)
 	if err != nil {
-		t.Fatalf("freshStore.GetBlob(%s) failed: %v", chunkSHA, err)
+		t.Fatalf("freshStore.GetBlob(%x) failed: %v", chunkSHA, err)
 	}
 	got, readErr := io.ReadAll(stream)
 	closeErr := stream.Close()
@@ -575,14 +575,14 @@ func TestManifestAndGetBlob_CarryPackTime(t *testing.T) {
 		}
 		return outcomes
 	}
-	fetchBlob := func(spanName, requestVolumeID, sha256Hex string, packTimeUnixNano int64) []byte {
+	fetchBlob := func(spanName, requestVolumeID string, sha256Raw []byte, packTimeUnixNano int64) []byte {
 		t.Helper()
 		spanCtx, span := scoped.StartSpan(ctx, spanName)
 		stream := &testGetBlobServer{ctx: spanCtx}
-		err := server.GetBlob(&pb.GetBlobRequest{VolumeId: requestVolumeID, Sha256: sha256Hex, PackTimeUnixNano: packTimeUnixNano}, stream)
+		err := server.GetBlob(&pb.GetBlobRequest{VolumeId: requestVolumeID, Sha256: sha256Raw, PackTimeUnixNano: packTimeUnixNano}, stream)
 		scoped.EndSpan(span, &err)
 		if err != nil {
-			t.Fatalf("GetBlob(%s, %s, %d) failed: %v", requestVolumeID, sha256Hex, packTimeUnixNano, err)
+			t.Fatalf("GetBlob(%s, %x, %d) failed: %v", requestVolumeID, sha256Raw, packTimeUnixNano, err)
 		}
 		return bytes.Join(stream.chunks, nil)
 	}

@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"fmt"
 	"os"
@@ -32,11 +33,23 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/inmemorystorage"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestGetBlob_ErrorCodes(t *testing.T) {
 	ctx := t.Context()
-	missingSHA := fmt.Sprintf("%x", sha256.Sum256([]byte("absent-blob")))
+	missingDigest := sha256.Sum256([]byte("absent-blob"))
+	missingSHA := missingDigest[:]
+
+	t.Run("InvalidLength", func(t *testing.T) {
+		server := NewTestServer(t, inmemorystorage.New())
+		for _, bad := range [][]byte{nil, {}, []byte("short"), make([]byte, 31), make([]byte, 33), make([]byte, 64)} {
+			err := server.GetBlob(&pb.GetBlobRequest{Sha256: bad}, &testGetBlobServer{ctx: ctx})
+			if status.Code(err) != codes.InvalidArgument {
+				t.Fatalf("GetBlob(len=%d) code = %v, want %v (err=%v)", len(bad), status.Code(err), codes.InvalidArgument, err)
+			}
+		}
+	})
 
 	t.Run("Absent", func(t *testing.T) {
 		server := NewTestServer(t, inmemorystorage.New())
@@ -74,7 +87,7 @@ func TestGetBlob_ErrorCodes(t *testing.T) {
 			t.Fatalf("GetBlob corrupt code = %v, want %v (err=%v)", status.Code(err), codes.Internal, err)
 		}
 		message := status.Convert(err).Message()
-		wantMessage := fmt.Sprintf("failed to get blob %s", missingSHA)
+		wantMessage := fmt.Sprintf("failed to get blob %x", missingDigest)
 		if message != wantMessage {
 			t.Fatalf("GetBlob corrupt status message = %q, want %q", message, wantMessage)
 		}
@@ -115,23 +128,108 @@ func TestGetBlob_ErrorCodes(t *testing.T) {
 		}
 
 		server := NewTestServer(t, backend)
-		sha := encoded.SHA256Hex()
+		digest := encoded.SHA256
 		listResponse, err := server.ListBlobs(ctx, &pb.ListBlobsRequest{})
 		if err != nil {
 			t.Fatalf("ListBlobs failed: %v", err)
 		}
-		if !slices.Contains(listResponse.GetSha256(), sha) {
-			t.Fatalf("ListBlobs did not index blob %s: got %v", sha, listResponse.GetSha256())
+		if !slices.ContainsFunc(listResponse.GetSha256(), func(item []byte) bool { return bytes.Equal(item, digest[:]) }) {
+			t.Fatalf("ListBlobs did not index blob %x: got %v", digest, listResponse.GetSha256())
 		}
 
-		err = server.GetBlob(&pb.GetBlobRequest{Sha256: sha}, &testGetBlobServer{ctx: ctx})
+		err = server.GetBlob(&pb.GetBlobRequest{Sha256: digest[:]}, &testGetBlobServer{ctx: ctx})
 		if status.Code(err) != codes.Internal {
 			t.Fatalf("GetBlob checksum mismatch code = %v, want %v (err=%v)", status.Code(err), codes.Internal, err)
 		}
 		message := status.Convert(err).Message()
-		wantMessage := fmt.Sprintf("failed to get blob %s", sha)
+		wantMessage := fmt.Sprintf("failed to get blob %x", digest)
 		if message != wantMessage {
 			t.Fatalf("GetBlob checksum mismatch status message = %q, want %q", message, wantMessage)
+		}
+	})
+}
+
+func TestVolumeRejectsMalformedSHA256Metadata(t *testing.T) {
+	ctx := t.Context()
+	vol := MustNewVolume(t, "test-malformed-sha", NewMemoryBackend(), NewEventBroadcaster())
+	defer func() {
+		if err := vol.Close(); err != nil {
+			t.Errorf("vol.Close failed: %v", err)
+		}
+	}()
+
+	// Pre-flag-day 64-byte ASCII hex string unmarshaled as protobuf bytes (wire type 2).
+	legacyHexBytes := []byte(strings.Repeat("a", 64))
+
+	t.Run("MalformedFileChunkSha256", func(t *testing.T) {
+		vol.mu.Lock()
+		tx := vol.beginTxLocked("seed-malformed-chunk")
+		ino := vol.allocInode(tx)
+		if _, err := tx.Insert(ctx, &pb.Inode{
+			Ino:       proto.Uint64(ino),
+			Mode:      0100644,
+			Size:      4096,
+			ChunkSize: 64 * 1024,
+			Nlink:     1,
+		}); err != nil {
+			vol.mu.Unlock()
+			t.Fatalf("Insert Inode: %v", err)
+		}
+		if _, err := tx.Insert(ctx, &pb.FileChunk{
+			Ino:    proto.Uint64(ino),
+			Index:  proto.Uint32(0),
+			Sha256: legacyHexBytes,
+		}); err != nil {
+			vol.mu.Unlock()
+			t.Fatalf("Insert FileChunk: %v", err)
+		}
+		if _, err := vol.commitTxLocked(ctx, tx); err != nil {
+			vol.mu.Unlock()
+			t.Fatalf("commitTxLocked: %v", err)
+		}
+		vol.mu.Unlock()
+
+		if _, _, _, err := vol.ReadFile(ctx, ino, 0, 16); err == nil || !strings.Contains(err.Error(), "invalid sha256 length") {
+			t.Fatalf("ReadFile error = %v, want invalid sha256 length", err)
+		}
+		if _, err := vol.GetManifest(ctx, ino); err == nil || !strings.Contains(err.Error(), "invalid sha256 length") {
+			t.Fatalf("GetManifest error = %v, want invalid sha256 length", err)
+		}
+		// Partial write exercises resolveChunkRowLocked point lookup.
+		if _, _, _, err := vol.WriteFile(ctx, ino, 100, []byte("patch")); err == nil || !strings.Contains(err.Error(), "invalid sha256 length") {
+			t.Fatalf("WriteFile error = %v, want invalid sha256 length", err)
+		}
+	})
+
+	t.Run("MalformedInodeContentSha256", func(t *testing.T) {
+		vol.mu.Lock()
+		tx := vol.beginTxLocked("seed-malformed-content-sha")
+		ino := vol.allocInode(tx)
+		if _, err := tx.Insert(ctx, &pb.Inode{
+			Ino:           proto.Uint64(ino),
+			Mode:          0100644,
+			Size:          16,
+			ChunkSize:     64 * 1024,
+			ContentSha256: legacyHexBytes,
+			Nlink:         1,
+		}); err != nil {
+			vol.mu.Unlock()
+			t.Fatalf("Insert Inode: %v", err)
+		}
+		if _, err := vol.commitTxLocked(ctx, tx); err != nil {
+			vol.mu.Unlock()
+			t.Fatalf("commitTxLocked: %v", err)
+		}
+		vol.mu.Unlock()
+
+		if _, _, _, err := vol.ReadFile(ctx, ino, 0, 16); err == nil || !strings.Contains(err.Error(), "invalid sha256 length") {
+			t.Fatalf("ReadFile error = %v, want invalid sha256 length", err)
+		}
+		if _, err := vol.GetManifest(ctx, ino); err == nil || !strings.Contains(err.Error(), "invalid sha256 length") {
+			t.Fatalf("GetManifest error = %v, want invalid sha256 length", err)
+		}
+		if _, _, _, err := vol.WriteFile(ctx, ino, 4, []byte("xy")); err == nil || !strings.Contains(err.Error(), "invalid sha256 length") {
+			t.Fatalf("WriteFile error = %v, want invalid sha256 length", err)
 		}
 	})
 }

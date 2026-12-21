@@ -19,7 +19,6 @@ package blob
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"io"
 	"math"
@@ -169,7 +168,7 @@ func TestCompactPacks(t *testing.T) {
 		t.Helper()
 		for _, item := range payloads {
 			sum := sha256.Sum256(item.payload)
-			stream, getErr := targetStore.GetBlobByPackTime(ctx, volumeID, hex.EncodeToString(sum[:]), item.packTime.UnixNano())
+			stream, getErr := targetStore.GetBlobByPackTime(ctx, volumeID, sum, item.packTime.UnixNano())
 			if getErr != nil {
 				t.Fatalf("GetBlobByPackTime: %v", getErr)
 			}
@@ -192,7 +191,7 @@ func TestCompactPacks(t *testing.T) {
 	counted.listCalls.Store(0)
 	readCheck(store, initialBlobs)
 	sumA := sha256.Sum256(payloadA)
-	streamA, err := store.GetBlob(ctx, hex.EncodeToString(sumA[:]))
+	streamA, err := store.GetBlob(ctx, sumA)
 	if err != nil {
 		t.Fatalf("GetBlob: %v", err)
 	}
@@ -325,7 +324,7 @@ func TestCompactPacks_DeleteGracePeriod(t *testing.T) {
 	}
 
 	sumA := sha256.Sum256(payloadA)
-	stream, err := NewStore(backend, DefaultLargeBlobThreshold).GetBlobByPackTime(ctx, volumeID, hex.EncodeToString(sumA[:]), at(5).UnixNano())
+	stream, err := NewStore(backend, DefaultLargeBlobThreshold).GetBlobByPackTime(ctx, volumeID, sumA, at(5).UnixNano())
 	if err != nil {
 		t.Fatalf("GetBlobByPackTime after deferred delete: %v", err)
 	}

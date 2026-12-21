@@ -2101,7 +2101,7 @@ func TestControllerListBlobsAndGetBlob(t *testing.T) {
 		t.Fatalf("Expected 1 sha and EndOfData=false for page 1, got %v (EndOfData=%v)", p1.GetSha256(), p1.GetEndOfData())
 	}
 
-	p2, err := server.ListBlobs(ctx, &pb.ListBlobsRequest{FromSha: p1.GetSha256()[0], Limit: 1})
+	p2, err := server.ListBlobs(ctx, &pb.ListBlobsRequest{FromSha: fmt.Sprintf("%x", p1.GetSha256()[0]), Limit: 1})
 	if err != nil {
 		t.Fatalf("ListBlobs page 2 failed: %v", err)
 	}
@@ -2110,14 +2110,14 @@ func TestControllerListBlobsAndGetBlob(t *testing.T) {
 	}
 
 	// 3. ListBlobs prefix
-	prefix := listResp.GetSha256()[0][:6]
+	prefix := fmt.Sprintf("%x", listResp.GetSha256()[0])[:6]
 	prefResp, err := server.ListBlobs(ctx, &pb.ListBlobsRequest{ShaPrefix: prefix})
 	if err != nil {
 		t.Fatalf("ListBlobs prefix failed: %v", err)
 	}
 	for _, sha := range prefResp.GetSha256() {
-		if !strings.HasPrefix(sha, prefix) {
-			t.Fatalf("Expected sha %s to start with %s", sha, prefix)
+		if !strings.HasPrefix(fmt.Sprintf("%x", sha), prefix) {
+			t.Fatalf("Expected sha %x to start with %s", sha, prefix)
 		}
 	}
 
@@ -2125,7 +2125,7 @@ func TestControllerListBlobsAndGetBlob(t *testing.T) {
 	for _, sha := range listResp.GetSha256() {
 		stream := &testGetBlobServer{ctx: ctx}
 		if err := server.GetBlob(&pb.GetBlobRequest{Sha256: sha}, stream); err != nil {
-			t.Fatalf("GetBlob failed for sha %s: %v", sha, err)
+			t.Fatalf("GetBlob failed for sha %x: %v", sha, err)
 		}
 		var fullData []byte
 		for _, chunk := range stream.chunks {
@@ -2156,7 +2156,8 @@ func TestControllerListBlobsAndGetBlob(t *testing.T) {
 
 	// 6. GetBlob for non-existent blob
 	streamNotFound := &testGetBlobServer{ctx: ctx}
-	if err := server.GetBlob(&pb.GetBlobRequest{Sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}, streamNotFound); err == nil {
+	notFoundDigest := sha256.Sum256([]byte("definitely-not-stored"))
+	if err := server.GetBlob(&pb.GetBlobRequest{Sha256: notFoundDigest[:]}, streamNotFound); err == nil {
 		t.Fatalf("Expected error for non-existent blob, got nil")
 	}
 }
@@ -3596,12 +3597,9 @@ func TestVolumeFixedBoundaryChunking(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateFile /small.txt failed: %v", err)
 	}
-	smallSha := fmt.Sprintf("%x", sha256.Sum256(smallData))
-	if smallAttr.GetInode().GetManifestSha256() != "" {
-		t.Fatalf("expected empty ManifestSha256 for small file, got %s", smallAttr.GetInode().GetManifestSha256())
-	}
-	if smallAttr.GetInode().GetContentSha256() != smallSha {
-		t.Fatalf("expected ContentSha256 %s, got %s", smallSha, smallAttr.GetInode().GetContentSha256())
+	smallSha := sha256.Sum256(smallData)
+	if !bytes.Equal(smallAttr.GetInode().GetContentSha256(), smallSha[:]) {
+		t.Fatalf("expected ContentSha256 %x, got %x", smallSha, smallAttr.GetInode().GetContentSha256())
 	}
 
 	// 2. Large file > 1 chunk (e.g. 40 KiB = 2.5 chunks)
@@ -3609,7 +3607,7 @@ func TestVolumeFixedBoundaryChunking(t *testing.T) {
 	for i := range largeData {
 		largeData[i] = byte(i % 251)
 	}
-	largeSha := fmt.Sprintf("%x", sha256.Sum256(largeData))
+	largeSha := sha256.Sum256(largeData)
 
 	largeAttr, err := volCreateFile(ctx, vol, "/large.bin", 0644, largeData, 0, 0)
 	if err != nil {
@@ -3618,8 +3616,8 @@ func TestVolumeFixedBoundaryChunking(t *testing.T) {
 	if largeAttr.GetInode().GetSize() != int64(len(largeData)) {
 		t.Fatalf("expected Size %d for chunked file, got %d", len(largeData), largeAttr.GetInode().GetSize())
 	}
-	if largeAttr.GetInode().GetContentSha256() != largeSha {
-		t.Fatalf("expected ContentSha256 %s, got %s", largeSha, largeAttr.GetInode().GetContentSha256())
+	if !bytes.Equal(largeAttr.GetInode().GetContentSha256(), largeSha[:]) {
+		t.Fatalf("expected ContentSha256 %x, got %x", largeSha, largeAttr.GetInode().GetContentSha256())
 	}
 
 	// 3. Read partial ranges spanning chunk boundaries
@@ -3655,8 +3653,8 @@ func TestVolumeFixedBoundaryChunking(t *testing.T) {
 		t.Fatalf("GetAttr after random write failed: %v", err)
 	}
 	// ContentSha256 should be cleared (marked unknown) after random write
-	if updatedAttr.GetInode().GetContentSha256() != "" {
-		t.Fatalf("expected ContentSha256 to be unknown (\"\") after random write, got %s", updatedAttr.GetInode().GetContentSha256())
+	if len(updatedAttr.GetInode().GetContentSha256()) != 0 {
+		t.Fatalf("expected ContentSha256 to be unknown (empty) after random write, got %x", updatedAttr.GetInode().GetContentSha256())
 	}
 
 	// Read back modified range
@@ -3688,8 +3686,15 @@ func TestVolumeFixedBoundaryChunking(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetAttr for grown file failed: %v", err)
 	}
-	if growAttr.GetInode().GetManifestSha256() == "" {
-		t.Fatalf("expected grown file to have ManifestSha256 populated")
+	if growAttr.GetInode().GetSize() != int64(100+len(growData)) {
+		t.Fatalf("expected grown file size %d, got %d", 100+len(growData), growAttr.GetInode().GetSize())
+	}
+	growManifest, err := vol.GetManifest(ctx, sIno)
+	if err != nil {
+		t.Fatalf("GetManifest for grown file failed: %v", err)
+	}
+	if len(growManifest.GetChunkSha256()) != 2 || len(growManifest.GetChunkSha256()[0]) != sha256.Size || len(growManifest.GetChunkSha256()[1]) != sha256.Size {
+		t.Fatalf("expected grown file to have 2 32-byte chunk digests, got %v", growManifest.GetChunkSha256())
 	}
 
 	// 7. Test truncation across chunks
@@ -5145,8 +5150,9 @@ func TestServerMetadataDirPersistenceAcrossRestart(t *testing.T) {
 	if _, err := os.Stat(sqlitePath); err != nil {
 		t.Fatalf("Expected SQLite DB at %s, got error: %v", sqlitePath, err)
 	}
-	if err := server1.blobStore.PutBlobs(ctx, volumeID, server1.blobStore.Now(), map[string]blob.ByteStream{
-		"pack-table-cache": blob.NewByteStreamFromBytes([]byte("pack-table-cache")),
+	packTableCachePayload := []byte("pack-table-cache")
+	if err := server1.blobStore.PutBlobs(ctx, volumeID, server1.blobStore.Now(), map[[32]byte]blob.ByteStream{
+		sha256.Sum256(packTableCachePayload): blob.NewByteStreamFromBytes(packTableCachePayload),
 	}); err != nil {
 		t.Fatalf("PutBlobs failed on server1: %v", err)
 	}
@@ -5900,8 +5906,8 @@ func TestGetManifest(t *testing.T) {
 		t.Fatalf("GetManifest multi.bin chunk count = %d, want 3", len(mMulti.GetChunkSha256()))
 	}
 	for i, sha := range mMulti.GetChunkSha256() {
-		if sha == "" {
-			t.Errorf("chunk %d has empty sha", i)
+		if len(sha) != sha256.Size {
+			t.Errorf("chunk %d has sha len %d, want %d", i, len(sha), sha256.Size)
 		}
 	}
 }
@@ -5959,10 +5965,10 @@ func TestPunchHoleWholeChunks(t *testing.T) {
 	if len(mResp.GetChunkSha256()) != 3 {
 		t.Fatalf("Expected 3 chunks in manifest, got %d", len(mResp.GetChunkSha256()))
 	}
-	if mResp.GetChunkSha256()[1] != "" {
-		t.Fatalf("Expected chunk 1 sha to be empty (hole), got %s", mResp.GetChunkSha256()[1])
+	if len(mResp.GetChunkSha256()[1]) != 0 {
+		t.Fatalf("Expected chunk 1 sha to be empty (hole), got %x", mResp.GetChunkSha256()[1])
 	}
-	if mResp.GetChunkSha256()[0] == "" || mResp.GetChunkSha256()[2] == "" {
+	if len(mResp.GetChunkSha256()[0]) != sha256.Size || len(mResp.GetChunkSha256()[2]) != sha256.Size {
 		t.Fatalf("Expected chunk 0 and 2 shas to be present")
 	}
 
@@ -8024,9 +8030,8 @@ func TestMetadataStreamRegisteredTypeIDs(t *testing.T) {
 		"objectfs.v1alpha1.Inode":       16,
 		"objectfs.v1alpha1.DirEntry":    17,
 		"objectfs.v1alpha1.FileChunk":   18,
-		"objectfs.v1alpha1.Content":     19,
-		"objectfs.v1alpha1.VolumeStats": 20,
-		"objectfs.v1alpha1.XAttr":       21,
+		"objectfs.v1alpha1.VolumeStats": 19,
+		"objectfs.v1alpha1.XAttr":       20,
 	}
 
 	reg := vol.metadataStream.Registry()

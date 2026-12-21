@@ -17,6 +17,7 @@ limitations under the License.
 package fuse
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -174,20 +175,21 @@ func (c *DiskBlobCache) reconcileDiskState(ctx context.Context) error {
 }
 
 // HasBlob returns true if the blob file exists on disk and is recorded in cache.
-func (c *DiskBlobCache) HasBlob(sha string) bool {
-	if sha == "" {
+func (c *DiskBlobCache) HasBlob(digest [32]byte) bool {
+	if digest == [32]byte{} {
 		return false
 	}
-	p := filepath.Join(c.blobsDir, sha)
+	p := filepath.Join(c.blobsDir, hex.EncodeToString(digest[:]))
 	info, err := os.Stat(p)
 	return err == nil && !info.IsDir()
 }
 
 // ReadBlob reads a blob directly from disk and updates its access time.
-func (c *DiskBlobCache) ReadBlob(ctx context.Context, sha string) ([]byte, error) {
-	if sha == "" {
+func (c *DiskBlobCache) ReadBlob(ctx context.Context, digest [32]byte) ([]byte, error) {
+	if digest == [32]byte{} {
 		return nil, fmt.Errorf("sha256 is required")
 	}
+	sha := hex.EncodeToString(digest[:])
 	p := filepath.Join(c.blobsDir, sha)
 	data, err := os.ReadFile(p)
 	if err != nil {
@@ -210,10 +212,10 @@ func (c *DiskBlobCache) ReadBlob(ctx context.Context, sha string) ([]byte, error
 	return data, nil
 }
 
-// PutBlob stores data directly into the blob cache under its sha256 hash,
+// PutBlob stores data directly into the blob cache under its sha256 digest,
 // verifying the content hash before renaming into place.
-func (c *DiskBlobCache) PutBlob(ctx context.Context, sha string, data []byte) error {
-	if sha == "" {
+func (c *DiskBlobCache) PutBlob(ctx context.Context, digest [32]byte, data []byte) error {
+	if digest == [32]byte{} {
 		return fmt.Errorf("sha256 is required")
 	}
 	if c.closed.Load() {
@@ -222,11 +224,11 @@ func (c *DiskBlobCache) PutBlob(ctx context.Context, sha string, data []byte) er
 
 	// Verify hash
 	sum := sha256.Sum256(data)
-	actualSHA := hex.EncodeToString(sum[:])
-	if actualSHA != sha {
-		return fmt.Errorf("sha256 mismatch: got %s, want %s", actualSHA, sha)
+	if sum != digest {
+		return fmt.Errorf("sha256 mismatch: got %x, want %x", sum, digest)
 	}
 
+	sha := hex.EncodeToString(digest[:])
 	tmpPath := filepath.Join(c.tmpDir, fmt.Sprintf("%s-%d.tmp", sha, time.Now().UnixNano()))
 	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
 		return fmt.Errorf("failed writing tmp blob %s: %w", tmpPath, err)
@@ -266,19 +268,20 @@ func (c *DiskBlobCache) PutBlob(ctx context.Context, sha string, data []byte) er
 // Concurrent calls for the same sha256 are coalesced via singleflight.
 // volumeID and packTimeUnixNano are lookup hints for the controller and are
 // not part of the local cache key.
-func (c *DiskBlobCache) FetchBlob(ctx context.Context, client pb.ObjectFSControllerClient, volumeID, sha string, packTimeUnixNano int64) ([]byte, error) {
-	if sha == "" {
+func (c *DiskBlobCache) FetchBlob(ctx context.Context, client pb.ObjectFSControllerClient, volumeID string, digest [32]byte, packTimeUnixNano int64) ([]byte, error) {
+	if digest == [32]byte{} {
 		return nil, fmt.Errorf("sha256 is required")
 	}
 
-	if c.HasBlob(sha) {
-		return c.ReadBlob(ctx, sha)
+	if c.HasBlob(digest) {
+		return c.ReadBlob(ctx, digest)
 	}
 
+	sha := hex.EncodeToString(digest[:])
 	res, err, _ := c.sf.Do(sha, func() (any, error) {
 		// Double check if another call completed it
-		if c.HasBlob(sha) {
-			return c.ReadBlob(ctx, sha)
+		if c.HasBlob(digest) {
+			return c.ReadBlob(ctx, digest)
 		}
 
 		if client == nil {
@@ -287,7 +290,7 @@ func (c *DiskBlobCache) FetchBlob(ctx context.Context, client pb.ObjectFSControl
 
 		stream, err := client.GetBlob(ctx, &pb.GetBlobRequest{
 			VolumeId:         volumeID,
-			Sha256:           sha,
+			Sha256:           digest[:],
 			PackTimeUnixNano: packTimeUnixNano,
 		})
 		if err != nil {
@@ -342,9 +345,9 @@ func (c *DiskBlobCache) FetchBlob(ctx context.Context, client pb.ObjectFSControl
 			return nil, fmt.Errorf("failed closing tmp file %s: %w", tmpPath, err)
 		}
 
-		actualSHA := hex.EncodeToString(hasher.Sum(nil))
-		if actualSHA != sha {
-			return nil, fmt.Errorf("sha256 mismatch for blob %s: computed %s", sha, actualSHA)
+		actualSum := hasher.Sum(nil)
+		if !bytes.Equal(actualSum, digest[:]) {
+			return nil, fmt.Errorf("sha256 mismatch for blob %s: computed %x", sha, actualSum)
 		}
 
 		finalPath := filepath.Join(c.blobsDir, sha)
@@ -369,7 +372,7 @@ func (c *DiskBlobCache) FetchBlob(ctx context.Context, client pb.ObjectFSControl
 		c.mu.Unlock()
 
 		success = true
-		return c.ReadBlob(ctx, sha)
+		return c.ReadBlob(ctx, digest)
 	})
 
 	if err != nil {
@@ -379,30 +382,31 @@ func (c *DiskBlobCache) FetchBlob(ctx context.Context, client pb.ObjectFSControl
 }
 
 // EnsureBlob ensures the blob is present on disk, fetching it via client if missing.
-func (c *DiskBlobCache) EnsureBlob(ctx context.Context, client pb.ObjectFSControllerClient, volumeID, sha string, packTimeUnixNano int64) error {
-	if sha == "" {
+func (c *DiskBlobCache) EnsureBlob(ctx context.Context, client pb.ObjectFSControllerClient, volumeID string, digest [32]byte, packTimeUnixNano int64) error {
+	if digest == [32]byte{} {
 		return nil
 	}
-	if c.HasBlob(sha) {
+	if c.HasBlob(digest) {
 		return nil
 	}
-	_, err := c.FetchBlob(ctx, client, volumeID, sha, packTimeUnixNano)
+	_, err := c.FetchBlob(ctx, client, volumeID, digest, packTimeUnixNano)
 	return err
 }
 
-// RecordKnownBlobs inserts known sha256 hashes into the SQLite index without fetching them.
-func (c *DiskBlobCache) RecordKnownBlobs(ctx context.Context, shas []string) {
-	if len(shas) == 0 || c.closed.Load() {
+// RecordKnownBlobs inserts known sha256 digests into the SQLite index without fetching them.
+func (c *DiskBlobCache) RecordKnownBlobs(ctx context.Context, digests [][32]byte) {
+	if len(digests) == 0 || c.closed.Load() {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	now := time.Now().UnixNano()
-	for _, sha := range shas {
-		if sha == "" {
+	for _, digest := range digests {
+		if digest == [32]byte{} {
 			continue
 		}
+		sha := hex.EncodeToString(digest[:])
 		if _, err := c.db.Exec(`
 			INSERT OR IGNORE INTO blobs (sha256, size, is_cached, last_access)
 			VALUES (?, 0, 0, ?)

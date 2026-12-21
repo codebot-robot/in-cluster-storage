@@ -21,7 +21,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
-	"fmt"
 	"io"
 	"iter"
 	"os"
@@ -119,8 +118,8 @@ func TestPutBlobs_LooseBlob_BackendFailure(t *testing.T) {
 
 	store := NewStore(backend, 50) // 50 bytes threshold
 	largeData := bytes.Repeat([]byte("large blob data exceeding threshold "), 5)
-	batch := map[string]ByteStream{
-		"large": NewByteStreamFromBytes(largeData),
+	batch := map[[32]byte]ByteStream{
+		sha256.Sum256(largeData): NewByteStreamFromBytes(largeData),
 	}
 
 	err := store.PutBlobs(ctx, "test-volume", store.Now(), batch)
@@ -149,8 +148,8 @@ func TestPutBlobs_LooseBlob_CloseFailure(t *testing.T) {
 		closeErr:   closeErr,
 	}
 
-	batch := map[string]ByteStream{
-		"large": fStream,
+	batch := map[[32]byte]ByteStream{
+		sha256.Sum256(data): fStream,
 	}
 
 	err := store.PutBlobs(ctx, "test-volume", store.Now(), batch)
@@ -172,8 +171,8 @@ func TestPutBlobs_Packfile_BackendFailure(t *testing.T) {
 
 	store := NewStore(backend, 10000) // 10000 bytes threshold
 	smallData := []byte("small pack blob")
-	batch := map[string]ByteStream{
-		"small": NewByteStreamFromBytes(smallData),
+	batch := map[[32]byte]ByteStream{
+		sha256.Sum256(smallData): NewByteStreamFromBytes(smallData),
 	}
 
 	err := store.PutBlobs(ctx, "test-volume", store.Now(), batch)
@@ -191,10 +190,10 @@ func TestGetBlob_CorruptStandaloneLooseBlob_FallbackToPack(t *testing.T) {
 	store := NewStore(backend, 1000)
 
 	blobData := []byte("fallback-blob-data")
-	blobSHA := fmt.Sprintf("%x", sha256.Sum256(blobData))
+	blobSHA := sha256.Sum256(blobData)
 
 	// Put blob into packfile first
-	if err := store.PutBlobs(ctx, "test-volume", store.Now(), map[string]ByteStream{
+	if err := store.PutBlobs(ctx, "test-volume", store.Now(), map[[32]byte]ByteStream{
 		blobSHA: NewByteStreamFromBytes(blobData),
 	}); err != nil {
 		t.Fatalf("PutBlobs failed: %v", err)
@@ -252,7 +251,7 @@ func (b *faultyReadBackend) GetObject(ctx context.Context, volumeID, key string,
 
 func TestGetBlob_AbsentReturnsErrNotFound(t *testing.T) {
 	store := NewStore(newTestMemoryBackend(), 1000)
-	missingSHA := fmt.Sprintf("%x", sha256.Sum256([]byte("absent-blob")))
+	missingSHA := sha256.Sum256([]byte("absent-blob"))
 
 	_, err := store.GetBlob(t.Context(), missingSHA)
 	if !errors.Is(err, ErrNotFound) {
@@ -261,7 +260,7 @@ func TestGetBlob_AbsentReturnsErrNotFound(t *testing.T) {
 }
 
 func TestGetBlob_UnavailableNotReportedAsNotFound(t *testing.T) {
-	missingSHA := fmt.Sprintf("%x", sha256.Sum256([]byte("missing-blob")))
+	missingSHA := sha256.Sum256([]byte("missing-blob"))
 	// pkg/objectfs/blob cannot import pkg/objectstore (import cycle), so use a
 	// local sentinel to verify that errors.Is unwrapping is preserved.
 	unavailableErr := errors.New("simulated store unavailable")
@@ -305,8 +304,8 @@ func TestGetBlob_IndexedPackMissingNotReportedAsNotFound(t *testing.T) {
 	store := NewStore(backend, 1000)
 
 	data := []byte("blob-in-deleted-pack")
-	blobSHA := fmt.Sprintf("%x", sha256.Sum256(data))
-	if err := store.PutBlobs(ctx, "test-volume", store.Now(), map[string]ByteStream{
+	blobSHA := sha256.Sum256(data)
+	if err := store.PutBlobs(ctx, "test-volume", store.Now(), map[[32]byte]ByteStream{
 		blobSHA: NewByteStreamFromBytes(data),
 	}); err != nil {
 		t.Fatalf("PutBlobs failed: %v", err)
@@ -356,8 +355,8 @@ func TestRefreshIndexes_UnreadablePackReturnsError(t *testing.T) {
 
 			// Write a valid packfile with one blob.
 			validData := []byte("valid-blob-data")
-			validSHA := fmt.Sprintf("%x", sha256.Sum256(validData))
-			if err := store.PutBlobs(ctx, "test-volume", store.Now(), map[string]ByteStream{
+			validSHA := sha256.Sum256(validData)
+			if err := store.PutBlobs(ctx, "test-volume", store.Now(), map[[32]byte]ByteStream{
 				validSHA: NewByteStreamFromBytes(validData),
 			}); err != nil {
 				t.Fatalf("PutBlobs failed: %v", err)
@@ -423,7 +422,7 @@ func TestRefreshIndexes_UnreadablePackReturnsError(t *testing.T) {
 			}
 
 			// Looking up an unindexed blob must surface the unreadable pack error rather than not-found.
-			missingSHA := fmt.Sprintf("%x", sha256.Sum256([]byte("blob-possibly-in-corrupt-pack")))
+			missingSHA := sha256.Sum256([]byte("blob-possibly-in-corrupt-pack"))
 			_, err = freshStore.GetBlob(ctx, missingSHA)
 			if err == nil {
 				t.Fatal("GetBlob returned nil error for unindexed blob with unreadable pack")

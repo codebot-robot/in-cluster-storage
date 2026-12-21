@@ -17,6 +17,8 @@ limitations under the License.
 package controller
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"sync"
 
 	"google.golang.org/protobuf/proto"
@@ -329,8 +331,33 @@ func (c *LRUCache[K, V]) EvictAll() {
 
 // CachedChunk holds a committed chunk reference cached on an inode.
 type CachedChunk struct {
-	Sha256           string
+	Sha256           [32]byte
 	PackTimeUnixNano int64
+}
+
+func (c CachedChunk) hasSha256() bool {
+	return c.Sha256 != [32]byte{}
+}
+
+func sha256FromBytes(raw []byte) ([32]byte, bool, error) {
+	if len(raw) == 0 {
+		return [32]byte{}, false, nil
+	}
+	if len(raw) != sha256.Size {
+		return [32]byte{}, false, fmt.Errorf("invalid sha256 length %d: expected %d bytes", len(raw), sha256.Size)
+	}
+	var digest [32]byte
+	copy(digest[:], raw)
+	return digest, true, nil
+}
+
+func sha256Bytes(digest [32]byte) []byte {
+	if digest == [32]byte{} {
+		return nil
+	}
+	out := make([]byte, sha256.Size)
+	copy(out, digest[:])
+	return out
 }
 
 // CachedInode represents an inode metadata entry held in memory.

@@ -32,7 +32,6 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -222,8 +221,8 @@ func (s *Store) now() time.Time {
 	return time.Now()
 }
 
-func (s *Store) blobKey(sha256Hex string) string {
-	return path.Join("blobs", sha256Hex)
+func (s *Store) blobKey(digest [32]byte) string {
+	return path.Join("blobs", hex.EncodeToString(digest[:]))
 }
 
 func parseSHA256Hex(sha256Hex string) ([32]byte, error) {
@@ -458,7 +457,7 @@ func (s *Store) PutPackFile(ctx context.Context, packKey string, stream ByteStre
 }
 
 // PutBlobs writes a batch of blobs: large blobs are written standalone loose blobs and smaller blobs are grouped into a packfile.
-func (s *Store) PutBlobs(ctx context.Context, volumeID string, packTime time.Time, blobs map[string]ByteStream) error {
+func (s *Store) PutBlobs(ctx context.Context, volumeID string, packTime time.Time, blobs map[[32]byte]ByteStream) error {
 	if len(blobs) == 0 {
 		return nil
 	}
@@ -483,7 +482,7 @@ func (s *Store) PutBlobs(ctx context.Context, volumeID string, packTime time.Tim
 				return fmt.Errorf("failed to encode loose blob %x: %w", prep.SHA256, err)
 			}
 
-			key := s.blobKey(prep.SHA256Hex())
+			key := s.blobKey(prep.SHA256)
 			if _, err := s.backend.PutObject(ctx, "", key, looseStream); err != nil {
 				errutil.CloseAndLog(looseStream, "loose blob stream")
 				return fmt.Errorf("failed to write standalone loose blob %s: %w", key, err)
@@ -783,8 +782,8 @@ type ListBlobsOptions struct {
 	SHAPrefix string
 }
 
-// ListBlobs returns the list of blob SHA256 hashes available in the store matching the given options.
-func (s *Store) ListBlobs(ctx context.Context, opts ListBlobsOptions) ([]string, bool, error) {
+// ListBlobs returns the list of blob SHA256 digests available in the store matching the given options.
+func (s *Store) ListBlobs(ctx context.Context, opts ListBlobsOptions) ([][32]byte, bool, error) {
 	if err := s.RefreshIndexes(ctx); err != nil {
 		return nil, false, err
 	}
@@ -792,18 +791,22 @@ func (s *Store) ListBlobs(ctx context.Context, opts ListBlobsOptions) ([]string,
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	var matching []string
+	var matching [][32]byte
 	for digest := range s.shaToLocation {
-		sha256Hex := hex.EncodeToString(digest[:])
-		if opts.SHAPrefix != "" && !strings.HasPrefix(sha256Hex, opts.SHAPrefix) {
-			continue
+		if opts.SHAPrefix != "" || opts.FromSHA != "" {
+			sha256Hex := hex.EncodeToString(digest[:])
+			if opts.SHAPrefix != "" && !strings.HasPrefix(sha256Hex, opts.SHAPrefix) {
+				continue
+			}
+			if opts.FromSHA != "" && sha256Hex <= opts.FromSHA {
+				continue
+			}
 		}
-		if opts.FromSHA != "" && sha256Hex <= opts.FromSHA {
-			continue
-		}
-		matching = append(matching, sha256Hex)
+		matching = append(matching, digest)
 	}
-	sort.Strings(matching)
+	slices.SortFunc(matching, func(left, right [32]byte) int {
+		return bytes.Compare(left[:], right[:])
+	})
 
 	if opts.Limit <= 0 || len(matching) <= opts.Limit {
 		return matching, true, nil
@@ -830,10 +833,9 @@ func (s *Store) readLocatedBlob(ctx context.Context, digest [32]byte, location B
 	}
 
 	if location.IsStandalone {
-		sha256Hex := hex.EncodeToString(digest[:])
 		var buffer bytes.Buffer
-		if _, err := s.backend.GetObject(ctx, "", s.blobKey(sha256Hex), 0, 0, &buffer); err != nil {
-			return nil, fmt.Errorf("failed to read standalone blob %s: %w", sha256Hex, err)
+		if _, err := s.backend.GetObject(ctx, "", s.blobKey(digest), 0, 0, &buffer); err != nil {
+			return nil, fmt.Errorf("failed to read standalone blob %x: %w", digest, err)
 		}
 		stream, _, err := DecodeLooseBlob(ctx, &buffer)
 		return stream, err
@@ -882,19 +884,15 @@ func recordLookupOutcome(ctx context.Context, outcome string) {
 }
 
 // GetBlob retrieves a blob as a ByteStream directly.
-func (s *Store) GetBlob(ctx context.Context, sha256Hex string) (ByteStream, error) {
-	return s.GetBlobByPackTime(ctx, "", sha256Hex, 0)
+func (s *Store) GetBlob(ctx context.Context, digest [32]byte) (ByteStream, error) {
+	return s.GetBlobByPackTime(ctx, "", digest, 0)
 }
 
 // GetBlobByPackTime retrieves a blob, first searching packs under
 // packs/<volumeID>/ whose key range contains packTimeUnixNano. On a miss it
 // checks the in-memory SHA-256 map before re-listing packs/<volumeID>/ once;
 // otherwise it falls back to today's path.
-func (s *Store) GetBlobByPackTime(ctx context.Context, volumeID, sha256Hex string, packTimeUnixNano int64) (ByteStream, error) {
-	digest, err := parseSHA256Hex(sha256Hex)
-	if err != nil {
-		return nil, err
-	}
+func (s *Store) GetBlobByPackTime(ctx context.Context, volumeID string, digest [32]byte, packTimeUnixNano int64) (ByteStream, error) {
 	fallbackOutcome := lookupOutcomeNoHint
 	if volumeID != "" && packTimeUnixNano > 0 {
 		if stream, rangeOutcome := s.getBlobByPackRange(ctx, volumeID, digest, packTimeUnixNano); stream != nil {
@@ -1092,19 +1090,18 @@ func (s *Store) getBlobFallback(ctx context.Context, digest [32]byte) (ByteStrea
 	}
 
 	// 1. Try standalone loose blob directly
-	sha256Hex := hex.EncodeToString(digest[:])
-	standaloneKey := s.blobKey(sha256Hex)
+	standaloneKey := s.blobKey(digest)
 	var looseBuffer bytes.Buffer
 	var looseDecodeErr error
 	if _, err := s.backend.GetObject(ctx, "", standaloneKey, 0, 0, &looseBuffer); err != nil {
 		if !errors.Is(err, ErrObjectNotFound) {
-			return nil, fmt.Errorf("failed to probe loose blob %s: %w", sha256Hex, err)
+			return nil, fmt.Errorf("failed to probe loose blob %x: %w", digest, err)
 		}
 	} else {
 		stream, _, err := DecodeLooseBlob(ctx, &looseBuffer)
 		if err != nil {
 			scoped.Log(ctx).Error(err, "failed to decode standalone loose blob", "path", standaloneKey)
-			looseDecodeErr = fmt.Errorf("failed to decode standalone loose blob %s: %w", sha256Hex, err)
+			looseDecodeErr = fmt.Errorf("failed to decode standalone loose blob %x: %w", digest, err)
 		} else {
 			s.mu.Lock()
 			s.shaToLocation[digest] = BlobLocation{IsStandalone: true}
@@ -1125,13 +1122,13 @@ func (s *Store) getBlobFallback(ctx context.Context, digest [32]byte) (ByteStrea
 	}
 
 	if refreshErr != nil {
-		return nil, fmt.Errorf("failed to refresh blob indexes for %s: %w", sha256Hex, refreshErr)
+		return nil, fmt.Errorf("failed to refresh blob indexes for %x: %w", digest, refreshErr)
 	}
 	if looseDecodeErr != nil {
 		return nil, looseDecodeErr
 	}
 
-	return nil, fmt.Errorf("blob %s: %w", sha256Hex, ErrNotFound)
+	return nil, fmt.Errorf("blob %x: %w", digest, ErrNotFound)
 }
 
 const packTableCacheChecksumSize = 4

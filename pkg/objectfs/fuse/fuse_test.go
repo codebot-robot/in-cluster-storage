@@ -19,6 +19,7 @@ package fuse
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"math/rand"
@@ -1798,23 +1799,21 @@ func TestFillAttrOutFromEmbeddedInode(t *testing.T) {
 	entry := &pb.EntryAttr{
 		Name: "test_entry",
 		Inode: &pb.Inode{
-			Ino:            proto.Uint64(42),
-			Mode:           0644,
-			Size:           12345,
-			Mtime:          timestamppb.New(mtime),
-			Atime:          timestamppb.New(atime),
-			Ctime:          timestamppb.New(ctime),
-			Uid:            1001,
-			Gid:            1002,
-			Nlink:          3,
-			Rdev:           0x0103,
-			IsDir:          false,
-			SymlinkTarget:  "target",
-			ContentSha256:  "sha-content",
-			ManifestSha256: "sha-manifest",
-			ParentIno:      proto.Uint64(1),
-			Etag:           "etag-val",
-			ChunkSize:      16384,
+			Ino:           proto.Uint64(42),
+			Mode:          0644,
+			Size:          12345,
+			Mtime:         timestamppb.New(mtime),
+			Atime:         timestamppb.New(atime),
+			Ctime:         timestamppb.New(ctime),
+			Uid:           1001,
+			Gid:           1002,
+			Nlink:         3,
+			Rdev:          0x0103,
+			IsDir:         false,
+			SymlinkTarget: "target",
+			ContentSha256: []byte("sha-content"),
+			ParentIno:     proto.Uint64(1),
+			ChunkSize:     16384,
 		},
 	}
 
@@ -4625,7 +4624,7 @@ func TestSharedDiskBlobCacheAcrossMounts(t *testing.T) {
 
 	// Create and write file in vol1 with specific content (100 bytes)
 	data := bytes.Repeat([]byte("A"), 100)
-	sha := shaString(data)
+	sha := sha256.Sum256(data)
 
 	var create1 fuse.CreateOut
 	if status := fs1.Create(nil, &fuse.CreateIn{
@@ -5235,7 +5234,7 @@ func TestFUSEFallocatePunchHoleWholeChunks(t *testing.T) {
 
 	// Verify manifest before punch has all 3 chunks
 	mResp, err := client.GetManifest(t.Context(), &pb.GetManifestRequest{VolumeId: volumeID, Inode: fileID})
-	if err != nil || len(mResp.GetChunkSha256()) != 3 || mResp.GetChunkSha256()[1] == "" {
+	if err != nil || len(mResp.GetChunkSha256()) != 3 || len(mResp.GetChunkSha256()[1]) == 0 {
 		t.Fatalf("Unexpected manifest before punch: %v", mResp)
 	}
 
@@ -5264,10 +5263,10 @@ func TestFUSEFallocatePunchHoleWholeChunks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetManifest after punch failed: %v", err)
 	}
-	if mRespAfter.GetChunkSha256()[1] != "" {
-		t.Fatalf("Expected chunk 1 row to be deleted in manifest, got sha %s", mRespAfter.GetChunkSha256()[1])
+	if len(mRespAfter.GetChunkSha256()[1]) != 0 {
+		t.Fatalf("Expected chunk 1 row to be deleted in manifest, got sha %x", mRespAfter.GetChunkSha256()[1])
 	}
-	if mRespAfter.GetChunkSha256()[0] == "" || mRespAfter.GetChunkSha256()[2] == "" {
+	if len(mRespAfter.GetChunkSha256()[0]) == 0 || len(mRespAfter.GetChunkSha256()[2]) == 0 {
 		t.Fatalf("Expected chunks 0 and 2 to remain present in manifest")
 	}
 

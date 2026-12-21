@@ -21,7 +21,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"strings"
 	"sync"
@@ -386,7 +385,7 @@ func TestBlobDurabilityLocal_LostLocalPackBeforeUploadReturnsError(t *testing.T)
 	missingStream := &testGetBlobServer{ctx: ctx}
 	if err := server2.GetBlob(&pb.GetBlobRequest{
 		VolumeId: volumeID,
-		Sha256:   hex.EncodeToString(chunkBDigest[:]),
+		Sha256:   chunkBDigest[:],
 	}, missingStream); status.Code(err) != codes.NotFound {
 		t.Fatalf("GetBlob(unuploaded) code = %v, want NotFound (err=%v)", status.Code(err), err)
 	}

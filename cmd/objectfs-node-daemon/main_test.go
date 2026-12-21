@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -830,5 +831,31 @@ func TestNodeUnpublishVolume_FlushesDirtyNodeCacheWithoutFsync(t *testing.T) {
 	}
 	if string(readResp.GetData()) != string(payload) {
 		t.Fatalf("controller ReadFile = %q, want %q", readResp.GetData(), payload)
+	}
+}
+
+func TestValidateManifestResponse(t *testing.T) {
+	validDigest := sha256.Sum256([]byte("chunk-0"))
+
+	if err := validateManifestResponse("/ok.bin", &pb.GetManifestResponse{
+		ChunkSha256:           [][]byte{validDigest[:], nil},
+		ChunkPackTimeUnixNano: []int64{123, 0},
+	}); err != nil {
+		t.Fatalf("validateManifestResponse valid manifest error = %v, want nil", err)
+	}
+
+	if err := validateManifestResponse("/bad-pack-times.bin", &pb.GetManifestResponse{
+		ChunkSha256:           [][]byte{validDigest[:], validDigest[:]},
+		ChunkPackTimeUnixNano: []int64{123},
+	}); err == nil {
+		t.Fatal("validateManifestResponse accepted mismatched pack times, want error")
+	}
+
+	for _, bad := range [][]byte{[]byte("short"), []byte(strings.Repeat("a", 64))} {
+		if err := validateManifestResponse("/bad-sha.bin", &pb.GetManifestResponse{
+			ChunkSha256: [][]byte{validDigest[:], bad},
+		}); err == nil {
+			t.Fatalf("validateManifestResponse accepted sha length %d, want error", len(bad))
+		}
 	}
 }
