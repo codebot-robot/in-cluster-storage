@@ -37,7 +37,7 @@ service ObjectFSMeta {
   rpc GetLease(GetLeaseRequest) returns (GetLeaseResponse);
 }
 
-// VolumeLease stores durable lease ownership and monotonic generation state in the meta SDS stream.
+// VolumeLease stores durable lease ownership and opaque lease_id state in the meta SDS stream.
 message VolumeLease {
   option (sds.v1.primary_key) = { fields: [1, 2] };
 
@@ -45,9 +45,8 @@ message VolumeLease {
   string name = 2;
   string holder_node_id = 3;
   string holder_mount_id = 4;
-  uint64 generation = 5;
+  string lease_id = 5;
   google.protobuf.Timestamp acquired_at = 6;
-  bool released = 7;
   // RPC-only: populated from in-memory TTL, never persisted to the meta stream.
   google.protobuf.Timestamp lease_expiry = 8;
 }
@@ -136,7 +135,7 @@ message RenewLeaseRequest {
   string name = 2;
   string holder_node_id = 3;
   string holder_mount_id = 4;
-  uint64 generation = 5;
+  string lease_id = 5;
 }
 
 message RenewLeaseResponse {
@@ -148,7 +147,7 @@ message ReleaseLeaseRequest {
   string name = 2;
   string holder_node_id = 3;
   string holder_mount_id = 4;
-  uint64 generation = 5;
+  string lease_id = 5;
 }
 
 message ReleaseLeaseResponse {
