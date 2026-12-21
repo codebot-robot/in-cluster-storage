@@ -1566,22 +1566,30 @@ func (v *Volume) ensureInodeChunksLoadedLocked(ctx context.Context, tx *sds.Tx, 
 		if sErr != nil {
 			return fmt.Errorf("scan chunk rows: %w", sErr)
 		}
+		var inlineData []byte
+		var loadedChunks map[uint32]CachedChunk
 		for _, cMsg := range chunkMsgs {
 			chunk := cMsg.(*pb.FileChunk)
 			if chunk.GetIndex() == 0 && len(chunk.GetInlineData()) > 0 {
-				node.InlineData = append([]byte(nil), chunk.GetInlineData()...)
+				inlineData = append([]byte(nil), chunk.GetInlineData()...)
 			} else {
 				digest, ok, err := sha256FromBytes(chunk.GetSha256())
 				if err != nil {
 					return fmt.Errorf("inode %d chunk %d: %w", node.Row.GetIno(), chunk.GetIndex(), err)
 				}
 				if ok {
-					if node.Chunks == nil {
-						node.Chunks = make(map[uint32]CachedChunk)
+					if loadedChunks == nil {
+						loadedChunks = make(map[uint32]CachedChunk)
 					}
-					node.Chunks[chunk.GetIndex()] = CachedChunk{Sha256: digest, PackTimeUnixNano: chunk.GetPackTimeUnixNano()}
+					loadedChunks[chunk.GetIndex()] = CachedChunk{Sha256: digest, PackTimeUnixNano: chunk.GetPackTimeUnixNano()}
 				}
 			}
+		}
+		if len(inlineData) > 0 {
+			node.InlineData = inlineData
+		}
+		if len(loadedChunks) > 0 {
+			node.Chunks = loadedChunks
 		}
 		return nil
 	}

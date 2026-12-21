@@ -232,4 +232,54 @@ func TestVolumeRejectsMalformedSHA256Metadata(t *testing.T) {
 			t.Fatalf("WriteFile error = %v, want invalid sha256 length", err)
 		}
 	})
+
+	t.Run("MultiChunkMalformedLaterChunkDoesNotPolluteCache", func(t *testing.T) {
+		const chunkSize = 64 * 1024
+		validChunk0Digest := sha256.Sum256([]byte("chunk-0-valid"))
+
+		vol.mu.Lock()
+		tx := vol.beginTxLocked("seed-multi-chunk-malformed")
+		ino := vol.allocInode(tx)
+		if _, err := tx.Insert(ctx, &pb.Inode{
+			Ino:       proto.Uint64(ino),
+			Mode:      0100644,
+			Size:      chunkSize + 4096,
+			ChunkSize: chunkSize,
+			Nlink:     1,
+		}); err != nil {
+			vol.mu.Unlock()
+			t.Fatalf("Insert Inode: %v", err)
+		}
+		if _, err := tx.Insert(ctx, &pb.FileChunk{
+			Ino:    proto.Uint64(ino),
+			Index:  proto.Uint32(0),
+			Sha256: validChunk0Digest[:],
+		}); err != nil {
+			vol.mu.Unlock()
+			t.Fatalf("Insert FileChunk 0: %v", err)
+		}
+		if _, err := tx.Insert(ctx, &pb.FileChunk{
+			Ino:    proto.Uint64(ino),
+			Index:  proto.Uint32(1),
+			Sha256: legacyHexBytes,
+		}); err != nil {
+			vol.mu.Unlock()
+			t.Fatalf("Insert FileChunk 1: %v", err)
+		}
+		if _, err := vol.commitTxLocked(ctx, tx); err != nil {
+			vol.mu.Unlock()
+			t.Fatalf("commitTxLocked: %v", err)
+		}
+		vol.mu.Unlock()
+
+		// Repeated ReadFile and GetManifest calls must all fail (no partial chunk 0 caching).
+		for attempt := 1; attempt <= 2; attempt++ {
+			if _, _, _, err := vol.ReadFile(ctx, ino, chunkSize, 16); err == nil || !strings.Contains(err.Error(), "invalid sha256 length") {
+				t.Fatalf("ReadFile attempt %d error = %v, want invalid sha256 length", attempt, err)
+			}
+			if _, err := vol.GetManifest(ctx, ino); err == nil || !strings.Contains(err.Error(), "invalid sha256 length") {
+				t.Fatalf("GetManifest attempt %d error = %v, want invalid sha256 length", attempt, err)
+			}
+		}
+	})
 }
