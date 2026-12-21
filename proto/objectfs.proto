@@ -623,6 +623,8 @@ message VolumeInfo {
   BlobDurability blob_durability = 10;
   string stream_id = 11;
   google.protobuf.Timestamp created_at = 12;
+  bytes wrapped_volume_key = 13;
+  string kek_id = 14;
 }
 
 message ListVolumesResponse {
@@ -852,6 +854,15 @@ message XAttr {
   optional uint64 ino = 1;
   optional string name = 2;
   bytes value = 3;
+}
+
+// EncryptionKey stores a per-volume data encryption key wrapped under the volume root key.
+message EncryptionKey {
+  option (sds.v1.primary_key) = { fields: [1] };
+
+  string key_id = 1;
+  bytes wrapped_dek = 2;
+  google.protobuf.Timestamp created_at = 3;
 }
 
 message RepairVolumeRequest {

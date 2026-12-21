@@ -23,11 +23,12 @@ import (
 )
 
 const (
-	InodeTypeName       = "objectfs.v1alpha1.Inode"
-	FileChunkTypeName   = "objectfs.v1alpha1.FileChunk"
-	VolumeStatsTypeName = "objectfs.v1alpha1.VolumeStats"
-	VolumeInfoTypeName  = "objectfs.v1alpha1.VolumeInfo"
-	VolumeStatsRowName  = "volume"
+	InodeTypeName         = "objectfs.v1alpha1.Inode"
+	FileChunkTypeName     = "objectfs.v1alpha1.FileChunk"
+	VolumeStatsTypeName   = "objectfs.v1alpha1.VolumeStats"
+	VolumeInfoTypeName    = "objectfs.v1alpha1.VolumeInfo"
+	EncryptionKeyTypeName = "objectfs.v1alpha1.EncryptionKey"
+	VolumeStatsRowName    = "volume"
 )
 
 func inodeType(in *pb.Inode) string {
@@ -151,6 +152,10 @@ func UpdateVolumeStats(stats, before, after proto.Message) error {
 
 	case *pb.XAttr:
 		// XAttr row changes do not affect VolumeStats
+		return nil
+
+	case *pb.EncryptionKey:
+		// EncryptionKey row changes do not affect VolumeStats
 		return nil
 
 	default:

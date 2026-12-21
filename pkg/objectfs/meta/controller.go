@@ -16,6 +16,7 @@ package meta
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"maps"
@@ -26,6 +27,7 @@ import (
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	sdsv1 "github.com/gke-labs/in-cluster-storage/pkg/api/sds/v1"
+	"github.com/gke-labs/in-cluster-storage/pkg/crypto/aead"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds"
@@ -90,6 +92,8 @@ type Config struct {
 	Clock                 Clock
 	ControllerStarter     ControllerStarter
 	DisableWALHistoryTrim bool
+	// KeyProvider wraps and unwraps per-volume root keys (K_vol); nil disables encryption.
+	KeyProvider aead.KeyProvider
 }
 
 type leaseKey struct {
@@ -116,6 +120,7 @@ type Controller struct {
 	clock                 Clock
 	starter               ControllerStarter
 	disableWALHistoryTrim bool
+	keyProvider           aead.KeyProvider
 	controllers           map[string]VolumeControllerInfo
 	leaseExpiries         map[leaseKey]time.Time
 }
@@ -161,6 +166,7 @@ func New(ctx context.Context, config Config) (*Controller, error) {
 		clock:                 clock,
 		starter:               config.ControllerStarter,
 		disableWALHistoryTrim: config.DisableWALHistoryTrim,
+		keyProvider:           config.KeyProvider,
 		controllers:           make(map[string]VolumeControllerInfo),
 		leaseExpiries:         make(map[leaseKey]time.Time),
 	}
@@ -412,10 +418,64 @@ func (c *Controller) CreateVolume(ctx context.Context, request *pb.CreateVolumeR
 		Retention:          request.Retention,
 		CreatedAt:          timestamppb.New(c.clock.Now().UTC()),
 	}
+	if err := c.populateVolumeKeyLocked(volumeInfo); err != nil {
+		return nil, status.Errorf(codes.Internal, "%v", err)
+	}
 	if err := c.persistRowLocked(ctx, volumeInfoTableName, pb.VolumeInfoKey(volumeID), volumeInfo, false); err != nil {
 		return nil, c.writeError("persisting volume info", err)
 	}
 	return &pb.CreateVolumeResponse{Volume: proto.CloneOf(volumeInfo)}, nil
+}
+
+// UnwrapVolumeKey unwraps the per-volume root key (K_vol) from volumeInfo using keyProvider.
+// Returns (zero, false, nil) when volumeInfo is unencrypted.
+func UnwrapVolumeKey(keyProvider aead.KeyProvider, volumeInfo *pb.VolumeInfo) ([aead.KeySize]byte, bool, error) {
+	var volumeKey [aead.KeySize]byte
+	if volumeInfo == nil {
+		return volumeKey, false, nil
+	}
+	wrapped := volumeInfo.GetWrappedVolumeKey()
+	kekID := volumeInfo.GetKekId()
+	if len(wrapped) == 0 && kekID == "" {
+		return volumeKey, false, nil
+	}
+	if len(wrapped) == 0 || kekID == "" {
+		return volumeKey, false, fmt.Errorf("volume %q has incomplete encryption metadata (kek_id=%q, wrapped_volume_key=%d bytes)",
+			volumeInfo.GetVolumeId(), kekID, len(wrapped))
+	}
+	if keyProvider == nil {
+		return volumeKey, false, fmt.Errorf("volume %q is encrypted (kek_id=%q) but no KeyProvider is configured",
+			volumeInfo.GetVolumeId(), kekID)
+	}
+	raw, err := keyProvider.Unwrap(kekID, wrapped)
+	if err != nil {
+		return volumeKey, false, fmt.Errorf("unwrap volume key for %q: %w", volumeInfo.GetVolumeId(), err)
+	}
+	defer clear(raw)
+	if len(raw) != aead.KeySize {
+		return volumeKey, false, fmt.Errorf("unwrapped volume key for %q has length %d, want %d",
+			volumeInfo.GetVolumeId(), len(raw), aead.KeySize)
+	}
+	copy(volumeKey[:], raw)
+	return volumeKey, true, nil
+}
+
+func (c *Controller) populateVolumeKeyLocked(volumeInfo *pb.VolumeInfo) error {
+	if c.keyProvider == nil || len(volumeInfo.GetWrappedVolumeKey()) > 0 {
+		return nil
+	}
+	var volumeKey [aead.KeySize]byte
+	defer clear(volumeKey[:])
+	if _, err := rand.Read(volumeKey[:]); err != nil {
+		return fmt.Errorf("generate volume key for %q: %w", volumeInfo.GetVolumeId(), err)
+	}
+	kekID, wrappedKey, err := c.keyProvider.Wrap(volumeKey[:])
+	if err != nil {
+		return fmt.Errorf("wrap volume key for %q: %w", volumeInfo.GetVolumeId(), err)
+	}
+	volumeInfo.KekId = kekID
+	volumeInfo.WrappedVolumeKey = wrappedKey
+	return nil
 }
 
 // GetVolume returns a volume record by ID, skipping deleted volumes unless include_deleted is set.
@@ -532,6 +592,11 @@ func (c *Controller) UpdateVolume(ctx context.Context, volumeID string, mutate f
 
 	volumeInfo.VolumeId = volumeID
 	volumeInfo.Degraded = nil
+	if existing == nil {
+		if err := c.populateVolumeKeyLocked(volumeInfo); err != nil {
+			return nil, status.Errorf(codes.Internal, "%v", err)
+		}
+	}
 	if existing == nil || changed {
 		if err := c.persistRowLocked(ctx, volumeInfoTableName, pb.VolumeInfoKey(volumeID), volumeInfo, existing != nil); err != nil {
 			return nil, c.writeError("persisting volume info", err)

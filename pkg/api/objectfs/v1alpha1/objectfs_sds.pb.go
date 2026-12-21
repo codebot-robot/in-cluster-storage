@@ -72,3 +72,16 @@ func XAttrKey(ino uint64, name string) sdskey.Key {
 	encoded = protowire.AppendString(encoded, name)
 	return sdskey.NewKeyFromBytes(encoded)
 }
+
+// EncryptionKeyPrimaryKey is the SDS primary key definition for EncryptionKey.
+var EncryptionKeyPrimaryKey = sdskey.NewPrimaryKey(1)
+
+// EncryptionKeyKey builds the canonical SDS primary key for EncryptionKey.
+func EncryptionKeyKey(keyId string) sdskey.Key {
+	encoded := make([]byte, 0, 1+protowire.SizeBytes(len(keyId)))
+	if keyId != "" {
+		encoded = protowire.AppendTag(encoded, 1, protowire.BytesType)
+		encoded = protowire.AppendString(encoded, keyId)
+	}
+	return sdskey.NewKeyFromBytes(encoded)
+}

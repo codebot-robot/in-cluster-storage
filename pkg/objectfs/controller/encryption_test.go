@@ -1,0 +1,295 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package controller
+
+import (
+	"bytes"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/crypto/aead"
+	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
+	"github.com/google/uuid"
+)
+
+func makeTestEncryptionKEK(seed byte) [aead.KeySize]byte {
+	var key [aead.KeySize]byte
+	for i := range key {
+		key[i] = seed + byte(i)
+	}
+	return key
+}
+
+func TestVolumeEncryptionKeysPersistRotateAndReload(t *testing.T) {
+	ctx := t.Context()
+	backend := NewMemoryBackend()
+	bufferTest, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
+	clock := streamservertest.NewFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+
+	kekV1 := makeTestEncryptionKEK(0x21)
+	kekV2 := makeTestEncryptionKEK(0x63)
+	providerV1, err := aead.NewFileKeyProvider("kek-v1", map[string][aead.KeySize]byte{
+		"kek-v1": kekV1,
+	})
+	if err != nil {
+		t.Fatalf("NewFileKeyProvider(v1): %v", err)
+	}
+
+	newServer := func(t *testing.T, provider aead.KeyProvider) *Server {
+		t.Helper()
+		return NewTestServer(t, backend,
+			WithServerWAL(t.TempDir(), bufferTest.Target, walclient.Witness),
+			WithServerWALClient(bufferTest.Client),
+			WithServerWALDialOptions(bufferTest.DialOpts...),
+			WithServerClock(clock),
+			WithServerKeyProvider(provider),
+		)
+	}
+
+	server1 := newServer(t, providerV1)
+	volume1, err := server1.getOrCreateVolume(ctx, "encrypted-vol")
+	if err != nil {
+		t.Fatalf("getOrCreateVolume: %v", err)
+	}
+	if !volume1.EncryptionEnabled() {
+		t.Fatalf("expected EncryptionEnabled() = true")
+	}
+
+	// Verify EncryptionKey is registered after pinned types 16..20 (at ID 21).
+	definition, _, ok := volume1.metadataStream.Registry().LookupByName(EncryptionKeyTypeName)
+	if !ok || definition.GetId() != 21 {
+		t.Fatalf("EncryptionKey registry entry = (%v, %v), want ID 21", ok, definition)
+	}
+
+	// Concurrent first ActiveDEK calls must serialize and produce a single key.
+	const callers = 8
+	var wg sync.WaitGroup
+	firstKeyIDs := make([]string, callers)
+	firstDEKs := make([][aead.KeySize]byte, callers)
+	firstErrors := make([]error, callers)
+	for i := range callers {
+		wg.Add(1)
+		go func(index int) {
+			defer wg.Done()
+			firstKeyIDs[index], firstDEKs[index], firstErrors[index] = volume1.ActiveDEK(ctx)
+		}(i)
+	}
+	wg.Wait()
+
+	keyID1 := firstKeyIDs[0]
+	dek1 := firstDEKs[0]
+	for i := range callers {
+		if firstErrors[i] != nil {
+			t.Fatalf("concurrent ActiveDEK[%d] failed: %v", i, firstErrors[i])
+		}
+		if firstKeyIDs[i] != keyID1 || firstDEKs[i] != dek1 {
+			t.Fatalf("concurrent ActiveDEK[%d] returned different key %q vs %q", i, firstKeyIDs[i], keyID1)
+		}
+	}
+	if keyID1 == "" || len(keyID1) > aead.MaxKeyIDLength {
+		t.Fatalf("unexpected keyID1 %q (len=%d, max=%d)", keyID1, len(keyID1), aead.MaxKeyIDLength)
+	}
+
+	// Verify keyID1 works with pkg/crypto/aead chunked object encryption.
+	ciphertext, err := aead.EncryptObject(dek1, keyID1, "packs/encrypted-vol/p1", []byte("secret-payload"))
+	if err != nil {
+		t.Fatalf("aead.EncryptObject: %v", err)
+	}
+
+	// Rotate by bytes written (without advancing the clock).
+	volume1.RecordDEKBytes(defaultDEKMaxBytes)
+	keyID2, dek2, err := volume1.ActiveDEK(ctx)
+	if err != nil {
+		t.Fatalf("ActiveDEK after byte limit: %v", err)
+	}
+	if keyID2 == keyID1 || dek2 == dek1 {
+		t.Fatalf("expected DEK rotation after byte threshold, got same key %q", keyID2)
+	}
+
+	// Rotate by age (advance clock past defaultDEKMaxAge).
+	clock.Advance(defaultDEKMaxAge + time.Minute)
+	keyID3, dek3, err := volume1.ActiveDEK(ctx)
+	if err != nil {
+		t.Fatalf("ActiveDEK after age limit: %v", err)
+	}
+	if keyID3 == keyID2 || keyID3 == keyID1 || dek3 == dek2 {
+		t.Fatalf("expected DEK rotation after age threshold, got %q", keyID3)
+	}
+
+	// Verify StreamKey matches aead.DeriveKey(K_vol, nil, "objectfs-v1-stream/"+streamID).
+	streamKey1, hasStreamKey, err := volume1.StreamKey(volume1.streamID)
+	if err != nil || !hasStreamKey {
+		t.Fatalf("StreamKey: hasKey=%v err=%v", hasStreamKey, err)
+	}
+	expectedStreamKey, err := aead.DeriveKey(volume1.keyRing.volumeKey[:], nil, "objectfs-v1-stream/"+volume1.streamID.String())
+	if err != nil {
+		t.Fatalf("aead.DeriveKey: %v", err)
+	}
+	if streamKey1 != expectedStreamKey {
+		t.Fatalf("StreamKey = %x, want %x", streamKey1, expectedStreamKey)
+	}
+	otherStreamKey, _, err := volume1.StreamKey(uuid.New())
+	if err != nil {
+		t.Fatalf("StreamKey(other): %v", err)
+	}
+	if streamKey1 == otherStreamKey {
+		t.Fatalf("expected distinct stream keys for distinct stream IDs")
+	}
+	if _, _, err := volume1.StreamKey(uuid.Nil); err == nil {
+		t.Fatalf("expected error for nil stream ID")
+	}
+
+	// Client-facing Server.ListVolumes must strip wrapped_volume_key.
+	listResponse, err := server1.ListVolumes(ctx, &pb.ListVolumesRequest{})
+	if err != nil {
+		t.Fatalf("ListVolumes: %v", err)
+	}
+	if len(listResponse.GetVolumes()) != 1 || len(listResponse.GetVolumes()[0].GetWrappedVolumeKey()) != 0 {
+		t.Fatalf("Server.ListVolumes leaked wrapped_volume_key: %v", listResponse.GetVolumes())
+	}
+
+	if err := server1.Close(); err != nil {
+		t.Fatalf("server1.Close: %v", err)
+	}
+
+	// Closing the volume must zero in-memory keys and fail subsequent key operations.
+	var zeroKey [aead.KeySize]byte
+	if volume1.keyRing.volumeKey != zeroKey || volume1.keyRing.activeDEK != zeroKey || len(volume1.keyRing.deks) != 0 {
+		t.Fatalf("expected volume1 key ring to be zeroed after Close")
+	}
+	if _, _, err := volume1.StreamKey(volume1.streamID); !errors.Is(err, errVolumeKeyRingClosed) {
+		t.Fatalf("StreamKey after Close = %v, want %v", err, errVolumeKeyRingClosed)
+	}
+	if _, _, err := volume1.ActiveDEK(ctx); !errors.Is(err, errVolumeKeyRingClosed) {
+		t.Fatalf("ActiveDEK after Close = %v, want %v", err, errVolumeKeyRingClosed)
+	}
+	if _, err := volume1.ResolveDEK(ctx, keyID1); !errors.Is(err, errVolumeKeyRingClosed) {
+		t.Fatalf("ResolveDEK after Close = %v, want %v", err, errVolumeKeyRingClosed)
+	}
+
+	// Reload on a fresh server with rotated KEK (kek-v2 primary, kek-v1 retained).
+	providerV2, err := aead.NewFileKeyProvider("kek-v2", map[string][aead.KeySize]byte{
+		"kek-v1": kekV1,
+		"kek-v2": kekV2,
+	})
+	if err != nil {
+		t.Fatalf("NewFileKeyProvider(v2): %v", err)
+	}
+	server2 := newServer(t, providerV2)
+	volume2, err := server2.getOrCreateVolume(ctx, "encrypted-vol")
+	if err != nil {
+		t.Fatalf("getOrCreateVolume after reload: %v", err)
+	}
+
+	// ActiveDEK on reload should reuse keyID3 (not expired yet) without creating a 4th key.
+	reloadedKeyID, reloadedDEK, err := volume2.ActiveDEK(ctx)
+	if err != nil {
+		t.Fatalf("ActiveDEK after reload: %v", err)
+	}
+	if reloadedKeyID != keyID3 || reloadedDEK != dek3 {
+		t.Fatalf("reloaded ActiveDEK = (%q, %x), want (%q, %x)", reloadedKeyID, reloadedDEK, keyID3, dek3)
+	}
+
+	// Older DEKs must still resolve from the persisted SDS EncryptionKey table.
+	resolved1, err := volume2.ResolveDEK(ctx, keyID1)
+	if err != nil {
+		t.Fatalf("ResolveDEK(keyID1) after reload: %v", err)
+	}
+	if resolved1 != dek1 {
+		t.Fatalf("ResolveDEK(keyID1) mismatch: got %x, want %x", resolved1, dek1)
+	}
+	resolved2, err := volume2.ResolveDEK(ctx, keyID2)
+	if err != nil {
+		t.Fatalf("ResolveDEK(keyID2) after reload: %v", err)
+	}
+	if resolved2 != dek2 {
+		t.Fatalf("ResolveDEK(keyID2) mismatch: got %x, want %x", resolved2, dek2)
+	}
+
+	// Decrypt the earlier ciphertext via volume2.ResolveDEK.
+	plaintext, err := aead.DecryptObject(func(keyID string) ([aead.KeySize]byte, error) {
+		return volume2.ResolveDEK(ctx, keyID)
+	}, "packs/encrypted-vol/p1", ciphertext)
+	if err != nil {
+		t.Fatalf("aead.DecryptObject via ResolveDEK: %v", err)
+	}
+	if !bytes.Equal(plaintext, []byte("secret-payload")) {
+		t.Fatalf("decrypted payload = %q, want %q", plaintext, "secret-payload")
+	}
+
+	// StreamKey must be deterministic across reload.
+	reloadedStreamKey, hasReloadedStreamKey, err := volume2.StreamKey(volume2.streamID)
+	if err != nil || !hasReloadedStreamKey || reloadedStreamKey != streamKey1 {
+		t.Fatalf("reloaded StreamKey = (%x, %v, %v), want (%x, true, nil)",
+			reloadedStreamKey, hasReloadedStreamKey, err, streamKey1)
+	}
+
+	// Unknown key ID fails clearly.
+	if _, err := volume2.ResolveDEK(ctx, "dek-missing"); err == nil {
+		t.Fatalf("expected error resolving unknown key ID")
+	}
+	if err := server2.Close(); err != nil {
+		t.Fatalf("server2.Close: %v", err)
+	}
+
+	// Opening an encrypted volume with no KeyProvider fails clearly.
+	serverNoKey := newServer(t, nil)
+	if _, err := serverNoKey.getOrCreateVolume(ctx, "encrypted-vol"); err == nil || !strings.Contains(err.Error(), "no KeyProvider") {
+		t.Fatalf("getOrCreateVolume without KeyProvider = %v, want missing-KeyProvider error", err)
+	}
+}
+
+func TestVolumeEncryptionDisabledNoOp(t *testing.T) {
+	ctx := t.Context()
+	server := NewTestServer(t, NewMemoryBackend())
+
+	volume, err := server.getOrCreateVolume(ctx, "plaintext-vol")
+	if err != nil {
+		t.Fatalf("getOrCreateVolume: %v", err)
+	}
+	if volume.EncryptionEnabled() {
+		t.Fatalf("expected EncryptionEnabled() = false when KeyProvider is nil")
+	}
+
+	keyID, dek, err := volume.ActiveDEK(ctx)
+	if err != nil || keyID != "" || dek != ([aead.KeySize]byte{}) {
+		t.Fatalf("ActiveDEK on unencrypted volume = (%q, %x, %v), want (empty, zero, nil)", keyID, dek, err)
+	}
+	volume.RecordDEKBytes(defaultDEKMaxBytes * 2)
+
+	streamKey, encrypted, err := volume.StreamKey(volume.streamID)
+	if err != nil || encrypted || streamKey != ([aead.KeySize]byte{}) {
+		t.Fatalf("StreamKey on unencrypted volume = (%x, %v, %v), want (zero, false, nil)", streamKey, encrypted, err)
+	}
+	if _, err := volume.ResolveDEK(ctx, "dek-00000001-00000000"); err == nil {
+		t.Fatalf("expected error from ResolveDEK on unencrypted volume")
+	}
+
+	// Verify no EncryptionKey rows were written to the volume SDS table.
+	volume.mu.RLock()
+	rows, err := volume.scanSQLiteRowsLocked(ctx, nil, EncryptionKeyTypeName, nil)
+	volume.mu.RUnlock()
+	if err != nil {
+		t.Fatalf("scan EncryptionKey rows: %v", err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("expected 0 EncryptionKey rows on unencrypted volume, got %d", len(rows))
+	}
+}
