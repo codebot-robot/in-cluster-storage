@@ -6418,7 +6418,7 @@ func (v *Volume) flushToBackendLocked(ctx context.Context) (uint64, error) {
 		if err := v.flushOverlayLocked(ctx); err != nil {
 			return 0, err
 		}
-		snapKey, actualPos, err := snap.PublishSnapshot(ctx, v.backend)
+		snapKey, actualPos, err := snap.PublishSnapshot(ctx, v.snapshotBackend())
 		if err != nil {
 			return 0, fmt.Errorf("failed to publish index snapshot: %w", err)
 		}
@@ -6620,7 +6620,7 @@ func (v *Volume) rebuildRestoreSnapshot(ctx context.Context, oldIdx sds.LocalInd
 			return nil, fmt.Errorf("failed to close previous index during rebuild: %w", err)
 		}
 	}
-	restoredIdx, _, err := v.indexFactory.RestoreSnapshot(ctx, v.backend, v.streamID.String(), ptr.GetRestoredFrom(), v.localStorageDir)
+	restoredIdx, _, err := v.indexFactory.RestoreSnapshot(ctx, v.snapshotBackend(), v.streamID.String(), ptr.GetRestoredFrom(), v.localStorageDir)
 	if err != nil {
 		return nil, fmt.Errorf("failed to restore snapshot %q during rebuild: %w", ptr.GetRestoredFrom(), err)
 	}
@@ -6717,12 +6717,13 @@ func (v *Volume) rebuildIndex(ctx context.Context) (sds.LocalIndex, uint64, erro
 	)
 
 	// 1. Try to restore latest snapshot from object storage
-	snapKey, _, err := v.indexFactory.FindLatestSnapshot(ctx, v.backend, v.streamID.String(), 0)
+	snapshotBackend := v.snapshotBackend()
+	snapKey, _, err := v.indexFactory.FindLatestSnapshot(ctx, snapshotBackend, v.streamID.String(), 0)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to find latest snapshot: %w", err)
 	}
 	if snapKey != "" {
-		restoredIdx, rPos, err := v.indexFactory.RestoreSnapshot(ctx, v.backend, v.streamID.String(), snapKey, v.localStorageDir)
+		restoredIdx, rPos, err := v.indexFactory.RestoreSnapshot(ctx, snapshotBackend, v.streamID.String(), snapKey, v.localStorageDir)
 		if err != nil {
 			return nil, 0, fmt.Errorf("failed to restore latest snapshot: %w", err)
 		}
@@ -7041,7 +7042,8 @@ func (v *Volume) restoreSnapshotLocked(ctx context.Context) (initialized bool, e
 
 	var remoteSnapKey string
 	var remoteSnapPos uint64
-	snapKey, rPos, err := v.indexFactory.FindLatestSnapshot(ctx, v.backend, v.streamID.String(), 0)
+	snapshotBackend := v.snapshotBackend()
+	snapKey, rPos, err := v.indexFactory.FindLatestSnapshot(ctx, snapshotBackend, v.streamID.String(), 0)
 	if err != nil {
 		return false, fmt.Errorf("failed to find latest snapshot: %w", err)
 	}
@@ -7086,7 +7088,7 @@ func (v *Volume) restoreSnapshotLocked(ctx context.Context) (initialized bool, e
 			errutil.CloseAndLog(v.metadataView, "metadata view")
 			v.metadataView = nil
 		}
-		restoredIdx, rPos, err := v.indexFactory.RestoreSnapshot(ctx, v.backend, v.streamID.String(), remoteSnapKey, v.localStorageDir)
+		restoredIdx, rPos, err := v.indexFactory.RestoreSnapshot(ctx, snapshotBackend, v.streamID.String(), remoteSnapKey, v.localStorageDir)
 		if err != nil {
 			return false, fmt.Errorf("failed to restore latest snapshot: %w", err)
 		}
@@ -7482,7 +7484,7 @@ func (v *Volume) writeSnapshotPointer(ctx context.Context, name string) (string,
 		return "", 0, 0, fmt.Errorf("failed to flush overlay before snapshot: %w", err)
 	}
 
-	snapKey, actualPos, err := snap.PublishSnapshot(ctx, v.backend)
+	snapKey, actualPos, err := snap.PublishSnapshot(ctx, v.snapshotBackend())
 	if err != nil {
 		return "", 0, 0, fmt.Errorf("failed to publish index snapshot: %w", err)
 	}
@@ -7939,16 +7941,14 @@ func (v *Volume) writeRestoreRecord(ctx context.Context, snapshotName string) (*
 		}
 	}
 
-	var oldIdx sds.LocalIndex
 	if v.metadataView != nil {
-		oldIdx = v.metadataView.Index()
 		if err := v.metadataView.Close(); err != nil {
 			return nil, 0, fmt.Errorf("failed to close metadata view: %w", err)
 		}
 		v.metadataView = nil
 	}
 
-	restoredIdx, err := v.rebuildRestoreSnapshot(ctx, oldIdx, restorePtr, restoreSeq, preRestoreMaxIno)
+	restoredIdx, err := v.rebuildRestoreSnapshot(ctx, nil, restorePtr, restoreSeq, preRestoreMaxIno)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to restore snapshot %q: %w", snapshotName, err)
 	}
@@ -7972,7 +7972,7 @@ func (v *Volume) writeRestoreRecord(ctx context.Context, snapshotName string) (*
 		return nil, 0, fmt.Errorf("volume metadata index does not support snapshots")
 	}
 
-	freshKey, freshPos, err := snap.PublishSnapshot(ctx, v.backend)
+	freshKey, freshPos, err := snap.PublishSnapshot(ctx, v.snapshotBackend())
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to publish fresh index snapshot after restore: %w", err)
 	}
@@ -7993,7 +7993,11 @@ func (v *Volume) writeRestoreRecord(ctx context.Context, snapshotName string) (*
 
 // InitFromSnapshot initializes the volume with a fresh metadata stream whose initial state
 // is loaded from the specified source snapshot, and publishes the new volume's first snapshot.
-func (v *Volume) InitFromSnapshot(ctx context.Context, sourceVolumeID, snapshotName, snapshotLocation string) error {
+func (v *Volume) InitFromSnapshot(ctx context.Context, sourceVolumeID string, sourceSnapshotBackend ObjectStorageBackend, snapshotName, snapshotLocation string) error {
+	if sourceSnapshotBackend == nil {
+		sourceSnapshotBackend = v.backend
+	}
+
 	v.stagingMu.Lock()
 	if err := v.resetStagingDirLocked(ctx); err != nil {
 		v.stagingMu.Unlock()
@@ -8028,7 +8032,7 @@ func (v *Volume) InitFromSnapshot(ctx context.Context, sourceVolumeID, snapshotN
 		v.metadataView = nil
 	}
 
-	restoredIndex, _, err := v.indexFactory.RestoreSnapshot(ctx, v.backend, v.streamID.String(), snapshotLocation, v.localStorageDir)
+	restoredIndex, _, err := v.indexFactory.RestoreSnapshot(ctx, sourceSnapshotBackend, v.streamID.String(), snapshotLocation, v.localStorageDir)
 	if err != nil {
 		return fmt.Errorf("failed to restore snapshot index: %w", err)
 	}
@@ -8062,6 +8066,14 @@ func (v *Volume) InitFromSnapshot(ctx context.Context, sourceVolumeID, snapshotN
 		return copyErr
 	}
 
+	if err := clearClonedEncryptionKeys(ctx, restoredIndex); err != nil {
+		clearErr := fmt.Errorf("failed to clear inherited encryption keys: %w", err)
+		if closeErr := restoredIndex.Close(); closeErr != nil {
+			return errors.Join(clearErr, fmt.Errorf("close restored index: %w", closeErr))
+		}
+		return clearErr
+	}
+
 	if err := v.initMetadataViewLocked(ctx, restoredIndex); err != nil {
 		return fmt.Errorf("failed to init metadata view from restored snapshot: %w", err)
 	}
@@ -8079,7 +8091,7 @@ func (v *Volume) InitFromSnapshot(ctx context.Context, sourceVolumeID, snapshotN
 		return fmt.Errorf("volume metadata index does not support snapshots")
 	}
 
-	freshKey, freshPosition, err := snapshotter.PublishSnapshot(ctx, v.backend)
+	freshKey, freshPosition, err := snapshotter.PublishSnapshot(ctx, v.snapshotBackend())
 	if err != nil {
 		return fmt.Errorf("failed to publish initial snapshot: %w", err)
 	}
@@ -8363,6 +8375,28 @@ func applyClonedChunkPackTimes(ctx context.Context, restoredIndex sds.LocalIndex
 				changes = append(changes, change)
 			}
 		}
+	}
+	return restoredIndex.ApplyBatch(ctx, changes)
+}
+
+func clearClonedEncryptionKeys(ctx context.Context, restoredIndex sds.LocalIndex) error {
+	registry := restoredIndex.Registry()
+	if _, _, ok := registry.LookupByName(EncryptionKeyTypeName); !ok {
+		return nil
+	}
+	var changes []sds.Change
+	for message, err := range restoredIndex.Scan(ctx, EncryptionKeyTypeName, nil) {
+		if err != nil {
+			return fmt.Errorf("scan inherited encryption keys: %w", err)
+		}
+		change, err := buildClonedIndexChange(registry, EncryptionKeyTypeName, sds.OpDelete, message)
+		if err != nil {
+			return err
+		}
+		changes = append(changes, change)
+	}
+	if len(changes) == 0 {
+		return nil
 	}
 	return restoredIndex.ApplyBatch(ctx, changes)
 }

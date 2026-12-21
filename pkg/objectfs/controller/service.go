@@ -750,7 +750,7 @@ func (s *Server) walDirectory() string {
 	return s.wal.dir
 }
 
-func (s *Server) openStreamForVolume(ctx context.Context, volumeID string, streamID uuid.UUID, directory string) (stream walclient.Stream, err error) {
+func (s *Server) openStreamForVolume(ctx context.Context, volumeID string, streamID uuid.UUID, directory string, streamKey *[aead.KeySize]byte) (stream walclient.Stream, err error) {
 	_, span := scoped.StartSpan(ctx, spanVolumeOpenStream)
 	defer func() {
 		if err == nil && stream != nil {
@@ -774,7 +774,11 @@ func (s *Server) openStreamForVolume(ctx context.Context, volumeID string, strea
 	if s.wal.err != nil {
 		return nil, fmt.Errorf("failed to connect to WAL buffer: %w", s.wal.err)
 	}
-	return walclient.Open(context.Background(), directory, streamID, s.wal.target, s.walClientOptions()...)
+	options := s.walClientOptions()
+	if streamKey != nil {
+		options = append(options, walEncryptionOption(*streamKey))
+	}
+	return walclient.Open(context.Background(), directory, streamID, s.wal.target, options...)
 }
 
 func parseVolumeStreamID(volumeID string, volumeInfo *pb.VolumeInfo) (uuid.UUID, error) {
@@ -802,10 +806,18 @@ func (s *Server) createVolumeInstance(ctx context.Context, volumeID string, volu
 		return nil, err
 	}
 	var volumeOptions []VolumeOption
+	var streamKeyPointer *[aead.KeySize]byte
 	if encrypted {
+		defer clear(volumeKey[:])
 		volumeOptions = append(volumeOptions, WithVolumeKey(volumeKey))
+		streamKey, deriveErr := deriveStreamKey(volumeKey, streamID)
+		if deriveErr != nil {
+			return nil, fmt.Errorf("derive stream key for volume %s: %w", volumeID, deriveErr)
+		}
+		defer clear(streamKey[:])
+		streamKeyPointer = &streamKey
 	}
-	stream, err := s.openStreamForVolume(ctx, volumeID, streamID, s.walDirectory())
+	stream, err := s.openStreamForVolume(ctx, volumeID, streamID, s.walDirectory(), streamKeyPointer)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open stream for volume %s: %w", volumeID, err)
 	}
@@ -1617,7 +1629,7 @@ func (s *Server) CreateVolumeFromSnapshot(ctx context.Context, newVolumeID, sour
 	if targetName == "" {
 		targetName = snapshotName
 	}
-	if err := newVolume.InitFromSnapshot(ctx, sourceVolumeID, targetName, targetPointer.GetLocation()); err != nil {
+	if err := newVolume.InitFromSnapshot(ctx, sourceVolumeID, sourceVolume.snapshotBackend(), targetName, targetPointer.GetLocation()); err != nil {
 		if closeErr := newVolume.Close(); closeErr != nil {
 			return fmt.Errorf("failed to initialize volume from snapshot (%v) and close failed: %w", err, closeErr)
 		}
@@ -2904,7 +2916,17 @@ func (s *Server) RepairVolume(ctx context.Context, req *pb.RepairVolumeRequest) 
 		oldPath = movedPath
 	}
 
-	newStream, err := s.openStreamForVolume(ctx, volumeID, vol.StreamID(), walDirectory)
+	streamKey, encrypted, err := vol.StreamKey(vol.StreamID())
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to derive stream key for volume %s: %v", volumeID, err)
+	}
+	var streamKeyPointer *[aead.KeySize]byte
+	if encrypted {
+		defer clear(streamKey[:])
+		streamKeyPointer = &streamKey
+	}
+
+	newStream, err := s.openStreamForVolume(ctx, volumeID, vol.StreamID(), walDirectory, streamKeyPointer)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to reopen stream for volume %s: %v", volumeID, err)
 	}

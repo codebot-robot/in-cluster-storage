@@ -36,6 +36,7 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/crypto/aead"
 	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/healthz"
 	"github.com/gke-labs/in-cluster-storage/pkg/lifecycle"
@@ -106,6 +107,7 @@ type Options struct {
 	VolumeIdleTimeout         time.Duration
 	AcceptUnversionedSegments bool
 	TrimWALHistory            bool
+	EncryptionKeyFile         string
 }
 
 // NewOptions returns an Options struct populated with defaults.
@@ -196,6 +198,7 @@ func (o *Options) AddFlags(flagSet *flag.FlagSet) {
 	flagSet.DurationVar(&o.VolumeIdleTimeout, "volume-idle-timeout", o.VolumeIdleTimeout, "How long an idle volume remains loaded before background eviction (0 disables)")
 	flagSet.BoolVar(&o.AcceptUnversionedSegments, "accept-unversioned-segments", o.AcceptUnversionedSegments, "Accept unversioned WAL segments, streams and snapshots for one-time upgrade")
 	flagSet.BoolVar(&o.TrimWALHistory, "trim-wal-history", o.TrimWALHistory, "Trim covered sealed WAL stream files from object storage after durable snapshots")
+	flagSet.StringVar(&o.EncryptionKeyFile, "encryption-key-file", o.EncryptionKeyFile, "Path to JSON key ring file for client-side AEAD encryption (empty disables)")
 }
 
 // Validate validates that the configured options are valid.
@@ -401,6 +404,16 @@ func startup(ctx context.Context, options Options) (started *startedController, 
 		return nil, fmt.Errorf("staging disk space check failed: %w", err)
 	}
 
+	var keyProvider aead.KeyProvider
+	if options.EncryptionKeyFile != "" {
+		loadedProvider, err := aead.LoadFileKeyProvider(options.EncryptionKeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("failed to load --encryption-key-file %q: %w", options.EncryptionKeyFile, err)
+		}
+		keyProvider = loadedProvider
+		scoped.Log(startupCtx).Info("loaded encryption key provider", "primaryKeyID", keyProvider.PrimaryKeyID())
+	}
+
 	// Controller registration uses explicit options: WithDisableWAL(true)
 	// (stream is the source of truth, position and rows move in one batch),
 	// and one process-wide pebble.Cache shared by all volumes. Memtable size
@@ -462,6 +475,9 @@ func startup(ctx context.Context, options Options) (started *startedController, 
 	serverOptions = append(serverOptions, controller.WithServerVolumeIdleTimeout(options.VolumeIdleTimeout))
 	if options.AcceptUnversionedSegments {
 		serverOptions = append(serverOptions, controller.WithServerAcceptUnversioned(true))
+	}
+	if keyProvider != nil {
+		serverOptions = append(serverOptions, controller.WithServerKeyProvider(keyProvider))
 	}
 	serverOptions = append(serverOptions, controller.WithServerTrimWALHistory(options.TrimWALHistory))
 	serverOptions = append(serverOptions, controller.WithServerMetadataDurability(options.MetadataDurability))

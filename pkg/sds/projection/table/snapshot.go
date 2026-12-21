@@ -206,6 +206,10 @@ func RestoreSnapshotKey(ctx context.Context, backend objectstore.Backend, stream
 
 	db.mu.Lock()
 	err = db.loadMetadataLocked(ctx)
+	if err == nil && streamID != "" && db.streamID != streamID {
+		db.streamID = streamID
+		err = db.db.Set(KeyStreamID, []byte(streamID), db.writeOpts)
+	}
 	db.mu.Unlock()
 	if err != nil {
 		errutil.CloseAndLog(db, "table db")

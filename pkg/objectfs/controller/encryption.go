@@ -28,17 +28,21 @@ import (
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/crypto/aead"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
+	"github.com/gke-labs/in-cluster-storage/pkg/sds"
+	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
 	"github.com/google/uuid"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const (
-	defaultDEKMaxAge    = 24 * time.Hour
-	defaultDEKMaxBytes  = int64(1 << 30)
-	dekWrapKeyVersion   = uint16(1)
-	dekWrapAADPrefix    = "objectfs-v1-dek/"
-	streamKeyHKDFPrefix = "objectfs-v1-stream/"
-	dekKeyIDPrefix      = "dek-"
+	defaultDEKMaxAge        = 24 * time.Hour
+	defaultDEKMaxBytes      = int64(1 << 30)
+	dekWrapKeyVersion       = uint16(1)
+	walEncryptionKeyVersion = uint16(1)
+	dekWrapAADPrefix        = "objectfs-v1-dek/"
+	streamKeyHKDFPrefix     = "objectfs-v1-stream/"
+	dekKeyIDPrefix          = "dek-"
+	volumeSnapshotKeyID     = "volume-v1"
 )
 
 var errVolumeKeyRingClosed = errors.New("volume encryption key ring is closed")
@@ -100,20 +104,46 @@ func (k *volumeKeyRing) copyVolumeKey() ([aead.KeySize]byte, error) {
 // EncryptionEnabled reports whether this volume has an unwrapped per-volume root key.
 func (v *Volume) EncryptionEnabled() bool { return v.keyRing != nil }
 
+func deriveStreamKey(rootKey [aead.KeySize]byte, streamID uuid.UUID) ([aead.KeySize]byte, error) {
+	if streamID == uuid.Nil {
+		return [aead.KeySize]byte{}, errors.New("stream id must not be nil")
+	}
+	return aead.DeriveKey(rootKey[:], nil, streamKeyHKDFPrefix+streamID.String())
+}
+
+func walEncryptionOption(streamKey [aead.KeySize]byte) walclient.Option {
+	return walclient.WithEncryption(walclient.EncryptionConfig{
+		KeyVersion: walEncryptionKeyVersion,
+		ActiveKey:  streamKey,
+		ResolveKey: func(keyVersion uint16) ([aead.KeySize]byte, bool) {
+			if keyVersion != walEncryptionKeyVersion {
+				return [aead.KeySize]byte{}, false
+			}
+			return streamKey, true
+		},
+	})
+}
+
+// snapshotBackend returns the backend used to publish and restore volume SDS snapshots.
+// When volume encryption is enabled, snapshots are encrypted/decrypted under K_vol.
+func (v *Volume) snapshotBackend() ObjectStorageBackend {
+	if v.keyRing == nil {
+		return v.backend
+	}
+	return sds.NewEncryptedSnapshotBackend(v.backend, volumeSnapshotKeyID, v.keyRing.copyVolumeKey)
+}
+
 // StreamKey derives K_stream from the volume's root key, or returns (zero, false, nil) when disabled.
 func (v *Volume) StreamKey(streamID uuid.UUID) ([aead.KeySize]byte, bool, error) {
 	if v.keyRing == nil {
 		return [aead.KeySize]byte{}, false, nil
-	}
-	if streamID == uuid.Nil {
-		return [aead.KeySize]byte{}, false, errors.New("stream id must not be nil")
 	}
 	volumeKey, err := v.keyRing.copyVolumeKey()
 	if err != nil {
 		return [aead.KeySize]byte{}, false, err
 	}
 	defer clear(volumeKey[:])
-	key, err := aead.DeriveKey(volumeKey[:], nil, streamKeyHKDFPrefix+streamID.String())
+	key, err := deriveStreamKey(volumeKey, streamID)
 	return key, err == nil, err
 }
 

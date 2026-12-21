@@ -31,8 +31,10 @@ import (
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	sdsv1 "github.com/gke-labs/in-cluster-storage/pkg/api/sds/v1"
+	"github.com/gke-labs/in-cluster-storage/pkg/crypto/aead"
 	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/meta"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds/record"
@@ -174,11 +176,22 @@ func (s *Server) collectVolumeLiveBlobs(ctx context.Context, volumeID string, vo
 		if scanStart.Sub(deletedAt.AsTime()) < gracePeriod {
 			return nil, status.Errorf(codes.FailedPrecondition, "deleted volume %s is still within grace period", volumeID)
 		}
+		snapshotBackend := s.backend
+		volumeKey, encrypted, err := meta.UnwrapVolumeKey(s.keyProvider, volumeInfo)
+		if err != nil {
+			return nil, garbageCollectError(volumeID, err)
+		}
+		if encrypted {
+			defer clear(volumeKey[:])
+			snapshotBackend = sds.NewEncryptedSnapshotBackend(s.backend, volumeSnapshotKeyID, func() ([aead.KeySize]byte, error) {
+				return volumeKey, nil
+			})
+		}
 		snapshots, err := s.listRetainedSnapshots(ctx, volumeID, streamID)
 		if err != nil {
 			return nil, garbageCollectError(volumeID, err)
 		}
-		if err := s.scanRetainedSnapshots(ctx, streamID, snapshots, liveBlobs); err != nil {
+		if err := s.scanRetainedSnapshots(ctx, streamID, snapshotBackend, snapshots, liveBlobs); err != nil {
 			return nil, garbageCollectError(volumeID, err)
 		}
 		return liveBlobs, nil
@@ -205,7 +218,7 @@ func (s *Server) collectVolumeLiveBlobs(ctx context.Context, volumeID string, vo
 	if err != nil {
 		return nil, garbageCollectError(volumeID, err)
 	}
-	if err := s.scanRetainedSnapshots(ctx, liveStreamID, snapshots, liveBlobs); err != nil {
+	if err := s.scanRetainedSnapshots(ctx, liveStreamID, volume.snapshotBackend(), snapshots, liveBlobs); err != nil {
 		return nil, garbageCollectError(volumeID, err)
 	}
 	return liveBlobs, nil
@@ -304,9 +317,9 @@ func (s *Server) listRetainedSnapshots(ctx context.Context, volumeID string, str
 	return snapshots, nil
 }
 
-func (s *Server) scanRetainedSnapshots(ctx context.Context, streamID uuid.UUID, snapshots map[string]string, liveBlobs map[[32]byte]struct{}) error {
+func (s *Server) scanRetainedSnapshots(ctx context.Context, streamID uuid.UUID, snapshotBackend ObjectStorageBackend, snapshots map[string]string, liveBlobs map[[32]byte]struct{}) error {
 	for _, location := range slices.Sorted(maps.Keys(snapshots)) {
-		if err := s.scanSnapshotBlobs(ctx, streamID.String(), location, snapshots[location], liveBlobs); err != nil {
+		if err := s.scanSnapshotBlobs(ctx, streamID.String(), snapshotBackend, location, snapshots[location], liveBlobs); err != nil {
 			return err
 		}
 	}
@@ -321,7 +334,7 @@ func snapshotFormatFromKey(location string) string {
 	return ""
 }
 
-func (s *Server) scanSnapshotBlobs(ctx context.Context, streamID, location, format string, liveBlobs map[[32]byte]struct{}) error {
+func (s *Server) scanSnapshotBlobs(ctx context.Context, streamID string, snapshotBackend ObjectStorageBackend, location, format string, liveBlobs map[[32]byte]struct{}) error {
 	factory, err := sds.GetIndexFactory(format)
 	if err != nil {
 		return fmt.Errorf("resolve index factory for snapshot %q (format %q): %w", location, format, err)
@@ -336,7 +349,7 @@ func (s *Server) scanSnapshotBlobs(ctx context.Context, streamID, location, form
 		}
 	}()
 
-	restoredIndex, _, err := factory.RestoreSnapshot(ctx, s.backend, streamID, location, temporaryDirectory)
+	restoredIndex, _, err := factory.RestoreSnapshot(ctx, snapshotBackend, streamID, location, temporaryDirectory)
 	if err != nil {
 		return fmt.Errorf("restore snapshot %q: %w", location, err)
 	}

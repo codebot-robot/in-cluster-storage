@@ -23,7 +23,9 @@ import (
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	walpb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/crypto/aead"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/meta"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
 	"github.com/google/uuid"
@@ -291,5 +293,248 @@ func TestVolumeEncryptionDisabledNoOp(t *testing.T) {
 	}
 	if len(rows) != 0 {
 		t.Fatalf("expected 0 EncryptionKey rows on unencrypted volume, got %d", len(rows))
+	}
+}
+
+type encryptedFixture struct {
+	sourceVolumeID      string
+	cloneVolumeID       string
+	secretDirectoryName string
+	secretFileAlpha     string
+	secretContentAlpha  string
+	secretFileBeta      string
+	secretContentBeta   string
+	cloneFileName       string
+	cloneContent        string
+	overwrittenValue    string
+}
+
+func defaultEncryptedFixture() encryptedFixture {
+	return encryptedFixture{
+		sourceVolumeID:      "secret-volume-alpha",
+		cloneVolumeID:       "secret-clone-beta",
+		secretDirectoryName: "classified-folder-name",
+		secretFileAlpha:     "top-secret-filename-alpha.txt",
+		secretContentAlpha:  "super-secret-inline-payload-42",
+		secretFileBeta:      "second-confidential-file.txt",
+		secretContentBeta:   "confidential-inline-body-99",
+		cloneFileName:       "clone-exclusive-secret.txt",
+		cloneContent:        "clone-inline-secret-payload-77",
+		overwrittenValue:    "mutated-before-restore-content",
+	}
+}
+
+func (f encryptedFixture) sentinels() [][]byte {
+	return [][]byte{
+		[]byte(f.sourceVolumeID), []byte(f.cloneVolumeID), []byte(f.secretDirectoryName),
+		[]byte(f.secretFileAlpha), []byte(f.secretContentAlpha), []byte(f.secretFileBeta),
+		[]byte(f.secretContentBeta), []byte(f.cloneFileName), []byte(f.cloneContent), []byte(f.overwrittenValue),
+	}
+}
+
+func writeTestInlineFile(t *testing.T, server *Server, volumeID string, parentInode uint64, name, content string) uint64 {
+	t.Helper()
+	ctx := t.Context()
+	created, err := server.CreateFile(ctx, &pb.CreateFileRequest{VolumeId: volumeID, ParentInode: parentInode, Name: name, Mode: 0644})
+	if err != nil || created.GetError() != 0 {
+		t.Fatalf("CreateFile(%s/%s): err=%v errno=%d", volumeID, name, err, created.GetError())
+	}
+	inode := created.GetAttr().GetInode().GetIno()
+	written, err := server.WriteFile(ctx, &pb.WriteFileRequest{VolumeId: volumeID, Inode: inode, Offset: 0, Data: []byte(content)})
+	if err != nil || written.GetError() != 0 {
+		t.Fatalf("WriteFile(%s/%s): err=%v errno=%d", volumeID, name, err, written.GetError())
+	}
+	return inode
+}
+
+func readTestInlineFile(t *testing.T, server *Server, volumeID string, parentInode uint64, name string) string {
+	t.Helper()
+	ctx := t.Context()
+	lookedUp, err := server.Lookup(ctx, &pb.LookupRequest{VolumeId: volumeID, ParentInode: parentInode, Name: name})
+	if err != nil || lookedUp.GetError() != 0 {
+		t.Fatalf("Lookup(%s/%s): err=%v errno=%d", volumeID, name, err, lookedUp.GetError())
+	}
+	readResponse, err := server.ReadFile(ctx, &pb.ReadFileRequest{VolumeId: volumeID, Inode: lookedUp.GetAttr().GetInode().GetIno(), Offset: 0, Size: 1024})
+	if err != nil || readResponse.GetError() != 0 {
+		t.Fatalf("ReadFile(%s/%s): err=%v errno=%d", volumeID, name, err, readResponse.GetError())
+	}
+	return string(readResponse.GetData())
+}
+
+func populateEncryptedVolumes(t *testing.T, server *Server, fixture encryptedFixture) {
+	t.Helper()
+	ctx := t.Context()
+	mkdirResponse, err := server.Mkdir(ctx, &pb.MkdirRequest{VolumeId: fixture.sourceVolumeID, ParentInode: 1, Name: fixture.secretDirectoryName, Mode: 0755})
+	if err != nil || mkdirResponse.GetError() != 0 {
+		t.Fatalf("Mkdir: err=%v errno=%d", err, mkdirResponse.GetError())
+	}
+	directoryInode := mkdirResponse.GetAttr().GetInode().GetIno()
+	fileAlphaInode := writeTestInlineFile(t, server, fixture.sourceVolumeID, directoryInode, fixture.secretFileAlpha, fixture.secretContentAlpha)
+	writeTestInlineFile(t, server, fixture.sourceVolumeID, 1, fixture.secretFileBeta, fixture.secretContentBeta)
+
+	sourceVolume, err := server.getOrCreateVolume(ctx, fixture.sourceVolumeID)
+	if err != nil {
+		t.Fatalf("getOrCreateVolume(source): %v", err)
+	}
+	if keyID, _, err := sourceVolume.ActiveDEK(ctx); err != nil || keyID == "" {
+		t.Fatalf("source ActiveDEK = (%q, %v)", keyID, err)
+	}
+	if _, err := server.CreateSnapshot(ctx, &pb.CreateSnapshotRequest{VolumeId: fixture.sourceVolumeID, Name: "snap-v1"}); err != nil {
+		t.Fatalf("CreateSnapshot(snap-v1): %v", err)
+	}
+	if err := server.CreateVolumeFromSnapshot(ctx, fixture.cloneVolumeID, fixture.sourceVolumeID, "snap-v1"); err != nil {
+		t.Fatalf("CreateVolumeFromSnapshot: %v", err)
+	}
+	writeTestInlineFile(t, server, fixture.cloneVolumeID, 1, fixture.cloneFileName, fixture.cloneContent)
+	cloneVolume, err := server.getOrCreateVolume(ctx, fixture.cloneVolumeID)
+	if err != nil {
+		t.Fatalf("getOrCreateVolume(clone): %v", err)
+	}
+	if keyID, _, err := cloneVolume.ActiveDEK(ctx); err != nil || keyID == "" {
+		t.Fatalf("clone ActiveDEK = (%q, %v)", keyID, err)
+	}
+	if _, err := server.CreateSnapshot(ctx, &pb.CreateSnapshotRequest{VolumeId: fixture.cloneVolumeID, Name: "clone-snap"}); err != nil {
+		t.Fatalf("CreateSnapshot(clone-snap): %v", err)
+	}
+	if response, err := server.WriteFile(ctx, &pb.WriteFileRequest{VolumeId: fixture.sourceVolumeID, Inode: fileAlphaInode, Offset: 0, Data: []byte(fixture.overwrittenValue)}); err != nil || response.GetError() != 0 {
+		t.Fatalf("overwrite fileAlpha: err=%v errno=%d", err, response.GetError())
+	}
+	if _, err := server.RestoreSnapshot(ctx, &pb.RestoreSnapshotRequest{VolumeId: fixture.sourceVolumeID, SnapshotName: "snap-v1"}); err != nil {
+		t.Fatalf("RestoreSnapshot(snap-v1): %v", err)
+	}
+	if _, err := server.GarbageCollectVolume(ctx, &pb.GarbageCollectVolumeRequest{VolumeId: fixture.sourceVolumeID, Apply: false}); err != nil {
+		t.Fatalf("GarbageCollectVolume: %v", err)
+	}
+	metaController, err := server.getMetaController(ctx)
+	if err != nil {
+		t.Fatalf("getMetaController: %v", err)
+	}
+	if location, position, err := metaController.Snapshot(ctx); err != nil || location == "" || position == 0 {
+		t.Fatalf("metaController.Snapshot() = (%q, %d, %v)", location, position, err)
+	}
+}
+
+func assertRawStreamsHaveNoPlaintext(t *testing.T, backend ObjectStorageBackend, sentinels [][]byte) {
+	t.Helper()
+	ctx := t.Context()
+	var walObjectCount, snapshotObjectCount, metaSnapshotCount int
+	metaSnapshotPrefix := "streams/" + meta.MetaStreamID.String() + "/snapshots/"
+	for entry, listErr := range backend.ListObjects(ctx, "", "streams/") {
+		if listErr != nil {
+			t.Fatalf("ListObjects(streams/): %v", listErr)
+		}
+		var raw bytes.Buffer
+		if _, err := backend.GetObject(ctx, "", entry.Key, 0, 0, &raw); err != nil {
+			t.Fatalf("GetObject(%q): %v", entry.Key, err)
+		}
+		if strings.Contains(entry.Key, "/snapshots/") {
+			snapshotObjectCount++
+			if strings.HasPrefix(entry.Key, metaSnapshotPrefix) {
+				metaSnapshotCount++
+			}
+		} else {
+			walObjectCount++
+		}
+		for _, sentinel := range sentinels {
+			if bytes.Contains(raw.Bytes(), sentinel) {
+				t.Fatalf("raw object %q leaked plaintext %q", entry.Key, string(sentinel))
+			}
+		}
+	}
+	if walObjectCount == 0 || snapshotObjectCount == 0 || metaSnapshotCount == 0 {
+		t.Fatalf("expected non-zero encrypted objects, got wal=%d snapshots=%d metaSnapshots=%d", walObjectCount, snapshotObjectCount, metaSnapshotCount)
+	}
+}
+
+func verifyRecoveredEncryptedVolumes(t *testing.T, server *Server, fixture encryptedFixture) {
+	t.Helper()
+	ctx := t.Context()
+	directoryLookup, err := server.Lookup(ctx, &pb.LookupRequest{VolumeId: fixture.sourceVolumeID, ParentInode: 1, Name: fixture.secretDirectoryName})
+	if err != nil || directoryLookup.GetError() != 0 {
+		t.Fatalf("Lookup(source dir): err=%v errno=%d", err, directoryLookup.GetError())
+	}
+	if got := readTestInlineFile(t, server, fixture.sourceVolumeID, directoryLookup.GetAttr().GetInode().GetIno(), fixture.secretFileAlpha); got != fixture.secretContentAlpha {
+		t.Fatalf("source/%s = %q, want %q", fixture.secretFileAlpha, got, fixture.secretContentAlpha)
+	}
+	if got := readTestInlineFile(t, server, fixture.sourceVolumeID, 1, fixture.secretFileBeta); got != fixture.secretContentBeta {
+		t.Fatalf("source/%s = %q, want %q", fixture.secretFileBeta, got, fixture.secretContentBeta)
+	}
+	cloneDirectoryLookup, err := server.Lookup(ctx, &pb.LookupRequest{VolumeId: fixture.cloneVolumeID, ParentInode: 1, Name: fixture.secretDirectoryName})
+	if err != nil || cloneDirectoryLookup.GetError() != 0 {
+		t.Fatalf("Lookup(clone dir): err=%v errno=%d", err, cloneDirectoryLookup.GetError())
+	}
+	if got := readTestInlineFile(t, server, fixture.cloneVolumeID, cloneDirectoryLookup.GetAttr().GetInode().GetIno(), fixture.secretFileAlpha); got != fixture.secretContentAlpha {
+		t.Fatalf("clone/%s = %q, want %q", fixture.secretFileAlpha, got, fixture.secretContentAlpha)
+	}
+	if got := readTestInlineFile(t, server, fixture.cloneVolumeID, 1, fixture.cloneFileName); got != fixture.cloneContent {
+		t.Fatalf("clone/%s = %q, want %q", fixture.cloneFileName, got, fixture.cloneContent)
+	}
+}
+
+func TestEncryptedWALStreamsAndSnapshots(t *testing.T) {
+	for _, indexFormat := range []string{"sqlite", "table"} {
+		t.Run(indexFormat, func(t *testing.T) {
+			testEncryptedWALStreamsAndSnapshots(t, indexFormat)
+		})
+	}
+}
+
+func testEncryptedWALStreamsAndSnapshots(t *testing.T, indexFormat string) {
+	t.Helper()
+	ctx := t.Context()
+	backend := NewMemoryBackend()
+	bufferTest, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
+	clock := streamservertest.NewFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+
+	kekV1 := makeTestEncryptionKEK(0x11)
+	providerV1, err := aead.NewFileKeyProvider("kek-v1", map[string][aead.KeySize]byte{"kek-v1": kekV1})
+	if err != nil {
+		t.Fatalf("NewFileKeyProvider(v1): %v", err)
+	}
+	providerV2, err := aead.NewFileKeyProvider("kek-v2", map[string][aead.KeySize]byte{"kek-v1": kekV1, "kek-v2": makeTestEncryptionKEK(0x55)})
+	if err != nil {
+		t.Fatalf("NewFileKeyProvider(v2): %v", err)
+	}
+	wrongProvider, err := aead.NewFileKeyProvider("kek-v1", map[string][aead.KeySize]byte{"kek-v1": makeTestEncryptionKEK(0xAA)})
+	if err != nil {
+		t.Fatalf("NewFileKeyProvider(wrong): %v", err)
+	}
+
+	newServer := func(t *testing.T, provider aead.KeyProvider) *Server {
+		t.Helper()
+		return NewTestServer(t, backend,
+			WithServerWAL(t.TempDir(), bufferTest.Target, walclient.Witness),
+			WithServerWALClient(bufferTest.Client),
+			WithServerWALDialOptions(bufferTest.DialOpts...),
+			WithServerMetadataDir(t.TempDir()),
+			WithServerMetadataIndex(indexFormat),
+			WithServerClock(clock),
+			WithServerKeyProvider(provider),
+		)
+	}
+
+	fixture := defaultEncryptedFixture()
+	server1 := newServer(t, providerV1)
+	populateEncryptedVolumes(t, server1, fixture)
+	if err := server1.Close(); err != nil {
+		t.Fatalf("server1.Close: %v", err)
+	}
+	if _, err := bufferTest.Client.Flush(ctx, &walpb.FlushRequest{}); err != nil {
+		t.Fatalf("streamserver Flush: %v", err)
+	}
+	assertRawStreamsHaveNoPlaintext(t, backend, fixture.sentinels())
+
+	server2 := newServer(t, providerV2)
+	verifyRecoveredEncryptedVolumes(t, server2, fixture)
+	if err := server2.Close(); err != nil {
+		t.Fatalf("server2.Close: %v", err)
+	}
+
+	lookupRequest := &pb.LookupRequest{VolumeId: fixture.sourceVolumeID, ParentInode: 1, Name: fixture.secretFileBeta}
+	if _, err := newServer(t, nil).Lookup(ctx, lookupRequest); err == nil || !strings.Contains(err.Error(), "no KeyProvider") {
+		t.Fatalf("Lookup without KeyProvider = %v, want missing-KeyProvider error", err)
+	}
+	if _, err := newServer(t, wrongProvider).Lookup(ctx, lookupRequest); err == nil {
+		t.Fatalf("Lookup with wrong KEK succeeded, want error")
 	}
 }
