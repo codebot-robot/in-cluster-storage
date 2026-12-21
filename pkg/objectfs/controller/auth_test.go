@@ -77,6 +77,14 @@ func TestParseCertificateIdentity(t *testing.T) {
 			wantUsername:      "system:serviceaccount:kube-objectfs-system:objectfs-admin",
 		},
 		{
+			name:              "empty expected namespace fails closed with RoleNone",
+			uri:               "spiffe://cluster.local/ns/kube-objectfs-system/sa/objectfs-admin",
+			expectTrustDomain: "cluster.local",
+			expectNamespace:   "",
+			wantRole:          RoleNone,
+			wantUsername:      "system:serviceaccount:kube-objectfs-system:objectfs-admin",
+		},
+		{
 			name:              "tenant isolation: node-daemon in evil namespace gets RoleNone",
 			uri:               "spiffe://cluster.local/ns/evil/sa/objectfs-node-daemon",
 			expectTrustDomain: "cluster.local",
@@ -206,6 +214,15 @@ func contextWithPeerCert(ctx context.Context, cert *x509.Certificate) context.Co
 	return peer.NewContext(ctx, p)
 }
 
+func mustParseURL(t *testing.T, rawURI string) *url.URL {
+	t.Helper()
+	parsed, err := url.Parse(rawURI)
+	if err != nil {
+		t.Fatalf("url.Parse(%q) failed: %v", rawURI, err)
+	}
+	return parsed
+}
+
 func TestServerAuthInterceptor(t *testing.T) {
 	config := &AuthConfig{
 		TrustDomain: "cluster.local",
@@ -214,19 +231,19 @@ func TestServerAuthInterceptor(t *testing.T) {
 	}
 	interceptor := NewServerAuthInterceptor(config)
 
-	nodeURI, _ := url.Parse("spiffe://cluster.local/ns/kube-objectfs-system/sa/objectfs-node-daemon")
+	nodeURI := mustParseURL(t, "spiffe://cluster.local/ns/kube-objectfs-system/sa/objectfs-node-daemon")
 	nodeCert := &x509.Certificate{URIs: []*url.URL{nodeURI}}
 
-	adminURI, _ := url.Parse("spiffe://cluster.local/ns/kube-objectfs-system/sa/objectfs-admin")
+	adminURI := mustParseURL(t, "spiffe://cluster.local/ns/kube-objectfs-system/sa/objectfs-admin")
 	adminCert := &x509.Certificate{URIs: []*url.URL{adminURI}}
 
-	controllerURI, _ := url.Parse("spiffe://cluster.local/ns/kube-objectfs-system/sa/objectfs-controller")
+	controllerURI := mustParseURL(t, "spiffe://cluster.local/ns/kube-objectfs-system/sa/objectfs-controller")
 	controllerCert := &x509.Certificate{URIs: []*url.URL{controllerURI}}
 
-	evilURI, _ := url.Parse("spiffe://cluster.local/ns/evil/sa/objectfs-admin")
+	evilURI := mustParseURL(t, "spiffe://cluster.local/ns/evil/sa/objectfs-admin")
 	evilCert := &x509.Certificate{URIs: []*url.URL{evilURI}}
 
-	wrongDomainURI, _ := url.Parse("spiffe://other.local/ns/kube-objectfs-system/sa/objectfs-admin")
+	wrongDomainURI := mustParseURL(t, "spiffe://other.local/ns/kube-objectfs-system/sa/objectfs-admin")
 	wrongDomainCert := &x509.Certificate{URIs: []*url.URL{wrongDomainURI}}
 
 	handler := func(ctx context.Context, request any) (any, error) {
@@ -288,7 +305,14 @@ func TestServerAuthInterceptor(t *testing.T) {
 		t.Errorf("expected PermissionDenied for wrong trust domain cert, got %v", err)
 	}
 
-	// 8. Insecure mode allows any caller without peer info
+	// 8. Empty expected namespace fails closed -> PermissionDenied
+	emptyNamespaceInterceptor := NewServerAuthInterceptor(&AuthConfig{TrustDomain: "cluster.local"})
+	_, err = emptyNamespaceInterceptor.UnaryServerInterceptor()(ctxAdmin, nil, &grpc.UnaryServerInfo{FullMethod: "/objectfs.v1alpha1.ObjectFSController/GetAttr"}, handler)
+	if status.Code(err) != codes.PermissionDenied {
+		t.Errorf("expected PermissionDenied when AuthConfig.Namespace is empty, got %v", err)
+	}
+
+	// 9. Insecure mode allows any caller without peer info
 	insecureConfig := &AuthConfig{Insecure: true}
 	insecureInterceptor := NewServerAuthInterceptor(insecureConfig)
 	_, err = insecureInterceptor.UnaryServerInterceptor()(t.Context(), nil, &grpc.UnaryServerInfo{FullMethod: "/objectfs.v1alpha1.ObjectFSController/CreateSnapshot"}, func(ctx context.Context, request any) (any, error) {

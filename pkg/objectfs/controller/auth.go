@@ -167,7 +167,7 @@ func identityFromSPIFFE(id spiffe.ID, expectedTrustDomain, expectedNamespace str
 	if id.TrustDomain != expectedTrustDomain {
 		return identity
 	}
-	if expectedNamespace != "" && id.Namespace != expectedNamespace {
+	if expectedNamespace == "" || id.Namespace != expectedNamespace {
 		return identity
 	}
 

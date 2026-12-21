@@ -281,6 +281,9 @@ func TestOptionsParseAndValidate(t *testing.T) {
 		{"invalid csi endpoint", func(o *Options) { o.CSIEndpoint = "http://invalid" }, "invalid endpoint"},
 		{"non-positive shutdown timeout", func(o *Options) { o.ShutdownTimeout = 0 }, "--shutdown-timeout"},
 		{"negative compact delete grace period", func(o *Options) { o.CompactDeleteGracePeriod = -time.Second }, "--compact-delete-grace-period"},
+		{"empty trust domain", func(o *Options) { o.TrustDomain = "" }, "--trust-domain"},
+		{"uppercase trust domain", func(o *Options) { o.TrustDomain = "CLUSTER.LOCAL" }, "--trust-domain"},
+		{"trust domain with port", func(o *Options) { o.TrustDomain = "cluster.local:8443" }, "--trust-domain"},
 	}
 
 	for _, testCase := range tests {
@@ -292,6 +295,13 @@ func TestOptionsParseAndValidate(t *testing.T) {
 				t.Errorf("Validate() = %v, want error containing %q", err, testCase.wantErr)
 			}
 		})
+	}
+
+	insecureOptions := *options
+	insecureOptions.Insecure = true
+	insecureOptions.TrustDomain = ""
+	if err := insecureOptions.Validate(); err != nil {
+		t.Errorf("Validate() with Insecure=true and empty TrustDomain failed: %v", err)
 	}
 }
 

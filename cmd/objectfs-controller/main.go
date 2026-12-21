@@ -203,6 +203,11 @@ func (o *Options) Validate() error {
 	if o.CompactDeleteGracePeriod < 0 {
 		return fmt.Errorf("invalid configuration: --compact-delete-grace-period must be non-negative, got %v", o.CompactDeleteGracePeriod)
 	}
+	if !o.Insecure {
+		if err := spiffe.ValidateTrustDomain(o.TrustDomain); err != nil {
+			return fmt.Errorf("invalid configuration: --trust-domain: %w", err)
+		}
+	}
 	if err := validateMetadataIndex(o.MetadataIndex); err != nil {
 		return err
 	}
