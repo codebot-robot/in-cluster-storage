@@ -1,0 +1,693 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package meta
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"sync"
+	"time"
+
+	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
+	"github.com/gke-labs/in-cluster-storage/pkg/sds"
+	"github.com/gke-labs/in-cluster-storage/pkg/sds/memtable"
+	"github.com/gke-labs/in-cluster-storage/pkg/sds/record"
+	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
+	"github.com/google/uuid"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+const (
+	// DefaultLeaseTTL is the default in-memory lease duration, also granted on startup
+	// to any active non-released lease replayed from the meta stream.
+	DefaultLeaseTTL = 30 * time.Second
+
+	volumeInfoTableName       = "objectfs.v1alpha1.VolumeInfo"
+	volumeLeaseTableName      = "objectfs.v1alpha1.VolumeLease"
+	volumeAssignmentTableName = "objectfs.v1alpha1.VolumeAssignment"
+)
+
+// MetaStreamID is the deterministic UUID of the shared meta SDS stream.
+var MetaStreamID = uuid.NewSHA1(uuid.NameSpaceDNS, []byte("objectfs.meta"))
+
+// VolumeControllerInfo describes a live volume controller and its capacity.
+type VolumeControllerInfo struct {
+	ControllerID string
+	Endpoint     string
+	NodeID       string
+	MaxVolumes   int
+}
+
+// ControllerStarter starts a volume controller on demand when no registered controller has capacity.
+type ControllerStarter interface {
+	StartController(ctx context.Context, volumeID string) (VolumeControllerInfo, error)
+}
+
+// Clock provides the current time.
+type Clock interface {
+	Now() time.Time
+}
+
+type realClock struct{}
+
+func (realClock) Now() time.Time { return time.Now() }
+
+// Config configures a Volume Meta Controller.
+type Config struct {
+	Stream            walclient.Stream
+	StreamID          uuid.UUID
+	LeaseTTL          time.Duration
+	Clock             Clock
+	ControllerStarter ControllerStarter
+}
+
+type leaseKey struct {
+	volumeID string
+	name     string
+}
+
+// Controller implements pb.ObjectFSMetaServer backed by a shared meta SDS stream.
+type Controller struct {
+	pb.UnimplementedObjectFSMetaServer
+
+	mu            sync.Mutex
+	stream        walclient.Stream
+	writer        *sds.Writer
+	store         *memtable.MemStore
+	leaseTTL      time.Duration
+	clock         Clock
+	starter       ControllerStarter
+	controllers   map[string]VolumeControllerInfo
+	leaseExpiries map[leaseKey]time.Time
+}
+
+var _ pb.ObjectFSMetaServer = (*Controller)(nil)
+
+// New creates a Volume Meta Controller, replays the meta stream into MemStore,
+// and rebuilds live in-memory lease expiries.
+func New(ctx context.Context, config Config) (*Controller, error) {
+	if config.Stream == nil {
+		return nil, fmt.Errorf("meta controller requires a non-nil WAL stream")
+	}
+	streamID := config.StreamID
+	if streamID == uuid.Nil {
+		streamID = MetaStreamID
+	}
+	leaseTTL := config.LeaseTTL
+	if leaseTTL <= 0 {
+		leaseTTL = DefaultLeaseTTL
+	}
+	clock := config.Clock
+	if clock == nil {
+		clock = realClock{}
+	}
+
+	store := memtable.New(memtable.WithStreamID(streamID.String()))
+	writer, replayedSequence, err := replayAndInitWriter(ctx, config.Stream, store)
+	if err != nil {
+		return nil, err
+	}
+
+	controller := &Controller{
+		stream:        config.Stream,
+		writer:        writer,
+		store:         store,
+		leaseTTL:      leaseTTL,
+		clock:         clock,
+		starter:       config.ControllerStarter,
+		controllers:   make(map[string]VolumeControllerInfo),
+		leaseExpiries: make(map[leaseKey]time.Time),
+	}
+
+	startupExpiry := clock.Now().Add(leaseTTL)
+	if leaseTable := store.Table(volumeLeaseTableName); leaseTable != nil {
+		for _, row := range leaseTable.Rows() {
+			lease := row.(*pb.VolumeLease)
+			if !lease.GetReleased() {
+				controller.leaseExpiries[leaseKey{volumeID: lease.GetVolumeId(), name: lease.GetName()}] = startupExpiry
+			}
+		}
+	}
+
+	scoped.Log(ctx).Info("started volume meta controller",
+		"stream", streamID,
+		"replayedSequence", replayedSequence,
+		"volumes", store.Count(volumeInfoTableName),
+		"assignments", store.Count(volumeAssignmentTableName),
+		"activeLeases", len(controller.leaseExpiries),
+	)
+	return controller, nil
+}
+
+// LostLeadership reports whether this controller has been superseded as leader of the meta stream.
+func (c *Controller) LostLeadership() bool {
+	return c.stream.LostLeadership() != nil
+}
+
+func (c *Controller) checkLeadership() error {
+	if lostError := c.stream.LostLeadership(); lostError != nil {
+		return status.Errorf(codes.Unavailable, "meta controller lost leadership: %v", lostError)
+	}
+	return nil
+}
+
+func (c *Controller) writeError(action string, err error) error {
+	if lostError := c.stream.LostLeadership(); lostError != nil {
+		return status.Errorf(codes.Unavailable, "meta controller lost leadership while %s: %v", action, lostError)
+	}
+	if errors.Is(err, walclient.ErrNotLeader) {
+		return status.Errorf(codes.Unavailable, "meta controller lost leadership while %s: %v", action, err)
+	}
+	return status.Errorf(codes.Internal, "%s: %v", action, err)
+}
+
+func replayAndInitWriter(ctx context.Context, stream walclient.Stream, store *memtable.MemStore) (*sds.Writer, uint64, error) {
+	changeReader := sds.NewChangeReader()
+	_, witnessHead, _ := stream.Watermarks()
+	var highestSequence uint64
+
+	applyPayload := func(sequence uint64, payload []byte) error {
+		if sequence <= highestSequence {
+			return nil
+		}
+		changes, err := changeReader.Feed(sequence, payload)
+		if err != nil {
+			return fmt.Errorf("decode meta stream record at sequence %d: %w", sequence, err)
+		}
+		if err := store.ApplyBatch(ctx, changes); err != nil {
+			return fmt.Errorf("apply meta stream changes at sequence %d: %w", sequence, err)
+		}
+		highestSequence = sequence
+		return nil
+	}
+
+	if witnessHead > 0 {
+		tailIterator, err := stream.Tail(ctx, 0)
+		if err != nil {
+			return nil, 0, fmt.Errorf("tail meta stream: %w", err)
+		}
+		for sequence, payload := range tailIterator {
+			if err := applyPayload(sequence, payload); err != nil {
+				return nil, 0, err
+			}
+			if sequence >= witnessHead {
+				break
+			}
+		}
+		if highestSequence < witnessHead {
+			return nil, 0, fmt.Errorf("meta stream replay reached sequence %d, expected witness head %d", highestSequence, witnessHead)
+		}
+	}
+	for _, recoveredRecord := range stream.RecoveredRecords() {
+		if err := applyPayload(recoveredRecord.StreamSeq, recoveredRecord.Payload); err != nil {
+			return nil, 0, err
+		}
+	}
+	changeReader.DiscardPending()
+
+	durability := walclient.Witness
+	if stream.ReplicationLevel() < walclient.Witness {
+		durability = walclient.Local
+	}
+	writerOptions := []record.WriterOption{record.WithRegistry(changeReader.Registry())}
+	if highestSequence > 0 {
+		writerOptions = append(writerOptions, sds.WithStreamHeaderEmitted(true))
+	}
+	writer := sds.NewWriter(sds.NewWALAppender(stream, durability), writerOptions...)
+
+	for _, registration := range []struct {
+		message   proto.Message
+		keyFields []int32
+	}{
+		{&pb.VolumeInfo{}, pb.VolumeInfoPrimaryKey.FieldNumbers()},
+		{&pb.VolumeLease{}, pb.VolumeLeasePrimaryKey.FieldNumbers()},
+		{&pb.VolumeAssignment{}, pb.VolumeAssignmentPrimaryKey.FieldNumbers()},
+	} {
+		if _, err := writer.RegisterType(registration.message, registration.keyFields...); err != nil {
+			return nil, 0, fmt.Errorf("register meta table %s: %w", registration.message.ProtoReflect().Descriptor().FullName(), err)
+		}
+	}
+	if err := store.SyncRegistry(ctx, writer.Registry()); err != nil {
+		return nil, 0, fmt.Errorf("sync meta store registry: %w", err)
+	}
+	return writer, highestSequence, nil
+}
+
+// CreateVolume creates a volume record durably in the meta stream.
+func (c *Controller) CreateVolume(ctx context.Context, request *pb.CreateVolumeRequest) (*pb.CreateVolumeResponse, error) {
+	if err := c.checkLeadership(); err != nil {
+		return nil, err
+	}
+	volumeID := request.GetVolumeId()
+	if volumeID == "" {
+		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
+	}
+	streamID := request.GetStreamId()
+	if streamID == "" {
+		streamID = uuid.NewString()
+	} else if _, err := uuid.Parse(streamID); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid stream_id %q: %v", streamID, err)
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkLeadership(); err != nil {
+		return nil, err
+	}
+
+	if existing := getRow[*pb.VolumeInfo](c.store, volumeInfoTableName, pb.VolumeInfoKey(volumeID)); existing != nil {
+		if existing.GetDeletedAt() != nil {
+			return nil, status.Errorf(codes.FailedPrecondition, "volume %q was deleted", volumeID)
+		}
+		return nil, status.Errorf(codes.AlreadyExists, "volume %q already exists", volumeID)
+	}
+
+	// RPC-only Degraded is intentionally left nil and never persisted to the meta stream.
+	volumeInfo := &pb.VolumeInfo{
+		VolumeId:           volumeID,
+		StreamId:           streamID,
+		BlobDurability:     request.GetBlobDurability(),
+		MetadataDurability: request.GetMetadataDurability(),
+		WalDurability:      request.GetWalDurability(),
+		ConsistencyMode:    request.GetConsistencyMode(),
+		Retention:          request.Retention,
+		CreatedAt:          timestamppb.New(c.clock.Now().UTC()),
+	}
+	if err := c.persistRowLocked(ctx, volumeInfoTableName, pb.VolumeInfoKey(volumeID), volumeInfo, false); err != nil {
+		return nil, c.writeError("persisting volume info", err)
+	}
+	return &pb.CreateVolumeResponse{Volume: proto.CloneOf(volumeInfo)}, nil
+}
+
+// GetVolume returns a volume record by ID, skipping deleted volumes unless include_deleted is set.
+func (c *Controller) GetVolume(ctx context.Context, request *pb.GetVolumeRequest) (*pb.GetVolumeResponse, error) {
+	if err := c.checkLeadership(); err != nil {
+		return nil, err
+	}
+	if request.GetVolumeId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkLeadership(); err != nil {
+		return nil, err
+	}
+
+	volumeInfo := getRow[*pb.VolumeInfo](c.store, volumeInfoTableName, pb.VolumeInfoKey(request.GetVolumeId()))
+	if volumeInfo == nil || (volumeInfo.GetDeletedAt() != nil && !request.GetIncludeDeleted()) {
+		return nil, status.Errorf(codes.NotFound, "volume %q not found", request.GetVolumeId())
+	}
+	return &pb.GetVolumeResponse{Volume: proto.CloneOf(volumeInfo)}, nil
+}
+
+// ListVolumes returns all volume records, skipping deleted volumes unless include_deleted is set.
+func (c *Controller) ListVolumes(ctx context.Context, request *pb.MetaListVolumesRequest) (*pb.MetaListVolumesResponse, error) {
+	if err := c.checkLeadership(); err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkLeadership(); err != nil {
+		return nil, err
+	}
+
+	var volumes []*pb.VolumeInfo
+	if table := c.store.Table(volumeInfoTableName); table != nil {
+		for _, row := range table.Rows() {
+			volumeInfo := row.(*pb.VolumeInfo)
+			if volumeInfo.GetDeletedAt() == nil || request.GetIncludeDeleted() {
+				volumes = append(volumes, proto.CloneOf(volumeInfo))
+			}
+		}
+	}
+	return &pb.MetaListVolumesResponse{Volumes: volumes}, nil
+}
+
+// DeleteVolume durably marks a volume record with deleted_at.
+func (c *Controller) DeleteVolume(ctx context.Context, request *pb.MetaDeleteVolumeRequest) (*pb.MetaDeleteVolumeResponse, error) {
+	if err := c.checkLeadership(); err != nil {
+		return nil, err
+	}
+	volumeID := request.GetVolumeId()
+	if volumeID == "" {
+		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkLeadership(); err != nil {
+		return nil, err
+	}
+
+	existing := getRow[*pb.VolumeInfo](c.store, volumeInfoTableName, pb.VolumeInfoKey(volumeID))
+	if existing == nil {
+		return nil, status.Errorf(codes.NotFound, "volume %q not found", volumeID)
+	}
+	if existing.GetDeletedAt() != nil {
+		return &pb.MetaDeleteVolumeResponse{}, nil
+	}
+	updated := proto.CloneOf(existing)
+	updated.Degraded = nil
+	updated.DeletedAt = timestamppb.New(c.clock.Now().UTC())
+	if err := c.persistRowLocked(ctx, volumeInfoTableName, pb.VolumeInfoKey(volumeID), updated, true); err != nil {
+		return nil, c.writeError("persisting volume deletion", err)
+	}
+	return &pb.MetaDeleteVolumeResponse{}, nil
+}
+
+// RegisterVolumeController registers a live volume controller and its volume capacity.
+func (c *Controller) RegisterVolumeController(ctx context.Context, request *pb.RegisterVolumeControllerRequest) (*pb.RegisterVolumeControllerResponse, error) {
+	if err := c.checkLeadership(); err != nil {
+		return nil, err
+	}
+	if request.GetControllerId() == "" || request.GetEndpoint() == "" {
+		return nil, status.Error(codes.InvalidArgument, "controller_id and endpoint are required")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkLeadership(); err != nil {
+		return nil, err
+	}
+	c.controllers[request.GetControllerId()] = VolumeControllerInfo{
+		ControllerID: request.GetControllerId(),
+		Endpoint:     request.GetEndpoint(),
+		NodeID:       request.GetNodeId(),
+		MaxVolumes:   max(int(request.GetMaxVolumes()), 1),
+	}
+	return &pb.RegisterVolumeControllerResponse{}, nil
+}
+
+// ResolveVolume returns the volume info and its active controller assignment, assigning or
+// starting a controller and picking a replication buddy if needed.
+func (c *Controller) ResolveVolume(ctx context.Context, request *pb.ResolveVolumeRequest) (*pb.ResolveVolumeResponse, error) {
+	if err := c.checkLeadership(); err != nil {
+		return nil, err
+	}
+	volumeID := request.GetVolumeId()
+	if volumeID == "" {
+		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
+	}
+
+	c.mu.Lock()
+	if err := c.checkLeadership(); err != nil {
+		c.mu.Unlock()
+		return nil, err
+	}
+	volumeInfo, existing, live, err := c.lookupResolvableLocked(volumeID)
+	if err != nil || live {
+		c.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		return &pb.ResolveVolumeResponse{Volume: proto.CloneOf(volumeInfo), Assignment: proto.CloneOf(existing)}, nil
+	}
+
+	chosen, found := c.selectAvailableControllerLocked()
+	if !found {
+		starter := c.starter
+		c.mu.Unlock()
+		if starter == nil {
+			return nil, status.Error(codes.ResourceExhausted, "no available volume controller and no controller starter configured")
+		}
+		started, startErr := starter.StartController(ctx, volumeID)
+		if startErr != nil {
+			return nil, status.Errorf(codes.Internal, "start volume controller: %v", startErr)
+		}
+		if started.ControllerID == "" || started.Endpoint == "" {
+			return nil, status.Error(codes.Internal, "started volume controller missing controller_id or endpoint")
+		}
+		started.MaxVolumes = max(started.MaxVolumes, 1)
+
+		c.mu.Lock()
+		if err := c.checkLeadership(); err != nil {
+			c.mu.Unlock()
+			return nil, err
+		}
+		c.controllers[started.ControllerID] = started
+		chosen = started
+		volumeInfo, existing, live, err = c.lookupResolvableLocked(volumeID)
+		if err != nil || live {
+			c.mu.Unlock()
+			if err != nil {
+				return nil, err
+			}
+			return &pb.ResolveVolumeResponse{Volume: proto.CloneOf(volumeInfo), Assignment: proto.CloneOf(existing)}, nil
+		}
+	}
+	defer c.mu.Unlock()
+
+	assignment := &pb.VolumeAssignment{
+		VolumeId:           volumeID,
+		ControllerId:       chosen.ControllerID,
+		ControllerEndpoint: chosen.Endpoint,
+		ReplicationBuddies: c.selectReplicationBuddiesLocked(chosen),
+		AssignedAt:         timestamppb.New(c.clock.Now().UTC()),
+	}
+	if err := c.persistRowLocked(ctx, volumeAssignmentTableName, pb.VolumeAssignmentKey(volumeID), assignment, existing != nil); err != nil {
+		return nil, c.writeError("persisting volume assignment", err)
+	}
+	return &pb.ResolveVolumeResponse{Volume: proto.CloneOf(volumeInfo), Assignment: proto.CloneOf(assignment)}, nil
+}
+
+// AcquireLease acquires a named volume lease, bumping and persisting generation on initial acquire,
+// re-acquire after release, or takeover after expiry. Re-acquire by the active holder extends TTL
+// in memory without bumping generation.
+func (c *Controller) AcquireLease(ctx context.Context, request *pb.AcquireLeaseRequest) (*pb.AcquireLeaseResponse, error) {
+	if err := c.checkLeadership(); err != nil {
+		return nil, err
+	}
+	if err := validateLeaseIdentity(request.GetVolumeId(), request.GetName(), request.GetHolderNodeId(), request.GetHolderMountId()); err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkLeadership(); err != nil {
+		return nil, err
+	}
+
+	key := leaseKey{volumeID: request.GetVolumeId(), name: request.GetName()}
+	existing := getRow[*pb.VolumeLease](c.store, volumeLeaseTableName, pb.VolumeLeaseKey(key.volumeID, key.name))
+	now := c.clock.Now()
+	expiry := c.leaseExpiries[key]
+	if existing != nil && !existing.GetReleased() && now.Before(expiry) {
+		if existing.GetHolderNodeId() == request.GetHolderNodeId() && existing.GetHolderMountId() == request.GetHolderMountId() {
+			newExpiry := now.Add(c.leaseTTL)
+			c.leaseExpiries[key] = newExpiry
+			return &pb.AcquireLeaseResponse{Lease: cloneLeaseWithExpiry(existing, newExpiry)}, nil
+		}
+		return nil, status.Errorf(codes.Aborted, "lease %q on volume %q is held by node %q (mount %q) until %s",
+			key.name, key.volumeID, existing.GetHolderNodeId(), existing.GetHolderMountId(), expiry.UTC().Format(time.RFC3339))
+	}
+
+	lease := &pb.VolumeLease{
+		VolumeId:      key.volumeID,
+		Name:          key.name,
+		HolderNodeId:  request.GetHolderNodeId(),
+		HolderMountId: request.GetHolderMountId(),
+		Generation:    existing.GetGeneration() + 1,
+		AcquiredAt:    timestamppb.New(now.UTC()),
+		Released:      false,
+	}
+	if err := c.persistRowLocked(ctx, volumeLeaseTableName, pb.VolumeLeaseKey(key.volumeID, key.name), lease, existing != nil); err != nil {
+		return nil, c.writeError("persisting volume lease", err)
+	}
+	newExpiry := now.Add(c.leaseTTL)
+	c.leaseExpiries[key] = newExpiry
+	return &pb.AcquireLeaseResponse{Lease: cloneLeaseWithExpiry(lease, newExpiry)}, nil
+}
+
+// RenewLease extends an active lease in memory only when held by the caller at the matching generation.
+func (c *Controller) RenewLease(ctx context.Context, request *pb.RenewLeaseRequest) (*pb.RenewLeaseResponse, error) {
+	if err := c.checkLeadership(); err != nil {
+		return nil, err
+	}
+	if err := validateLeaseIdentity(request.GetVolumeId(), request.GetName(), request.GetHolderNodeId(), request.GetHolderMountId()); err != nil {
+		return nil, err
+	}
+	if request.GetGeneration() == 0 {
+		return nil, status.Error(codes.InvalidArgument, "generation is required")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkLeadership(); err != nil {
+		return nil, err
+	}
+
+	key := leaseKey{volumeID: request.GetVolumeId(), name: request.GetName()}
+	existing := getRow[*pb.VolumeLease](c.store, volumeLeaseTableName, pb.VolumeLeaseKey(key.volumeID, key.name))
+	now := c.clock.Now()
+	if existing == nil || existing.GetReleased() || !now.Before(c.leaseExpiries[key]) {
+		return nil, status.Errorf(codes.FailedPrecondition, "lease %q on volume %q is not active", key.name, key.volumeID)
+	}
+	if existing.GetHolderNodeId() != request.GetHolderNodeId() || existing.GetHolderMountId() != request.GetHolderMountId() || existing.GetGeneration() != request.GetGeneration() {
+		return nil, status.Errorf(codes.FailedPrecondition, "lease %q on volume %q is held by node %q (mount %q) at generation %d",
+			key.name, key.volumeID, existing.GetHolderNodeId(), existing.GetHolderMountId(), existing.GetGeneration())
+	}
+	newExpiry := now.Add(c.leaseTTL)
+	c.leaseExpiries[key] = newExpiry
+	return &pb.RenewLeaseResponse{Lease: cloneLeaseWithExpiry(existing, newExpiry)}, nil
+}
+
+// ReleaseLease durably marks a lease as released while preserving its generation.
+func (c *Controller) ReleaseLease(ctx context.Context, request *pb.ReleaseLeaseRequest) (*pb.ReleaseLeaseResponse, error) {
+	if err := c.checkLeadership(); err != nil {
+		return nil, err
+	}
+	if err := validateLeaseIdentity(request.GetVolumeId(), request.GetName(), request.GetHolderNodeId(), request.GetHolderMountId()); err != nil {
+		return nil, err
+	}
+	if request.GetGeneration() == 0 {
+		return nil, status.Error(codes.InvalidArgument, "generation is required")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkLeadership(); err != nil {
+		return nil, err
+	}
+
+	key := leaseKey{volumeID: request.GetVolumeId(), name: request.GetName()}
+	existing := getRow[*pb.VolumeLease](c.store, volumeLeaseTableName, pb.VolumeLeaseKey(key.volumeID, key.name))
+	if existing == nil || existing.GetHolderNodeId() != request.GetHolderNodeId() || existing.GetHolderMountId() != request.GetHolderMountId() || existing.GetGeneration() != request.GetGeneration() {
+		return nil, status.Errorf(codes.FailedPrecondition, "lease %q on volume %q does not match holder or generation", key.name, key.volumeID)
+	}
+	if existing.GetReleased() {
+		return &pb.ReleaseLeaseResponse{}, nil
+	}
+	updated := proto.CloneOf(existing)
+	updated.Released = true
+	updated.LeaseExpiry = nil
+	if err := c.persistRowLocked(ctx, volumeLeaseTableName, pb.VolumeLeaseKey(key.volumeID, key.name), updated, true); err != nil {
+		return nil, c.writeError("persisting lease release", err)
+	}
+	delete(c.leaseExpiries, key)
+	return &pb.ReleaseLeaseResponse{}, nil
+}
+
+// GetLease returns the currently active lease, or an empty response if no live lease exists.
+func (c *Controller) GetLease(ctx context.Context, request *pb.GetLeaseRequest) (*pb.GetLeaseResponse, error) {
+	if err := c.checkLeadership(); err != nil {
+		return nil, err
+	}
+	if request.GetVolumeId() == "" || request.GetName() == "" {
+		return nil, status.Error(codes.InvalidArgument, "volume_id and name are required")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkLeadership(); err != nil {
+		return nil, err
+	}
+
+	key := leaseKey{volumeID: request.GetVolumeId(), name: request.GetName()}
+	existing := getRow[*pb.VolumeLease](c.store, volumeLeaseTableName, pb.VolumeLeaseKey(key.volumeID, key.name))
+	expiry := c.leaseExpiries[key]
+	if existing == nil || existing.GetReleased() || !c.clock.Now().Before(expiry) {
+		return &pb.GetLeaseResponse{}, nil
+	}
+	return &pb.GetLeaseResponse{Lease: cloneLeaseWithExpiry(existing, expiry)}, nil
+}
+
+func (c *Controller) persistRowLocked(ctx context.Context, tableName string, key sds.Key, row proto.Message, exists bool) error {
+	op, writeFunc := sds.OpCreate, c.writer.Create
+	if exists {
+		op, writeFunc = sds.OpUpdate, c.writer.Update
+	}
+	sequence, err := writeFunc(ctx, row)
+	if err != nil {
+		return err
+	}
+	return c.store.Apply(sds.Change{Seq: sequence, TypeName: tableName, Op: op, Key: key, Row: proto.CloneOf(row)})
+}
+
+func getRow[T proto.Message](store *memtable.MemStore, tableName string, key sds.Key) T {
+	var zero T
+	if table := store.Table(tableName); table != nil {
+		if row, ok := table.Get(key); ok {
+			return row.(T)
+		}
+	}
+	return zero
+}
+
+func (c *Controller) lookupResolvableLocked(volumeID string) (*pb.VolumeInfo, *pb.VolumeAssignment, bool, error) {
+	volumeInfo := getRow[*pb.VolumeInfo](c.store, volumeInfoTableName, pb.VolumeInfoKey(volumeID))
+	if volumeInfo == nil || volumeInfo.GetDeletedAt() != nil {
+		return nil, nil, false, status.Errorf(codes.NotFound, "volume %q not found", volumeID)
+	}
+	existing := getRow[*pb.VolumeAssignment](c.store, volumeAssignmentTableName, pb.VolumeAssignmentKey(volumeID))
+	_, live := c.controllers[existing.GetControllerId()]
+	return volumeInfo, existing, existing != nil && live, nil
+}
+
+func (c *Controller) selectAvailableControllerLocked() (VolumeControllerInfo, bool) {
+	assignedCounts := make(map[string]int, len(c.controllers))
+	if table := c.store.Table(volumeAssignmentTableName); table != nil {
+		for _, row := range table.Rows() {
+			assignment := row.(*pb.VolumeAssignment)
+			if volumeInfo := getRow[*pb.VolumeInfo](c.store, volumeInfoTableName, pb.VolumeInfoKey(assignment.GetVolumeId())); volumeInfo != nil && volumeInfo.GetDeletedAt() == nil {
+				assignedCounts[assignment.GetControllerId()]++
+			}
+		}
+	}
+	var best VolumeControllerInfo
+	bestLoad := 0
+	found := false
+	for _, id := range slices.Sorted(maps.Keys(c.controllers)) {
+		candidate := c.controllers[id]
+		load := assignedCounts[id]
+		if load < candidate.MaxVolumes && (!found || load < bestLoad) {
+			best, bestLoad, found = candidate, load, true
+		}
+	}
+	return best, found
+}
+
+func (c *Controller) selectReplicationBuddiesLocked(primary VolumeControllerInfo) []string {
+	var fallback string
+	for _, id := range slices.Sorted(maps.Keys(c.controllers)) {
+		if id == primary.ControllerID {
+			continue
+		}
+		candidate := c.controllers[id]
+		if primary.NodeID != "" && candidate.NodeID != "" && candidate.NodeID != primary.NodeID {
+			return []string{candidate.Endpoint}
+		}
+		if fallback == "" {
+			fallback = candidate.Endpoint
+		}
+	}
+	if fallback != "" {
+		return []string{fallback}
+	}
+	return nil
+}
+
+func validateLeaseIdentity(volumeID string, name string, holderNodeID string, holderMountID string) error {
+	if volumeID == "" || name == "" || holderNodeID == "" || holderMountID == "" {
+		return status.Error(codes.InvalidArgument, "volume_id, name, holder_node_id, and holder_mount_id are required")
+	}
+	return nil
+}
+
+func cloneLeaseWithExpiry(lease *pb.VolumeLease, expiry time.Time) *pb.VolumeLease {
+	cloned := proto.CloneOf(lease)
+	cloned.LeaseExpiry = timestamppb.New(expiry.UTC())
+	return cloned
+}

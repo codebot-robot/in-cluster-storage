@@ -1,0 +1,693 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package meta
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	walpb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
+	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
+	"github.com/google/uuid"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+)
+
+type fakeStarter struct {
+	mu      sync.Mutex
+	started []string
+	queue   []VolumeControllerInfo
+}
+
+func (s *fakeStarter) StartController(ctx context.Context, volumeID string) (VolumeControllerInfo, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.started = append(s.started, volumeID)
+	if len(s.queue) == 0 {
+		return VolumeControllerInfo{}, fmt.Errorf("no controller queued for volume %q", volumeID)
+	}
+	info := s.queue[0]
+	s.queue = s.queue[1:]
+	return info, nil
+}
+
+func (s *fakeStarter) callCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.started)
+}
+
+type partitionableWalClient struct {
+	walpb.WalBufferClient
+	mu      sync.Mutex
+	cut     bool
+	cancels []context.CancelFunc
+}
+
+func (c *partitionableWalClient) Append(ctx context.Context, opts ...grpc.CallOption) (walpb.WalBuffer_AppendClient, error) {
+	c.mu.Lock()
+	if c.cut {
+		c.mu.Unlock()
+		return nil, status.Error(codes.Unavailable, "network partitioned")
+	}
+	streamCtx, cancel := context.WithCancel(ctx)
+	c.cancels = append(c.cancels, cancel)
+	c.mu.Unlock()
+	return c.WalBufferClient.Append(streamCtx, opts...)
+}
+
+func (c *partitionableWalClient) Cut() {
+	c.mu.Lock()
+	c.cut = true
+	cancels := c.cancels
+	c.cancels = nil
+	c.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+}
+
+func (c *partitionableWalClient) Restore() {
+	c.mu.Lock()
+	c.cut = false
+	c.mu.Unlock()
+}
+
+func openMetaControllerWithClient(
+	ctx context.Context,
+	t *testing.T,
+	serverTest *streamservertest.BufferTest,
+	grpcClient walpb.WalBufferClient,
+	clock Clock,
+	starter ControllerStarter,
+	leaseTTL time.Duration,
+) (*Controller, func()) {
+	t.Helper()
+	stream, err := walclient.Open(
+		ctx,
+		t.TempDir(),
+		MetaStreamID,
+		serverTest.Target,
+		walclient.WithGRPCClient(grpcClient),
+		walclient.WithDialOptions(serverTest.DialOpts...),
+		walclient.WithoutFsync(),
+		walclient.WithClientID(uuid.NewString()),
+	)
+	if err != nil {
+		t.Fatalf("walclient.Open: %v", err)
+	}
+	controller, err := New(ctx, Config{
+		Stream:            stream,
+		LeaseTTL:          leaseTTL,
+		Clock:             clock,
+		ControllerStarter: starter,
+	})
+	if err != nil {
+		_ = stream.Close()
+		t.Fatalf("meta.New: %v", err)
+	}
+	return controller, func() {
+		if err := stream.Close(); err != nil {
+			t.Errorf("stream.Close: %v", err)
+		}
+	}
+}
+
+func openMetaController(
+	ctx context.Context,
+	t *testing.T,
+	serverTest *streamservertest.BufferTest,
+	clock Clock,
+	starter ControllerStarter,
+	leaseTTL time.Duration,
+) (*Controller, func()) {
+	t.Helper()
+	return openMetaControllerWithClient(ctx, t, serverTest, serverTest.Client, clock, starter, leaseTTL)
+}
+
+func assertStatusCode(t *testing.T, err error, expected codes.Code) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("expected gRPC status %s, got nil", expected)
+	}
+	if actual := status.Code(err); actual != expected {
+		t.Fatalf("expected gRPC status %s, got %s (%v)", expected, actual, err)
+	}
+}
+
+func TestVolumeCataloguePersistsAcrossRestart(t *testing.T) {
+	ctx := t.Context()
+	serverTest, _ := streamservertest.Start(ctx, t)
+	clock := streamservertest.NewFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+
+	controller, closeFirst := openMetaController(ctx, t, serverTest, clock, nil, 0)
+
+	explicitStreamID := uuid.NewString()
+	createdA, err := controller.CreateVolume(ctx, &pb.CreateVolumeRequest{
+		VolumeId:           "vol-a",
+		BlobDurability:     pb.BlobDurability_BLOB_DURABILITY_LOCAL,
+		MetadataDurability: pb.MetadataDurability_OPERATION,
+		WalDurability:      pb.WalDurability_WITNESS,
+		ConsistencyMode:    pb.ConsistencyMode_CLOSE_TO_OPEN,
+		Retention:          proto.Int32(7),
+	})
+	if err != nil {
+		t.Fatalf("CreateVolume(vol-a): %v", err)
+	}
+	if _, err := uuid.Parse(createdA.GetVolume().GetStreamId()); err != nil {
+		t.Fatalf("expected valid generated stream_id UUID, got %q: %v", createdA.GetVolume().GetStreamId(), err)
+	}
+	if createdA.GetVolume().GetDegraded() != nil {
+		t.Fatalf("expected nil Degraded on created VolumeInfo, got %+v", createdA.GetVolume().GetDegraded())
+	}
+
+	_, err = controller.CreateVolume(ctx, &pb.CreateVolumeRequest{VolumeId: "vol-a"})
+	assertStatusCode(t, err, codes.AlreadyExists)
+
+	createdB, err := controller.CreateVolume(ctx, &pb.CreateVolumeRequest{
+		VolumeId: "vol-b",
+		StreamId: explicitStreamID,
+	})
+	if err != nil {
+		t.Fatalf("CreateVolume(vol-b): %v", err)
+	}
+	if createdB.GetVolume().GetStreamId() != explicitStreamID {
+		t.Fatalf("expected stream_id %q, got %q", explicitStreamID, createdB.GetVolume().GetStreamId())
+	}
+
+	clock.Advance(time.Minute)
+	if _, err := controller.DeleteVolume(ctx, &pb.MetaDeleteVolumeRequest{VolumeId: "vol-b"}); err != nil {
+		t.Fatalf("DeleteVolume(vol-b): %v", err)
+	}
+
+	_, err = controller.GetVolume(ctx, &pb.GetVolumeRequest{VolumeId: "vol-b"})
+	assertStatusCode(t, err, codes.NotFound)
+
+	deletedB, err := controller.GetVolume(ctx, &pb.GetVolumeRequest{VolumeId: "vol-b", IncludeDeleted: true})
+	if err != nil || deletedB.GetVolume().GetDeletedAt() == nil {
+		t.Fatalf("expected deleted vol-b with IncludeDeleted=true, got %v, err=%v", deletedB, err)
+	}
+
+	_, err = controller.CreateVolume(ctx, &pb.CreateVolumeRequest{VolumeId: "vol-b"})
+	assertStatusCode(t, err, codes.FailedPrecondition)
+
+	listed, err := controller.ListVolumes(ctx, &pb.MetaListVolumesRequest{})
+	if err != nil {
+		t.Fatalf("ListVolumes: %v", err)
+	}
+	if len(listed.GetVolumes()) != 1 || listed.GetVolumes()[0].GetVolumeId() != "vol-a" {
+		t.Fatalf("expected only [vol-a], got %v", listed.GetVolumes())
+	}
+
+	// Restart meta controller with a fresh local directory.
+	closeFirst()
+	restarted, closeSecond := openMetaController(ctx, t, serverTest, clock, nil, 0)
+	defer closeSecond()
+
+	gotA, err := restarted.GetVolume(ctx, &pb.GetVolumeRequest{VolumeId: "vol-a"})
+	if err != nil {
+		t.Fatalf("restarted GetVolume(vol-a): %v", err)
+	}
+	if gotA.GetVolume().GetStreamId() != createdA.GetVolume().GetStreamId() ||
+		gotA.GetVolume().GetBlobDurability() != pb.BlobDurability_BLOB_DURABILITY_LOCAL ||
+		gotA.GetVolume().GetMetadataDurability() != pb.MetadataDurability_OPERATION ||
+		gotA.GetVolume().GetWalDurability() != pb.WalDurability_WITNESS ||
+		gotA.GetVolume().GetConsistencyMode() != pb.ConsistencyMode_CLOSE_TO_OPEN ||
+		gotA.GetVolume().GetRetention() != 7 ||
+		gotA.GetVolume().GetDegraded() != nil {
+		t.Fatalf("restarted vol-a mismatch: %+v", gotA.GetVolume())
+	}
+
+	_, err = restarted.GetVolume(ctx, &pb.GetVolumeRequest{VolumeId: "vol-b"})
+	assertStatusCode(t, err, codes.NotFound)
+
+	listedAll, err := restarted.ListVolumes(ctx, &pb.MetaListVolumesRequest{IncludeDeleted: true})
+	if err != nil {
+		t.Fatalf("restarted ListVolumes(IncludeDeleted): %v", err)
+	}
+	if len(listedAll.GetVolumes()) != 2 {
+		t.Fatalf("expected 2 total volumes after restart, got %d", len(listedAll.GetVolumes()))
+	}
+
+	if _, err := restarted.CreateVolume(ctx, &pb.CreateVolumeRequest{VolumeId: "vol-c"}); err != nil {
+		t.Fatalf("CreateVolume(vol-c) after restart: %v", err)
+	}
+}
+
+func TestPlacementAndBuddyPersistsAcrossRestart(t *testing.T) {
+	ctx := t.Context()
+	serverTest, _ := streamservertest.Start(ctx, t)
+	clock := streamservertest.NewFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+
+	starter := &fakeStarter{
+		queue: []VolumeControllerInfo{
+			{ControllerID: "controller-a", Endpoint: "10.0.0.1:50051", NodeID: "node-a", MaxVolumes: 2},
+			{ControllerID: "controller-c", Endpoint: "10.0.0.3:50051", NodeID: "node-c", MaxVolumes: 2},
+		},
+	}
+	controller, closeFirst := openMetaController(ctx, t, serverTest, clock, starter, 0)
+
+	for _, volumeID := range []string{"vol-1", "vol-2", "vol-3", "vol-4"} {
+		if _, err := controller.CreateVolume(ctx, &pb.CreateVolumeRequest{VolumeId: volumeID}); err != nil {
+			t.Fatalf("CreateVolume(%s): %v", volumeID, err)
+		}
+	}
+
+	// Register one live controller on node-b with capacity 1.
+	if _, err := controller.RegisterVolumeController(ctx, &pb.RegisterVolumeControllerRequest{
+		ControllerId: "controller-b",
+		Endpoint:     "10.0.0.2:50051",
+		NodeId:       "node-b",
+		MaxVolumes:   1,
+	}); err != nil {
+		t.Fatalf("RegisterVolumeController(controller-b): %v", err)
+	}
+
+	// vol-1 lands on registered controller-b (now at 1/1 capacity).
+	resolved1, err := controller.ResolveVolume(ctx, &pb.ResolveVolumeRequest{VolumeId: "vol-1"})
+	if err != nil {
+		t.Fatalf("ResolveVolume(vol-1): %v", err)
+	}
+	if resolved1.GetAssignment().GetControllerId() != "controller-b" {
+		t.Fatalf("expected vol-1 on controller-b, got %q", resolved1.GetAssignment().GetControllerId())
+	}
+
+	// vol-2 triggers ControllerStarter to start controller-a on node-a (capacity 2) and picks controller-b as buddy.
+	resolved2, err := controller.ResolveVolume(ctx, &pb.ResolveVolumeRequest{VolumeId: "vol-2"})
+	if err != nil {
+		t.Fatalf("ResolveVolume(vol-2): %v", err)
+	}
+	if resolved2.GetAssignment().GetControllerId() != "controller-a" ||
+		resolved2.GetAssignment().GetControllerEndpoint() != "10.0.0.1:50051" ||
+		!slices.Equal(resolved2.GetAssignment().GetReplicationBuddies(), []string{"10.0.0.2:50051"}) {
+		t.Fatalf("unexpected vol-2 assignment: %+v", resolved2.GetAssignment())
+	}
+	if starter.callCount() != 1 {
+		t.Fatalf("expected 1 StartController call, got %d", starter.callCount())
+	}
+
+	// vol-3 shares controller-a (2/2 capacity) without starting another controller.
+	resolved3, err := controller.ResolveVolume(ctx, &pb.ResolveVolumeRequest{VolumeId: "vol-3"})
+	if err != nil {
+		t.Fatalf("ResolveVolume(vol-3): %v", err)
+	}
+	if resolved3.GetAssignment().GetControllerId() != "controller-a" ||
+		!slices.Equal(resolved3.GetAssignment().GetReplicationBuddies(), []string{"10.0.0.2:50051"}) {
+		t.Fatalf("unexpected vol-3 assignment: %+v", resolved3.GetAssignment())
+	}
+	if starter.callCount() != 1 {
+		t.Fatalf("expected StartController not to be called for vol-3, got %d calls", starter.callCount())
+	}
+
+	// Restart meta controller and re-register the two live controllers.
+	closeFirst()
+	restarted, closeSecond := openMetaController(ctx, t, serverTest, clock, starter, 0)
+
+	for _, registration := range []*pb.RegisterVolumeControllerRequest{
+		{ControllerId: "controller-a", Endpoint: "10.0.0.1:50051", NodeId: "node-a", MaxVolumes: 2},
+		{ControllerId: "controller-b", Endpoint: "10.0.0.2:50051", NodeId: "node-b", MaxVolumes: 1},
+	} {
+		if _, err := restarted.RegisterVolumeController(ctx, registration); err != nil {
+			t.Fatalf("RegisterVolumeController(%s): %v", registration.GetControllerId(), err)
+		}
+	}
+
+	// Existing assignment and replication buddy survive restart.
+	resolved2After, err := restarted.ResolveVolume(ctx, &pb.ResolveVolumeRequest{VolumeId: "vol-2"})
+	if err != nil {
+		t.Fatalf("restarted ResolveVolume(vol-2): %v", err)
+	}
+	if resolved2After.GetAssignment().GetControllerId() != "controller-a" ||
+		!slices.Equal(resolved2After.GetAssignment().GetReplicationBuddies(), []string{"10.0.0.2:50051"}) {
+		t.Fatalf("restarted vol-2 assignment mismatch: %+v", resolved2After.GetAssignment())
+	}
+	if starter.callCount() != 1 {
+		t.Fatalf("expected no StartController call for existing assignment, got %d", starter.callCount())
+	}
+
+	// controller-a (2/2) and controller-b (1/1) are full from replayed assignments, so vol-4 starts controller-c.
+	resolved4, err := restarted.ResolveVolume(ctx, &pb.ResolveVolumeRequest{VolumeId: "vol-4"})
+	if err != nil {
+		t.Fatalf("restarted ResolveVolume(vol-4): %v", err)
+	}
+	if resolved4.GetAssignment().GetControllerId() != "controller-c" || len(resolved4.GetAssignment().GetReplicationBuddies()) != 1 {
+		t.Fatalf("unexpected vol-4 assignment: %+v", resolved4.GetAssignment())
+	}
+	if starter.callCount() != 2 {
+		t.Fatalf("expected 2 StartController calls, got %d", starter.callCount())
+	}
+
+	// Restart again without re-registering controller-b: vol-1 must be reassigned to a live controller with capacity (controller-c).
+	closeSecond()
+	restartedThird, closeThird := openMetaController(ctx, t, serverTest, clock, starter, 0)
+	defer closeThird()
+	if _, err := restartedThird.RegisterVolumeController(ctx, &pb.RegisterVolumeControllerRequest{
+		ControllerId: "controller-c",
+		Endpoint:     "10.0.0.3:50051",
+		NodeId:       "node-c",
+		MaxVolumes:   2,
+	}); err != nil {
+		t.Fatalf("RegisterVolumeController(controller-c): %v", err)
+	}
+	reassigned1, err := restartedThird.ResolveVolume(ctx, &pb.ResolveVolumeRequest{VolumeId: "vol-1"})
+	if err != nil {
+		t.Fatalf("ResolveVolume(vol-1) after controller-b absent: %v", err)
+	}
+	if reassigned1.GetAssignment().GetControllerId() != "controller-c" {
+		t.Fatalf("expected vol-1 reassigned to controller-c, got %q", reassigned1.GetAssignment().GetControllerId())
+	}
+}
+
+func TestLeasesMonotonicGenerationAcrossRestart(t *testing.T) {
+	ctx := t.Context()
+	serverTest, _ := streamservertest.Start(ctx, t)
+	clock := streamservertest.NewFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+	leaseTTL := 30 * time.Second
+
+	controller, closeFirst := openMetaController(ctx, t, serverTest, clock, nil, leaseTTL)
+
+	// Initial acquire -> generation 1.
+	acquired1, err := controller.AcquireLease(ctx, &pb.AcquireLeaseRequest{
+		VolumeId:      "vol-1",
+		Name:          "exclusive",
+		HolderNodeId:  "node-1",
+		HolderMountId: "mount-1",
+	})
+	if err != nil {
+		t.Fatalf("AcquireLease(1): %v", err)
+	}
+	if acquired1.GetLease().GetGeneration() != 1 {
+		t.Fatalf("expected generation 1, got %d", acquired1.GetLease().GetGeneration())
+	}
+	if !acquired1.GetLease().GetLeaseExpiry().AsTime().Equal(clock.Now().Add(leaseTTL)) {
+		t.Fatalf("unexpected initial lease_expiry: %v", acquired1.GetLease().GetLeaseExpiry().AsTime())
+	}
+
+	// Idempotent re-acquire by same holder extends TTL without bumping generation.
+	clock.Advance(10 * time.Second)
+	reacquired, err := controller.AcquireLease(ctx, &pb.AcquireLeaseRequest{
+		VolumeId:      "vol-1",
+		Name:          "exclusive",
+		HolderNodeId:  "node-1",
+		HolderMountId: "mount-1",
+	})
+	if err != nil {
+		t.Fatalf("idempotent AcquireLease: %v", err)
+	}
+	if reacquired.GetLease().GetGeneration() != 1 {
+		t.Fatalf("expected generation 1 on idempotent re-acquire, got %d", reacquired.GetLease().GetGeneration())
+	}
+	if !reacquired.GetLease().GetLeaseExpiry().AsTime().Equal(clock.Now().Add(leaseTTL)) {
+		t.Fatalf("expected extended lease_expiry %v, got %v", clock.Now().Add(leaseTTL), reacquired.GetLease().GetLeaseExpiry().AsTime())
+	}
+
+	// Competing holder is rejected while lease is active.
+	_, err = controller.AcquireLease(ctx, &pb.AcquireLeaseRequest{
+		VolumeId:      "vol-1",
+		Name:          "exclusive",
+		HolderNodeId:  "node-2",
+		HolderMountId: "mount-2",
+	})
+	assertStatusCode(t, err, codes.Aborted)
+
+	// Renew with matching holder and generation succeeds; wrong holder or generation fails.
+	clock.Advance(10 * time.Second)
+	renewed, err := controller.RenewLease(ctx, &pb.RenewLeaseRequest{
+		VolumeId:      "vol-1",
+		Name:          "exclusive",
+		HolderNodeId:  "node-1",
+		HolderMountId: "mount-1",
+		Generation:    1,
+	})
+	if err != nil || renewed.GetLease().GetGeneration() != 1 {
+		t.Fatalf("RenewLease(gen=1): %v, err=%v", renewed, err)
+	}
+	_, err = controller.RenewLease(ctx, &pb.RenewLeaseRequest{
+		VolumeId:      "vol-1",
+		Name:          "exclusive",
+		HolderNodeId:  "node-2",
+		HolderMountId: "mount-2",
+		Generation:    1,
+	})
+	assertStatusCode(t, err, codes.FailedPrecondition)
+	_, err = controller.RenewLease(ctx, &pb.RenewLeaseRequest{
+		VolumeId:      "vol-1",
+		Name:          "exclusive",
+		HolderNodeId:  "node-1",
+		HolderMountId: "mount-1",
+		Generation:    2,
+	})
+	assertStatusCode(t, err, codes.FailedPrecondition)
+
+	// Restart meta controller: active lease gets one fresh TTL window from startup,
+	// and persisted row never stores lease_expiry.
+	closeFirst()
+	clock.Advance(5 * time.Second)
+	restarted, closeSecond := openMetaController(ctx, t, serverTest, clock, nil, leaseTTL)
+
+	storedLease := getRow[*pb.VolumeLease](restarted.store, volumeLeaseTableName, pb.VolumeLeaseKey("vol-1", "exclusive"))
+	if storedLease == nil || storedLease.GetLeaseExpiry() != nil {
+		t.Fatalf("expected persisted lease with nil lease_expiry, got %+v", storedLease)
+	}
+	gotLease, err := restarted.GetLease(ctx, &pb.GetLeaseRequest{VolumeId: "vol-1", Name: "exclusive"})
+	if err != nil || gotLease.GetLease().GetGeneration() != 1 || !gotLease.GetLease().GetLeaseExpiry().AsTime().Equal(clock.Now().Add(leaseTTL)) {
+		t.Fatalf("unexpected GetLease after restart: %+v, err=%v", gotLease, err)
+	}
+
+	// Competing holder is still blocked during the startup TTL window.
+	clock.Advance(20 * time.Second)
+	_, err = restarted.AcquireLease(ctx, &pb.AcquireLeaseRequest{
+		VolumeId:      "vol-1",
+		Name:          "exclusive",
+		HolderNodeId:  "node-2",
+		HolderMountId: "mount-2",
+	})
+	assertStatusCode(t, err, codes.Aborted)
+
+	// Expire the lease: RenewLease must NOT silently re-establish, and node-2 can take over at generation 2.
+	clock.Advance(11 * time.Second)
+	_, err = restarted.RenewLease(ctx, &pb.RenewLeaseRequest{
+		VolumeId:      "vol-1",
+		Name:          "exclusive",
+		HolderNodeId:  "node-1",
+		HolderMountId: "mount-1",
+		Generation:    1,
+	})
+	assertStatusCode(t, err, codes.FailedPrecondition)
+
+	takeover, err := restarted.AcquireLease(ctx, &pb.AcquireLeaseRequest{
+		VolumeId:      "vol-1",
+		Name:          "exclusive",
+		HolderNodeId:  "node-2",
+		HolderMountId: "mount-2",
+	})
+	if err != nil {
+		t.Fatalf("takeover AcquireLease: %v", err)
+	}
+	if takeover.GetLease().GetGeneration() != 2 {
+		t.Fatalf("expected generation 2 on takeover, got %d", takeover.GetLease().GetGeneration())
+	}
+
+	// Stale holder cannot renew or release after takeover.
+	_, err = restarted.ReleaseLease(ctx, &pb.ReleaseLeaseRequest{
+		VolumeId:      "vol-1",
+		Name:          "exclusive",
+		HolderNodeId:  "node-1",
+		HolderMountId: "mount-1",
+		Generation:    1,
+	})
+	assertStatusCode(t, err, codes.FailedPrecondition)
+
+	// Current holder releases durably; subsequent RenewLease must fail.
+	if _, err := restarted.ReleaseLease(ctx, &pb.ReleaseLeaseRequest{
+		VolumeId:      "vol-1",
+		Name:          "exclusive",
+		HolderNodeId:  "node-2",
+		HolderMountId: "mount-2",
+		Generation:    2,
+	}); err != nil {
+		t.Fatalf("ReleaseLease(gen=2): %v", err)
+	}
+	_, err = restarted.RenewLease(ctx, &pb.RenewLeaseRequest{
+		VolumeId:      "vol-1",
+		Name:          "exclusive",
+		HolderNodeId:  "node-2",
+		HolderMountId: "mount-2",
+		Generation:    2,
+	})
+	assertStatusCode(t, err, codes.FailedPrecondition)
+
+	// Restart again: released lease stays inactive and next acquire bumps to generation 3.
+	closeSecond()
+	restartedAgain, closeThird := openMetaController(ctx, t, serverTest, clock, nil, leaseTTL)
+	defer closeThird()
+
+	emptyLease, err := restartedAgain.GetLease(ctx, &pb.GetLeaseRequest{VolumeId: "vol-1", Name: "exclusive"})
+	if err != nil || emptyLease.GetLease() != nil {
+		t.Fatalf("expected no active lease after release+restart, got %+v, err=%v", emptyLease, err)
+	}
+	acquired3, err := restartedAgain.AcquireLease(ctx, &pb.AcquireLeaseRequest{
+		VolumeId:      "vol-1",
+		Name:          "exclusive",
+		HolderNodeId:  "node-3",
+		HolderMountId: "mount-3",
+	})
+	if err != nil {
+		t.Fatalf("AcquireLease(3) after release+restart: %v", err)
+	}
+	if acquired3.GetLease().GetGeneration() != 3 {
+		t.Fatalf("expected monotonic generation 3 after release+restart, got %d", acquired3.GetLease().GetGeneration())
+	}
+}
+
+func TestLostLeadershipRejectsStaleCalls(t *testing.T) {
+	ctx := t.Context()
+	const writerLockGrace = 5 * time.Second
+	clock := streamservertest.NewFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+	serverTest, _ := streamservertest.Start(ctx, t,
+		streamservertest.WithWriterLockGrace(writerLockGrace),
+		streamservertest.WithClock(clock),
+	)
+
+	clientA := &partitionableWalClient{WalBufferClient: serverTest.Client}
+	controllerA, closeA := openMetaControllerWithClient(ctx, t, serverTest, clientA, clock, nil, 0)
+	defer closeA()
+
+	if controllerA.LostLeadership() {
+		t.Fatalf("expected controllerA to hold leadership initially")
+	}
+	if _, err := controllerA.CreateVolume(ctx, &pb.CreateVolumeRequest{VolumeId: "vol-1"}); err != nil {
+		t.Fatalf("controllerA CreateVolume(vol-1): %v", err)
+	}
+	if _, err := controllerA.RegisterVolumeController(ctx, &pb.RegisterVolumeControllerRequest{
+		ControllerId: "controller-1",
+		Endpoint:     "10.0.0.1:50051",
+		NodeId:       "node-1",
+		MaxVolumes:   2,
+	}); err != nil {
+		t.Fatalf("controllerA RegisterVolumeController: %v", err)
+	}
+	if _, err := controllerA.ResolveVolume(ctx, &pb.ResolveVolumeRequest{VolumeId: "vol-1"}); err != nil {
+		t.Fatalf("controllerA ResolveVolume: %v", err)
+	}
+	if _, err := controllerA.AcquireLease(ctx, &pb.AcquireLeaseRequest{
+		VolumeId:      "vol-1",
+		Name:          "exclusive",
+		HolderNodeId:  "node-1",
+		HolderMountId: "mount-1",
+	}); err != nil {
+		t.Fatalf("controllerA AcquireLease: %v", err)
+	}
+
+	// Partition controllerA so a second meta controller takes over the meta stream after grace expiry.
+	clientA.Cut()
+	var streamB walclient.Stream
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		clock.Advance(writerLockGrace)
+		candidateStream, err := walclient.Open(
+			ctx,
+			t.TempDir(),
+			MetaStreamID,
+			serverTest.Target,
+			walclient.WithGRPCClient(serverTest.Client),
+			walclient.WithDialOptions(serverTest.DialOpts...),
+			walclient.WithoutFsync(),
+			walclient.WithClientID("meta-controller-b"),
+		)
+		if err == nil {
+			streamB = candidateStream
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if streamB == nil {
+		t.Fatalf("expected second meta controller to take over the meta stream")
+	}
+	defer func() {
+		if err := streamB.Close(); err != nil {
+			t.Errorf("streamB.Close: %v", err)
+		}
+	}()
+
+	controllerB, err := New(ctx, Config{Stream: streamB, Clock: clock})
+	if err != nil {
+		t.Fatalf("meta.New(controllerB): %v", err)
+	}
+	if _, err := controllerB.CreateVolume(ctx, &pb.CreateVolumeRequest{VolumeId: "vol-2"}); err != nil {
+		t.Fatalf("controllerB CreateVolume(vol-2): %v", err)
+	}
+
+	// Restore controllerA's connection so it learns it lost leadership.
+	clientA.Restore()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		if controllerA.LostLeadership() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !controllerA.LostLeadership() {
+		t.Fatalf("expected controllerA.LostLeadership() to report true after controllerB takeover")
+	}
+
+	// Every read and mutation on superseded controllerA must fail with Unavailable.
+	_, err = controllerA.GetVolume(ctx, &pb.GetVolumeRequest{VolumeId: "vol-1"})
+	assertStatusCode(t, err, codes.Unavailable)
+	_, err = controllerA.ListVolumes(ctx, &pb.MetaListVolumesRequest{})
+	assertStatusCode(t, err, codes.Unavailable)
+	_, err = controllerA.CreateVolume(ctx, &pb.CreateVolumeRequest{VolumeId: "vol-3"})
+	assertStatusCode(t, err, codes.Unavailable)
+	_, err = controllerA.DeleteVolume(ctx, &pb.MetaDeleteVolumeRequest{VolumeId: "vol-1"})
+	assertStatusCode(t, err, codes.Unavailable)
+	_, err = controllerA.RegisterVolumeController(ctx, &pb.RegisterVolumeControllerRequest{
+		ControllerId: "controller-2",
+		Endpoint:     "10.0.0.2:50051",
+	})
+	assertStatusCode(t, err, codes.Unavailable)
+	_, err = controllerA.ResolveVolume(ctx, &pb.ResolveVolumeRequest{VolumeId: "vol-1"})
+	assertStatusCode(t, err, codes.Unavailable)
+	_, err = controllerA.GetLease(ctx, &pb.GetLeaseRequest{VolumeId: "vol-1", Name: "exclusive"})
+	assertStatusCode(t, err, codes.Unavailable)
+	_, err = controllerA.AcquireLease(ctx, &pb.AcquireLeaseRequest{
+		VolumeId:      "vol-1",
+		Name:          "exclusive",
+		HolderNodeId:  "node-1",
+		HolderMountId: "mount-1",
+	})
+	assertStatusCode(t, err, codes.Unavailable)
+	_, err = controllerA.RenewLease(ctx, &pb.RenewLeaseRequest{
+		VolumeId:      "vol-1",
+		Name:          "exclusive",
+		HolderNodeId:  "node-1",
+		HolderMountId: "mount-1",
+		Generation:    1,
+	})
+	assertStatusCode(t, err, codes.Unavailable)
+	_, err = controllerA.ReleaseLease(ctx, &pb.ReleaseLeaseRequest{
+		VolumeId:      "vol-1",
+		Name:          "exclusive",
+		HolderNodeId:  "node-1",
+		HolderMountId: "mount-1",
+		Generation:    1,
+	})
+	assertStatusCode(t, err, codes.Unavailable)
+}
