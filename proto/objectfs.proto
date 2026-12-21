@@ -773,6 +773,13 @@ message GetExclusiveHoldResponse {
   ExclusiveHold hold = 1;
 }
 
+message LeaseLost {
+  string volume_id = 1;
+  string presented_lease_id = 2;
+  string current_lease_id = 3;
+  string holder_node_id = 4;
+}
+
 message Inode {
   option (sds.v1.primary_key) = { fields: [1] };
 
