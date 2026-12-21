@@ -22,6 +22,8 @@ import (
 	"encoding/pem"
 	"flag"
 	"fmt"
+	"math"
+	"math/bits"
 	"net"
 	"os"
 	"os/signal"
@@ -62,7 +64,10 @@ const (
 	grpcGracefulStopTimeout = 2 * time.Second
 	// shutdownRetryInterval is the delay between drain retry attempts on SIGTERM.
 	shutdownRetryInterval = 1 * time.Second
-	spanStartup           = "objectfs.controller.startup"
+	// defaultDiskMarginBytes is the free-space headroom required on the staging
+	// filesystem on top of the local staging and pack cache caps.
+	defaultDiskMarginBytes = 1 * 1024 * 1024 * 1024
+	spanStartup            = "objectfs.controller.startup"
 )
 
 // Options holds configuration for the ObjectFS controller.
@@ -209,6 +214,12 @@ func (o *Options) Validate() error {
 	if o.ShutdownTimeout <= 0 {
 		return fmt.Errorf("invalid configuration: --shutdown-timeout must be positive, got %v", o.ShutdownTimeout)
 	}
+	if o.MaxLocalStagingBytes < 0 {
+		return fmt.Errorf("invalid configuration: --max-local-staging-bytes must be non-negative, got %d", o.MaxLocalStagingBytes)
+	}
+	if o.LocalPackCacheTargetBytes < 0 {
+		return fmt.Errorf("invalid configuration: --local-pack-cache-target-bytes must be non-negative, got %d", o.LocalPackCacheTargetBytes)
+	}
 	if o.CompactInterval < 0 {
 		return fmt.Errorf("invalid configuration: --compact-interval must be non-negative, got %v", o.CompactInterval)
 	}
@@ -305,9 +316,55 @@ type startedController struct {
 	tableCache  *pebble.Cache
 }
 
+func checkStagingDiskSpace(directory string, localPackCacheTargetBytes int64, maxLocalStagingBytes int64, marginBytes int64) error {
+	if directory == "" {
+		return fmt.Errorf("staging directory is not specified")
+	}
+	if localPackCacheTargetBytes < 0 {
+		return fmt.Errorf("local pack cache target bytes must be non-negative, got %d", localPackCacheTargetBytes)
+	}
+	if maxLocalStagingBytes < 0 {
+		return fmt.Errorf("max local staging bytes must be non-negative, got %d", maxLocalStagingBytes)
+	}
+	if marginBytes < 0 {
+		return fmt.Errorf("disk margin bytes must be non-negative, got %d", marginBytes)
+	}
+	if err := os.MkdirAll(directory, 0755); err != nil {
+		return fmt.Errorf("failed to create staging directory %s: %w", directory, err)
+	}
+	var statfs syscall.Statfs_t
+	if err := syscall.Statfs(directory, &statfs); err != nil {
+		return fmt.Errorf("failed to statfs staging directory %s: %w", directory, err)
+	}
+	var availableBytes uint64
+	if statfs.Bsize > 0 {
+		high, product := bits.Mul64(uint64(statfs.Bavail), uint64(statfs.Bsize))
+		if high != 0 {
+			availableBytes = math.MaxUint64
+		} else {
+			availableBytes = product
+		}
+	}
+	sum, carry1 := bits.Add64(uint64(localPackCacheTargetBytes), uint64(maxLocalStagingBytes), 0)
+	requiredBytes, carry2 := bits.Add64(sum, uint64(marginBytes), 0)
+	if carry1 != 0 || carry2 != 0 {
+		return fmt.Errorf("insufficient disk space on %s: required bytes overflow (cache %d, staging %d, margin %d), available %d bytes; lower --max-local-staging-bytes or --local-pack-cache-target-bytes",
+			directory, localPackCacheTargetBytes, maxLocalStagingBytes, marginBytes, availableBytes)
+	}
+	if availableBytes < requiredBytes {
+		return fmt.Errorf("insufficient disk space on %s: required %d bytes (cache %d, staging %d, margin %d), available %d bytes; lower --max-local-staging-bytes or --local-pack-cache-target-bytes",
+			directory, requiredBytes, localPackCacheTargetBytes, maxLocalStagingBytes, marginBytes, availableBytes)
+	}
+	return nil
+}
+
 func startup(ctx context.Context, options Options) (started *startedController, err error) {
 	startupCtx, span := scoped.StartStartupSpan(ctx, spanStartup)
 	defer scoped.EndSpan(span, &err)
+
+	if err := checkStagingDiskSpace(options.MetadataDir, options.LocalPackCacheTargetBytes, options.MaxLocalStagingBytes, defaultDiskMarginBytes); err != nil {
+		return nil, fmt.Errorf("staging disk space check failed: %w", err)
+	}
 
 	// Controller registration uses explicit options: WithDisableWAL(true)
 	// (stream is the source of truth, position and rows move in one batch),
