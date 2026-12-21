@@ -19,11 +19,15 @@ package controller
 import (
 	"bytes"
 	"context"
+	"io"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -252,5 +256,65 @@ func TestGarbageCollectVolume_SoftDeletedVolume(t *testing.T) {
 	}
 	if remaining := listVolumePackKeysForTest(t, ctx, backend, volumeID); len(remaining) != 0 {
 		t.Fatalf("expected 0 remaining packs, got %v", remaining)
+	}
+}
+
+type onSnapshotReadBackend struct {
+	ObjectStorageBackend
+	once   sync.Once
+	onRead func()
+}
+
+func (b *onSnapshotReadBackend) GetObject(ctx context.Context, bucket, key string, offset, length int64, writer io.Writer) (blob.ObjectVersion, error) {
+	if strings.Contains(key, "/snapshots/") && !strings.HasSuffix(key, ".json") && b.onRead != nil {
+		b.once.Do(b.onRead)
+	}
+	return b.ObjectStorageBackend.GetObject(ctx, bucket, key, offset, length, writer)
+}
+
+func TestGarbageCollectVolume_CutoffAnchoredBeforeScan(t *testing.T) {
+	ctx := t.Context()
+	memoryBackend := NewMemoryBackend()
+	clock := &testClock{now: time.Date(2026, 12, 21, 16, 0, 0, 0, time.UTC), step: time.Second}
+	hookedBackend := &onSnapshotReadBackend{ObjectStorageBackend: memoryBackend}
+	server := NewTestServer(t, hookedBackend, WithServerClock(clock), WithServerCompactInterval(0))
+
+	const volumeID = "vol-gc-cutoff"
+	volume, err := server.getOrCreateVolume(ctx, volumeID)
+	if err != nil {
+		t.Fatalf("getOrCreateVolume(%s) failed: %v", volumeID, err)
+	}
+	_ = writeAndSyncFileForGCTest(t, ctx, server, volume, volumeID, "/base.bin", bytes.Repeat([]byte("B"), 64*1024))
+	if _, err := server.CreateSnapshot(ctx, &pb.CreateSnapshotRequest{VolumeId: volumeID, Name: "snap-1"}); err != nil {
+		t.Fatalf("CreateSnapshot failed: %v", err)
+	}
+
+	// Simulate a slow snapshot scan: while downloading the snapshot (after live metadata
+	// was already scanned), a new file is written and sealed, and the clock advances past
+	// the 5-minute grace period before GarbageCollectPacks runs.
+	var concurrentData []byte
+	var concurrentInode uint64
+	hookedBackend.onRead = func() {
+		concurrentData = bytes.Repeat([]byte("C"), 64*1024)
+		concurrentInode = writeAndSyncFileForGCTest(t, ctx, server, volume, volumeID, "/concurrent.bin", concurrentData)
+		clock.mu.Lock()
+		clock.now = clock.now.Add(10 * time.Minute)
+		clock.mu.Unlock()
+	}
+
+	response, err := server.GarbageCollectVolume(ctx, &pb.GarbageCollectVolumeRequest{
+		VolumeId:           volumeID,
+		Apply:              true,
+		GracePeriodSeconds: proto.Int64(300),
+	})
+	if err != nil {
+		t.Fatalf("GarbageCollectVolume failed: %v", err)
+	}
+	if len(response.GetDeletedPackKeys()) != 0 {
+		t.Fatalf("concurrent live pack was deleted: %v", response.GetDeletedPackKeys())
+	}
+	readResponse, err := server.ReadFile(ctx, &pb.ReadFileRequest{VolumeId: volumeID, Inode: concurrentInode, Size: int64(len(concurrentData))})
+	if err != nil || readResponse.GetError() != 0 || !bytes.Equal(readResponse.GetData(), concurrentData) {
+		t.Fatalf("concurrent file unreadable after GC: err=%v errno=%d", err, readResponse.GetError())
 	}
 }

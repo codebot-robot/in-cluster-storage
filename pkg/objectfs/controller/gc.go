@@ -69,7 +69,7 @@ type blobRowScanner interface {
 
 // GarbageCollectVolume identifies and optionally deletes unreferenced packs under
 // packs/<volume_id>/. When apply is false (the default), no pack objects are deleted.
-func (s *Server) GarbageCollectVolume(ctx context.Context, request *pb.GarbageCollectVolumeRequest) (response *pb.GarbageCollectVolumeResponse, err error) {
+func (s *Server) GarbageCollectVolume(ctx context.Context, request *pb.GarbageCollectVolumeRequest) (*pb.GarbageCollectVolumeResponse, error) {
 	volumeID := request.GetVolumeId()
 	if !isValidVolumeID(volumeID) {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid volume ID %q (must match [A-Za-z0-9._-] and not be '.' or '..')", volumeID)
@@ -84,78 +84,66 @@ func (s *Server) GarbageCollectVolume(ctx context.Context, request *pb.GarbageCo
 		attribute.Bool(attributeGarbageCollectApply, request.GetApply()),
 		attribute.Int64(attributeGarbageCollectGracePeriodSeconds, int64(gracePeriod/time.Second)),
 	)
-	defer scoped.EndSpan(span, &err)
+	response, liveBlobCount, err := s.garbageCollectVolume(ctx, volumeID, request.GetApply(), gracePeriod)
+	if response != nil {
+		span.SetAttributes(
+			attribute.Int64(attributeGarbageCollectLiveBlobs, int64(liveBlobCount)),
+			attribute.Int64(attributeGarbageCollectPacksScanned, response.GetPacksScanned()),
+			attribute.Int64(attributeGarbageCollectPacksSkippedGrace, response.GetPacksSkippedGrace()),
+			attribute.Int64(attributeGarbageCollectPacksRetained, response.GetPacksRetained()),
+			attribute.Int64(attributeGarbageCollectCandidatePacks, int64(len(response.GetCandidatePackKeys()))),
+			attribute.Int64(attributeGarbageCollectDeletedPacks, int64(len(response.GetDeletedPackKeys()))),
+			attribute.Int64(attributeGarbageCollectReclaimableBytes, response.GetReclaimableBytes()),
+			attribute.Int64(attributeGarbageCollectDeletedBytes, response.GetDeletedBytes()),
+		)
+	}
+	scoped.EndSpan(span, &err)
+	return response, err
+}
 
+func (s *Server) garbageCollectVolume(ctx context.Context, volumeID string, apply bool, gracePeriod time.Duration) (*pb.GarbageCollectVolumeResponse, int, error) {
 	metaController, err := s.getMetaController(ctx)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	volumeResponse, err := metaController.GetVolume(ctx, &pb.GetVolumeRequest{
 		VolumeId:       volumeID,
 		IncludeDeleted: true,
 	})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	volumeInfo := volumeResponse.GetVolume()
 	streamID, err := parseVolumeStreamID(volumeID, volumeInfo)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "invalid stream ID for volume %s: %v", volumeID, err)
+		return nil, 0, status.Errorf(codes.Internal, "invalid stream ID for volume %s: %v", volumeID, err)
 	}
 
-	liveBlobs := make(map[[32]byte]struct{})
-	if deletedAt := volumeInfo.GetDeletedAt(); deletedAt != nil {
-		if s.now().Sub(deletedAt.AsTime()) < gracePeriod {
-			return nil, status.Errorf(codes.FailedPrecondition, "deleted volume %s is still within grace period", volumeID)
-		}
-		if err := s.collectRetainedSnapshotBlobs(ctx, volumeID, streamID, liveBlobs); err != nil {
-			return nil, garbageCollectError(volumeID, err)
-		}
-	} else {
-		volume, release, borrowErr := s.borrowVolume(ctx, volumeID)
-		if borrowErr != nil {
-			return nil, volInitError(borrowErr)
-		}
-		defer release()
-
-		// Scan live metadata first, then retained snapshots, so a concurrent
-		// snapshot creation followed by unlink cannot slip between the two passes.
-		if err := volume.collectLiveBlobs(ctx, liveBlobs); err != nil {
-			return nil, garbageCollectError(volumeID, err)
-		}
-		if err := s.collectRetainedSnapshotBlobs(ctx, volumeID, volume.StreamID(), liveBlobs); err != nil {
-			return nil, garbageCollectError(volumeID, err)
-		}
+	// Capture the grace-period reference timestamp before scanning metadata so any
+	// pack sealed during live or snapshot scanning is always spared.
+	scanStart := s.now()
+	liveBlobs, err := s.collectVolumeLiveBlobs(ctx, volumeID, volumeInfo, streamID, gracePeriod, scanStart)
+	if err != nil {
+		return nil, 0, err
 	}
 
 	result, err := s.blobStore.GarbageCollectPacks(ctx, blob.GarbageCollectPacksOptions{
 		VolumeID:    volumeID,
 		LiveBlobs:   liveBlobs,
 		GracePeriod: gracePeriod,
-		DryRun:      !request.GetApply(),
+		Now:         scanStart,
+		DryRun:      !apply,
 	})
 	if err != nil {
-		return nil, garbageCollectError(volumeID, err)
+		return nil, len(liveBlobs), garbageCollectError(volumeID, err)
 	}
 
-	span.SetAttributes(
-		attribute.Int64(attributeGarbageCollectLiveBlobs, int64(len(liveBlobs))),
-		attribute.Int64(attributeGarbageCollectPacksScanned, result.PacksScanned),
-		attribute.Int64(attributeGarbageCollectPacksSkippedGrace, result.PacksSkippedGrace),
-		attribute.Int64(attributeGarbageCollectPacksRetained, result.PacksRetained),
-		attribute.Int64(attributeGarbageCollectCandidatePacks, int64(len(result.CandidatePackKeys))),
-		attribute.Int64(attributeGarbageCollectDeletedPacks, int64(len(result.DeletedPackKeys))),
-		attribute.Int64(attributeGarbageCollectReclaimableBytes, result.ReclaimableBytes),
-		attribute.Int64(attributeGarbageCollectDeletedBytes, result.DeletedBytes),
-	)
 	scoped.Log(ctx).Info("completed volume pack garbage collection",
 		"volume", volumeID,
-		"apply", request.GetApply(),
+		"apply", apply,
 		"gracePeriod", gracePeriod,
 		"liveBlobs", len(liveBlobs),
 		"packsScanned", result.PacksScanned,
-		"packsSkippedGrace", result.PacksSkippedGrace,
-		"packsRetained", result.PacksRetained,
 		"candidatePacks", len(result.CandidatePackKeys),
 		"deletedPacks", len(result.DeletedPackKeys),
 		"reclaimableBytes", result.ReclaimableBytes,
@@ -163,7 +151,7 @@ func (s *Server) GarbageCollectVolume(ctx context.Context, request *pb.GarbageCo
 	)
 
 	return &pb.GarbageCollectVolumeResponse{
-		Applied:           request.GetApply(),
+		Applied:           apply,
 		PacksScanned:      result.PacksScanned,
 		PacksSkippedGrace: result.PacksSkippedGrace,
 		PacksRetained:     result.PacksRetained,
@@ -171,7 +159,50 @@ func (s *Server) GarbageCollectVolume(ctx context.Context, request *pb.GarbageCo
 		DeletedPackKeys:   result.DeletedPackKeys,
 		ReclaimableBytes:  result.ReclaimableBytes,
 		DeletedBytes:      result.DeletedBytes,
-	}, nil
+	}, len(liveBlobs), nil
+}
+
+func (s *Server) collectVolumeLiveBlobs(ctx context.Context, volumeID string, volumeInfo *pb.VolumeInfo, streamID uuid.UUID, gracePeriod time.Duration, scanStart time.Time) (map[[32]byte]struct{}, error) {
+	liveBlobs := make(map[[32]byte]struct{})
+	if deletedAt := volumeInfo.GetDeletedAt(); deletedAt != nil {
+		if scanStart.Sub(deletedAt.AsTime()) < gracePeriod {
+			return nil, status.Errorf(codes.FailedPrecondition, "deleted volume %s is still within grace period", volumeID)
+		}
+		snapshots, err := s.listRetainedSnapshots(ctx, volumeID, streamID)
+		if err != nil {
+			return nil, garbageCollectError(volumeID, err)
+		}
+		if err := s.scanRetainedSnapshots(ctx, streamID, snapshots, liveBlobs); err != nil {
+			return nil, garbageCollectError(volumeID, err)
+		}
+		return liveBlobs, nil
+	}
+
+	volume, release, err := s.borrowVolume(ctx, volumeID)
+	if err != nil {
+		return nil, volInitError(err)
+	}
+	defer release()
+
+	liveStreamID := volume.StreamID()
+	snapshots, err := func() (map[string]string, error) {
+		// Serialize live metadata scanning and snapshot listing against snapshot
+		// create/restore/delete, then release snapshotMu before downloading snapshots.
+		volume.snapshotMu.Lock()
+		defer volume.snapshotMu.Unlock()
+
+		if err := volume.collectLiveBlobs(ctx, liveBlobs); err != nil {
+			return nil, err
+		}
+		return s.listRetainedSnapshots(ctx, volumeID, liveStreamID)
+	}()
+	if err != nil {
+		return nil, garbageCollectError(volumeID, err)
+	}
+	if err := s.scanRetainedSnapshots(ctx, liveStreamID, snapshots, liveBlobs); err != nil {
+		return nil, garbageCollectError(volumeID, err)
+	}
+	return liveBlobs, nil
 }
 
 func resolveGarbageCollectGracePeriod(request *pb.GarbageCollectVolumeRequest) (time.Duration, error) {
@@ -220,17 +251,17 @@ func (v *Volume) collectLiveBlobs(ctx context.Context, liveBlobs map[[32]byte]st
 	return collectBlobsFromScanner(ctx, v.metadataView, registry, liveBlobs)
 }
 
-func (s *Server) collectRetainedSnapshotBlobs(ctx context.Context, volumeID string, streamID uuid.UUID, liveBlobs map[[32]byte]struct{}) error {
+func (s *Server) listRetainedSnapshots(ctx context.Context, volumeID string, streamID uuid.UUID) (map[string]string, error) {
 	snapshots := make(map[string]string)
 
 	streamPrefix := fmt.Sprintf("streams/%s/snapshots/", streamID.String())
 	for object, err := range s.backend.ListObjects(ctx, "", streamPrefix) {
 		if err != nil {
-			return fmt.Errorf("list stream snapshots for volume %s: %w", volumeID, err)
+			return nil, fmt.Errorf("list stream snapshots for volume %s: %w", volumeID, err)
 		}
 		format, _, ok := strings.Cut(strings.TrimPrefix(object.Key, streamPrefix), "/")
 		if !ok || format == "" {
-			return fmt.Errorf("unexpected snapshot object key %q", object.Key)
+			return nil, fmt.Errorf("unexpected snapshot object key %q", object.Key)
 		}
 		snapshots[object.Key] = format
 	}
@@ -238,33 +269,36 @@ func (s *Server) collectRetainedSnapshotBlobs(ctx context.Context, volumeID stri
 	catalogPrefix := fmt.Sprintf("volumes/%s/snapshots/", volumeID)
 	for object, err := range s.backend.ListObjects(ctx, "", catalogPrefix) {
 		if err != nil {
-			return fmt.Errorf("list snapshot catalogue for volume %s: %w", volumeID, err)
+			return nil, fmt.Errorf("list snapshot catalogue for volume %s: %w", volumeID, err)
 		}
 		if !strings.HasSuffix(object.Key, ".json") {
-			return fmt.Errorf("unexpected snapshot catalogue object %q", object.Key)
+			return nil, fmt.Errorf("unexpected snapshot catalogue object %q", object.Key)
 		}
 		var encoded bytes.Buffer
 		if _, err := s.backend.GetObject(ctx, "", object.Key, 0, 0, &encoded); err != nil {
-			return fmt.Errorf("read snapshot catalogue entry %q: %w", object.Key, err)
+			return nil, fmt.Errorf("read snapshot catalogue entry %q: %w", object.Key, err)
 		}
 		pointer := &sdsv1.SnapshotPointer{}
 		if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(encoded.Bytes(), pointer); err != nil {
-			return fmt.Errorf("decode snapshot catalogue entry %q: %w", object.Key, err)
+			return nil, fmt.Errorf("decode snapshot catalogue entry %q: %w", object.Key, err)
 		}
 		location := pointer.GetLocation()
 		if location == "" {
-			return fmt.Errorf("snapshot catalogue entry %q missing location", object.Key)
+			return nil, fmt.Errorf("snapshot catalogue entry %q missing location", object.Key)
 		}
 		format := pointer.GetFormat()
 		if format == "" {
 			format = snapshotFormatFromKey(location)
 		}
 		if format == "" {
-			return fmt.Errorf("snapshot catalogue entry %q missing format", object.Key)
+			return nil, fmt.Errorf("snapshot catalogue entry %q missing format", object.Key)
 		}
 		snapshots[location] = format
 	}
+	return snapshots, nil
+}
 
+func (s *Server) scanRetainedSnapshots(ctx context.Context, streamID uuid.UUID, snapshots map[string]string, liveBlobs map[[32]byte]struct{}) error {
 	for _, location := range slices.Sorted(maps.Keys(snapshots)) {
 		if err := s.scanSnapshotBlobs(ctx, streamID.String(), location, snapshots[location], liveBlobs); err != nil {
 			return err
