@@ -89,6 +89,13 @@ var nodeAllowedMethods = map[string]bool{
 	// Blob access and prefetch (disk cache and blob downloads)
 	"/objectfs.v1alpha1.ObjectFSController/GetBlob":   true,
 	"/objectfs.v1alpha1.ObjectFSController/ListBlobs": true,
+
+	// Volume meta resolution and lease operations
+	"/objectfs.v1alpha1.ObjectFSMeta/ResolveVolume": true,
+	"/objectfs.v1alpha1.ObjectFSMeta/AcquireLease":  true,
+	"/objectfs.v1alpha1.ObjectFSMeta/RenewLease":    true,
+	"/objectfs.v1alpha1.ObjectFSMeta/ReleaseLease":  true,
+	"/objectfs.v1alpha1.ObjectFSMeta/GetLease":      true,
 }
 
 // AuthConfig controls controller authentication and role-based authorization.

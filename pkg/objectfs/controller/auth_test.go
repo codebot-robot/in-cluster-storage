@@ -301,27 +301,41 @@ func TestAuthMethodClassificationDriftGuard(t *testing.T) {
 		pb.ObjectFSController_RepairVolume_FullMethodName:    RoleAdmin,
 		pb.ObjectFSController_DeleteVolume_FullMethodName:    RoleAdmin,
 		pb.ObjectFSController_CompactPacks_FullMethodName:    RoleAdmin,
+
+		// Volume meta resolution and lease operations (node-allowed)
+		pb.ObjectFSMeta_ResolveVolume_FullMethodName: RoleNode,
+		pb.ObjectFSMeta_AcquireLease_FullMethodName:  RoleNode,
+		pb.ObjectFSMeta_RenewLease_FullMethodName:    RoleNode,
+		pb.ObjectFSMeta_ReleaseLease_FullMethodName:  RoleNode,
+		pb.ObjectFSMeta_GetLease_FullMethodName:      RoleNode,
+
+		// Volume meta administrative operations (admin-only)
+		pb.ObjectFSMeta_CreateVolume_FullMethodName:             RoleAdmin,
+		pb.ObjectFSMeta_GetVolume_FullMethodName:                RoleAdmin,
+		pb.ObjectFSMeta_ListVolumes_FullMethodName:              RoleAdmin,
+		pb.ObjectFSMeta_DeleteVolume_FullMethodName:             RoleAdmin,
+		pb.ObjectFSMeta_RegisterVolumeController_FullMethodName: RoleAdmin,
 	}
 
-	service := pb.ObjectFSController_ServiceDesc
 	discovered := make(map[string]bool)
-
-	for _, m := range service.Methods {
-		fullMethod := fmt.Sprintf("/%s/%s", service.ServiceName, m.MethodName)
-		discovered[fullMethod] = true
-	}
-	for _, s := range service.Streams {
-		fullMethod := fmt.Sprintf("/%s/%s", service.ServiceName, s.StreamName)
-		discovered[fullMethod] = true
+	for _, service := range []grpc.ServiceDesc{pb.ObjectFSController_ServiceDesc, pb.ObjectFSMeta_ServiceDesc} {
+		for _, method := range service.Methods {
+			fullMethod := fmt.Sprintf("/%s/%s", service.ServiceName, method.MethodName)
+			discovered[fullMethod] = true
+		}
+		for _, stream := range service.Streams {
+			fullMethod := fmt.Sprintf("/%s/%s", service.ServiceName, stream.StreamName)
+			discovered[fullMethod] = true
+		}
 	}
 
 	cfg := DefaultAuthConfig()
 
-	// 1. Every method and stream in ObjectFSController_ServiceDesc must be in the classification table.
+	// 1. Every method and stream in registered ServiceDescs must be in the classification table.
 	for fullMethod := range discovered {
 		role, ok := expectedClassification[fullMethod]
 		if !ok {
-			t.Errorf("RPC %s is defined in ObjectFSController_ServiceDesc but missing from expectedClassification table; new RPCs must be explicitly classified as RoleNode or RoleAdmin", fullMethod)
+			t.Errorf("RPC %s is defined in ServiceDesc but missing from expectedClassification table; new RPCs must be explicitly classified as RoleNode or RoleAdmin", fullMethod)
 			continue
 		}
 
@@ -351,17 +365,17 @@ func TestAuthMethodClassificationDriftGuard(t *testing.T) {
 		}
 	}
 
-	// 2. No stale entries in expectedClassification table that are not in ObjectFSController_ServiceDesc.
+	// 2. No stale entries in expectedClassification table that are not in registered ServiceDescs.
 	for fullMethod := range expectedClassification {
 		if !discovered[fullMethod] {
-			t.Errorf("expectedClassification table contains %s which is not defined in ObjectFSController_ServiceDesc Methods or Streams", fullMethod)
+			t.Errorf("expectedClassification table contains %s which is not defined in registered ServiceDesc Methods or Streams", fullMethod)
 		}
 	}
 
-	// 3. No stale entries in nodeAllowedMethods that are not in ObjectFSController_ServiceDesc.
+	// 3. No stale entries in nodeAllowedMethods that are not in registered ServiceDescs.
 	for fullMethod := range nodeAllowedMethods {
 		if !discovered[fullMethod] {
-			t.Errorf("nodeAllowedMethods contains %s which is not defined in ObjectFSController_ServiceDesc Methods or Streams", fullMethod)
+			t.Errorf("nodeAllowedMethods contains %s which is not defined in registered ServiceDesc Methods or Streams", fullMethod)
 		}
 	}
 }

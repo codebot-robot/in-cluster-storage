@@ -778,6 +778,9 @@ func TestVolumesDescribeCommand(t *testing.T) {
 	if !strings.Contains(out, "Mount ID:     /var/lib/kubelet/pods/uuid-1/volumes/mount") {
 		t.Errorf("expected mount ID in output, got: %s", out)
 	}
+	if !strings.Contains(out, "Generation:   1") {
+		t.Errorf("expected generation in output, got: %s", out)
+	}
 	if !strings.Contains(out, "Lease Expiry:") {
 		t.Errorf("expected lease expiry in output, got: %s", out)
 	}
