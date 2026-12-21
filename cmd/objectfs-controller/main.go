@@ -22,6 +22,7 @@ import (
 	"encoding/pem"
 	"flag"
 	"fmt"
+	"io/fs"
 	"math"
 	"math/bits"
 	"net"
@@ -316,6 +317,32 @@ type startedController struct {
 	tableCache  *pebble.Cache
 }
 
+func saturatingAddUint64(left uint64, right uint64) uint64 {
+	sum, carry := bits.Add64(left, right, 0)
+	if carry != 0 {
+		return math.MaxUint64
+	}
+	return sum
+}
+
+func directoryRegularFileBytes(directory string) (uint64, error) {
+	var totalBytes uint64
+	err := filepath.WalkDir(directory, func(_ string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil || !entry.Type().IsRegular() {
+			return walkErr
+		}
+		fileInfo, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if fileInfo.Size() > 0 {
+			totalBytes = saturatingAddUint64(totalBytes, uint64(fileInfo.Size()))
+		}
+		return nil
+	})
+	return totalBytes, err
+}
+
 func checkStagingDiskSpace(directory string, localPackCacheTargetBytes int64, maxLocalStagingBytes int64, marginBytes int64) error {
 	if directory == "" {
 		return fmt.Errorf("staging directory is not specified")
@@ -329,6 +356,9 @@ func checkStagingDiskSpace(directory string, localPackCacheTargetBytes int64, ma
 	if marginBytes < 0 {
 		return fmt.Errorf("disk margin bytes must be non-negative, got %d", marginBytes)
 	}
+	if localPackCacheTargetBytes == 0 && maxLocalStagingBytes == 0 {
+		return nil
+	}
 	if err := os.MkdirAll(directory, 0755); err != nil {
 		return fmt.Errorf("failed to create staging directory %s: %w", directory, err)
 	}
@@ -336,24 +366,29 @@ func checkStagingDiskSpace(directory string, localPackCacheTargetBytes int64, ma
 	if err := syscall.Statfs(directory, &statfs); err != nil {
 		return fmt.Errorf("failed to statfs staging directory %s: %w", directory, err)
 	}
-	var availableBytes uint64
+	var freeBytes uint64
 	if statfs.Bsize > 0 {
 		high, product := bits.Mul64(uint64(statfs.Bavail), uint64(statfs.Bsize))
 		if high != 0 {
-			availableBytes = math.MaxUint64
+			freeBytes = math.MaxUint64
 		} else {
-			availableBytes = product
+			freeBytes = product
 		}
 	}
+	existingBytes, err := directoryRegularFileBytes(directory)
+	if err != nil {
+		return fmt.Errorf("failed to measure existing files in staging directory %s: %w", directory, err)
+	}
+	availableBytes := saturatingAddUint64(freeBytes, existingBytes)
 	sum, carry1 := bits.Add64(uint64(localPackCacheTargetBytes), uint64(maxLocalStagingBytes), 0)
 	requiredBytes, carry2 := bits.Add64(sum, uint64(marginBytes), 0)
 	if carry1 != 0 || carry2 != 0 {
-		return fmt.Errorf("insufficient disk space on %s: required bytes overflow (cache %d, staging %d, margin %d), available %d bytes; lower --max-local-staging-bytes or --local-pack-cache-target-bytes",
-			directory, localPackCacheTargetBytes, maxLocalStagingBytes, marginBytes, availableBytes)
+		return fmt.Errorf("insufficient disk space on %s: required bytes overflow (cache %d, staging %d, margin %d), available %d bytes (free %d, existing %d); lower --max-local-staging-bytes or --local-pack-cache-target-bytes",
+			directory, localPackCacheTargetBytes, maxLocalStagingBytes, marginBytes, availableBytes, freeBytes, existingBytes)
 	}
 	if availableBytes < requiredBytes {
-		return fmt.Errorf("insufficient disk space on %s: required %d bytes (cache %d, staging %d, margin %d), available %d bytes; lower --max-local-staging-bytes or --local-pack-cache-target-bytes",
-			directory, requiredBytes, localPackCacheTargetBytes, maxLocalStagingBytes, marginBytes, availableBytes)
+		return fmt.Errorf("insufficient disk space on %s: required %d bytes (cache %d, staging %d, margin %d), available %d bytes (free %d, existing %d); lower --max-local-staging-bytes or --local-pack-cache-target-bytes",
+			directory, requiredBytes, localPackCacheTargetBytes, maxLocalStagingBytes, marginBytes, availableBytes, freeBytes, existingBytes)
 	}
 	return nil
 }

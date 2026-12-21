@@ -21,7 +21,10 @@ import (
 	"flag"
 	"io"
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -397,6 +400,18 @@ func TestCheckLeafExpiry(t *testing.T) {
 
 func TestCheckStagingDiskSpace(t *testing.T) {
 	tempDirectory := t.TempDir()
+	assertRefusal := func(t *testing.T, err error, wants ...string) {
+		t.Helper()
+		if err == nil {
+			t.Fatal("expected startup refusal, got nil")
+		}
+		errorMessage := err.Error()
+		for _, want := range wants {
+			if !strings.Contains(errorMessage, want) {
+				t.Errorf("expected error to mention %q, got: %s", want, errorMessage)
+			}
+		}
+	}
 
 	t.Run("succeeds when disk space is sufficient", func(t *testing.T) {
 		if err := checkStagingDiskSpace(tempDirectory, 1024, 1024, 1024); err != nil {
@@ -404,31 +419,53 @@ func TestCheckStagingDiskSpace(t *testing.T) {
 		}
 	})
 
+	t.Run("skips check when both caps are disabled", func(t *testing.T) {
+		if err := checkStagingDiskSpace(tempDirectory, 0, 0, int64(1)<<60); err != nil {
+			t.Fatalf("expected check to be skipped when both caps are 0, got: %v", err)
+		}
+	})
+
+	t.Run("counts existing regular files toward available space", func(t *testing.T) {
+		existingDirectory := t.TempDir()
+		var statfs syscall.Statfs_t
+		if err := syscall.Statfs(existingDirectory, &statfs); err != nil {
+			t.Fatalf("statfs failed: %v", err)
+		}
+		freeBytes := uint64(statfs.Bavail) * uint64(statfs.Bsize)
+		const halfGiB, oneGiB = 512 * 1024 * 1024, 1024 * 1024 * 1024
+		if freeBytes > math.MaxInt64-oneGiB {
+			t.Skipf("free space %d too large for int64 cap test", freeBytes)
+		}
+		stagingCap := int64(freeBytes) + halfGiB
+		if err := checkStagingDiskSpace(existingDirectory, 0, stagingCap, 0); err == nil {
+			t.Fatal("expected refusal before existing files are present, got nil")
+		}
+
+		packDirectory := filepath.Join(existingDirectory, "volume-1", "staging")
+		packPath := filepath.Join(packDirectory, "pack-1")
+		if err := os.MkdirAll(packDirectory, 0755); err != nil {
+			t.Fatalf("MkdirAll failed: %v", err)
+		}
+		if err := os.WriteFile(packPath, nil, 0644); err != nil {
+			t.Fatalf("WriteFile failed: %v", err)
+		}
+		if err := os.Truncate(packPath, oneGiB); err != nil {
+			t.Fatalf("Truncate failed: %v", err)
+		}
+		if err := checkStagingDiskSpace(existingDirectory, 0, stagingCap, 0); err != nil {
+			t.Fatalf("expected check to pass once existing files are counted, got: %v", err)
+		}
+	})
+
 	t.Run("refuses to start when caps exceed free space", func(t *testing.T) {
 		hugeBytes := int64(1) << 60
 		err := checkStagingDiskSpace(tempDirectory, hugeBytes, hugeBytes, defaultDiskMarginBytes)
-		if err == nil {
-			t.Fatal("expected startup refusal when caps exceed free space, but got nil")
-		}
-		errorMessage := err.Error()
-		for _, want := range []string{"insufficient disk space", "required", "available", "--max-local-staging-bytes", "--local-pack-cache-target-bytes"} {
-			if !strings.Contains(errorMessage, want) {
-				t.Errorf("expected error to mention %q, got: %s", want, errorMessage)
-			}
-		}
+		assertRefusal(t, err, "insufficient disk space", "required", "available", "--max-local-staging-bytes", "--local-pack-cache-target-bytes")
 	})
 
 	t.Run("refuses to start when required bytes overflow", func(t *testing.T) {
 		err := checkStagingDiskSpace(tempDirectory, math.MaxInt64, math.MaxInt64, defaultDiskMarginBytes)
-		if err == nil {
-			t.Fatal("expected startup refusal on required bytes overflow, but got nil")
-		}
-		errorMessage := err.Error()
-		for _, want := range []string{"insufficient disk space", "available", "--max-local-staging-bytes", "--local-pack-cache-target-bytes"} {
-			if !strings.Contains(errorMessage, want) {
-				t.Errorf("expected error to mention %q, got: %s", want, errorMessage)
-			}
-		}
+		assertRefusal(t, err, "insufficient disk space", "available", "--max-local-staging-bytes", "--local-pack-cache-target-bytes")
 	})
 
 	t.Run("startup refuses when caps exceed free space", func(t *testing.T) {
@@ -437,14 +474,6 @@ func TestCheckStagingDiskSpace(t *testing.T) {
 		options.MaxLocalStagingBytes = int64(1) << 60
 		options.LocalPackCacheTargetBytes = int64(1) << 60
 		_, err := startup(t.Context(), *options)
-		if err == nil {
-			t.Fatal("expected startup refusal when caps exceed free space, but got nil")
-		}
-		errorMessage := err.Error()
-		for _, want := range []string{"insufficient disk space", "--max-local-staging-bytes", "--local-pack-cache-target-bytes"} {
-			if !strings.Contains(errorMessage, want) {
-				t.Errorf("expected error to mention %q, got: %s", want, errorMessage)
-			}
-		}
+		assertRefusal(t, err, "insufficient disk space", "--max-local-staging-bytes", "--local-pack-cache-target-bytes")
 	})
 }
