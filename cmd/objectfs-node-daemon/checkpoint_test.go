@@ -107,7 +107,7 @@ func TestCheckpointAppendPrefixAndRest(t *testing.T) {
 		t.Fatalf("expected OpCreateFile for appended.log in checkpoint 1")
 	}
 
-	pos1, err := ReplayOperations(ctx, client, volumeID, ops1)
+	pos1, err := ReplayOperations(ctx, client, volumeID, ops1, "")
 	if err != nil {
 		t.Fatalf("ReplayOperations checkpoint 1 failed: %v", err)
 	}
@@ -194,7 +194,7 @@ func TestCheckpointAppendPrefixAndRest(t *testing.T) {
 		t.Fatalf("expected OpWriteFile at offset 100 for appended data, got ops: %+v", ops2)
 	}
 
-	pos2, err := ReplayOperations(ctx, client, volumeID, ops2)
+	pos2, err := ReplayOperations(ctx, client, volumeID, ops2, "")
 	if err != nil {
 		t.Fatalf("ReplayOperations checkpoint 2 failed: %v", err)
 	}
@@ -301,7 +301,7 @@ func TestStartExclusiveLocalSync_ExplicitTrigger(t *testing.T) {
 		syncWg.Wait()
 	}()
 
-	driver.startExclusiveLocalSync(watchCtx, &syncWg, nil, nil, client, volumeID, volumeDir, "/mnt/test-target", 0)
+	driver.startExclusiveLocalSync(watchCtx, &syncWg, nil, nil, client, volumeID, volumeDir, "/mnt/test-target", 0, "")
 
 	// Write file in upper
 	testData := []byte("content to checkpoint explicitly")
@@ -385,7 +385,7 @@ func TestStartExclusiveLocalSync_IntervalTrigger(t *testing.T) {
 	}()
 
 	// 25ms interval with daemon-lifetime context
-	driver.startExclusiveLocalSync(daemonCtx, &syncWg, nil, nil, client, volumeID, volumeDir, "/mnt/test-target", 25*time.Millisecond)
+	driver.startExclusiveLocalSync(daemonCtx, &syncWg, nil, nil, client, volumeID, volumeDir, "/mnt/test-target", 25*time.Millisecond, "")
 
 	// Write file in upper
 	testData := []byte("interval periodic data")
@@ -841,7 +841,7 @@ func TestReplayOperations_RemoveXAttrENODATA(t *testing.T) {
 			Name: "user.missing",
 		},
 	}
-	pos, err := ReplayOperations(ctx, fakeOK, "test-vol", ops)
+	pos, err := ReplayOperations(ctx, fakeOK, "test-vol", ops, "")
 	if err != nil {
 		t.Fatalf("expected ReplayOperations to treat ENODATA on RemoveXAttr as already removed, got error: %v", err)
 	}
@@ -853,7 +853,7 @@ func TestReplayOperations_RemoveXAttrENODATA(t *testing.T) {
 	fakeFail := &fakeRemoveXAttrClient{
 		errCode: int32(syscall.EPERM),
 	}
-	_, err = ReplayOperations(ctx, fakeFail, "test-vol", ops)
+	_, err = ReplayOperations(ctx, fakeFail, "test-vol", ops, "")
 	if err == nil {
 		t.Fatalf("expected ReplayOperations to fail on non-ENODATA error, got nil")
 	}
@@ -947,7 +947,7 @@ func TestReplayOperations_CreateUnlinkDeletesInode(t *testing.T) {
 
 	if _, err := ReplayOperations(ctx, client, volumeID, []FileOp{
 		{Type: OpCreateFile, Path: "file.txt", Name: "file.txt", Mode: 0644, Data: []byte("hello")},
-	}); err != nil {
+	}, ""); err != nil {
 		t.Fatalf("ReplayOperations create failed: %v", err)
 	}
 
@@ -963,7 +963,7 @@ func TestReplayOperations_CreateUnlinkDeletesInode(t *testing.T) {
 
 	if _, err := ReplayOperations(ctx, client, volumeID, []FileOp{
 		{Type: OpUnlink, Path: "file.txt", Name: "file.txt"},
-	}); err != nil {
+	}, ""); err != nil {
 		t.Fatalf("ReplayOperations unlink failed: %v", err)
 	}
 
@@ -982,4 +982,40 @@ func TestReplayOperations_CreateUnlinkDeletesInode(t *testing.T) {
 		t.Errorf("CreateFile no_handle=%v fh=%d, want no_handle=true fh=0",
 			client.createRequests[0].GetNoHandle(), client.createResponses[0].GetFh())
 	}
+}
+
+func TestReplayOperations_LeaseID(t *testing.T) {
+	ctx := t.Context()
+	client, recorder := newLeaseIDTestClient(t)
+
+	const volumeID = "test-replay-lease-id"
+	const wantLeaseID = "lease-test-uuid-42"
+	if _, err := client.CreateFile(ctx, &pb.CreateFileRequest{VolumeId: volumeID, ParentInode: 1, Name: "to_unlink.txt", Mode: 0644, NoHandle: true}); err != nil {
+		t.Fatalf("seed to_unlink.txt: %v", err)
+	}
+	if _, err := client.Mkdir(ctx, &pb.MkdirRequest{VolumeId: volumeID, ParentInode: 1, Name: "to_rmdir", Mode: 0755}); err != nil {
+		t.Fatalf("seed to_rmdir: %v", err)
+	}
+	recorder.reset()
+
+	operations := []FileOp{
+		{Type: OpMkdir, Path: "dir", Name: "dir", Mode: 0755},
+		{Type: OpCreateFile, Path: "dir/file.txt", Parent: "dir", Name: "file.txt", Mode: 0644, Data: []byte("hello")},
+		{Type: OpWriteFile, Path: "dir/file.txt", Offset: 5, Data: []byte(" world")},
+		{Type: OpTruncateFile, Path: "dir/file.txt", Size: 5},
+		{Type: OpSetAttr, Path: "dir/file.txt", Mode: 0600},
+		{Type: OpSetXAttr, Path: "dir/file.txt", Name: "user.key", Value: []byte("val")},
+		{Type: OpRemoveXAttr, Path: "dir/file.txt", Name: "user.key"},
+		{Type: OpSymlink, Path: "dir/link", Parent: "dir", Name: "link", Target: "file.txt"},
+		{Type: OpUnlink, Path: "to_unlink.txt", Name: "to_unlink.txt"},
+		{Type: OpRmdir, Path: "to_rmdir", Name: "to_rmdir"},
+	}
+	if _, err := ReplayOperations(ctx, client, volumeID, operations, wantLeaseID); err != nil {
+		t.Fatalf("ReplayOperations failed: %v", err)
+	}
+
+	recorder.assertMethods(t, wantLeaseID,
+		"Mkdir", "CreateFile", "WriteFile", "TruncateFile", "SetAttr",
+		"SetXAttr", "RemoveXAttr", "Symlink", "Unlink", "Rmdir", "Fsync",
+	)
 }

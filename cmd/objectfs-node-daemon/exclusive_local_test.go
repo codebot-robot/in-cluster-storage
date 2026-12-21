@@ -295,7 +295,7 @@ func TestReplayOperations(t *testing.T) {
 	}
 
 	// Replay
-	if _, err := ReplayOperations(ctx, client, volumeID, ops); err != nil {
+	if _, err := ReplayOperations(ctx, client, volumeID, ops, ""); err != nil {
 		t.Fatalf("ReplayOperations failed: %v", err)
 	}
 
@@ -1537,7 +1537,7 @@ func TestUnpublishExclusiveLocal_ReplayFailurePreservesHoldUntilRetrySucceeds(t 
 	defer renewCancel()
 
 	// Start background renew ticker
-	driver.startExclusiveLocalSync(syncCtx, &syncWg, renewCtx, &renewWg, client, volumeID, volumeDir, mountID, 0)
+	driver.startExclusiveLocalSync(syncCtx, &syncWg, renewCtx, &renewWg, client, volumeID, volumeDir, mountID, 0, "")
 
 	mountInfo := &activeMount{
 		volumeID:    volumeID,
@@ -1887,6 +1887,7 @@ func TestMountMetadata_SaveLoadAndLegacyFallback(t *testing.T) {
 			VolumeID:           "vol-json",
 			TargetPath:         "/var/lib/kubelet/pods/p1/mount",
 			CheckpointInterval: 15 * time.Second,
+			LeaseID:            "lease-uuid-7",
 		}
 		if err := saveMountMetadata(ctx, volumeDirectory, want); err != nil {
 			t.Fatalf("saveMountMetadata failed: %v", err)
@@ -2088,6 +2089,14 @@ func TestReadoptExclusiveLocalMounts_MountJSONAndLegacy(t *testing.T) {
 			if holdResponse.GetHold() == nil || holdResponse.GetHold().GetNodeId() != driver.nodeID {
 				t.Fatalf("expected active hold for node %q, got %v", driver.nodeID, holdResponse.GetHold())
 			}
+			wantLeaseID := holdResponse.GetHold().GetLeaseId()
+			if wantLeaseID == "" {
+				t.Fatalf("expected non-empty lease_id from controller")
+			}
+			persistedMetadata, found, loadErr := loadMountMetadata(ctx, volumeDirectory)
+			if loadErr != nil || !found || persistedMetadata.LeaseID != wantLeaseID {
+				t.Fatalf("persisted mount metadata = (%+v, %v, %v), want LeaseID=%q", persistedMetadata, found, loadErr, wantLeaseID)
+			}
 
 			// Verify periodic checkpoint loop was restarted with the persisted checkpoint interval.
 			deadline := time.Now().Add(5 * time.Second)
@@ -2126,7 +2135,7 @@ func TestCommitUpper_IncrementalAndLeftoverRecovery(t *testing.T) {
 	}
 
 	// First commit creates nested/ and nested/first.txt and persists checkpoint.json.
-	if _, err := commitUpper(ctx, driver.client, volumeID, volumeDirectory); err != nil {
+	if _, err := commitUpper(ctx, driver.client, volumeID, volumeDirectory, ""); err != nil {
 		t.Fatalf("first commitUpper failed: %v", err)
 	}
 
@@ -2197,4 +2206,175 @@ func TestCommitUpper_IncrementalAndLeftoverRecovery(t *testing.T) {
 			t.Fatalf("ReadFile %s = %q, want %q", wantFile.name, readResponse.GetData(), wantFile.content)
 		}
 	}
+}
+
+type leaseIDRecorder struct {
+	mu              sync.Mutex
+	acquiredLeaseID string
+	seen            map[string][]string
+}
+
+func (r *leaseIDRecorder) reset() {
+	r.mu.Lock()
+	r.seen = make(map[string][]string)
+	r.mu.Unlock()
+}
+
+func (r *leaseIDRecorder) assertMethods(t *testing.T, wantLeaseID string, methods ...string) {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, method := range methods {
+		leaseIDs := r.seen[method]
+		if len(leaseIDs) == 0 {
+			t.Errorf("expected %s RPC to be called", method)
+			continue
+		}
+		for _, leaseID := range leaseIDs {
+			if leaseID != wantLeaseID {
+				t.Errorf("%s sent lease_id=%q, want %q", method, leaseID, wantLeaseID)
+			}
+		}
+	}
+}
+
+func newLeaseIDTestClient(t *testing.T) (pb.ObjectFSControllerClient, *leaseIDRecorder) {
+	t.Helper()
+	server := controllertest.NewTestServer(controller.NewMemoryBackend())
+	t.Cleanup(func() {
+		if err := server.Close(); err != nil {
+			t.Errorf("close server: %v", err)
+		}
+	})
+	listener := bufconn.Listen(1024 * 1024)
+	grpcServer := grpc.NewServer()
+	pb.RegisterObjectFSControllerServer(grpcServer, server)
+	go func() {
+		if err := grpcServer.Serve(listener); err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Logf("grpc server error: %v", err)
+		}
+	}()
+	t.Cleanup(grpcServer.Stop)
+
+	recorder := &leaseIDRecorder{seen: make(map[string][]string)}
+	interceptor := grpc.WithUnaryInterceptor(func(
+		callCtx context.Context, method string, request, reply any,
+		connection *grpc.ClientConn, invoker grpc.UnaryInvoker, options ...grpc.CallOption,
+	) error {
+		if holder, ok := request.(interface{ GetLeaseId() string }); ok {
+			name := method[strings.LastIndex(method, "/")+1:]
+			recorder.mu.Lock()
+			recorder.seen[name] = append(recorder.seen[name], holder.GetLeaseId())
+			recorder.mu.Unlock()
+		}
+		err := invoker(callCtx, method, request, reply, connection, options...)
+		if err == nil {
+			if acquireResponse, ok := reply.(*pb.AcquireExclusiveResponse); ok {
+				recorder.mu.Lock()
+				recorder.acquiredLeaseID = acquireResponse.GetHold().GetLeaseId()
+				recorder.mu.Unlock()
+			}
+		}
+		return err
+	})
+	connection, err := grpc.NewClient("passthrough://bufnet",
+		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return listener.Dial() }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		interceptor,
+	)
+	if err != nil {
+		t.Fatalf("grpc.NewClient failed: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := connection.Close(); err != nil {
+			t.Errorf("close connection: %v", err)
+		}
+	})
+	return pb.NewObjectFSControllerClient(connection), recorder
+}
+
+func TestExclusiveLocal_LeaseID(t *testing.T) {
+	ctx := t.Context()
+	client, recorder := newLeaseIDTestClient(t)
+
+	cacheDirectory := t.TempDir()
+	driver := &objectFSDriver{
+		nodeID:   "node-lease",
+		cacheDir: cacheDirectory,
+		client:   client,
+		mounts:   make(map[string]*activeMount),
+	}
+	t.Cleanup(func() {
+		if err := driver.Close(); err != nil {
+			t.Errorf("driver.Close failed: %v", err)
+		}
+	})
+
+	const volumeID = "vol-lease-id"
+	volumeDirectory := filepath.Join(cacheDirectory, volumeID)
+	targetPath := filepath.Join(t.TempDir(), "target")
+
+	_, publishErr := driver.NodePublishVolume(ctx, newExclusiveLocalPublishRequest(volumeID, targetPath))
+	if publishErr != nil && !strings.Contains(publishErr.Error(), "operation not permitted") && !strings.Contains(publishErr.Error(), "permission denied") {
+		t.Fatalf("NodePublishVolume failed: %v", publishErr)
+	}
+
+	recorder.mu.Lock()
+	firstLeaseID := recorder.acquiredLeaseID
+	recorder.mu.Unlock()
+	if firstLeaseID == "" {
+		t.Fatal("expected controller to issue non-empty lease_id")
+	}
+
+	metadata, found, err := loadMountMetadata(ctx, volumeDirectory)
+	if err != nil || !found || metadata.LeaseID != firstLeaseID {
+		t.Fatalf("mount.json metadata = (%+v, %v, %v), want LeaseID=%q", metadata, found, err, firstLeaseID)
+	}
+
+	wantUnpublishLeaseID := firstLeaseID
+	if publishErr == nil {
+		if err := os.WriteFile(filepath.Join(targetPath, "data.txt"), []byte("hello"), 0644); err != nil {
+			t.Fatalf("WriteFile target failed: %v", err)
+		}
+		if _, err := driver.NodeUnpublishVolume(ctx, &csi.NodeUnpublishVolumeRequest{
+			VolumeId:   volumeID,
+			TargetPath: targetPath,
+		}); err != nil {
+			t.Fatalf("NodeUnpublishVolume failed: %v", err)
+		}
+	} else {
+		recorder.assertMethods(t, firstLeaseID, "ReleaseExclusive")
+		recorder.reset()
+
+		acquireResponse, err := client.AcquireExclusive(ctx, &pb.AcquireExclusiveRequest{
+			VolumeId: volumeID,
+			NodeId:   driver.nodeID,
+			MountId:  targetPath,
+		})
+		if err != nil {
+			t.Fatalf("AcquireExclusive failed: %v", err)
+		}
+		wantUnpublishLeaseID = acquireResponse.GetHold().GetLeaseId()
+		if err := os.Remove(targetPath); err != nil {
+			t.Fatalf("Remove unmounted target failed: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(volumeDirectory, "upper", "data.txt"), []byte("hello"), 0644); err != nil {
+			t.Fatalf("WriteFile upper failed: %v", err)
+		}
+		mountInfo := &activeMount{
+			volumeID:  volumeID,
+			mode:      "exclusive-local",
+			volumeDir: volumeDirectory,
+			mountID:   targetPath,
+			leaseID:   wantUnpublishLeaseID,
+		}
+		if _, err := driver.unpublishExclusiveLocal(ctx, &csi.NodeUnpublishVolumeRequest{
+			VolumeId:   volumeID,
+			TargetPath: targetPath,
+		}, volumeID, volumeDirectory, mountInfo); err != nil {
+			t.Fatalf("unpublishExclusiveLocal failed: %v", err)
+		}
+	}
+
+	recorder.assertMethods(t, wantUnpublishLeaseID, "RenewExclusive", "CreateFile", "Fsync", "ReleaseExclusive")
 }

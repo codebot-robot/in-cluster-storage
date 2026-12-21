@@ -378,7 +378,7 @@ func TestPlacementAndBuddyPersistsAcrossRestart(t *testing.T) {
 	}
 }
 
-func TestLeasesMonotonicGenerationAcrossRestart(t *testing.T) {
+func TestLeasesAcrossRestart(t *testing.T) {
 	ctx := t.Context()
 	serverTest, _ := streamservertest.Start(ctx, t)
 	clock := streamservertest.NewFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
@@ -386,7 +386,7 @@ func TestLeasesMonotonicGenerationAcrossRestart(t *testing.T) {
 
 	controller, closeFirst := openMetaController(ctx, t, serverTest, clock, nil, leaseTTL)
 
-	// Initial acquire -> generation 1.
+	// Initial acquire issues a fresh non-empty lease_id.
 	acquired1, err := controller.AcquireLease(ctx, &pb.AcquireLeaseRequest{
 		VolumeId:      "vol-1",
 		Name:          "exclusive",
@@ -396,14 +396,15 @@ func TestLeasesMonotonicGenerationAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AcquireLease(1): %v", err)
 	}
-	if acquired1.GetLease().GetGeneration() != 1 {
-		t.Fatalf("expected generation 1, got %d", acquired1.GetLease().GetGeneration())
+	leaseID1 := acquired1.GetLease().GetLeaseId()
+	if leaseID1 == "" {
+		t.Fatalf("expected non-empty lease_id on initial acquire")
 	}
 	if !acquired1.GetLease().GetLeaseExpiry().AsTime().Equal(clock.Now().Add(leaseTTL)) {
 		t.Fatalf("unexpected initial lease_expiry: %v", acquired1.GetLease().GetLeaseExpiry().AsTime())
 	}
 
-	// Idempotent re-acquire by same holder extends TTL without bumping generation.
+	// Idempotent re-acquire by same holder extends TTL while preserving lease_id.
 	clock.Advance(10 * time.Second)
 	reacquired, err := controller.AcquireLease(ctx, &pb.AcquireLeaseRequest{
 		VolumeId:      "vol-1",
@@ -414,8 +415,8 @@ func TestLeasesMonotonicGenerationAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("idempotent AcquireLease: %v", err)
 	}
-	if reacquired.GetLease().GetGeneration() != 1 {
-		t.Fatalf("expected generation 1 on idempotent re-acquire, got %d", reacquired.GetLease().GetGeneration())
+	if reacquired.GetLease().GetLeaseId() != leaseID1 {
+		t.Fatalf("expected lease_id %q on idempotent re-acquire, got %q", leaseID1, reacquired.GetLease().GetLeaseId())
 	}
 	if !reacquired.GetLease().GetLeaseExpiry().AsTime().Equal(clock.Now().Add(leaseTTL)) {
 		t.Fatalf("expected extended lease_expiry %v, got %v", clock.Now().Add(leaseTTL), reacquired.GetLease().GetLeaseExpiry().AsTime())
@@ -430,24 +431,31 @@ func TestLeasesMonotonicGenerationAcrossRestart(t *testing.T) {
 	})
 	assertStatusCode(t, err, codes.Aborted)
 
-	// Renew with matching holder and generation succeeds; wrong holder or generation fails.
+	// Renew with matching holder and lease_id succeeds; empty lease_id, wrong holder, or wrong lease_id fails.
 	clock.Advance(10 * time.Second)
 	renewed, err := controller.RenewLease(ctx, &pb.RenewLeaseRequest{
 		VolumeId:      "vol-1",
 		Name:          "exclusive",
 		HolderNodeId:  "node-1",
 		HolderMountId: "mount-1",
-		Generation:    1,
+		LeaseId:       leaseID1,
 	})
-	if err != nil || renewed.GetLease().GetGeneration() != 1 {
-		t.Fatalf("RenewLease(gen=1): %v, err=%v", renewed, err)
+	if err != nil || renewed.GetLease().GetLeaseId() != leaseID1 {
+		t.Fatalf("RenewLease(leaseID1): %v, err=%v", renewed, err)
 	}
+	_, err = controller.RenewLease(ctx, &pb.RenewLeaseRequest{
+		VolumeId:      "vol-1",
+		Name:          "exclusive",
+		HolderNodeId:  "node-1",
+		HolderMountId: "mount-1",
+	})
+	assertStatusCode(t, err, codes.InvalidArgument)
 	_, err = controller.RenewLease(ctx, &pb.RenewLeaseRequest{
 		VolumeId:      "vol-1",
 		Name:          "exclusive",
 		HolderNodeId:  "node-2",
 		HolderMountId: "mount-2",
-		Generation:    1,
+		LeaseId:       leaseID1,
 	})
 	assertStatusCode(t, err, codes.FailedPrecondition)
 	_, err = controller.RenewLease(ctx, &pb.RenewLeaseRequest{
@@ -455,7 +463,7 @@ func TestLeasesMonotonicGenerationAcrossRestart(t *testing.T) {
 		Name:          "exclusive",
 		HolderNodeId:  "node-1",
 		HolderMountId: "mount-1",
-		Generation:    2,
+		LeaseId:       "wrong-lease-id",
 	})
 	assertStatusCode(t, err, codes.FailedPrecondition)
 
@@ -470,7 +478,7 @@ func TestLeasesMonotonicGenerationAcrossRestart(t *testing.T) {
 		t.Fatalf("expected persisted lease with nil lease_expiry, got %+v", storedLease)
 	}
 	gotLease, err := restarted.GetLease(ctx, &pb.GetLeaseRequest{VolumeId: "vol-1", Name: "exclusive"})
-	if err != nil || gotLease.GetLease().GetGeneration() != 1 || !gotLease.GetLease().GetLeaseExpiry().AsTime().Equal(clock.Now().Add(leaseTTL)) {
+	if err != nil || gotLease.GetLease().GetLeaseId() != leaseID1 || !gotLease.GetLease().GetLeaseExpiry().AsTime().Equal(clock.Now().Add(leaseTTL)) {
 		t.Fatalf("unexpected GetLease after restart: %+v, err=%v", gotLease, err)
 	}
 
@@ -485,16 +493,16 @@ func TestLeasesMonotonicGenerationAcrossRestart(t *testing.T) {
 	assertStatusCode(t, err, codes.Aborted)
 
 	// Expire the lease: while nobody else has acquired or released it, the current holder can still
-	// extend at the same generation. Once expired again without renewal, node-2 can take over at generation 2.
+	// extend with the same lease_id. Once expired again without renewal, node-2 takes over with a fresh lease_id.
 	clock.Advance(11 * time.Second)
 	renewedAfterLapse, err := restarted.RenewLease(ctx, &pb.RenewLeaseRequest{
 		VolumeId:      "vol-1",
 		Name:          "exclusive",
 		HolderNodeId:  "node-1",
 		HolderMountId: "mount-1",
-		Generation:    1,
+		LeaseId:       leaseID1,
 	})
-	if err != nil || renewedAfterLapse.GetLease().GetGeneration() != 1 {
+	if err != nil || renewedAfterLapse.GetLease().GetLeaseId() != leaseID1 {
 		t.Fatalf("RenewLease after TTL lapse: %+v, err=%v", renewedAfterLapse, err)
 	}
 
@@ -508,8 +516,9 @@ func TestLeasesMonotonicGenerationAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("takeover AcquireLease: %v", err)
 	}
-	if takeover.GetLease().GetGeneration() != 2 {
-		t.Fatalf("expected generation 2 on takeover, got %d", takeover.GetLease().GetGeneration())
+	leaseID2 := takeover.GetLease().GetLeaseId()
+	if leaseID2 == "" || leaseID2 == leaseID1 {
+		t.Fatalf("expected fresh lease_id distinct from %q on takeover, got %q", leaseID1, leaseID2)
 	}
 
 	// Stale holder cannot renew or release after takeover.
@@ -518,7 +527,7 @@ func TestLeasesMonotonicGenerationAcrossRestart(t *testing.T) {
 		Name:          "exclusive",
 		HolderNodeId:  "node-1",
 		HolderMountId: "mount-1",
-		Generation:    1,
+		LeaseId:       leaseID1,
 	})
 	assertStatusCode(t, err, codes.FailedPrecondition)
 	_, err = restarted.ReleaseLease(ctx, &pb.ReleaseLeaseRequest{
@@ -526,34 +535,40 @@ func TestLeasesMonotonicGenerationAcrossRestart(t *testing.T) {
 		Name:          "exclusive",
 		HolderNodeId:  "node-1",
 		HolderMountId: "mount-1",
-		Generation:    1,
+		LeaseId:       leaseID1,
 	})
 	assertStatusCode(t, err, codes.FailedPrecondition)
 
-	// Current holder releases durably; subsequent RenewLease must fail.
+	// Current holder releases durably by deleting the row; subsequent RenewLease and ReleaseLease fail.
 	if _, err := restarted.ReleaseLease(ctx, &pb.ReleaseLeaseRequest{
 		VolumeId:      "vol-1",
 		Name:          "exclusive",
 		HolderNodeId:  "node-2",
 		HolderMountId: "mount-2",
-		Generation:    2,
+		LeaseId:       leaseID2,
 	}); err != nil {
-		t.Fatalf("ReleaseLease(gen=2): %v", err)
+		t.Fatalf("ReleaseLease(leaseID2): %v", err)
+	}
+	if deletedRow := getRow[*pb.VolumeLease](restarted.store, volumeLeaseTableName, pb.VolumeLeaseKey("vol-1", "exclusive")); deletedRow != nil {
+		t.Fatalf("expected VolumeLease row to be deleted on release, got %+v", deletedRow)
 	}
 	_, err = restarted.RenewLease(ctx, &pb.RenewLeaseRequest{
 		VolumeId:      "vol-1",
 		Name:          "exclusive",
 		HolderNodeId:  "node-2",
 		HolderMountId: "mount-2",
-		Generation:    2,
+		LeaseId:       leaseID2,
 	})
 	assertStatusCode(t, err, codes.FailedPrecondition)
 
-	// Restart again: released lease stays inactive and next acquire bumps to generation 3.
+	// Restart again: deleted lease stays absent and next acquire issues another fresh lease_id.
 	closeSecond()
 	restartedAgain, closeThird := openMetaController(ctx, t, serverTest, clock, nil, leaseTTL)
 	defer closeThird()
 
+	if deletedRow := getRow[*pb.VolumeLease](restartedAgain.store, volumeLeaseTableName, pb.VolumeLeaseKey("vol-1", "exclusive")); deletedRow != nil {
+		t.Fatalf("expected VolumeLease row to remain deleted after restart, got %+v", deletedRow)
+	}
 	emptyLease, err := restartedAgain.GetLease(ctx, &pb.GetLeaseRequest{VolumeId: "vol-1", Name: "exclusive"})
 	if err != nil || emptyLease.GetLease() != nil {
 		t.Fatalf("expected no active lease after release+restart, got %+v, err=%v", emptyLease, err)
@@ -567,8 +582,9 @@ func TestLeasesMonotonicGenerationAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AcquireLease(3) after release+restart: %v", err)
 	}
-	if acquired3.GetLease().GetGeneration() != 3 {
-		t.Fatalf("expected monotonic generation 3 after release+restart, got %d", acquired3.GetLease().GetGeneration())
+	leaseID3 := acquired3.GetLease().GetLeaseId()
+	if leaseID3 == "" || leaseID3 == leaseID1 || leaseID3 == leaseID2 {
+		t.Fatalf("expected fresh lease_id after release+restart, got %q (previous: %q, %q)", leaseID3, leaseID1, leaseID2)
 	}
 }
 
@@ -693,7 +709,7 @@ func TestLostLeadershipRejectsStaleCalls(t *testing.T) {
 		Name:          "exclusive",
 		HolderNodeId:  "node-1",
 		HolderMountId: "mount-1",
-		Generation:    1,
+		LeaseId:       "lease-1",
 	})
 	assertStatusCode(t, err, codes.Unavailable)
 	_, err = controllerA.ReleaseLease(ctx, &pb.ReleaseLeaseRequest{
@@ -701,7 +717,7 @@ func TestLostLeadershipRejectsStaleCalls(t *testing.T) {
 		Name:          "exclusive",
 		HolderNodeId:  "node-1",
 		HolderMountId: "mount-1",
-		Generation:    1,
+		LeaseId:       "lease-1",
 	})
 	assertStatusCode(t, err, codes.Unavailable)
 }
