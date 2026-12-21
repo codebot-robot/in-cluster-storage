@@ -679,6 +679,23 @@ func (fs *ObjectFS) SweepRevalidateInodes(ctx context.Context) {
 	}
 }
 
+// SweepInvalidateAll sends EntryNotify(parent, name) for every tracked dentry
+// and InodeNotify(ino, 0, -1) for every held inode, invalidating kernel dentries,
+// attributes, and page caches after an in-place snapshot restore.
+func (fs *ObjectFS) SweepInvalidateAll(ctx context.Context) {
+	dentries := fs.TrackedDentries()
+	inodes := fs.HeldInodes()
+
+	scoped.Log(ctx).V(2).Info("sweeping dentries, attributes, and page caches on restore", "dentries", len(dentries), "inodes", len(inodes))
+
+	for _, entry := range dentries {
+		fs.notifyEntry(ctx, entry.Parent, entry.Name)
+	}
+	for _, inode := range inodes {
+		fs.notifyInode(ctx, inode, 0, -1)
+	}
+}
+
 func (fs *ObjectFS) makeContext(cancel <-chan struct{}) (context.Context, context.CancelFunc) {
 	return fs.makeContextWithTimeout(cancel, fs.rpcTimeout, DefaultRPCTimeout)
 }
@@ -861,6 +878,7 @@ func (fs *ObjectFS) clearInodeAttrs() {
 	fs.inodeAttrsMu.Lock()
 	defer fs.inodeAttrsMu.Unlock()
 	fs.inodeAttrs = make(map[uint64]*pb.Inode)
+	fs.unlinkedInodes = make(map[uint64]struct{})
 }
 
 func (fs *ObjectFS) markUnlinkedInode(inodeID uint64) {
@@ -2876,6 +2894,20 @@ func (fs *ObjectFS) notifyDelete(ctx context.Context, parent, child uint64, name
 
 func handleWatchEvent(ctx context.Context, ev *pb.WatchVolumeResponse, cache *NodeCache, fs []*ObjectFS) {
 	if ev == nil || ev.GetEventType() == pb.WatchEventType_EVENT_CHECKPOINT_REQUEST || ev.GetEventType() == pb.WatchEventType_EVENT_BOOKMARK {
+		return
+	}
+	if ev.GetEventType() == pb.WatchEventType_EVENT_RESTORED {
+		if cache != nil {
+			cache.ResetKnownPositions()
+			cache.InvalidateAllClean()
+		}
+		for _, filesystem := range fs {
+			if filesystem != nil {
+				filesystem.invalidateAllManifests()
+				filesystem.clearInodeAttrs()
+				filesystem.SweepInvalidateAll(ctx)
+			}
+		}
 		return
 	}
 	ino := ev.GetInode()

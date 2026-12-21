@@ -7006,6 +7006,76 @@ func TestTwoClientsDentryAndInodeReconnectSweep(t *testing.T) {
 	}
 }
 
+func TestHandleWatchEvent_RestoredInvalidatesAllCachesAndPages(t *testing.T) {
+	ctx := t.Context()
+	client, cleanup := createTestClient(t)
+	defer cleanup()
+
+	cache := NewNodeCache(1024 * 1024)
+	filesystem := NewObjectFS(client, "test-restore-watch-vol", cache)
+
+	var notifyMutex sync.Mutex
+	var notifyEvents []notifyEvent
+	filesystem.notifyHook = func(event notifyEvent) {
+		notifyMutex.Lock()
+		notifyEvents = append(notifyEvents, event)
+		notifyMutex.Unlock()
+	}
+
+	var createOut fuse.CreateOut
+	if status := filesystem.Create(nil, &fuse.CreateIn{
+		InHeader: fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID},
+		Mode:     0644,
+	}, "state.txt", &createOut); status != fuse.OK {
+		t.Fatalf("Create state.txt failed: %v", status)
+	}
+	fileInode := createOut.EntryOut.NodeId
+	cache.RecordPosition(fileInode, 42)
+	filesystem.manifestMu.Lock()
+	filesystem.manifests[fileInode] = &fileManifest{inode: fileInode, loadedAt: time.Now()}
+	filesystem.manifestMu.Unlock()
+
+	notifyMutex.Lock()
+	notifyEvents = nil
+	notifyMutex.Unlock()
+
+	handleWatchEvent(ctx, &pb.WatchVolumeResponse{
+		EventType:      pb.WatchEventType_EVENT_RESTORED,
+		StreamPosition: 50,
+	}, cache, []*ObjectFS{filesystem})
+
+	if position := cache.KnownPosition(fileInode); position != 0 {
+		t.Fatalf("KnownPosition(%d) = %d, want 0 after EVENT_RESTORED", fileInode, position)
+	}
+	filesystem.manifestMu.RLock()
+	manifestCount := len(filesystem.manifests)
+	filesystem.manifestMu.RUnlock()
+	if manifestCount != 0 {
+		t.Fatalf("expected manifests cleared after EVENT_RESTORED, got %d entries", manifestCount)
+	}
+
+	notifyMutex.Lock()
+	recorded := append([]notifyEvent(nil), notifyEvents...)
+	notifyMutex.Unlock()
+
+	foundEntry := false
+	foundInodeDataInvalidation := false
+	for _, event := range recorded {
+		if event.Op == "entry" && event.Parent == fuse.FUSE_ROOT_ID && event.Name == "state.txt" {
+			foundEntry = true
+		}
+		if event.Op == "inode" && event.Inode == fileInode && event.Off == 0 && event.Length == -1 {
+			foundInodeDataInvalidation = true
+		}
+	}
+	if !foundEntry {
+		t.Fatalf("expected EntryNotify(1, state.txt) on EVENT_RESTORED, got %+v", recorded)
+	}
+	if !foundInodeDataInvalidation {
+		t.Fatalf("expected InodeNotify(%d, 0, -1) on EVENT_RESTORED, got %+v", fileInode, recorded)
+	}
+}
+
 func TestStartWatcherHealthAndSweep(t *testing.T) {
 	client, cleanup := createTestClient(t)
 	defer cleanup()

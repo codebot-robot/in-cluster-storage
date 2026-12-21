@@ -1466,6 +1466,9 @@ func TestVolumeRestoreSnapshotReturnsSnapshotInfo(t *testing.T) {
 		t.Fatalf("CreateSnapshot failed: %v", err)
 	}
 
+	watchEvents := server.broadcaster.Subscribe(volumeID)
+	defer server.broadcaster.Unsubscribe(volumeID, watchEvents)
+
 	snapshotInfo, err := vol.RestoreSnapshot(ctx, snapName)
 	if err != nil {
 		t.Fatalf("vol.RestoreSnapshot failed: %v", err)
@@ -1481,6 +1484,17 @@ func TestVolumeRestoreSnapshotReturnsSnapshotInfo(t *testing.T) {
 	}
 	if snapshotInfo.GetPosition() == 0 {
 		t.Fatalf("expected non-zero position in SnapshotInfo")
+	}
+	select {
+	case watchEvent := <-watchEvents:
+		if watchEvent.GetEventType() != pb.WatchEventType_EVENT_RESTORED {
+			t.Fatalf("RestoreSnapshot watch event type = %v, want EVENT_RESTORED", watchEvent.GetEventType())
+		}
+		if watchEvent.GetStreamPosition() == 0 {
+			t.Fatalf("RestoreSnapshot watch event stream_position = 0, want > 0")
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for EVENT_RESTORED after RestoreSnapshot")
 	}
 }
 
