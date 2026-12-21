@@ -315,6 +315,10 @@ const (
 	// commit sequence when it was sent. The first message on every WatchVolume
 	// stream is a bookmark, sent only after the subscription exists.
 	WatchEventType_EVENT_BOOKMARK WatchEventType = 6
+	// EVENT_RESTORED reports that the volume was restored in-place to a prior
+	// snapshot; mounted clients must invalidate cached dentries, attributes,
+	// manifests, and page caches.
+	WatchEventType_EVENT_RESTORED WatchEventType = 7
 )
 
 // Enum value maps for WatchEventType.
@@ -327,6 +331,7 @@ var (
 		4: "EVENT_RENAMED",
 		5: "EVENT_CHECKPOINT_REQUEST",
 		6: "EVENT_BOOKMARK",
+		7: "EVENT_RESTORED",
 	}
 	WatchEventType_value = map[string]int32{
 		"EVENT_UNKNOWN":            0,
@@ -336,6 +341,7 @@ var (
 		"EVENT_RENAMED":            4,
 		"EVENT_CHECKPOINT_REQUEST": 5,
 		"EVENT_BOOKMARK":           6,
+		"EVENT_RESTORED":           7,
 	}
 )
 
@@ -7622,7 +7628,7 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x1bBLOB_DURABILITY_UNSPECIFIED\x10\x00\x12\x18\n" +
 	"\x14BLOB_DURABILITY_NONE\x10\x01\x12\x19\n" +
 	"\x15BLOB_DURABILITY_LOCAL\x10\x02\x12 \n" +
-	"\x1cBLOB_DURABILITY_OBJECT_STORE\x10\x03*\xa2\x01\n" +
+	"\x1cBLOB_DURABILITY_OBJECT_STORE\x10\x03*\xb6\x01\n" +
 	"\x0eWatchEventType\x12\x11\n" +
 	"\rEVENT_UNKNOWN\x10\x00\x12\x11\n" +
 	"\rEVENT_CREATED\x10\x01\x12\x12\n" +
@@ -7630,7 +7636,8 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\rEVENT_DELETED\x10\x03\x12\x11\n" +
 	"\rEVENT_RENAMED\x10\x04\x12\x1c\n" +
 	"\x18EVENT_CHECKPOINT_REQUEST\x10\x05\x12\x12\n" +
-	"\x0eEVENT_BOOKMARK\x10\x062\xdb\x1e\n" +
+	"\x0eEVENT_BOOKMARK\x10\x06\x12\x12\n" +
+	"\x0eEVENT_RESTORED\x10\a2\xdb\x1e\n" +
 	"\x12ObjectFSController\x12P\n" +
 	"\aGetAttr\x12!.objectfs.v1alpha1.GetAttrRequest\x1a\".objectfs.v1alpha1.GetAttrResponse\x12P\n" +
 	"\aSetAttr\x12!.objectfs.v1alpha1.SetAttrRequest\x1a\".objectfs.v1alpha1.SetAttrResponse\x12M\n" +
