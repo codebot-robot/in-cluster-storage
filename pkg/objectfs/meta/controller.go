@@ -15,10 +15,13 @@
 package meta
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"path"
 	"slices"
@@ -28,6 +31,8 @@ import (
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	sdsv1 "github.com/gke-labs/in-cluster-storage/pkg/api/sds/v1"
 	"github.com/gke-labs/in-cluster-storage/pkg/crypto/aead"
+	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds"
@@ -52,6 +57,10 @@ const (
 	// CSIAttachLeaseName is the name used to persist CSI controller-side node attachments.
 	// Unlike timed leases, CSI attachments do not expire in memory and remain until DetachVolume.
 	CSIAttachLeaseName = "csi-attach"
+
+	// MetaEncryptionKeyObjectKey is the object store key persisting the wrapped meta stream root key (K_meta).
+	MetaEncryptionKeyObjectKey = "meta/encryption-key.json"
+	metaSnapshotKeyID          = "meta-v1"
 
 	volumeInfoTableName       = "objectfs.v1alpha1.VolumeInfo"
 	volumeLeaseTableName      = "objectfs.v1alpha1.VolumeLease"
@@ -94,6 +103,145 @@ type Config struct {
 	DisableWALHistoryTrim bool
 	// KeyProvider wraps and unwraps per-volume root keys (K_vol); nil disables encryption.
 	KeyProvider aead.KeyProvider
+	// MetaKey enables AES-256-GCM encryption for meta MemStore snapshots when non-nil.
+	MetaKey *[aead.KeySize]byte
+}
+
+type wrappedMetaKeyDocument struct {
+	KEKID      string `json:"kek_id"`
+	WrappedKey []byte `json:"wrapped_key"`
+}
+
+var errMetaKeyClosed = errors.New("meta encryption key is closed")
+
+type metaKeyHolder struct {
+	mu     sync.Mutex
+	key    [aead.KeySize]byte
+	closed bool
+}
+
+func (h *metaKeyHolder) copyKey() ([aead.KeySize]byte, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return [aead.KeySize]byte{}, errMetaKeyClosed
+	}
+	return h.key, nil
+}
+
+func (h *metaKeyHolder) close() {
+	h.mu.Lock()
+	clear(h.key[:])
+	h.closed = true
+	h.mu.Unlock()
+}
+
+// LoadOrCreateMetaKey loads and unwraps the cluster meta stream root key (K_meta)
+// from backend, or generates, wraps, and persists a new key when keyProvider is set
+// and no key exists yet. Returns (zero, false, nil) for plaintext clusters when both
+// the object is absent and keyProvider is nil. Fails clearly if the meta stream is
+// encrypted and keyProvider is nil or cannot unwrap the key, or if plaintext meta
+// stream objects already exist.
+func LoadOrCreateMetaKey(ctx context.Context, backend objectstore.Backend, keyProvider aead.KeyProvider) ([aead.KeySize]byte, bool, error) {
+	if backend == nil {
+		if keyProvider == nil {
+			return [aead.KeySize]byte{}, false, nil
+		}
+		return [aead.KeySize]byte{}, false, errors.New("meta encryption requires an object storage backend")
+	}
+	metaKey, found, err := readWrappedMetaKey(ctx, backend, keyProvider)
+	if err != nil || found || keyProvider == nil {
+		return metaKey, found, err
+	}
+	return createWrappedMetaKey(ctx, backend, keyProvider)
+}
+
+func readWrappedMetaKey(ctx context.Context, backend objectstore.Backend, keyProvider aead.KeyProvider) ([aead.KeySize]byte, bool, error) {
+	var metaKey [aead.KeySize]byte
+	if keyProvider == nil {
+		found := false
+		for entry, listErr := range backend.ListObjects(ctx, "", MetaEncryptionKeyObjectKey) {
+			if listErr != nil {
+				return metaKey, false, fmt.Errorf("check meta encryption key %q: %w", MetaEncryptionKeyObjectKey, listErr)
+			}
+			if entry.Key == MetaEncryptionKeyObjectKey {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return metaKey, false, nil
+		}
+	}
+
+	var rawDocument bytes.Buffer
+	_, err := backend.GetObject(ctx, "", MetaEncryptionKeyObjectKey, 0, 0, &rawDocument)
+	if errors.Is(err, objectstore.ErrNotFound) {
+		return metaKey, false, nil
+	}
+	if err != nil {
+		return metaKey, false, fmt.Errorf("read meta encryption key %q: %w", MetaEncryptionKeyObjectKey, err)
+	}
+
+	decoder := json.NewDecoder(bytes.NewReader(rawDocument.Bytes()))
+	decoder.DisallowUnknownFields()
+	var document wrappedMetaKeyDocument
+	if err := decoder.Decode(&document); err != nil {
+		return metaKey, false, fmt.Errorf("parse meta encryption key %q: %w", MetaEncryptionKeyObjectKey, err)
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		return metaKey, false, fmt.Errorf("parse meta encryption key %q: unexpected trailing content", MetaEncryptionKeyObjectKey)
+	}
+	if document.KEKID == "" || len(document.WrappedKey) == 0 {
+		return metaKey, false, fmt.Errorf("meta encryption key %q has incomplete metadata", MetaEncryptionKeyObjectKey)
+	}
+	if keyProvider == nil {
+		return metaKey, false, fmt.Errorf("meta stream is encrypted (kek_id=%q) but no KeyProvider is configured", document.KEKID)
+	}
+	unwrapped, err := keyProvider.Unwrap(document.KEKID, document.WrappedKey)
+	if err != nil {
+		return metaKey, false, fmt.Errorf("unwrap meta encryption key: %w", err)
+	}
+	defer clear(unwrapped)
+	if len(unwrapped) != aead.KeySize {
+		return metaKey, false, fmt.Errorf("unwrapped meta encryption key has length %d, want %d", len(unwrapped), aead.KeySize)
+	}
+	copy(metaKey[:], unwrapped)
+	return metaKey, true, nil
+}
+
+func createWrappedMetaKey(ctx context.Context, backend objectstore.Backend, keyProvider aead.KeyProvider) ([aead.KeySize]byte, bool, error) {
+	metaStreamPrefix := "streams/" + MetaStreamID.String() + "/"
+	for entry, listErr := range backend.ListObjects(ctx, "", metaStreamPrefix) {
+		if listErr != nil {
+			return [aead.KeySize]byte{}, false, fmt.Errorf("check existing meta stream objects %q: %w", metaStreamPrefix, listErr)
+		}
+		if entry.Key != "" {
+			return [aead.KeySize]byte{}, false, fmt.Errorf("refusing to initialize meta encryption over existing plaintext meta stream object %q", entry.Key)
+		}
+	}
+
+	var metaKey [aead.KeySize]byte
+	if _, err := rand.Read(metaKey[:]); err != nil {
+		return [aead.KeySize]byte{}, false, fmt.Errorf("generate meta encryption key: %w", err)
+	}
+	kekID, wrappedKey, err := keyProvider.Wrap(metaKey[:])
+	if err != nil {
+		clear(metaKey[:])
+		return [aead.KeySize]byte{}, false, fmt.Errorf("wrap meta encryption key: %w", err)
+	}
+	encoded, err := json.Marshal(wrappedMetaKeyDocument{KEKID: kekID, WrappedKey: wrappedKey})
+	if err != nil {
+		clear(metaKey[:])
+		return [aead.KeySize]byte{}, false, fmt.Errorf("marshal meta encryption key: %w", err)
+	}
+	stream := blob.NewByteStreamFromBytes(encoded)
+	defer errutil.CloseAndLog(stream, "meta encryption key stream")
+	if _, err := backend.PutObject(ctx, "", MetaEncryptionKeyObjectKey, stream); err != nil {
+		clear(metaKey[:])
+		return [aead.KeySize]byte{}, false, fmt.Errorf("persist meta encryption key %q: %w", MetaEncryptionKeyObjectKey, err)
+	}
+	return metaKey, true, nil
 }
 
 type leaseKey struct {
@@ -121,11 +269,19 @@ type Controller struct {
 	starter               ControllerStarter
 	disableWALHistoryTrim bool
 	keyProvider           aead.KeyProvider
+	metaKey               *metaKeyHolder
 	controllers           map[string]VolumeControllerInfo
 	leaseExpiries         map[leaseKey]time.Time
 }
 
 var _ pb.ObjectFSMetaServer = (*Controller)(nil)
+
+// Close zeroes cached encryption key material held by the meta controller.
+func (c *Controller) Close() {
+	if c.metaKey != nil {
+		c.metaKey.close()
+	}
+}
 
 // New creates a Volume Meta Controller, restores the latest snapshot when configured,
 // replays remaining meta stream records into MemStore, and rebuilds live in-memory lease expiries.
@@ -146,12 +302,25 @@ func New(ctx context.Context, config Config) (*Controller, error) {
 		clock = realClock{}
 	}
 
-	store, snapshotPosition, err := restoreLatestSnapshot(ctx, config.Stream, config.Backend, streamID)
+	var metaKey *metaKeyHolder
+	snapshotBackend := config.Backend
+	if snapshotBackend != nil && config.MetaKey != nil {
+		metaKey = &metaKeyHolder{key: *config.MetaKey}
+		snapshotBackend = sds.NewEncryptedSnapshotBackend(snapshotBackend, metaSnapshotKeyID, metaKey.copyKey)
+	}
+
+	store, snapshotPosition, err := restoreLatestSnapshot(ctx, config.Stream, snapshotBackend, streamID)
 	if err != nil {
+		if metaKey != nil {
+			metaKey.close()
+		}
 		return nil, err
 	}
 	writer, replayedSequence, err := replayAndInitWriter(ctx, config.Stream, store, snapshotPosition)
 	if err != nil {
+		if metaKey != nil {
+			metaKey.close()
+		}
 		return nil, err
 	}
 
@@ -159,7 +328,7 @@ func New(ctx context.Context, config Config) (*Controller, error) {
 		leaseLocks:            make(map[string]*sync.RWMutex),
 		lastSnapshotPosition:  snapshotPosition,
 		stream:                config.Stream,
-		backend:               config.Backend,
+		backend:               snapshotBackend,
 		writer:                writer,
 		store:                 store,
 		leaseTTL:              leaseTTL,
@@ -167,6 +336,7 @@ func New(ctx context.Context, config Config) (*Controller, error) {
 		starter:               config.ControllerStarter,
 		disableWALHistoryTrim: config.DisableWALHistoryTrim,
 		keyProvider:           config.KeyProvider,
+		metaKey:               metaKey,
 		controllers:           make(map[string]VolumeControllerInfo),
 		leaseExpiries:         make(map[leaseKey]time.Time),
 	}

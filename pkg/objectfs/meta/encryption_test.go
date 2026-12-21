@@ -16,12 +16,16 @@ package meta
 
 import (
 	"bytes"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/crypto/aead"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/inmemorystorage"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
 )
 
@@ -172,5 +176,116 @@ func TestVolumeKeyDisabledWhenNoKeyProvider(t *testing.T) {
 	key, encrypted, err := UnwrapVolumeKey(nil, created.GetVolume())
 	if err != nil || encrypted || key != ([aead.KeySize]byte{}) {
 		t.Fatalf("UnwrapVolumeKey(plain-vol) = (%x, %v, %v), want (zero, false, nil)", key, encrypted, err)
+	}
+}
+
+func TestLoadOrCreateMetaKey(t *testing.T) {
+	ctx := t.Context()
+	backend := inmemorystorage.New()
+	if key, encrypted, err := LoadOrCreateMetaKey(ctx, backend, nil); err != nil || encrypted || key != ([aead.KeySize]byte{}) {
+		t.Fatalf("LoadOrCreateMetaKey(plain) = (%x, %v, %v), want (zero, false, nil)", key, encrypted, err)
+	}
+
+	kekV1 := makeTestKEK(0x31)
+	providerV1, err := aead.NewFileKeyProvider("kek-v1", map[string][aead.KeySize]byte{"kek-v1": kekV1})
+	if err != nil {
+		t.Fatalf("NewFileKeyProvider(v1): %v", err)
+	}
+	providerV2, err := aead.NewFileKeyProvider("kek-v2", map[string][aead.KeySize]byte{"kek-v1": kekV1, "kek-v2": makeTestKEK(0x91)})
+	if err != nil {
+		t.Fatalf("NewFileKeyProvider(v2): %v", err)
+	}
+
+	// Existing plaintext meta stream objects must prevent creating meta/encryption-key.json.
+	plaintextBackend := inmemorystorage.New()
+	existingKey := "streams/" + MetaStreamID.String() + "/snapshots/memory/00000000000000000001.snap"
+	existingStream := blob.NewByteStreamFromBytes([]byte("{}"))
+	if _, err := plaintextBackend.PutObject(ctx, "", existingKey, existingStream); err != nil {
+		t.Fatalf("PutObject(existing plaintext): %v", err)
+	}
+	if err := existingStream.Close(); err != nil {
+		t.Fatalf("Close existing stream: %v", err)
+	}
+	if _, _, err := LoadOrCreateMetaKey(ctx, plaintextBackend, providerV1); err == nil || !strings.Contains(err.Error(), "plaintext meta stream") {
+		t.Fatalf("LoadOrCreateMetaKey(existing plaintext) = %v, want plaintext refusal error", err)
+	}
+	var unused bytes.Buffer
+	if _, err := plaintextBackend.GetObject(ctx, "", MetaEncryptionKeyObjectKey, 0, 0, &unused); !errors.Is(err, objectstore.ErrNotFound) {
+		t.Fatalf("meta encryption key object should not be written on refusal, got err=%v", err)
+	}
+
+	metaKey1, encrypted, err := LoadOrCreateMetaKey(ctx, backend, providerV1)
+	if err != nil || !encrypted || metaKey1 == ([aead.KeySize]byte{}) {
+		t.Fatalf("LoadOrCreateMetaKey(create) = (encrypted=%v, err=%v)", encrypted, err)
+	}
+	metaKey2, encrypted, err := LoadOrCreateMetaKey(ctx, backend, providerV2)
+	if err != nil || !encrypted || metaKey2 != metaKey1 {
+		t.Fatalf("LoadOrCreateMetaKey(rotated) = (encrypted=%v, match=%v, err=%v)", encrypted, metaKey2 == metaKey1, err)
+	}
+	if _, _, err := LoadOrCreateMetaKey(ctx, backend, nil); err == nil || !strings.Contains(err.Error(), "no KeyProvider") {
+		t.Fatalf("LoadOrCreateMetaKey(nil) = %v, want missing KeyProvider error", err)
+	}
+}
+
+func TestEncryptedMetaSnapshotAndClose(t *testing.T) {
+	ctx := t.Context()
+	backend := inmemorystorage.New()
+	serverTest, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
+	clock := streamservertest.NewFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+
+	provider, err := aead.NewFileKeyProvider("kek-v1", map[string][aead.KeySize]byte{"kek-v1": makeTestKEK(0x31)})
+	if err != nil {
+		t.Fatalf("NewFileKeyProvider: %v", err)
+	}
+	metaKey, _, err := LoadOrCreateMetaKey(ctx, backend, provider)
+	if err != nil {
+		t.Fatalf("LoadOrCreateMetaKey: %v", err)
+	}
+
+	stream1 := openMetaStream(ctx, t, serverTest, serverTest.Client)
+	controller1, err := New(ctx, Config{Stream: stream1, Backend: backend, Clock: clock, KeyProvider: provider, MetaKey: &metaKey})
+	if err != nil {
+		t.Fatalf("meta.New(1): %v (close=%v)", err, stream1.Close())
+	}
+	const secretVolumeID = "secret-meta-volume-99"
+	if _, err := controller1.CreateVolume(ctx, &pb.CreateVolumeRequest{VolumeId: secretVolumeID}); err != nil {
+		t.Fatalf("CreateVolume: %v", err)
+	}
+	location, position, err := controller1.Snapshot(ctx)
+	if err != nil || location == "" || position == 0 {
+		t.Fatalf("Snapshot() = (%q, %d, %v)", location, position, err)
+	}
+	if _, err := controller1.CreateVolume(ctx, &pb.CreateVolumeRequest{VolumeId: "post-snapshot-vol"}); err != nil {
+		t.Fatalf("CreateVolume(post-snapshot): %v", err)
+	}
+	controller1.Close()
+	if _, _, err := controller1.Snapshot(ctx); !errors.Is(err, errMetaKeyClosed) {
+		t.Fatalf("Snapshot after Close = %v, want %v", err, errMetaKeyClosed)
+	}
+	if err := stream1.Close(); err != nil {
+		t.Fatalf("stream1.Close: %v", err)
+	}
+
+	var rawSnapshot bytes.Buffer
+	if _, err := backend.GetObject(ctx, "", location, 0, 0, &rawSnapshot); err != nil {
+		t.Fatalf("GetObject(%q): %v", location, err)
+	}
+	if bytes.Contains(rawSnapshot.Bytes(), []byte(secretVolumeID)) {
+		t.Fatalf("raw meta snapshot %q leaked plaintext volume ID %q", location, secretVolumeID)
+	}
+
+	stream2 := openMetaStream(ctx, t, serverTest, serverTest.Client)
+	t.Cleanup(func() {
+		if closeErr := stream2.Close(); closeErr != nil {
+			t.Errorf("stream2.Close: %v", closeErr)
+		}
+	})
+	controller2, err := New(ctx, Config{Stream: stream2, Backend: backend, Clock: clock, KeyProvider: provider, MetaKey: &metaKey})
+	if err != nil {
+		t.Fatalf("meta.New(2): %v", err)
+	}
+	defer controller2.Close()
+	if got, err := controller2.GetVolume(ctx, &pb.GetVolumeRequest{VolumeId: secretVolumeID}); err != nil || got.GetVolume().GetVolumeId() != secretVolumeID {
+		t.Fatalf("GetVolume after encrypted meta snapshot restore: got=%v err=%v", got, err)
 	}
 }
