@@ -47,6 +47,10 @@ const (
 	// ExclusiveLeaseName is the lease name used for exclusive-local volume holds.
 	ExclusiveLeaseName = "exclusive"
 
+	// CSIAttachLeaseName is the name used to persist CSI controller-side node attachments.
+	// Unlike timed leases, CSI attachments do not expire in memory and remain until DetachVolume.
+	CSIAttachLeaseName = "csi-attach"
+
 	volumeInfoTableName       = "objectfs.v1alpha1.VolumeInfo"
 	volumeLeaseTableName      = "objectfs.v1alpha1.VolumeLease"
 	volumeAssignmentTableName = "objectfs.v1alpha1.VolumeAssignment"
@@ -165,6 +169,9 @@ func New(ctx context.Context, config Config) (*Controller, error) {
 	if leaseTable := store.Table(volumeLeaseTableName); leaseTable != nil {
 		for _, row := range leaseTable.Rows() {
 			lease := row.(*pb.VolumeLease)
+			if lease.GetName() == CSIAttachLeaseName {
+				continue
+			}
 			controller.leaseExpiries[leaseKey{volumeID: lease.GetVolumeId(), name: lease.GetName()}] = startupExpiry
 		}
 	}
@@ -555,6 +562,13 @@ func (c *Controller) RegisterVolumeController(ctx context.Context, request *pb.R
 	return &pb.RegisterVolumeControllerResponse{}, nil
 }
 
+// HasRegisteredControllers reports whether any volume controllers have registered.
+func (c *Controller) HasRegisteredControllers() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.controllers) > 0
+}
+
 // ResolveVolume returns the volume info and its active controller assignment, assigning or
 // starting a controller and picking a replication buddy if needed.
 func (c *Controller) ResolveVolume(ctx context.Context, request *pb.ResolveVolumeRequest) (*pb.ResolveVolumeResponse, error) {
@@ -848,6 +862,89 @@ func (c *Controller) GetLease(ctx context.Context, request *pb.GetLeaseRequest) 
 		return &pb.GetLeaseResponse{}, nil
 	}
 	return &pb.GetLeaseResponse{Lease: cloneLeaseWithExpiry(existing, expiry)}, nil
+}
+
+// AttachVolume records an exclusive CSI controller-side attachment of volumeID to nodeID.
+// Attachments persist without TTL expiry until explicitly removed by DetachVolume.
+// Re-attaching the same node is idempotent; attaching a different node while attached or
+// while another node holds a live exclusive lease returns codes.FailedPrecondition.
+func (c *Controller) AttachVolume(ctx context.Context, volumeID string, nodeID string) error {
+	if err := c.checkLeadership(); err != nil {
+		return err
+	}
+	if volumeID == "" || nodeID == "" {
+		return status.Error(codes.InvalidArgument, "volume_id and node_id are required")
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkLeadership(); err != nil {
+		return err
+	}
+
+	exclusiveKey := leaseKey{volumeID: volumeID, name: ExclusiveLeaseName}
+	exclusiveLease := getRow[*pb.VolumeLease](c.store, volumeLeaseTableName, pb.VolumeLeaseKey(volumeID, ExclusiveLeaseName))
+	if exclusiveLease != nil && exclusiveLease.GetHolderNodeId() != nodeID {
+		if expiry := c.leaseExpiries[exclusiveKey]; c.clock.Now().Before(expiry) {
+			return status.Errorf(codes.FailedPrecondition, "volume %q has active exclusive lease held by node %q until %s",
+				volumeID, exclusiveLease.GetHolderNodeId(), expiry.UTC().Format(time.RFC3339))
+		}
+	}
+
+	attachKeyBytes := pb.VolumeLeaseKey(volumeID, CSIAttachLeaseName)
+	existing := getRow[*pb.VolumeLease](c.store, volumeLeaseTableName, attachKeyBytes)
+	if existing != nil {
+		if existing.GetHolderNodeId() == nodeID {
+			return nil
+		}
+		return status.Errorf(codes.FailedPrecondition, "volume %q is already attached to node %q",
+			volumeID, existing.GetHolderNodeId())
+	}
+
+	attachment := &pb.VolumeLease{
+		VolumeId:      volumeID,
+		Name:          CSIAttachLeaseName,
+		HolderNodeId:  nodeID,
+		HolderMountId: CSIAttachLeaseName,
+		LeaseId:       uuid.NewString(),
+		AcquiredAt:    timestamppb.New(c.clock.Now().UTC()),
+	}
+	if err := c.persistRowLocked(ctx, volumeLeaseTableName, attachKeyBytes, attachment, false); err != nil {
+		return c.writeError("persisting volume attachment", err)
+	}
+	return nil
+}
+
+// DetachVolume idempotently deletes the CSI controller-side attachment row for volumeID.
+// When nodeID is non-empty, only an attachment held by nodeID is removed.
+func (c *Controller) DetachVolume(ctx context.Context, volumeID string, nodeID string) error {
+	if err := c.checkLeadership(); err != nil {
+		return err
+	}
+	if volumeID == "" {
+		return status.Error(codes.InvalidArgument, "volume_id is required")
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkLeadership(); err != nil {
+		return err
+	}
+
+	attachKeyBytes := pb.VolumeLeaseKey(volumeID, CSIAttachLeaseName)
+	existing := getRow[*pb.VolumeLease](c.store, volumeLeaseTableName, attachKeyBytes)
+	if existing == nil || (nodeID != "" && existing.GetHolderNodeId() != nodeID) {
+		return nil
+	}
+
+	sequence, err := c.writer.Delete(ctx, &pb.VolumeLease{VolumeId: volumeID, Name: CSIAttachLeaseName})
+	if err != nil {
+		return c.writeError("deleting volume attachment", err)
+	}
+	if err := c.store.Apply(sds.Change{Seq: sequence, TypeName: volumeLeaseTableName, Op: sds.OpDelete, Key: attachKeyBytes}); err != nil {
+		return c.writeError("applying volume attachment delete", err)
+	}
+	return nil
 }
 
 func (c *Controller) persistRowLocked(ctx context.Context, tableName string, key sds.Key, row proto.Message, exists bool) error {

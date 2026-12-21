@@ -1185,3 +1185,32 @@ func TestSnapshotTrimsCoveredWALHistory(t *testing.T) {
 		t.Fatalf("expected 1 TrimHistory call, got %d", failingStream.trimCalls)
 	}
 }
+
+func TestAttachDetachPersistenceAcrossRestart(t *testing.T) {
+	ctx := t.Context()
+	serverTest, _ := streamservertest.Start(ctx, t)
+	clock := streamservertest.NewFakeClock(time.Date(2026, time.December, 21, 12, 0, 0, 0, time.UTC))
+
+	controller1, close1 := openMetaController(ctx, t, serverTest, clock, nil, 30*time.Second)
+	if err := controller1.AttachVolume(ctx, "vol-attach", "node-1"); err != nil {
+		t.Fatalf("AttachVolume(node-1): %v", err)
+	}
+	clock.Advance(5 * time.Minute)
+	assertStatusCode(t, controller1.AttachVolume(ctx, "vol-attach", "node-2"), codes.FailedPrecondition)
+	close1()
+
+	// After restart, live attachment still blocks node-2, and detach >30s after attach durably deletes it.
+	controller2, close2 := openMetaController(ctx, t, serverTest, clock, nil, 30*time.Second)
+	assertStatusCode(t, controller2.AttachVolume(ctx, "vol-attach", "node-2"), codes.FailedPrecondition)
+	if err := controller2.DetachVolume(ctx, "vol-attach", "node-1"); err != nil {
+		t.Fatalf("DetachVolume(node-1): %v", err)
+	}
+	close2()
+
+	// Detached attachment must not resurrect after another restart.
+	controller3, close3 := openMetaController(ctx, t, serverTest, clock, nil, 30*time.Second)
+	defer close3()
+	if err := controller3.AttachVolume(ctx, "vol-attach", "node-2"); err != nil {
+		t.Fatalf("AttachVolume(node-2) after restart: %v", err)
+	}
+}

@@ -22,10 +22,25 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/consistency"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/meta"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/metadatadurability"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/volumemode"
 	"github.com/gke-labs/in-cluster-storage/pkg/protoenum"
+	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
+	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+)
+
+const (
+	spanCSIControllerPublish   = "objectfs.csi.controller_publish_volume"
+	spanCSIControllerUnpublish = "objectfs.csi.controller_unpublish_volume"
+
+	attributeCSINodeID             = "objectfs.csi.node_id"
+	attributeCSIAccessMode         = "objectfs.csi.access_mode"
+	attributeCSIControllerEndpoint = "objectfs.csi.controller_endpoint"
+
+	publishContextControllerEndpoint = "controller_endpoint"
 )
 
 func parseBlobDurability(value string) (pb.BlobDurability, error) {
@@ -186,12 +201,134 @@ func (c *CSIController) ControllerGetCapabilities(ctx context.Context, req *csi.
 			{
 				Type: &csi.ControllerServiceCapability_Rpc{
 					Rpc: &csi.ControllerServiceCapability_RPC{
+						Type: csi.ControllerServiceCapability_RPC_PUBLISH_UNPUBLISH_VOLUME,
+					},
+				},
+			},
+			{
+				Type: &csi.ControllerServiceCapability_Rpc{
+					Rpc: &csi.ControllerServiceCapability_RPC{
 						Type: csi.ControllerServiceCapability_RPC_SINGLE_NODE_MULTI_WRITER,
 					},
 				},
 			},
 		},
 	}, nil
+}
+
+func (c *CSIController) ControllerPublishVolume(ctx context.Context, request *csi.ControllerPublishVolumeRequest) (response *csi.ControllerPublishVolumeResponse, err error) {
+	volumeID := request.GetVolumeId()
+	if volumeID == "" {
+		return nil, status.Error(codes.InvalidArgument, "volume ID is required")
+	}
+	nodeID := request.GetNodeId()
+	if nodeID == "" {
+		return nil, status.Error(codes.InvalidArgument, "node ID is required")
+	}
+	capability := request.GetVolumeCapability()
+	if capability == nil || capability.GetAccessMode() == nil {
+		return nil, status.Error(codes.InvalidArgument, "volume capability is required")
+	}
+	volumeMode, err := volumemode.Parse(request.GetVolumeContext()["mode"])
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+
+	accessMode := capability.GetAccessMode().GetMode()
+	ctx, span := scoped.StartSpan(ctx, spanCSIControllerPublish,
+		scoped.VolumeID(volumeID),
+		attribute.String(attributeCSINodeID, nodeID),
+		attribute.String(attributeCSIAccessMode, accessMode.String()),
+	)
+	defer scoped.EndSpan(span, &err)
+
+	metaController, err := c.server.getMetaController(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	controllerEndpoint, err := resolveControllerEndpoint(ctx, metaController, volumeID)
+	if err != nil {
+		return nil, err
+	}
+	if controllerEndpoint != "" {
+		span.SetAttributes(attribute.String(attributeCSIControllerEndpoint, controllerEndpoint))
+	}
+
+	if isSingleNodeExclusiveAttach(volumeMode, accessMode) {
+		if err := metaController.AttachVolume(ctx, volumeID, nodeID); err != nil {
+			return nil, err
+		}
+	}
+
+	publishContext := map[string]string{}
+	if controllerEndpoint != "" {
+		publishContext[publishContextControllerEndpoint] = controllerEndpoint
+	}
+
+	scoped.Log(ctx).Info("controller published CSI volume",
+		"volume", volumeID,
+		"node", nodeID,
+		"accessMode", accessMode.String(),
+		"controllerEndpoint", controllerEndpoint,
+	)
+	return &csi.ControllerPublishVolumeResponse{
+		PublishContext: publishContext,
+	}, nil
+}
+
+func (c *CSIController) ControllerUnpublishVolume(ctx context.Context, request *csi.ControllerUnpublishVolumeRequest) (response *csi.ControllerUnpublishVolumeResponse, err error) {
+	volumeID := request.GetVolumeId()
+	if volumeID == "" {
+		return nil, status.Error(codes.InvalidArgument, "volume ID is required")
+	}
+	nodeID := request.GetNodeId()
+
+	ctx, span := scoped.StartSpan(ctx, spanCSIControllerUnpublish,
+		scoped.VolumeID(volumeID),
+		attribute.String(attributeCSINodeID, nodeID),
+	)
+	defer scoped.EndSpan(span, &err)
+
+	metaController, err := c.server.getMetaController(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := metaController.DetachVolume(ctx, volumeID, nodeID); err != nil {
+		return nil, err
+	}
+
+	scoped.Log(ctx).Info("controller unpublished CSI volume",
+		"volume", volumeID,
+		"node", nodeID,
+	)
+	return &csi.ControllerUnpublishVolumeResponse{}, nil
+}
+
+func resolveControllerEndpoint(ctx context.Context, metaController *meta.Controller, volumeID string) (string, error) {
+	resolved, err := metaController.ResolveVolume(ctx, &pb.ResolveVolumeRequest{VolumeId: volumeID})
+	if err != nil {
+		if status.Code(err) == codes.ResourceExhausted && !metaController.HasRegisteredControllers() {
+			return "", nil
+		}
+		return "", err
+	}
+	return resolved.GetAssignment().GetControllerEndpoint(), nil
+}
+
+func isSingleNodeExclusiveAttach(volumeMode pb.VolumeMode, accessMode csi.VolumeCapability_AccessMode_Mode) bool {
+	if volumeMode == pb.VolumeMode_EXCLUSIVE_LOCAL {
+		return true
+	}
+	switch accessMode {
+	case csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
+		csi.VolumeCapability_AccessMode_SINGLE_NODE_SINGLE_WRITER,
+		csi.VolumeCapability_AccessMode_SINGLE_NODE_MULTI_WRITER:
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *CSIController) ValidateVolumeCapabilities(ctx context.Context, req *csi.ValidateVolumeCapabilitiesRequest) (*csi.ValidateVolumeCapabilitiesResponse, error) {
