@@ -280,6 +280,7 @@ func TestOptionsParseAndValidate(t *testing.T) {
 		{"invalid metadata index", func(o *Options) { o.MetadataIndex = "memory" }, "accepted values"},
 		{"invalid csi endpoint", func(o *Options) { o.CSIEndpoint = "http://invalid" }, "invalid endpoint"},
 		{"non-positive shutdown timeout", func(o *Options) { o.ShutdownTimeout = 0 }, "--shutdown-timeout"},
+		{"negative compact interval", func(o *Options) { o.CompactInterval = -time.Second }, "--compact-interval"},
 		{"negative compact delete grace period", func(o *Options) { o.CompactDeleteGracePeriod = -time.Second }, "--compact-delete-grace-period"},
 		{"empty trust domain", func(o *Options) { o.TrustDomain = "" }, "--trust-domain"},
 		{"uppercase trust domain", func(o *Options) { o.TrustDomain = "CLUSTER.LOCAL" }, "--trust-domain"},

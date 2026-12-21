@@ -240,6 +240,7 @@ const (
 	spanVolumeOpenStream     = "objectfs.volume.open.stream"
 	spanPackCacheEvictorPass = "objectfs.controller.pack_cache_evictor.pass"
 	spanListVolumes          = "objectfs.controller.list_volumes"
+	spanCompactPacks         = "objectfs.controller.compact_packs"
 
 	attributeOpenCatalogueDeleted       = "objectfs.open.catalogue.deleted"
 	attributeOpenStreamLocalHead        = "objectfs.open.stream.local_head"
@@ -262,6 +263,18 @@ const (
 	// DefaultCompactDeleteGracePeriod is the default minimum age of a covering
 	// pack before compaction deletes covered input packs from the backend.
 	DefaultCompactDeleteGracePeriod = 15 * time.Minute
+
+	// DefaultCompactInterval is the default interval between background pack
+	// compaction passes across served volumes (0 disables).
+	DefaultCompactInterval = 5 * time.Minute
+
+	// DefaultCompactMaxInputPackBytes is the default upper bound on input pack
+	// size for background compaction (packs strictly smaller than this are eligible).
+	DefaultCompactMaxInputPackBytes int64 = 1 << 20
+
+	// DefaultCompactTargetPackBytes is the default target size of a compacted
+	// output pack produced by background compaction.
+	DefaultCompactTargetPackBytes int64 = 64 << 20
 )
 
 // volumeState tracks a volume's lifecycle in Server.volumes under Server.mu.
@@ -301,6 +314,8 @@ type Server struct {
 	maxStagingBytes int64
 	// syncTimeout sets the timeout duration for sync operations.
 	syncTimeout time.Duration
+	// compactInterval sets the interval between background pack compaction passes across served volumes (0 disables).
+	compactInterval time.Duration
 	// compactDeleteGracePeriod sets the minimum age of a covering pack before compaction deletes covered input packs (0 deletes immediately).
 	compactDeleteGracePeriod time.Duration
 	// acceptUnversioned configures whether unversioned segments, streams, and snapshots are accepted.
@@ -314,7 +329,7 @@ type Server struct {
 	// evictor coordinates background eviction of uploaded packs in the local cache across volumes.
 	evictor packCacheEvictor
 
-	// background owns the server's background Runnables (evictor, indexRefresh).
+	// background owns the server's background Runnables (evictor, indexRefresh, compactPacks).
 	background lifecycle.Group
 
 	flushTicker *time.Ticker
@@ -518,6 +533,14 @@ func WithServerSyncTimeout(d time.Duration) ServerOption {
 	}
 }
 
+// WithServerCompactInterval configures the interval between background pack
+// compaction passes across served volumes (0 disables).
+func WithServerCompactInterval(interval time.Duration) ServerOption {
+	return func(s *Server) {
+		s.compactInterval = interval
+	}
+}
+
 // WithServerCompactDeleteGracePeriod configures the minimum age of a covering
 // pack before compaction deletes covered input packs (0 deletes immediately).
 func WithServerCompactDeleteGracePeriod(duration time.Duration) ServerOption {
@@ -586,6 +609,7 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) (*Server, err
 		checkpointWaiters:        make(map[string]checkpointWaiter),
 		exclusiveLeaseTTL:        30 * time.Second,
 		syncTimeout:              10 * time.Minute,
+		compactInterval:          DefaultCompactInterval,
 		compactDeleteGracePeriod: DefaultCompactDeleteGracePeriod,
 		wal: serverWAL{
 			defaultDurability: walclient.Local,
@@ -608,6 +632,9 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) (*Server, err
 	s.background.Add("indexRefresh", lifecycle.RunnableFunc(s.refreshBlobIndexes))
 	for _, opt := range opts {
 		opt(s)
+	}
+	if s.compactInterval > 0 {
+		s.background.Add("compactPacks", lifecycle.RunnableFunc(s.compactPacksLoop))
 	}
 	if s.clock != nil {
 		s.blobStore.SetClock(s.clock)
@@ -988,8 +1015,8 @@ func (s *Server) getOrCreateVolume(ctx context.Context, volumeID string) (*Volum
 }
 
 // Start starts background loops tied to ctx lifecycle. Callers must call Server.Start
-// to enable the staging drain loop, local pack cache evictor loop, and startup
-// background blob index refresh.
+// to enable the local pack cache evictor loop, startup background blob index refresh,
+// and periodic background pack compaction.
 // Returns an error if called more than once or after the server is closed.
 // Requires no locks held.
 func (s *Server) Start(ctx context.Context) error {
@@ -1011,6 +1038,74 @@ func (s *Server) refreshBlobIndexes(ctx context.Context) error {
 		scoped.Log(ctx).Error(err, "background blob index refresh failed")
 	}
 	return nil
+}
+
+// compactPacksLoop runs periodic background pack compaction across served
+// volumes until ctx is cancelled.
+// Requires no locks held upon entry.
+func (s *Server) compactPacksLoop(ctx context.Context) error {
+	ticker := time.NewTicker(s.compactInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
+
+		s.runCompactPacksPass(ctx)
+	}
+}
+
+// runCompactPacksPass runs one bounded compaction pass for each currently
+// served volume that stores blobs in the object store.
+// Requires no locks held upon entry.
+func (s *Server) runCompactPacksPass(ctx context.Context) {
+	for _, volumeID := range s.servedVolumeIDs() {
+		if ctx.Err() != nil {
+			return
+		}
+		s.compactVolumePacks(ctx, volumeID)
+	}
+}
+
+func (s *Server) servedVolumeIDs() []string {
+	volumes := s.loadedVolumes()
+	volumeIDs := make([]string, 0, len(volumes))
+	for _, volume := range volumes {
+		volumeIDs = append(volumeIDs, volume.VolumeID())
+	}
+	sort.Strings(volumeIDs)
+	return volumeIDs
+}
+
+func (s *Server) isVolumeCompactable(volumeID string) bool {
+	volume, ok := s.loadedVolume(volumeID)
+	if !ok {
+		return false
+	}
+	return volume.BlobDurability() != pb.BlobDurability_BLOB_DURABILITY_NONE && volume.LostLeadership() == nil
+}
+
+func (s *Server) compactVolumePacks(ctx context.Context, volumeID string) {
+	if !s.isVolumeCompactable(volumeID) {
+		return
+	}
+
+	ctx, span := scoped.StartSpan(ctx, spanCompactPacks, scoped.VolumeID(volumeID))
+	var err error
+	defer scoped.EndSpan(span, &err)
+
+	_, err = s.blobStore.CompactPacks(ctx, blob.CompactPacksOptions{
+		VolumeID:          volumeID,
+		MaxInputPackBytes: DefaultCompactMaxInputPackBytes,
+		TargetPackBytes:   DefaultCompactTargetPackBytes,
+		DeleteGracePeriod: s.compactDeleteGracePeriod,
+	})
+	if err != nil && ctx.Err() == nil {
+		scoped.Log(ctx).Error(err, "background pack compaction failed", "volume_id", volumeID)
+	}
 }
 
 // Close stops background loops, periodic flushing, and closes all active volumes and streams.
