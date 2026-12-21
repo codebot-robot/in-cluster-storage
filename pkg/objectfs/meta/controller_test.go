@@ -781,3 +781,145 @@ func TestUpdateVolume(t *testing.T) {
 		t.Fatalf("restarted VolumeInfo mismatch: %+v", got.GetVolume())
 	}
 }
+
+func assertLeaseLost(t *testing.T, err error, wantVolumeID, wantPresented, wantCurrent, wantHolderNodeID string) {
+	t.Helper()
+	assertStatusCode(t, err, codes.FailedPrecondition)
+	statusValue := status.Convert(err)
+	for _, detail := range statusValue.Details() {
+		if lost, ok := detail.(*pb.LeaseLost); ok {
+			if lost.GetVolumeId() != wantVolumeID ||
+				lost.GetPresentedLeaseId() != wantPresented ||
+				lost.GetCurrentLeaseId() != wantCurrent ||
+				lost.GetHolderNodeId() != wantHolderNodeID {
+				t.Fatalf("LeaseLost = %+v, want {volume=%q presented=%q current=%q holder=%q}",
+					lost, wantVolumeID, wantPresented, wantCurrent, wantHolderNodeID)
+			}
+			return
+		}
+	}
+	t.Fatalf("expected *pb.LeaseLost status detail, got status %v (details=%v)", statusValue, statusValue.Details())
+}
+
+func TestWithExclusiveLeaseCheckAndLeaseLostDetails(t *testing.T) {
+	ctx := t.Context()
+	serverTest, _ := streamservertest.Start(ctx, t)
+	clock := streamservertest.NewFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+	leaseTTL := 30 * time.Second
+
+	controller, closeController := openMetaController(ctx, t, serverTest, clock, nil, leaseTTL)
+	defer closeController()
+
+	noop := func() error { return nil }
+	if err := controller.WithExclusiveLeaseCheck(ctx, "vol-1", "", noop); err != nil {
+		t.Fatalf("unheld WithExclusiveLeaseCheck(\"\"): %v", err)
+	}
+	err := controller.WithExclusiveLeaseCheck(ctx, "vol-1", "stale-lease", func() error {
+		t.Fatal("action must not run on lease_id mismatch")
+		return nil
+	})
+	assertLeaseLost(t, err, "vol-1", "stale-lease", "", "")
+
+	acquired1, err := controller.AcquireLease(ctx, &pb.AcquireLeaseRequest{
+		VolumeId: "vol-1", Name: ExclusiveLeaseName, HolderNodeId: "node-1", HolderMountId: "mount-1",
+	})
+	leaseID1 := acquired1.GetLease().GetLeaseId()
+	if err != nil || leaseID1 == "" {
+		t.Fatalf("AcquireLease(1): %+v, err=%v", acquired1, err)
+	}
+	if err := controller.WithExclusiveLeaseCheck(ctx, "vol-1", leaseID1, noop); err != nil {
+		t.Fatalf("held WithExclusiveLeaseCheck(leaseID1): %v", err)
+	}
+	assertLeaseLost(t, controller.WithExclusiveLeaseCheck(ctx, "vol-1", "", noop), "vol-1", "", leaseID1, "node-1")
+	assertLeaseLost(t, controller.WithExclusiveLeaseCheck(ctx, "vol-1", "wrong-lease", noop), "vol-1", "wrong-lease", leaseID1, "node-1")
+
+	_, err = controller.RenewLease(ctx, &pb.RenewLeaseRequest{VolumeId: "vol-1", Name: ExclusiveLeaseName, HolderNodeId: "node-1", HolderMountId: "mount-1", LeaseId: "wrong-lease"})
+	assertLeaseLost(t, err, "vol-1", "wrong-lease", leaseID1, "node-1")
+	_, err = controller.ReleaseLease(ctx, &pb.ReleaseLeaseRequest{VolumeId: "vol-1", Name: ExclusiveLeaseName, HolderNodeId: "node-1", HolderMountId: "mount-1", LeaseId: "wrong-lease"})
+	assertLeaseLost(t, err, "vol-1", "wrong-lease", leaseID1, "node-1")
+
+	clock.Advance(leaseTTL + time.Second)
+	acquired2, err := controller.AcquireLease(ctx, &pb.AcquireLeaseRequest{
+		VolumeId: "vol-1", Name: ExclusiveLeaseName, HolderNodeId: "node-2", HolderMountId: "mount-2",
+	})
+	leaseID2 := acquired2.GetLease().GetLeaseId()
+	if err != nil || leaseID2 == "" || leaseID2 == leaseID1 {
+		t.Fatalf("AcquireLease(2): %+v, err=%v", acquired2, err)
+	}
+	if _, err := controller.ReleaseLease(ctx, &pb.ReleaseLeaseRequest{
+		VolumeId: "vol-1", Name: ExclusiveLeaseName, HolderNodeId: "node-2", HolderMountId: "mount-2", LeaseId: leaseID2,
+	}); err != nil {
+		t.Fatalf("ReleaseLease(leaseID2): %v", err)
+	}
+	if err := controller.WithExclusiveLeaseCheck(ctx, "vol-1", "", noop); err != nil {
+		t.Fatalf("released WithExclusiveLeaseCheck(\"\"): %v", err)
+	}
+	assertLeaseLost(t, controller.WithExclusiveLeaseCheck(ctx, "vol-1", leaseID1, noop), "vol-1", leaseID1, "", "")
+	_, err = controller.RenewLease(ctx, &pb.RenewLeaseRequest{VolumeId: "vol-1", Name: ExclusiveLeaseName, HolderNodeId: "node-1", HolderMountId: "mount-1", LeaseId: leaseID1})
+	assertLeaseLost(t, err, "vol-1", leaseID1, "", "")
+	_, err = controller.ReleaseLease(ctx, &pb.ReleaseLeaseRequest{VolumeId: "vol-1", Name: ExclusiveLeaseName, HolderNodeId: "node-1", HolderMountId: "mount-1", LeaseId: leaseID1})
+	assertLeaseLost(t, err, "vol-1", leaseID1, "", "")
+}
+
+func TestWithExclusiveLeaseCheck_SerializesTakeoverAgainstInFlightMutation(t *testing.T) {
+	ctx := t.Context()
+	serverTest, _ := streamservertest.Start(ctx, t)
+	clock := streamservertest.NewFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+	leaseTTL := 30 * time.Second
+
+	controller, closeController := openMetaController(ctx, t, serverTest, clock, nil, leaseTTL)
+	defer closeController()
+
+	acquired1, err := controller.AcquireLease(ctx, &pb.AcquireLeaseRequest{
+		VolumeId: "vol-1", Name: ExclusiveLeaseName, HolderNodeId: "node-1", HolderMountId: "mount-1",
+	})
+	if err != nil {
+		t.Fatalf("AcquireLease(1): %v", err)
+	}
+	leaseID1 := acquired1.GetLease().GetLeaseId()
+
+	// In-flight mutation holds RLock; takeover AcquireLease must wait until it completes before returning a fresh lease_id.
+	clock.Advance(leaseTTL + time.Second)
+	inFlightEntered := make(chan struct{})
+	releaseInFlight := make(chan struct{})
+	inFlightDone := make(chan error, 1)
+	go func() {
+		inFlightDone <- controller.WithExclusiveLeaseCheck(ctx, "vol-1", leaseID1, func() error {
+			close(inFlightEntered)
+			<-releaseInFlight
+			return nil
+		})
+	}()
+	<-inFlightEntered
+
+	takeoverDone := make(chan string, 1)
+	go func() {
+		response, acquireErr := controller.AcquireLease(ctx, &pb.AcquireLeaseRequest{
+			VolumeId: "vol-1", Name: ExclusiveLeaseName, HolderNodeId: "node-2", HolderMountId: "mount-2",
+		})
+		if acquireErr != nil {
+			t.Errorf("takeover AcquireLease: %v", acquireErr)
+			takeoverDone <- ""
+			return
+		}
+		takeoverDone <- response.GetLease().GetLeaseId()
+	}()
+
+	// Unrelated volume must not be blocked by vol-1's exclusive lock.
+	if err := controller.WithExclusiveLeaseCheck(ctx, "vol-2", "", func() error { return nil }); err != nil {
+		t.Fatalf("unrelated volume blocked: %v", err)
+	}
+	select {
+	case leaseID := <-takeoverDone:
+		t.Fatalf("AcquireLease completed (lease=%q) while in-flight mutation was still running", leaseID)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(releaseInFlight)
+	if err := <-inFlightDone; err != nil {
+		t.Fatalf("in-flight mutation failed: %v", err)
+	}
+	if leaseID2 := <-takeoverDone; leaseID2 == "" || leaseID2 == leaseID1 {
+		t.Fatalf("expected fresh takeover lease_id distinct from %q, got %q", leaseID1, leaseID2)
+	}
+}
