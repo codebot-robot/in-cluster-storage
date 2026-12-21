@@ -935,7 +935,7 @@ func resolveInode(ctx context.Context, client pb.ObjectFSControllerClient, volum
 // ReplayOperations executes the scanned operations sequentially as RPCs against the controller,
 // and issues blocking fsyncs on all touched inodes. It returns the highest stream position
 // committed by the fsyncs.
-func ReplayOperations(ctx context.Context, client pb.ObjectFSControllerClient, volumeID string, ops []FileOp) (uint64, error) {
+func ReplayOperations(ctx context.Context, client pb.ObjectFSControllerClient, volumeID string, ops []FileOp, leaseID string) (uint64, error) {
 	log := scoped.Log(ctx).WithValues("volume", volumeID)
 	pathInodes := make(map[string]uint64)
 	pathInodes[""] = 1
@@ -955,6 +955,7 @@ func ReplayOperations(ctx context.Context, client pb.ObjectFSControllerClient, v
 				VolumeId:    volumeID,
 				ParentInode: parentIno,
 				Name:        op.Name,
+				LeaseId:     leaseID,
 			}
 			resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.UnlinkResponse, error) {
 				return client.Unlink(ctx, unlinkRequest)
@@ -980,6 +981,7 @@ func ReplayOperations(ctx context.Context, client pb.ObjectFSControllerClient, v
 				VolumeId:    volumeID,
 				ParentInode: parentIno,
 				Name:        op.Name,
+				LeaseId:     leaseID,
 			}
 			resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.RmdirResponse, error) {
 				return client.Rmdir(ctx, rmdirRequest)
@@ -1010,6 +1012,7 @@ func ReplayOperations(ctx context.Context, client pb.ObjectFSControllerClient, v
 				Mode:        mode,
 				Uid:         op.Uid,
 				Gid:         op.Gid,
+				LeaseId:     leaseID,
 			}
 			resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.MkdirResponse, error) {
 				return client.Mkdir(ctx, mkdirRequest)
@@ -1044,6 +1047,7 @@ func ReplayOperations(ctx context.Context, client pb.ObjectFSControllerClient, v
 				InitialContent: op.Data,
 				Truncate:       true,
 				NoHandle:       true,
+				LeaseId:        leaseID,
 			}
 			resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.CreateFileResponse, error) {
 				return client.CreateFile(ctx, createRequest)
@@ -1071,6 +1075,7 @@ func ReplayOperations(ctx context.Context, client pb.ObjectFSControllerClient, v
 				Target:      op.Target,
 				Uid:         op.Uid,
 				Gid:         op.Gid,
+				LeaseId:     leaseID,
 			}
 			resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.SymlinkResponse, error) {
 				return client.Symlink(ctx, symlinkRequest)
@@ -1095,6 +1100,7 @@ func ReplayOperations(ctx context.Context, client pb.ObjectFSControllerClient, v
 				VolumeId: volumeID,
 				Inode:    ino,
 				Size:     op.Size,
+				LeaseId:  leaseID,
 			}
 			resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.TruncateFileResponse, error) {
 				return client.TruncateFile(ctx, truncateRequest)
@@ -1118,6 +1124,7 @@ func ReplayOperations(ctx context.Context, client pb.ObjectFSControllerClient, v
 				Offset:    op.Offset,
 				Data:      op.Data,
 				WriteMode: pb.WriteMode_FSYNC,
+				LeaseId:   leaseID,
 			}
 			resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.WriteFileResponse, error) {
 				return client.WriteFile(ctx, writeRequest)
@@ -1139,6 +1146,7 @@ func ReplayOperations(ctx context.Context, client pb.ObjectFSControllerClient, v
 			setAttrRequest := &pb.SetAttrRequest{
 				VolumeId: volumeID,
 				Inode:    ino,
+				LeaseId:  leaseID,
 			}
 			if op.Mode != 0 {
 				setAttrRequest.Mode = proto.Uint32(op.Mode)
@@ -1174,6 +1182,7 @@ func ReplayOperations(ctx context.Context, client pb.ObjectFSControllerClient, v
 				Name:     op.Name,
 				Value:    op.Value,
 				Flags:    pb.SetXAttrRequest_FLAGS_NONE,
+				LeaseId:  leaseID,
 			}
 			resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.SetXAttrResponse, error) {
 				return client.SetXAttr(ctx, setXAttrRequest)
@@ -1195,6 +1204,7 @@ func ReplayOperations(ctx context.Context, client pb.ObjectFSControllerClient, v
 				VolumeId: volumeID,
 				Inode:    ino,
 				Name:     op.Name,
+				LeaseId:  leaseID,
 			}
 			resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.RemoveXAttrResponse, error) {
 				return client.RemoveXAttr(ctx, removeXAttrRequest)
@@ -1224,6 +1234,7 @@ func ReplayOperations(ctx context.Context, client pb.ObjectFSControllerClient, v
 			Inode:    ino,
 			Blocking: true,
 			Trigger:  pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST,
+			LeaseId:  leaseID,
 		}
 		fsyncResp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
 			return client.Fsync(ctx, fsyncRequest)
@@ -1404,7 +1415,7 @@ const checkpointManifestFile = "checkpoint.json"
 // commitUpper scans the overlay upper layer against the lower layer and checkpoint manifest,
 // replays the resulting operations to the controller, updates the checkpoint manifest in memory,
 // and saves the manifest when operations were committed.
-func commitUpper(ctx context.Context, client pb.ObjectFSControllerClient, volumeID, volumeDirectory string) (uint64, error) {
+func commitUpper(ctx context.Context, client pb.ObjectFSControllerClient, volumeID, volumeDirectory, leaseID string) (uint64, error) {
 	if ctx.Err() != nil {
 		return 0, ctx.Err()
 	}
@@ -1428,7 +1439,7 @@ func commitUpper(ctx context.Context, client pb.ObjectFSControllerClient, volume
 		return 0, ctx.Err()
 	}
 
-	commitSequence, err := ReplayOperations(ctx, client, volumeID, operations)
+	commitSequence, err := ReplayOperations(ctx, client, volumeID, operations, leaseID)
 	if err != nil {
 		return 0, fmt.Errorf("replay operations: %w", err)
 	}

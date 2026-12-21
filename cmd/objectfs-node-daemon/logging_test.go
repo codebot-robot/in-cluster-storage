@@ -541,7 +541,7 @@ func TestNodeDaemon_CheckpointLogging(t *testing.T) {
 			Name: "user.missing",
 		},
 	}
-	position, err := ReplayOperations(ctx, fakeClient, objectFSVolumeID, replayOperations)
+	position, err := ReplayOperations(ctx, fakeClient, objectFSVolumeID, replayOperations, "")
 	if err != nil {
 		t.Fatalf("ReplayOperations failed: %v", err)
 	}

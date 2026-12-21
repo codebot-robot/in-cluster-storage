@@ -207,6 +207,7 @@ type activeMount struct {
 	mode        string
 	volumeDir   string
 	mountID     string
+	leaseID     string
 
 	// consistencyMode and writeMode record the published modes for tests verifying re-attach.
 	consistencyMode pb.ConsistencyMode

@@ -196,7 +196,7 @@ func TestReplayOperations_RetriesUnavailable(t *testing.T) {
 		{Type: OpWriteFile, Path: "dir/file.txt", Offset: 6, Data: []byte("world")},
 	}
 
-	commitPosition, err := ReplayOperations(ctx, client, volumeID, operations)
+	commitPosition, err := ReplayOperations(ctx, client, volumeID, operations, "")
 	if err != nil {
 		t.Fatalf("ReplayOperations failed after transient Unavailable: %v", err)
 	}
@@ -386,7 +386,7 @@ func TestStartExclusiveLocalSync_PeriodicCheckpointBoundedOnUnavailable(t *testi
 		syncGroup.Wait()
 	}()
 
-	driver.startExclusiveLocalSync(watchCtx, &syncGroup, nil, nil, client, volumeID, volumeDir, "/mnt/target", interval)
+	driver.startExclusiveLocalSync(watchCtx, &syncGroup, nil, nil, client, volumeID, volumeDir, "/mnt/target", interval, "")
 
 	select {
 	case <-secondTickSeen:
