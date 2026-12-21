@@ -48,6 +48,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -173,6 +174,8 @@ type serverWAL struct {
 	testCleanup func()
 	// dialOpts contains additional gRPC dial options when dialing the WAL buffer.
 	dialOpts []grpc.DialOption
+	// transportCredentials overrides the default insecure transport credentials when dialing the WAL buffer.
+	transportCredentials credentials.TransportCredentials
 	// conn is the active gRPC client connection to the WAL buffer.
 	conn *grpc.ClientConn
 	// client is the gRPC client stub for the WAL buffer service.
@@ -441,6 +444,13 @@ func WithServerWALDialOptions(opts ...grpc.DialOption) ServerOption {
 	}
 }
 
+// WithServerWALTransportCredentials configures gRPC transport credentials when dialing the WAL buffer.
+func WithServerWALTransportCredentials(transportCredentials credentials.TransportCredentials) ServerOption {
+	return func(s *Server) {
+		s.wal.transportCredentials = transportCredentials
+	}
+}
+
 // WithServerStreamFactory sets a custom stream factory function (useful for testing).
 func WithServerStreamFactory(factory func(volumeID string) (walclient.Stream, error)) ServerOption {
 	return func(s *Server) {
@@ -645,7 +655,11 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) (*Server, err
 	if s.wal.client != nil {
 		// Existing WAL client provided by test constructor
 	} else if s.wal.target != "" {
-		dialOpts := append(grpcutil.DialOptions(grpc.WithTransportCredentials(insecure.NewCredentials())), s.wal.dialOpts...)
+		transportCredentials := s.wal.transportCredentials
+		if transportCredentials == nil {
+			transportCredentials = insecure.NewCredentials()
+		}
+		dialOpts := append(grpcutil.DialOptions(grpc.WithTransportCredentials(transportCredentials)), s.wal.dialOpts...)
 		conn, err := grpc.NewClient(s.wal.target, dialOpts...)
 		if err != nil {
 			klog.Errorf("failed to dial WAL buffer target %s: %v", s.wal.target, err)
@@ -673,6 +687,9 @@ func (s *Server) walClientOptions() []walclient.Option {
 	}
 	if s.wal.client != nil {
 		options = append(options, walclient.WithGRPCClient(s.wal.client))
+	}
+	if s.wal.transportCredentials != nil {
+		options = append(options, walclient.WithDialOptions(grpc.WithTransportCredentials(s.wal.transportCredentials)))
 	}
 	if len(s.wal.dialOpts) > 0 {
 		options = append(options, walclient.WithDialOptions(s.wal.dialOpts...))

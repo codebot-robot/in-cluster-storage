@@ -400,6 +400,14 @@ func startup(ctx context.Context, options Options) (started *startedController, 
 		if err != nil {
 			return nil, fmt.Errorf("failed to load server TLS credentials from %s: %w", options.ServerCertDir, err)
 		}
+		walClientCredentials, err := grpcutil.NewClientTLSFromDir(startupCtx, options.ServerCertDir)
+		if err != nil {
+			if closeErr := grpcutil.CloseReloader(tlsCreds); closeErr != nil {
+				scoped.Log(startupCtx).Error(closeErr, "failed to close server TLS reloader")
+			}
+			return nil, fmt.Errorf("failed to load WAL client TLS credentials from %s: %w", options.ServerCertDir, err)
+		}
+		serverOptions = append(serverOptions, controller.WithServerWALTransportCredentials(walClientCredentials))
 		scoped.Log(startupCtx).Info("startup step complete", "step", "grpcutil.tls.load", "elapsed", time.Since(scoped.ProcessStartTime()))
 
 		namespace := options.Namespace
