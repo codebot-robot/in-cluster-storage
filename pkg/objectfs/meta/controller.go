@@ -514,7 +514,9 @@ func (c *Controller) AcquireLease(ctx context.Context, request *pb.AcquireLeaseR
 	return &pb.AcquireLeaseResponse{Lease: cloneLeaseWithExpiry(lease, newExpiry)}, nil
 }
 
-// RenewLease extends an active lease in memory only when held by the caller at the matching generation.
+// RenewLease extends an unreleased lease in memory when held by the caller at the matching generation.
+// Lease expiry only makes the volume acquirable by another holder; until another holder acquires or
+// the holder releases the lease, the current holder may still extend it at the same generation.
 func (c *Controller) RenewLease(ctx context.Context, request *pb.RenewLeaseRequest) (*pb.RenewLeaseResponse, error) {
 	if err := c.checkLeadership(); err != nil {
 		return nil, err
@@ -534,7 +536,7 @@ func (c *Controller) RenewLease(ctx context.Context, request *pb.RenewLeaseReque
 	key := leaseKey{volumeID: request.GetVolumeId(), name: request.GetName()}
 	existing := getRow[*pb.VolumeLease](c.store, volumeLeaseTableName, pb.VolumeLeaseKey(key.volumeID, key.name))
 	now := c.clock.Now()
-	if existing == nil || existing.GetReleased() || !now.Before(c.leaseExpiries[key]) {
+	if existing == nil || existing.GetReleased() {
 		return nil, status.Errorf(codes.FailedPrecondition, "lease %q on volume %q is not active", key.name, key.volumeID)
 	}
 	if existing.GetHolderNodeId() != request.GetHolderNodeId() || existing.GetHolderMountId() != request.GetHolderMountId() || existing.GetGeneration() != request.GetGeneration() {
@@ -544,6 +546,25 @@ func (c *Controller) RenewLease(ctx context.Context, request *pb.RenewLeaseReque
 	newExpiry := now.Add(c.leaseTTL)
 	c.leaseExpiries[key] = newExpiry
 	return &pb.RenewLeaseResponse{Lease: cloneLeaseWithExpiry(existing, newExpiry)}, nil
+}
+
+// CurrentLease returns the latest unreleased lease row for (volumeID, name), even if its in-memory
+// TTL has lapsed, or nil if no unreleased lease exists.
+func (c *Controller) CurrentLease(volumeID, name string) (*pb.VolumeLease, error) {
+	if err := c.checkLeadership(); err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkLeadership(); err != nil {
+		return nil, err
+	}
+	key := leaseKey{volumeID: volumeID, name: name}
+	existing := getRow[*pb.VolumeLease](c.store, volumeLeaseTableName, pb.VolumeLeaseKey(volumeID, name))
+	if existing == nil || existing.GetReleased() {
+		return nil, nil
+	}
+	return cloneLeaseWithExpiry(existing, c.leaseExpiries[key]), nil
 }
 
 // ReleaseLease durably marks a lease as released while preserving its generation.
