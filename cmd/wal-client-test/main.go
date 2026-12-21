@@ -59,7 +59,7 @@ func runAppend(args []string) (err error) {
 	fs := flag.NewFlagSet("append", flag.ContinueOnError)
 	dir := fs.String("dir", "/data/wal", "Local WAL directory")
 	streamIDStr := fs.String("stream-id", "", "Stream UUID")
-	target := fs.String("target", "wal-buffer-client:50051", "WAL buffer service target")
+	target := fs.String("target", "streamserver-client:50051", "Streamserver service target")
 	count := fs.Int("count", 10, "Number of records to append")
 	waitLevel := client.Witness
 	fs.Var(client.NewLevelValue(&waitLevel), "wait-level", "Durability level to wait for (local, witness, permanent)")
@@ -121,7 +121,7 @@ func runAppend(args []string) (err error) {
 
 func runTail(args []string) error {
 	fs := flag.NewFlagSet("tail", flag.ContinueOnError)
-	target := fs.String("target", "wal-buffer-client:50051", "WAL buffer service target")
+	target := fs.String("target", "streamserver-client:50051", "Streamserver service target")
 	fromPos := fs.Uint64("from-pos", 1, "Starting position")
 	streamIDStr := fs.String("stream-id", "", "Optional stream UUID to filter")
 	fromSeq := fs.Uint64("from-seq", 0, "Optional stream_seq lower bound (with stream-id)")

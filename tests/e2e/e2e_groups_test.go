@@ -387,7 +387,7 @@ func TestRBAC_TLSInitSecurity(t *testing.T) {
 				"objectfs-controller-server",
 				"objectfs-node-daemon-client",
 				"objectfs-admin-client",
-				"wal-buffer-server",
+				"streamserver-server",
 			} {
 				if !strings.Contains(doc, secretName) {
 					t.Errorf("objectfs-certsigner-role must include %q in resourceNames", secretName)
@@ -429,7 +429,7 @@ func TestSharedClusterSystemPodRetention(t *testing.T) {
 	}{
 		{"fakes3-6dc78bc8bd-abcde", true},
 		{"objectfs-controller-0", true},
-		{"wal-buffer-0", true},
+		{"streamserver-0", true},
 		{"objectfs-node-daemon-w7x2k", true},
 		{"objectfs-fuse-holder-z9y1m", true},
 		{"objectfs-admin-pod", true},
@@ -673,7 +673,7 @@ func TestWriteTortureLog(t *testing.T) {
 		t.Setenv("ARTIFACTS", artifactsDirectory)
 
 		controllerPath := writeTortureLog(t, "/unused", "objectfs-controller-0", "controller", "before-kill", 1, "controller line")
-		streamServerPath := writeTortureLog(t, "/unused", "wal-buffer-0", "wal-buffer", "before-kill", 2, "stream server line")
+		streamServerPath := writeTortureLog(t, "/unused", "streamserver-0", "streamserver", "before-kill", 2, "stream server line")
 		nodeDaemonPath := writeTortureLog(t, "/unused", "objectfs-node-daemon-abc12", "node-daemon", "end-abc12", 1, "node daemon line")
 
 		expectedDirectory := filepath.Join(artifactsDirectory, "torture-controller-logs")
@@ -684,7 +684,7 @@ func TestWriteTortureLog(t *testing.T) {
 			wantBody   string
 		}{
 			{controllerPath, "controller-01-", "-before-kill.log", "controller line\n"},
-			{streamServerPath, "wal-buffer-02-", "-before-kill.log", "stream server line\n"},
+			{streamServerPath, "streamserver-02-", "-before-kill.log", "stream server line\n"},
 			{nodeDaemonPath, "node-daemon-01-", "-end-abc12.log", "node daemon line\n"},
 		}
 		for _, testCase := range cases {
@@ -709,7 +709,7 @@ func TestWriteTortureLog(t *testing.T) {
 		repositoryRoot := t.TempDir()
 		t.Setenv("ARTIFACTS", "")
 
-		savedPath := writeTortureLog(t, repositoryRoot, "wal-buffer-0", "wal-buffer", "end", 1, "final wal-buffer log")
+		savedPath := writeTortureLog(t, repositoryRoot, "streamserver-0", "streamserver", "end", 1, "final streamserver log")
 		expectedDirectory := filepath.Join(repositoryRoot, ".artifacts", "torture-controller-logs")
 		if filepath.Dir(savedPath) != expectedDirectory {
 			t.Fatalf("log dir = %q; want %q", filepath.Dir(savedPath), expectedDirectory)
@@ -738,7 +738,7 @@ func TestInjectOTelEnvironment(t *testing.T) {
 			t.Fatalf("objectfs manifest %s count = %d; want 2 (controller and node-daemon)", variable, count)
 		}
 		if count := strings.Count(walManifest, variable); count != 1 {
-			t.Fatalf("wal manifest %s count = %d; want 1 (wal-buffer)", variable, count)
+			t.Fatalf("wal manifest %s count = %d; want 1 (streamserver)", variable, count)
 		}
 	}
 }

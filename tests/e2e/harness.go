@@ -209,11 +209,11 @@ func (h *Harness) DumpDiagnosticLogs(t *testing.T) {
 			}
 		}
 	}
-	if logs := h.getContainerLogs("wal-buffer-0", "wal-buffer", "default", false); logs != "" {
-		t.Logf("WAL Buffer Logs:\n%s\n", logs)
+	if logs := h.getContainerLogs("streamserver-0", "streamserver", "default", false); logs != "" {
+		t.Logf("StreamServer Logs:\n%s\n", logs)
 	}
-	if prevLogs := h.getContainerLogs("wal-buffer-0", "wal-buffer", "default", true); prevLogs != "" {
-		t.Logf("WAL Buffer Previous Logs:\n%s\n", prevLogs)
+	if prevLogs := h.getContainerLogs("streamserver-0", "streamserver", "default", true); prevLogs != "" {
+		t.Logf("StreamServer Previous Logs:\n%s\n", prevLogs)
 	}
 
 	// PersistentVolumes overview
