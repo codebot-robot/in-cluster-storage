@@ -105,7 +105,7 @@ func startup(ctx context.Context) (listener net.Listener, grpcServer *grpc.Serve
 	}
 
 	grpcServer = grpc.NewServer(grpcutil.ServerKeepaliveOptions()...)
-	pb.RegisterWalBufferServer(grpcServer, srv)
+	pb.RegisterStreamServerServer(grpcServer, srv)
 
 	return listener, grpcServer, srv, nil
 }

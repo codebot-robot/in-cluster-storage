@@ -32,7 +32,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-func openPipelinedStream(t *testing.T, address string) pb.WalBuffer_AppendClient {
+func openPipelinedStream(t *testing.T, address string) pb.StreamServer_AppendClient {
 	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		t.Fatalf("dial failed: %v", err)
@@ -43,7 +43,7 @@ func openPipelinedStream(t *testing.T, address string) pb.WalBuffer_AppendClient
 		}
 	})
 
-	client := pb.NewWalBufferClient(conn)
+	client := pb.NewStreamServerClient(conn)
 	stream, err := client.Append(t.Context())
 	if err != nil {
 		t.Fatalf("failed to start stream: %v", err)

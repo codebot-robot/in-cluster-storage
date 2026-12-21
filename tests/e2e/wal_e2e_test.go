@@ -61,7 +61,7 @@ func startBufferServerOnListener(t *testing.T, backend objectstore.Backend, data
 	}()
 
 	grpcServer := grpc.NewServer(grpcutil.ServerKeepaliveOptions()...)
-	pb.RegisterWalBufferServer(grpcServer, srv)
+	pb.RegisterStreamServerServer(grpcServer, srv)
 
 	go func() {
 		_ = grpcServer.Serve(ln)
@@ -229,7 +229,7 @@ func TestWALE2E(t *testing.T) {
 	}
 	defer conn.Close()
 
-	walClient := pb.NewWalBufferClient(conn)
+	walClient := pb.NewStreamServerClient(conn)
 	tailStream, err := walClient.Tail(ctx, &pb.TailRequest{FromPosition: 1})
 	if err != nil {
 		t.Fatalf("tail RPC failed: %v", err)
@@ -376,7 +376,7 @@ func TestWALS3E2E(t *testing.T) {
 	}
 	defer conn.Close()
 
-	walClient := pb.NewWalBufferClient(conn)
+	walClient := pb.NewStreamServerClient(conn)
 	tailStream, err := walClient.Tail(ctx, &pb.TailRequest{FromPosition: 1})
 	if err != nil {
 		t.Fatalf("tail RPC failed: %v", err)

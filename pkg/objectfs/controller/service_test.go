@@ -2695,7 +2695,7 @@ func startTestWalBufferServerWithBackend(t *testing.T, dir string, backend Objec
 	}
 
 	grpcServer := grpc.NewServer(grpcutil.ServerKeepaliveOptions()...)
-	walpb.RegisterWalBufferServer(grpcServer, srv)
+	walpb.RegisterStreamServerServer(grpcServer, srv)
 
 	runCtx, cancelRun := context.WithCancel(context.WithoutCancel(ctx))
 	runDone := make(chan error, 1)

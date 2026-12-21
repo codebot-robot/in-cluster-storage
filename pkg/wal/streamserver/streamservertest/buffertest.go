@@ -41,7 +41,7 @@ type BufferTest struct {
 	Server    *streamserver.Server
 	Target    string
 	DialOpts  []grpc.DialOption
-	Client    pb.WalBufferClient
+	Client    pb.StreamServerClient
 	Backend   objectstore.Backend
 	DataDir   string
 	conn      *grpc.ClientConn
@@ -242,7 +242,7 @@ func Start(ctx context.Context, t testing.TB, opts ...Option) (*BufferTest, func
 
 	lis := bufconn.Listen(cfg.bufSize)
 	grpcServer := grpc.NewServer(grpcutil.ServerKeepaliveOptions()...)
-	pb.RegisterWalBufferServer(grpcServer, srv)
+	pb.RegisterStreamServerServer(grpcServer, srv)
 
 	go func() {
 		if err := grpcServer.Serve(lis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
@@ -265,7 +265,7 @@ func Start(ctx context.Context, t testing.TB, opts ...Option) (*BufferTest, func
 		panic(err)
 	}
 
-	client := pb.NewWalBufferClient(conn)
+	client := pb.NewStreamServerClient(conn)
 
 	runCtx, cancelRun := context.WithCancel(context.WithoutCancel(ctx))
 	runDone := make(chan error, 1)

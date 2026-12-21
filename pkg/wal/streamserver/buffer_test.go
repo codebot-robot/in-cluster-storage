@@ -101,7 +101,7 @@ func startTestServerWithBatchDelay(t *testing.T, backend objectstore.Backend, da
 	}
 
 	grpcServer := grpc.NewServer()
-	pb.RegisterWalBufferServer(grpcServer, server)
+	pb.RegisterStreamServerServer(grpcServer, server)
 
 	go func() {
 		if serveErr := grpcServer.Serve(listener); serveErr != nil && !errors.Is(serveErr, net.ErrClosed) {
@@ -238,7 +238,7 @@ func startTestServerHandle(t *testing.T, backend objectstore.Backend, dataDir st
 	}
 
 	grpcServer := grpc.NewServer()
-	pb.RegisterWalBufferServer(grpcServer, srv)
+	pb.RegisterStreamServerServer(grpcServer, srv)
 
 	go func() {
 		_ = grpcServer.Serve(listener)
@@ -292,7 +292,7 @@ func TestServerStartupReadOnlyUntilFlush(t *testing.T) {
 	}
 	defer conn.Close()
 
-	client := pb.NewWalBufferClient(conn)
+	client := pb.NewStreamServerClient(conn)
 	stream, err := client.Append(t.Context())
 	if err != nil {
 		t.Fatalf("append failed: %v", err)
@@ -340,7 +340,7 @@ func TestTailClampingAndResumedFrom(t *testing.T) {
 	}
 	defer conn.Close()
 
-	client := pb.NewWalBufferClient(conn)
+	client := pb.NewStreamServerClient(conn)
 	stream, err := client.Append(t.Context())
 	if err != nil {
 		t.Fatalf("append failed: %v", err)
@@ -436,7 +436,7 @@ func TestAppendGroupCommitAndFlush(t *testing.T) {
 	}
 	defer conn.Close()
 
-	client := pb.NewWalBufferClient(conn)
+	client := pb.NewStreamServerClient(conn)
 	stream, err := client.Append(t.Context())
 	if err != nil {
 		t.Fatalf("failed to start stream: %v", err)
@@ -525,7 +525,7 @@ func TestTailFlushedAndUnflushedMidStreamFlush(t *testing.T) {
 	}
 	defer conn.Close()
 
-	client := pb.NewWalBufferClient(conn)
+	client := pb.NewStreamServerClient(conn)
 	appendStream, err := client.Append(t.Context())
 	if err != nil {
 		t.Fatalf("failed to open append stream: %v", err)
@@ -794,7 +794,7 @@ func TestRestartOnPersistentDataDir(t *testing.T) {
 	}
 	defer conn.Close()
 
-	client := pb.NewWalBufferClient(conn)
+	client := pb.NewStreamServerClient(conn)
 
 	// Append 5 new records in incarnation 2
 	appendStream, err := client.Append(t.Context())
@@ -879,7 +879,7 @@ func TestRestartWithoutFlush_WitnessWatermarkNoRegression(t *testing.T) {
 	}
 	defer conn1.Close()
 
-	client1 := pb.NewWalBufferClient(conn1)
+	client1 := pb.NewStreamServerClient(conn1)
 	streamID := uuid.New()
 
 	appendStream1, err := client1.Append(ctx)
@@ -946,7 +946,7 @@ func TestRestartWithoutFlush_WitnessWatermarkNoRegression(t *testing.T) {
 	}
 	defer conn2.Close()
 
-	client2 := pb.NewWalBufferClient(conn2)
+	client2 := pb.NewStreamServerClient(conn2)
 	appendStream2, err := client2.Append(ctx)
 	if err != nil {
 		t.Fatalf("append stream 2 failed: %v", err)
@@ -974,7 +974,7 @@ func TestRestartWithoutFlush_WitnessWatermarkNoRegression(t *testing.T) {
 	}
 }
 
-func recvAppendResponseWithTimeout(t *testing.T, stream pb.WalBuffer_AppendClient, timeout time.Duration) (*pb.AppendResponse, error) {
+func recvAppendResponseWithTimeout(t *testing.T, stream pb.StreamServer_AppendClient, timeout time.Duration) (*pb.AppendResponse, error) {
 	respCh := make(chan *pb.AppendResponse, 1)
 	errCh := make(chan error, 1)
 	go func() {
@@ -1016,13 +1016,13 @@ func TestFlushIsolationAcrossServers(t *testing.T) {
 	}
 	defer connB.Close()
 
-	clientA := pb.NewWalBufferClient(connA)
+	clientA := pb.NewStreamServerClient(connA)
 	streamA, err := clientA.Append(t.Context())
 	if err != nil {
 		t.Fatalf("failed to start stream A: %v", err)
 	}
 
-	clientB := pb.NewWalBufferClient(connB)
+	clientB := pb.NewStreamServerClient(connB)
 	streamB, err := clientB.Append(t.Context())
 	if err != nil {
 		t.Fatalf("failed to start stream B: %v", err)
@@ -1126,7 +1126,7 @@ func TestFlushIsolationAcrossStreams(t *testing.T) {
 	}
 	defer conn.Close()
 
-	client := pb.NewWalBufferClient(conn)
+	client := pb.NewStreamServerClient(conn)
 
 	stream1, err := client.Append(t.Context())
 	if err != nil {
@@ -1228,7 +1228,7 @@ func TestPerStreamTailFiltering(t *testing.T) {
 	}
 	defer conn.Close()
 
-	client := pb.NewWalBufferClient(conn)
+	client := pb.NewStreamServerClient(conn)
 
 	streamA, err := client.Append(t.Context())
 	if err != nil {
@@ -1373,7 +1373,7 @@ func TestPerStreamTailInvalidStreamID(t *testing.T) {
 	}
 	defer conn.Close()
 
-	client := pb.NewWalBufferClient(conn)
+	client := pb.NewStreamServerClient(conn)
 
 	tailStream, err := client.Tail(t.Context(), &pb.TailRequest{
 		StreamId: []byte("short-id"), // invalid length (!= 16)

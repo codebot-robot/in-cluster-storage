@@ -148,7 +148,7 @@ func runTail(args []string) error {
 	}
 	defer errutil.CloseAndLog(conn, "grpc connection")
 
-	walClient := pb.NewWalBufferClient(conn)
+	walClient := pb.NewStreamServerClient(conn)
 	tailStream, err := walClient.Tail(ctx, &pb.TailRequest{
 		FromPosition:  *fromPos,
 		StreamId:      streamIDBytes,

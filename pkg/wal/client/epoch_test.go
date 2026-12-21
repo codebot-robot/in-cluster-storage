@@ -91,17 +91,17 @@ func (d *cuttableDialer) Restore() {
 
 // customBufferServer lets unit tests control Append, Tail, and Flush RPCs directly.
 type customBufferServer struct {
-	pb.UnimplementedWalBufferServer
-	appendFunc func(pb.WalBuffer_AppendServer) error
-	tailFunc   func(*pb.TailRequest, pb.WalBuffer_TailServer) error
+	pb.UnimplementedStreamServerServer
+	appendFunc func(pb.StreamServer_AppendServer) error
+	tailFunc   func(*pb.TailRequest, pb.StreamServer_TailServer) error
 	flushFunc  func(context.Context, *pb.FlushRequest) (*pb.FlushResponse, error)
 }
 
-func (s *customBufferServer) Append(stream pb.WalBuffer_AppendServer) error {
+func (s *customBufferServer) Append(stream pb.StreamServer_AppendServer) error {
 	return s.appendFunc(stream)
 }
 
-func (s *customBufferServer) Tail(req *pb.TailRequest, stream pb.WalBuffer_TailServer) error {
+func (s *customBufferServer) Tail(req *pb.TailRequest, stream pb.StreamServer_TailServer) error {
 	if s.tailFunc != nil {
 		return s.tailFunc(req, stream)
 	}
@@ -119,7 +119,7 @@ func serveCustomBuffer(t *testing.T, server *customBufferServer) (*bufconn.Liste
 	t.Helper()
 	listener := bufconn.Listen(4 * 1024 * 1024)
 	grpcServer := grpc.NewServer(grpcutil.ServerKeepaliveOptions()...)
-	pb.RegisterWalBufferServer(grpcServer, server)
+	pb.RegisterStreamServerServer(grpcServer, server)
 	go func() { _ = grpcServer.Serve(listener) }()
 	t.Cleanup(func() {
 		grpcServer.Stop()
@@ -133,7 +133,7 @@ func serveCustomBuffer(t *testing.T, server *customBufferServer) (*bufconn.Liste
 }
 
 type dropHelloAckAppendServer struct {
-	pb.WalBuffer_AppendServer
+	pb.StreamServer_AppendServer
 	dropFunc func(*pb.AppendResponse) error
 }
 
@@ -141,7 +141,7 @@ func (s *dropHelloAckAppendServer) Send(resp *pb.AppendResponse) error {
 	if s.dropFunc != nil {
 		return s.dropFunc(resp)
 	}
-	return s.WalBuffer_AppendServer.Send(resp)
+	return s.StreamServer_AppendServer.Send(resp)
 }
 
 // realBufferHarness wraps an in-process wal/buffer server with a fake clock,
@@ -173,9 +173,9 @@ func startRealBufferHarness(t *testing.T, ctx context.Context, extraOptions ...s
 		droppedHelloAck: make(chan struct{}, 8),
 	}
 	harness.listener, harness.dialOptions = serveCustomBuffer(t, &customBufferServer{
-		appendFunc: func(stream pb.WalBuffer_AppendServer) error {
+		appendFunc: func(stream pb.StreamServer_AppendServer) error {
 			wrapped := &dropHelloAckAppendServer{
-				WalBuffer_AppendServer: stream,
+				StreamServer_AppendServer: stream,
 				dropFunc: func(resp *pb.AppendResponse) error {
 					if resp.GetHelloAck() != nil && harness.dropNextHelloAck.CompareAndSwap(true, false) {
 						harness.droppedCount.Add(1)
@@ -303,7 +303,7 @@ func readStreamPayloads(t *testing.T, ctx context.Context, target string, dialOp
 func TestOpen_ZeroEpochHelloAckFailsTerminally(t *testing.T) {
 	var attempts atomic.Int32
 	_, dialOptions := serveCustomBuffer(t, &customBufferServer{
-		appendFunc: func(stream pb.WalBuffer_AppendServer) error {
+		appendFunc: func(stream pb.StreamServer_AppendServer) error {
 			attempts.Add(1)
 			if _, err := stream.Recv(); err != nil {
 				return err
@@ -375,7 +375,7 @@ func TestReconnect_CarriesIssuedEpochAndValidatesInvariants(t *testing.T) {
 		reconnectEpochs := make(chan uint64, 4)
 
 		_, dialOptions := serveCustomBuffer(t, &customBufferServer{
-			appendFunc: func(stream pb.WalBuffer_AppendServer) error {
+			appendFunc: func(stream pb.StreamServer_AppendServer) error {
 				attempt := attempts.Add(1)
 				req, err := stream.Recv()
 				if err != nil {
@@ -412,7 +412,7 @@ func TestReconnect_CarriesIssuedEpochAndValidatesInvariants(t *testing.T) {
 				<-stream.Context().Done()
 				return stream.Context().Err()
 			},
-			tailFunc: func(*pb.TailRequest, pb.WalBuffer_TailServer) error {
+			tailFunc: func(*pb.TailRequest, pb.StreamServer_TailServer) error {
 				tailCalls.Add(1)
 				return status.Error(codes.Internal, "Tail must not be called on confirmed-epoch reconnect")
 			},
@@ -461,7 +461,7 @@ func TestReconnect_CarriesIssuedEpochAndValidatesInvariants(t *testing.T) {
 		var attempts atomic.Int32
 
 		_, dialOptions := serveCustomBuffer(t, &customBufferServer{
-			appendFunc: func(stream pb.WalBuffer_AppendServer) error {
+			appendFunc: func(stream pb.StreamServer_AppendServer) error {
 				attempt := attempts.Add(1)
 				req, err := stream.Recv()
 				if err != nil {
@@ -518,7 +518,7 @@ func TestReconnect_CarriesIssuedEpochAndValidatesInvariants(t *testing.T) {
 		dropSession := make(chan struct{})
 
 		_, dialOptions := serveCustomBuffer(t, &customBufferServer{
-			appendFunc: func(stream pb.WalBuffer_AppendServer) error {
+			appendFunc: func(stream pb.StreamServer_AppendServer) error {
 				attempt := attempts.Add(1)
 				req, err := stream.Recv()
 				if err != nil {
@@ -566,7 +566,7 @@ func TestReconnect_CarriesIssuedEpochAndValidatesInvariants(t *testing.T) {
 					}
 				}
 			},
-			tailFunc: func(*pb.TailRequest, pb.WalBuffer_TailServer) error {
+			tailFunc: func(*pb.TailRequest, pb.StreamServer_TailServer) error {
 				tailCalls.Add(1)
 				return status.Error(codes.Internal, "Tail must not be called on confirmed-epoch reconnect")
 			},

@@ -110,13 +110,13 @@ func TestServer_Close_ClosesVolumesConcurrently(t *testing.T) {
 const writerLockGracePeriod = 15 * time.Second
 
 type killableWalBufferClient struct {
-	walpb.WalBufferClient
+	walpb.StreamServerClient
 	mu      sync.Mutex
 	killed  bool
 	cancels []context.CancelFunc
 }
 
-func (c *killableWalBufferClient) Append(ctx context.Context, opts ...grpc.CallOption) (walpb.WalBuffer_AppendClient, error) {
+func (c *killableWalBufferClient) Append(ctx context.Context, opts ...grpc.CallOption) (walpb.StreamServer_AppendClient, error) {
 	c.mu.Lock()
 	if c.killed {
 		c.mu.Unlock()
@@ -125,7 +125,7 @@ func (c *killableWalBufferClient) Append(ctx context.Context, opts ...grpc.CallO
 	streamCtx, cancel := context.WithCancel(ctx)
 	c.cancels = append(c.cancels, cancel)
 	c.mu.Unlock()
-	return c.WalBufferClient.Append(streamCtx, opts...)
+	return c.StreamServerClient.Append(streamCtx, opts...)
 }
 
 func (c *killableWalBufferClient) Kill() {
@@ -166,7 +166,7 @@ func startWriterLockHarness(t *testing.T, volumeID string, data []byte) *writerL
 		backend:    backend,
 		clock:      clock,
 		bufferTest: bufferTest,
-		killClient: &killableWalBufferClient{WalBufferClient: bufferTest.Client},
+		killClient: &killableWalBufferClient{StreamServerClient: bufferTest.Client},
 		volumeID:   volumeID,
 		data:       data,
 	}

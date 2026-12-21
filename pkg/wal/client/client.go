@@ -182,7 +182,7 @@ type options struct {
 	maxRetainedBytes            int64
 	maxSegmentSize              int64
 	dialOpts                    []grpc.DialOption
-	grpcClient                  pb.WalBufferClient
+	grpcClient                  pb.StreamServerClient
 	acceptUnversioned           bool
 	noFsync                     bool
 	store                       SegmentStore
@@ -262,8 +262,8 @@ func WithDialOptions(opts ...grpc.DialOption) Option {
 	}
 }
 
-// WithGRPCClient injects an existing WalBufferClient (useful for unit tests).
-func WithGRPCClient(client pb.WalBufferClient) Option {
+// WithGRPCClient injects an existing StreamServerClient (useful for unit tests).
+func WithGRPCClient(client pb.StreamServerClient) Option {
 	return func(o *options) {
 		o.grpcClient = client
 	}
@@ -411,7 +411,7 @@ type streamImpl struct {
 	wg             sync.WaitGroup
 
 	replicationLevel Level
-	grpcClient       pb.WalBufferClient
+	grpcClient       pb.StreamServerClient
 	grpcConn         *grpc.ClientConn
 }
 
@@ -505,7 +505,7 @@ func openStream(ctx context.Context, dir string, streamID uuid.UUID, target stri
 			return nil, fmt.Errorf("failed to dial target %s: %w", target, err)
 		}
 		s.grpcConn = conn
-		s.grpcClient = pb.NewWalBufferClient(conn)
+		s.grpcClient = pb.NewStreamServerClient(conn)
 	}
 
 	// Start background replication loop
@@ -744,7 +744,7 @@ func (s *streamImpl) triggerFlushLocked() {
 
 		_, err := s.grpcClient.Flush(ctx, &pb.FlushRequest{})
 		if err != nil && status.Code(err) != codes.Canceled && !errors.Is(err, context.Canceled) {
-			scoped.Log(s.cancelCtx).Info("WalBuffer.Flush RPC error (will still wait for permanent ack)", "err", err, "stream", s.streamID)
+			scoped.Log(s.cancelCtx).Info("StreamServer.Flush RPC error (will still wait for permanent ack)", "err", err, "stream", s.streamID)
 		}
 
 		s.mu.Lock()
@@ -1425,7 +1425,7 @@ func (s *streamImpl) runStreamSession() error {
 	}
 }
 
-func (s *streamImpl) connectAndHello(ctx context.Context, client pb.WalBufferClient) (stream pb.WalBuffer_AppendClient, helloAck *pb.HelloAck, err error) {
+func (s *streamImpl) connectAndHello(ctx context.Context, client pb.StreamServerClient) (stream pb.StreamServer_AppendClient, helloAck *pb.HelloAck, err error) {
 	ctx, span := scoped.StartSpan(ctx, spanHelloAttempt, attribute.String(attributeStream, s.streamID.String()))
 	defer func() {
 		if err != nil {
@@ -1446,7 +1446,7 @@ func (s *streamImpl) connectAndHello(ctx context.Context, client pb.WalBufferCli
 
 	stream, err = client.Append(ctx)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to call WalBuffer.Append: %w", err)
+		return nil, nil, fmt.Errorf("failed to call StreamServer.Append: %w", err)
 	}
 
 	// 1. Send Hello
@@ -1708,7 +1708,7 @@ func TailStream(ctx context.Context, target string, streamID uuid.UUID, fromSeq 
 			}
 			localConn = conn
 			defer errutil.CloseAndLog(localConn, "grpc connection")
-			grpcClient = pb.NewWalBufferClient(conn)
+			grpcClient = pb.NewStreamServerClient(conn)
 		}
 
 		tailCtx, tailCancel := context.WithCancel(ctx)

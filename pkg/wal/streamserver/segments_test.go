@@ -168,7 +168,7 @@ func TestArchivingToFilesystemStorage(t *testing.T) {
 	}
 
 	grpcServer := grpc.NewServer()
-	pb.RegisterWalBufferServer(grpcServer, srv)
+	pb.RegisterStreamServerServer(grpcServer, srv)
 	go func() {
 		_ = grpcServer.Serve(listener)
 	}()
@@ -184,7 +184,7 @@ func TestArchivingToFilesystemStorage(t *testing.T) {
 	}
 	defer conn.Close()
 
-	client := pb.NewWalBufferClient(conn)
+	client := pb.NewStreamServerClient(conn)
 	appendStream, err := client.Append(ctx)
 	if err != nil {
 		t.Fatalf("append failed: %v", err)
@@ -1141,7 +1141,7 @@ func TestUnfilteredTail_ReadsLocalSegmentsOnly(t *testing.T) {
 			t.Errorf("close connection failed: %v", err)
 		}
 	}()
-	client := pb.NewWalBufferClient(connection)
+	client := pb.NewStreamServerClient(connection)
 
 	streamID := uuid.New()
 	for sequence := uint64(1); sequence <= 3; sequence++ {

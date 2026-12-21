@@ -57,7 +57,7 @@ func tryOpenClientSession(ctx context.Context, t *testing.T, address string, str
 	if err != nil {
 		t.Fatalf("dial failed: %v", err)
 	}
-	stream, err := pb.NewWalBufferClient(connection).Append(ctx)
+	stream, err := pb.NewStreamServerClient(connection).Append(ctx)
 	if err != nil {
 		if closeErr := connection.Close(); closeErr != nil {
 			t.Errorf("close connection: %v", closeErr)
@@ -118,7 +118,7 @@ func collectTailSequences(ctx context.Context, t *testing.T, address string, str
 	tailCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	tailStream, err := pb.NewWalBufferClient(connection).Tail(tailCtx, &pb.TailRequest{
+	tailStream, err := pb.NewStreamServerClient(connection).Tail(tailCtx, &pb.TailRequest{
 		StreamId:      streamID[:],
 		FromStreamSeq: 0,
 	})

@@ -302,10 +302,10 @@ func notLeaderStatus(streamID uuid.UUID, writerEpoch, acceptedEpoch uint64) erro
 	return statusWithDetails.Err()
 }
 
-// Server implements the WalBuffer gRPC service.
+// Server implements the StreamServer gRPC service.
 type Server struct {
-	// UnimplementedWalBufferServer provides forward-compatible gRPC server stubs.
-	pb.UnimplementedWalBufferServer
+	// UnimplementedStreamServerServer provides forward-compatible gRPC server stubs.
+	pb.UnimplementedStreamServerServer
 
 	// Immutable fields (never change after construction).
 
@@ -1264,7 +1264,7 @@ func (s *Server) detachSession(ctx context.Context, streamID uuid.UUID, state *s
 }
 
 type appendServerWithContext struct {
-	pb.WalBuffer_AppendServer
+	pb.StreamServer_AppendServer
 	ctx context.Context
 }
 
@@ -1273,7 +1273,7 @@ func (s *appendServerWithContext) Context() context.Context {
 }
 
 // Append handles the bidirectional client append stream.
-func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
+func (s *Server) Append(stream pb.StreamServer_AppendServer) error {
 	ctx, cancel := context.WithCancel(stream.Context())
 	defer cancel()
 
@@ -1309,8 +1309,8 @@ func (s *Server) Append(stream pb.WalBuffer_AppendServer) error {
 	logger = logger.WithValues("epoch", sessionEpoch)
 	ctx = scoped.WithLog(ctx, logger)
 	stream = &appendServerWithContext{
-		WalBuffer_AppendServer: stream,
-		ctx:                    ctx,
+		StreamServer_AppendServer: stream,
+		ctx:                       ctx,
 	}
 
 	var released bool
@@ -2084,7 +2084,7 @@ var errStopTailScan = errors.New("stop tail scan")
 // records from per-stream files.
 // When stream_id is unset, Tail serves as an unfiltered, position-ordered tooling and debug path
 // streaming across local aggregated segment files and live incoming commits.
-func (s *Server) Tail(req *pb.TailRequest, stream pb.WalBuffer_TailServer) error {
+func (s *Server) Tail(req *pb.TailRequest, stream pb.StreamServer_TailServer) error {
 	ctx := stream.Context()
 
 	if len(req.StreamId) > 0 {
@@ -2219,7 +2219,7 @@ func (s *Server) TrimStreamHistory(ctx context.Context, streamID uuid.UUID, trim
 	return s.streamStore.TrimStreamHistory(ctx, streamID, trimSeq, snapshotSeq)
 }
 
-func (s *Server) tailPerStream(ctx context.Context, streamID uuid.UUID, req *pb.TailRequest, stream pb.WalBuffer_TailServer) error {
+func (s *Server) tailPerStream(ctx context.Context, streamID uuid.UUID, req *pb.TailRequest, stream pb.StreamServer_TailServer) error {
 	if err := s.ensureStream(ctx, streamID); err != nil {
 		return err
 	}

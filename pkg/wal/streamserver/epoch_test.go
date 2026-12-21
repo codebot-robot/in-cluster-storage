@@ -34,7 +34,7 @@ import (
 
 // session bundles the client stream and underlying gRPC connection for test sessions.
 type session struct {
-	stream     pb.WalBuffer_AppendClient
+	stream     pb.StreamServer_AppendClient
 	connection *grpc.ClientConn
 }
 
@@ -78,7 +78,7 @@ func openClientEpochSession(ctx context.Context, t *testing.T, address string, s
 		t.Fatalf("dial failed: %v", err)
 	}
 
-	stream, err := pb.NewWalBufferClient(connection).Append(ctx)
+	stream, err := pb.NewStreamServerClient(connection).Append(ctx)
 	if err != nil {
 		if closeError := connection.Close(); closeError != nil {
 			t.Logf("connection close error: %v", closeError)

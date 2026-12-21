@@ -40,15 +40,15 @@ import (
 )
 
 type gatedWalBufferClient struct {
-	walpb.WalBufferClient
+	walpb.StreamServerClient
 	mu            sync.Mutex
 	gate          chan struct{}
 	recordBlocked chan struct{}
 	aborted       bool
 }
 
-func newGatedWalBufferClient(inner walpb.WalBufferClient) *gatedWalBufferClient {
-	return &gatedWalBufferClient{WalBufferClient: inner, recordBlocked: make(chan struct{}, 1)}
+func newGatedWalBufferClient(inner walpb.StreamServerClient) *gatedWalBufferClient {
+	return &gatedWalBufferClient{StreamServerClient: inner, recordBlocked: make(chan struct{}, 1)}
 }
 
 func (client *gatedWalBufferClient) setHold(hold bool) {
@@ -83,7 +83,7 @@ func (client *gatedWalBufferClient) Append(ctx context.Context, options ...grpc.
 	if aborted {
 		return nil, status.Error(codes.Unavailable, "simulated controller crash")
 	}
-	stream, err := client.WalBufferClient.Append(ctx, options...)
+	stream, err := client.StreamServerClient.Append(ctx, options...)
 	if err != nil {
 		return nil, err
 	}
@@ -125,7 +125,7 @@ func (stream *gatedAppendStream) Send(request *walpb.AppendRequest) error {
 	return stream.BidiStreamingClient.Send(request)
 }
 
-func newDurabilityController(t *testing.T, backend *controller.MemoryBackend, bufferTest *streamservertest.BufferTest, walClient walpb.WalBufferClient, durability pb.MetadataDurability) (*controller.Server, func()) {
+func newDurabilityController(t *testing.T, backend *controller.MemoryBackend, bufferTest *streamservertest.BufferTest, walClient walpb.StreamServerClient, durability pb.MetadataDurability) (*controller.Server, func()) {
 	t.Helper()
 	server, err := controller.NewServer(backend,
 		controller.WithServerWAL(t.TempDir(), bufferTest.Target, walclient.Witness),
