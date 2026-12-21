@@ -51,6 +51,9 @@ type fakeObjectFSControllerServer struct {
 	restoreError              error
 	lastDeleteSnapshotRequest *pb.DeleteSnapshotRequest
 	deleteSnapshotError       error
+	lastGCRequest             *pb.GarbageCollectVolumeRequest
+	gcResponse                *pb.GarbageCollectVolumeResponse
+	gcError                   error
 }
 
 func (s *fakeObjectFSControllerServer) DeleteVolume(ctx context.Context, request *pb.DeleteVolumeRequest) (*pb.DeleteVolumeResponse, error) {
@@ -1152,5 +1155,89 @@ func TestSnapshotsDeleteCommand(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "cannot delete newest snapshot") || !strings.Contains(err.Error(), volumeID) || !strings.Contains(err.Error(), snapshotName) {
 		t.Fatalf("expected error containing status error, volume ID, and snapshot name, got: %v", err)
+	}
+}
+
+func (s *fakeObjectFSControllerServer) GarbageCollectVolume(ctx context.Context, request *pb.GarbageCollectVolumeRequest) (*pb.GarbageCollectVolumeResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastGCRequest = request
+	if s.gcError != nil {
+		return nil, s.gcError
+	}
+	if s.gcResponse != nil {
+		return s.gcResponse, nil
+	}
+	return s.Server.GarbageCollectVolume(ctx, request)
+}
+
+func (s *fakeObjectFSControllerServer) setGCResponse(response *pb.GarbageCollectVolumeResponse) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.gcResponse = response
+}
+
+func (s *fakeObjectFSControllerServer) getLastGCRequest() *pb.GarbageCollectVolumeRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastGCRequest
+}
+
+func TestVolumesGCCommand(t *testing.T) {
+	server, serverAddress, cleanup := startTestServer(t)
+	defer cleanup()
+
+	const volumeID = "cli-gc-vol"
+
+	// Default dry-run uses apply=false and 15m (900s) grace period.
+	server.setGCResponse(&pb.GarbageCollectVolumeResponse{
+		Applied:           false,
+		PacksScanned:      3,
+		PacksSkippedGrace: 1,
+		PacksRetained:     1,
+		CandidatePackKeys: []string{"packs/cli-gc-vol/1-1-dead.pack"},
+		ReclaimableBytes:  4096,
+	})
+	dryOutput, err := executeCommand("--server", serverAddress, "volumes", "gc", volumeID)
+	if err != nil {
+		t.Fatalf("volumes gc dry-run failed: %v", err)
+	}
+	dryRequest := server.getLastGCRequest()
+	if dryRequest == nil || dryRequest.GetVolumeId() != volumeID || dryRequest.GetApply() || dryRequest.GetGracePeriodSeconds() != 900 {
+		t.Fatalf("unexpected dry-run request: %+v", dryRequest)
+	}
+	if !strings.Contains(dryOutput, "Mode:              dry-run") || !strings.Contains(dryOutput, "Candidate packs:   1") || !strings.Contains(dryOutput, "Reclaimable bytes: 4096") {
+		t.Fatalf("unexpected dry-run output:\n%s", dryOutput)
+	}
+
+	// Explicit --apply and --grace-period.
+	server.setGCResponse(&pb.GarbageCollectVolumeResponse{
+		Applied:           true,
+		PacksScanned:      3,
+		PacksSkippedGrace: 0,
+		PacksRetained:     1,
+		CandidatePackKeys: []string{"packs/cli-gc-vol/1-1-dead.pack"},
+		DeletedPackKeys:   []string{"packs/cli-gc-vol/1-1-dead.pack"},
+		ReclaimableBytes:  4096,
+		DeletedBytes:      4096,
+	})
+	applyOutput, err := executeCommand("--server", serverAddress, "volumes", "gc", volumeID, "--apply", "--grace-period=5m")
+	if err != nil {
+		t.Fatalf("volumes gc --apply failed: %v", err)
+	}
+	applyRequest := server.getLastGCRequest()
+	if !applyRequest.GetApply() || applyRequest.GetGracePeriodSeconds() != 300 {
+		t.Fatalf("unexpected apply request: %+v", applyRequest)
+	}
+	if !strings.Contains(applyOutput, "Mode:              apply") || !strings.Contains(applyOutput, "Deleted packs:     1") || !strings.Contains(applyOutput, "Deleted bytes:     4096") {
+		t.Fatalf("unexpected apply output:\n%s", applyOutput)
+	}
+
+	// Invalid grace period is rejected before dialing.
+	if _, err := executeCommand("--server", serverAddress, "volumes", "gc", volumeID, "--grace-period=-1m"); err == nil {
+		t.Fatalf("expected error for negative --grace-period")
+	}
+	if _, err := executeCommand("--server", serverAddress, "volumes", "gc", volumeID, "--grace-period=500ms"); err == nil {
+		t.Fatalf("expected error for sub-second --grace-period")
 	}
 }
