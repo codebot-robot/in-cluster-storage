@@ -57,6 +57,7 @@ const (
 	attributeGarbageCollectPacksScanned       = "objectfs.gc.packs_scanned"
 	attributeGarbageCollectPacksSkippedGrace  = "objectfs.gc.packs_skipped_grace"
 	attributeGarbageCollectPacksRetained      = "objectfs.gc.packs_retained"
+	attributeGarbageCollectRewrittenPacks     = "objectfs.gc.rewritten_packs"
 	attributeGarbageCollectCandidatePacks     = "objectfs.gc.candidate_packs"
 	attributeGarbageCollectDeletedPacks       = "objectfs.gc.deleted_packs"
 	attributeGarbageCollectReclaimableBytes   = "objectfs.gc.reclaimable_bytes"
@@ -91,6 +92,7 @@ func (s *Server) GarbageCollectVolume(ctx context.Context, request *pb.GarbageCo
 			attribute.Int64(attributeGarbageCollectPacksScanned, response.GetPacksScanned()),
 			attribute.Int64(attributeGarbageCollectPacksSkippedGrace, response.GetPacksSkippedGrace()),
 			attribute.Int64(attributeGarbageCollectPacksRetained, response.GetPacksRetained()),
+			attribute.Int64(attributeGarbageCollectRewrittenPacks, response.GetRewrittenPacks()),
 			attribute.Int64(attributeGarbageCollectCandidatePacks, int64(len(response.GetCandidatePackKeys()))),
 			attribute.Int64(attributeGarbageCollectDeletedPacks, int64(len(response.GetDeletedPackKeys()))),
 			attribute.Int64(attributeGarbageCollectReclaimableBytes, response.GetReclaimableBytes()),
@@ -128,11 +130,13 @@ func (s *Server) garbageCollectVolume(ctx context.Context, volumeID string, appl
 	}
 
 	result, err := s.blobStore.GarbageCollectPacks(ctx, blob.GarbageCollectPacksOptions{
-		VolumeID:    volumeID,
-		LiveBlobs:   liveBlobs,
-		GracePeriod: gracePeriod,
-		Now:         scanStart,
-		DryRun:      !apply,
+		VolumeID:          volumeID,
+		LiveBlobs:         liveBlobs,
+		GracePeriod:       gracePeriod,
+		Now:               scanStart,
+		DryRun:            !apply,
+		RewriteThreshold:  blob.DefaultGarbageCollectRewriteThreshold,
+		DeleteGracePeriod: s.compactDeleteGracePeriod,
 	})
 	if err != nil {
 		return nil, len(liveBlobs), garbageCollectError(volumeID, err)
@@ -144,6 +148,7 @@ func (s *Server) garbageCollectVolume(ctx context.Context, volumeID string, appl
 		"gracePeriod", gracePeriod,
 		"liveBlobs", len(liveBlobs),
 		"packsScanned", result.PacksScanned,
+		"rewrittenPacks", result.RewrittenPacks,
 		"candidatePacks", len(result.CandidatePackKeys),
 		"deletedPacks", len(result.DeletedPackKeys),
 		"reclaimableBytes", result.ReclaimableBytes,
@@ -155,6 +160,7 @@ func (s *Server) garbageCollectVolume(ctx context.Context, volumeID string, appl
 		PacksScanned:      result.PacksScanned,
 		PacksSkippedGrace: result.PacksSkippedGrace,
 		PacksRetained:     result.PacksRetained,
+		RewrittenPacks:    result.RewrittenPacks,
 		CandidatePackKeys: result.CandidatePackKeys,
 		DeletedPackKeys:   result.DeletedPackKeys,
 		ReclaimableBytes:  result.ReclaimableBytes,
