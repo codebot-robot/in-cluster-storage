@@ -46,6 +46,7 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/sds"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds/projection/sqlite"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds/projection/table"
+	"github.com/gke-labs/in-cluster-storage/pkg/spiffe"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"google.golang.org/grpc"
@@ -71,6 +72,7 @@ type Options struct {
 	ServerCertDir             string
 	Insecure                  bool
 	Namespace                 string
+	TrustDomain               string
 	CSIEndpoint               string
 	Backend                   string
 	MetadataDir               string
@@ -102,6 +104,7 @@ func NewOptions() *Options {
 	return &Options{
 		Port:                      50051,
 		ServerCertDir:             "/etc/objectfs/certs/server",
+		TrustDomain:               spiffe.DefaultTrustDomain,
 		FlushInterval:             1 * time.Hour,
 		WALDurability:             pb.WalDurability_LOCAL,
 		MetadataDurability:        pb.MetadataDurability_OPERATION,
@@ -153,6 +156,7 @@ func (o *Options) AddFlags(flagSet *flag.FlagSet) {
 	flagSet.StringVar(&o.ServerCertDir, "server-cert-dir", o.ServerCertDir, "Directory containing tls.key, tls.crt, and trust/*.crt for mTLS")
 	flagSet.BoolVar(&o.Insecure, "insecure", o.Insecure, "Disable TLS and client certificate authentication (dev only)")
 	flagSet.StringVar(&o.Namespace, "namespace", o.Namespace, "Kubernetes namespace for caller authorization (default from POD_NAMESPACE)")
+	flagSet.StringVar(&o.TrustDomain, "trust-domain", o.TrustDomain, "SPIFFE trust domain for caller authorization")
 	flagSet.StringVar(&o.CSIEndpoint, "csi-endpoint", o.CSIEndpoint, "CSI endpoint (e.g. unix:///csi/csi.sock)")
 	flagSet.StringVar(&o.Backend, "backend", o.Backend, "Object storage backend URL (e.g. gs://bucket/prefix, s3://bucket/prefix, memory://)")
 	flagSet.StringVar(&o.MetadataDir, "metadata-dir", o.MetadataDir, "Local directory for persistent metadata indices (e.g. SQLite databases)")
@@ -386,17 +390,18 @@ func startup(ctx context.Context, options Options) (started *startedController, 
 		}
 		scoped.Log(startupCtx).Info("startup step complete", "step", "grpcutil.tls.load", "elapsed", time.Since(scoped.ProcessStartTime()))
 
-		ns := options.Namespace
-		if ns == "" {
-			ns = os.Getenv("POD_NAMESPACE")
+		namespace := options.Namespace
+		if namespace == "" {
+			namespace = os.Getenv("POD_NAMESPACE")
 		}
-		if ns == "" {
-			ns = "kube-objectfs-system"
+		if namespace == "" {
+			namespace = "kube-objectfs-system"
 		}
 
 		authInterceptor := controller.NewServerAuthInterceptor(&controller.AuthConfig{
-			Namespace: ns,
-			Insecure:  false,
+			TrustDomain: options.TrustDomain,
+			Namespace:   namespace,
+			Insecure:    false,
 		})
 		grpcServer = newGRPCServer(
 			grpc.StatsHandler(statsHandler),

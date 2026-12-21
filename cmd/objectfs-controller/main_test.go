@@ -235,12 +235,19 @@ func TestOptionsParseAndValidate(t *testing.T) {
 	flagSet := flag.NewFlagSet("test", flag.ContinueOnError)
 	options.AddFlags(flagSet)
 
+	if trustDomainFlag := flagSet.Lookup("trust-domain"); trustDomainFlag == nil {
+		t.Fatal("flag --trust-domain not registered")
+	} else if trustDomainFlag.DefValue != "cluster.local" {
+		t.Errorf("trust-domain default = %q, want cluster.local", trustDomainFlag.DefValue)
+	}
+
 	arguments := []string{
 		"--backend=memory://",
 		"--metadata-dir=/tmp/metadata",
 		"--wal-dir=/tmp/wal",
 		"--wal-target=127.0.0.1:50051",
 		"--port=8080",
+		"--trust-domain=example.local",
 		"--wal-durability=permanent",
 		"--metadata-durability=barrier",
 		"--csi-endpoint=unix:///tmp/csi.sock",
@@ -251,7 +258,8 @@ func TestOptionsParseAndValidate(t *testing.T) {
 
 	if options.Backend != "memory://" || options.MetadataDir != "/tmp/metadata" ||
 		options.WALDir != "/tmp/wal" || options.WALTarget != "127.0.0.1:50051" ||
-		options.Port != 8080 || options.WALDurability != pb.WalDurability_PERMANENT ||
+		options.Port != 8080 || options.TrustDomain != "example.local" ||
+		options.WALDurability != pb.WalDurability_PERMANENT ||
 		options.MetadataDurability != pb.MetadataDurability_BARRIER ||
 		options.CSIEndpoint != "unix:///tmp/csi.sock" {
 		t.Fatalf("parsed options mismatch: %+v", options)
