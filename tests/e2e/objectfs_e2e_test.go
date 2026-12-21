@@ -1103,6 +1103,177 @@ spec:
 	t.Logf("Successfully verified ObjectFS persistent deployment with S3 backend, WAL buffer, and restart recovery!")
 }
 
+func TestObjectFSVolumeDeleteE2E(t *testing.T) {
+	requireE2EGroup(t, "core")
+
+	harness, namespace := setupSharedObjectFSCluster(t)
+	volumeID := fmt.Sprintf("delete-e2e-vol-%s", namespace)
+	adminPod := "objectfs-admin-pod"
+
+	runAdmin := func(args ...string) (string, error) {
+		commandArgs := append([]string{"objectfsctl", "--server", "objectfs-controller:50051"}, args...)
+		return harness.RunInPod(adminPod, "default", commandArgs...)
+	}
+	containsEntry := func(output, target string) bool {
+		for _, line := range strings.Split(output, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) > 0 && fields[0] == target {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Step 1: Create a volume via a pod and write a file larger than the 4 KiB inline threshold.
+	podName := "delete-e2e-pod-1"
+	podManifest := fmt.Sprintf(`
+apiVersion: v1
+kind: Pod
+metadata:
+  name: %s
+  namespace: %s
+spec:
+  restartPolicy: Never
+  containers:
+    - name: app
+      image: alpine
+      command: ["/bin/sh", "-c", "sleep 300"]
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      csi:
+        driver: objectfs.labs.gke.io
+        volumeAttributes:
+          volumeID: %s
+`, podName, namespace, volumeID)
+
+	t.Logf("Creating pod %s to populate volume %s in namespace %s", podName, volumeID, namespace)
+	harness.KubectlApplyContent(podName, podManifest)
+	if err := harness.WaitForPodReady(podName, namespace, 1*time.Minute); err != nil {
+		t.Fatalf("pod %s failed to start: %v", podName, err)
+	}
+
+	writeCommand := fmt.Sprintf("printf '%%s\\n' %q > /data/file1.txt && dd if=/dev/zero bs=8192 count=1 2>/dev/null | tr '\\0' 'x' >> /data/file1.txt && sync && sha256sum /data/file1.txt", volumeID)
+	writeOutput, err := harness.RunInPod(podName, namespace, "/bin/sh", "-c", writeCommand)
+	if err != nil {
+		t.Fatalf("failed to write test file in pod %s: %v (output: %s)", podName, err, writeOutput)
+	}
+	writeFields := strings.Fields(writeOutput)
+	if len(writeFields) == 0 || len(writeFields[0]) != 64 {
+		t.Fatalf("unexpected sha256sum output: %q", writeOutput)
+	}
+	fileSHA256 := writeFields[0]
+
+	// Step 2: Snapshot to flush packs/<volumeID>/ and confirm volume and blob are visible.
+	if snapshotOutput, err := runAdmin("snapshots", "create", volumeID); err != nil {
+		t.Fatalf("snapshots create failed: %v (output: %s)", err, snapshotOutput)
+	}
+	listBefore, err := runAdmin("volumes", "list")
+	if err != nil {
+		t.Fatalf("volumes list before delete failed: %v (output: %s)", err, listBefore)
+	}
+	if !containsEntry(listBefore, volumeID) {
+		t.Fatalf("volumes list before delete missing %s:\n%s", volumeID, listBefore)
+	}
+	blobsBefore, err := runAdmin("blobs", "list", "--prefix", fileSHA256)
+	if err != nil {
+		t.Fatalf("blobs list before delete failed: %v (output: %s)", err, blobsBefore)
+	}
+	if !containsEntry(blobsBefore, fileSHA256) {
+		t.Fatalf("blobs list before delete missing %s:\n%s", fileSHA256, blobsBefore)
+	}
+
+	// Step 3: Unmount the pod and delete the volume via objectfsctl (twice to verify idempotency).
+	t.Logf("Deleting pod %s before deleting volume %s", podName, volumeID)
+	harness.DeletePod(podName, namespace)
+
+	deleteOutput, err := runAdmin("volumes", "delete", volumeID)
+	if err != nil {
+		t.Fatalf("volumes delete failed: %v (output: %s)", err, deleteOutput)
+	}
+	if !strings.Contains(deleteOutput, volumeID) {
+		t.Fatalf("unexpected volumes delete output: %q", deleteOutput)
+	}
+	if repeatOutput, err := runAdmin("volumes", "delete", volumeID); err != nil {
+		t.Fatalf("repeat volumes delete failed: %v (output: %s)", err, repeatOutput)
+	}
+
+	// Step 4: Verify soft-deletion: absent from volumes list, packs/blobs preserved,
+	// and inspecting or re-opening the deleted volume ID behaves cleanly.
+	assertDeletedState := func(phase string) {
+		t.Helper()
+
+		listAfter, err := runAdmin("volumes", "list")
+		if err != nil {
+			t.Fatalf("[%s] volumes list failed: %v (output: %s)", phase, err, listAfter)
+		}
+		if containsEntry(listAfter, volumeID) {
+			t.Fatalf("[%s] volumes list still contains deleted volume %s:\n%s", phase, volumeID, listAfter)
+		}
+
+		blobsAfter, err := runAdmin("blobs", "list", "--prefix", fileSHA256)
+		if err != nil {
+			t.Fatalf("[%s] blobs list failed: %v (output: %s)", phase, err, blobsAfter)
+		}
+		if !containsEntry(blobsAfter, fileSHA256) {
+			t.Fatalf("[%s] expected blob %s under packs/%s/ to remain after DeleteVolume:\n%s", phase, fileSHA256, volumeID, blobsAfter)
+		}
+
+		describeOutput, err := runAdmin("volumes", "describe", volumeID)
+		if err != nil {
+			t.Fatalf("[%s] volumes describe failed: %v (output: %s)", phase, err, describeOutput)
+		}
+		if !strings.Contains(describeOutput, "Exclusive Hold: none") || !strings.Contains(describeOutput, "has been deleted") {
+			t.Fatalf("[%s] unexpected volumes describe output for deleted volume:\n%s", phase, describeOutput)
+		}
+
+		if snapshotsOutput, err := runAdmin("snapshots", "list", volumeID); err == nil {
+			t.Fatalf("[%s] expected snapshots list on deleted volume %s to fail, succeeded with: %s", phase, volumeID, snapshotsOutput)
+		} else if !strings.Contains(snapshotsOutput, "has been deleted") && !strings.Contains(err.Error(), "has been deleted") {
+			t.Fatalf("[%s] expected 'has been deleted' from snapshots list, got err=%v output=%s", phase, err, snapshotsOutput)
+		}
+
+		if recreateOutput, err := runAdmin("snapshots", "create", volumeID); err == nil {
+			t.Fatalf("[%s] expected snapshots create on deleted volume %s to fail, succeeded with: %s", phase, volumeID, recreateOutput)
+		} else if !strings.Contains(recreateOutput, "has been deleted") && !strings.Contains(err.Error(), "has been deleted") {
+			t.Fatalf("[%s] expected 'has been deleted' from snapshots create, got err=%v output=%s", phase, err, recreateOutput)
+		}
+	}
+
+	assertDeletedState("post-delete")
+
+	// Step 5: Restart objectfs-controller and verify deletion survives via the meta stream.
+	oldControllerUID, err := exec.Command("kubectl", "get", "pod", "objectfs-controller-0", "-n", "default", "-o", "jsonpath={.metadata.uid}").CombinedOutput()
+	if err != nil {
+		t.Fatalf("failed to get objectfs-controller-0 UID: %v (output: %s)", err, string(oldControllerUID))
+	}
+	t.Logf("Restarting objectfs-controller-0 to verify deletion durability")
+	harness.DeletePod("objectfs-controller-0", "default")
+
+	restarted := false
+	restartDeadline := time.Now().Add(2 * time.Minute)
+	for time.Now().Before(restartDeadline) {
+		newUID, uidErr := exec.Command("kubectl", "get", "pod", "objectfs-controller-0", "-n", "default", "-o", "jsonpath={.metadata.uid}").CombinedOutput()
+		if uidErr == nil && strings.TrimSpace(string(newUID)) != "" && strings.TrimSpace(string(newUID)) != strings.TrimSpace(string(oldControllerUID)) {
+			if readyErr := harness.WaitForPodReady("objectfs-controller-0", "default", time.Until(restartDeadline)); readyErr != nil {
+				t.Fatalf("recreated objectfs-controller-0 failed to become ready: %v", readyErr)
+			}
+			if _, pingErr := runAdmin("volumes", "list"); pingErr == nil {
+				restarted = true
+				break
+			}
+		}
+		time.Sleep(time.Second)
+	}
+	if !restarted {
+		t.Fatalf("recreated objectfs-controller-0 did not become reachable within timeout")
+	}
+
+	assertDeletedState("post-restart")
+}
+
 func TestObjectFSXAttrE2E(t *testing.T) {
 	requireE2EGroup(t, "core")
 
