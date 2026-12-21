@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env -S ap bash
 
 # Copyright 2026 Google LLC
 #
@@ -20,9 +20,6 @@ set -o errexit
 set -o nounset
 set -o pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-cd "${REPO_ROOT}"
-
 tmpdir="$(mktemp -d)"
 trap 'rm -rf "${tmpdir}"' EXIT
 
@@ -37,7 +34,7 @@ cat > "${tmpdir}/sds.args" <<EOF
 --sds_opt=module=github.com/gke-labs/in-cluster-storage
 EOF
 
-ap tool protoc \
+protoc \
   -I. \
   --go_out=. --go_opt=module=github.com/gke-labs/in-cluster-storage \
   --go-grpc_out=. --go-grpc_opt=module=github.com/gke-labs/in-cluster-storage \
