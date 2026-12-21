@@ -146,13 +146,13 @@ func buildWALBufferBinary(t *testing.T) string {
 		t.Fatal("runtime.Caller failed")
 	}
 	repositoryRoot := filepath.Join(filepath.Dir(thisFile), "..", "..")
-	binaryPath := filepath.Join(t.TempDir(), "wal-buffer")
+	binaryPath := filepath.Join(t.TempDir(), "streamserver")
 
-	buildCommand := exec.Command(goBinary, "build", "-o", binaryPath, "./cmd/wal-buffer")
+	buildCommand := exec.Command(goBinary, "build", "-o", binaryPath, "./cmd/streamserver")
 	buildCommand.Dir = repositoryRoot
 	output, err := buildCommand.CombinedOutput()
 	if err != nil {
-		t.Fatalf("failed to build cmd/wal-buffer: %v\n%s", err, string(output))
+		t.Fatalf("failed to build cmd/streamserver: %v\n%s", err, string(output))
 	}
 	return binaryPath
 }

@@ -97,7 +97,7 @@ spec:
       serviceAccountName: wal-buffer
       containers:
         - name: wal-buffer
-          image: wal-buffer:latest
+          image: streamserver:latest
           args:
             - "--v=5"
             - "--port=50051"

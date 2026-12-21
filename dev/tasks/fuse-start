@@ -78,9 +78,9 @@ goarch() {
 build_binaries() {
   local goos="$1" arch="$2" bin_dir="$3"
   mkdir -p "${bin_dir}"
-  echo "Building objectfs-controller, objectfsctl, wal-buffer, and objectfs-fuse-holder for ${goos}/${arch} into ${bin_dir}"
+  echo "Building objectfs-controller, objectfsctl, streamserver, and objectfs-fuse-holder for ${goos}/${arch} into ${bin_dir}"
   GOOS="${goos}" GOARCH="${arch}" CGO_ENABLED=0 \
-    go build -o "${bin_dir}/" ./cmd/objectfs-controller ./cmd/objectfsctl ./cmd/wal-buffer ./cmd/objectfs-fuse-holder
+    go build -o "${bin_dir}/" ./cmd/objectfs-controller ./cmd/objectfsctl ./cmd/streamserver ./cmd/objectfs-fuse-holder
 }
 
 # ---------------------------------------------------------------------------
@@ -274,11 +274,11 @@ for i in $(seq 1 100); do
   sleep 0.1
 done
 
-# Start wal-buffer
-echo "Starting wal-buffer on 127.0.0.1:${BUFFER_PORT} (backend file://${STORE_DIR}, log ${BUFFER_LOG})"
+# Start streamserver
+echo "Starting streamserver on 127.0.0.1:${BUFFER_PORT} (backend file://${STORE_DIR}, log ${BUFFER_LOG})"
 (
   trap '' INT
-  exec "${BIN_DIR}/wal-buffer" \
+  exec "${BIN_DIR}/streamserver" \
     --port "${BUFFER_PORT}" \
     --backend "file://${STORE_DIR}" \
     --data-dir "${BUFFER_DIR}" \
@@ -291,18 +291,18 @@ for i in $(seq 1 100); do
     break
   fi
   if ! kill -0 "${BUFFER_PID}" 2>/dev/null; then
-    echo "wal-buffer exited; log follows:" >&2
+    echo "streamserver exited; log follows:" >&2
     cat "${BUFFER_LOG}" >&2
     exit 1
   fi
   if [[ "${i}" == 100 ]]; then
-    echo "timed out waiting for wal-buffer on 127.0.0.1:${BUFFER_PORT}" >&2
+    echo "timed out waiting for streamserver on 127.0.0.1:${BUFFER_PORT}" >&2
     exit 1
   fi
   sleep 0.1
 done
 
-# Start objectfs-controller connected to the local wal-buffer
+# Start objectfs-controller connected to the local streamserver
 echo "Starting objectfs-controller on ${SERVER_ADDR} (backend file://${STORE_DIR}, log ${CONTROLLER_LOG})"
 (
   trap '' INT

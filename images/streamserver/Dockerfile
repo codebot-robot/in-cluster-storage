@@ -19,12 +19,12 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
-RUN CGO_ENABLED=0 go build -o wal-buffer ./cmd/wal-buffer
+RUN CGO_ENABLED=0 go build -o streamserver ./cmd/streamserver
 
 FROM debian:bookworm-slim
 
 RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /app/wal-buffer /usr/local/bin/wal-buffer
+COPY --from=builder /app/streamserver /usr/local/bin/streamserver
 
-ENTRYPOINT ["/usr/local/bin/wal-buffer"]
+ENTRYPOINT ["/usr/local/bin/streamserver"]

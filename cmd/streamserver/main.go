@@ -63,7 +63,7 @@ var (
 	trustDomain               = flag.String("trust-domain", spiffe.DefaultTrustDomain, "SPIFFE trust domain for caller authorization")
 )
 
-const spanStartup = "wal.buffer.startup"
+const spanStartup = "wal.streamserver.startup"
 
 type serverAuthConfig struct {
 	serverCertDir string
@@ -129,7 +129,7 @@ func buildGRPCServerOptions(ctx context.Context, config serverAuthConfig) ([]grp
 
 func main() {
 	ctx := scoped.WithLog(context.Background(), klog.Background())
-	scoped.Log(ctx).Info("process starting", "binary", "wal-buffer", "startTime", scoped.ProcessStartTime().UTC().Format(time.RFC3339Nano))
+	scoped.Log(ctx).Info("process starting", "binary", "streamserver", "startTime", scoped.ProcessStartTime().UTC().Format(time.RFC3339Nano))
 
 	klog.InitFlags(nil)
 	flag.Parse()
@@ -189,7 +189,7 @@ func startup(ctx context.Context) (_ net.Listener, _ *grpc.Server, _ *streamserv
 
 	srv, err := streamserver.NewServerWithRetry(startupCtx, cfg)
 	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("failed to initialize WAL buffer server: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("failed to initialize streamserver: %w", err)
 	}
 	scoped.Log(startupCtx).Info("startup step complete", "step", "wal.recover", "elapsed", time.Since(scoped.ProcessStartTime()))
 
@@ -215,7 +215,7 @@ func run(ctx context.Context) error {
 		}
 	}()
 
-	shutdownTelemetry, err := otlp.Setup(ctx, "wal-buffer")
+	shutdownTelemetry, err := otlp.Setup(ctx, "streamserver")
 	if err != nil {
 		return fmt.Errorf("failed to initialize telemetry: %w", err)
 	}
@@ -241,19 +241,19 @@ func run(ctx context.Context) error {
 	defer stopSignals()
 
 	var group lifecycle.Group
-	group.Add("buffer", srv)
+	group.Add("streamserver", srv)
 	// Zero timeout means GracefulStop waits without a bound.
 	group.Add("grpc", grpcrunnable.New(grpcServer, listener, 0))
 	group.Add("readiness", lifecycle.RunnableFunc(func(runCtx context.Context) error {
 		healthServer.SetReady(true)
 		<-runCtx.Done()
 		if signalCtx.Err() != nil {
-			scoped.Log(runCtx).Info("Shutting down WAL buffer server...")
+			scoped.Log(runCtx).Info("Shutting down streamserver...")
 		}
 		healthServer.SetReady(false)
 		return nil
 	}))
 
-	scoped.Log(ctx).Info("WAL Buffer Service listening", "port", *port, "lastPosition", srv.LastPosition(), "backend", *backendType, "dataDir", *dataDir, "elapsed", time.Since(scoped.ProcessStartTime()))
+	scoped.Log(ctx).Info("StreamServer listening", "port", *port, "lastPosition", srv.LastPosition(), "backend", *backendType, "dataDir", *dataDir, "elapsed", time.Since(scoped.ProcessStartTime()))
 	return group.Run(signalCtx)
 }
