@@ -79,6 +79,8 @@ service ObjectFSController {
   rpc DeleteVolume(DeleteVolumeRequest) returns (DeleteVolumeResponse);
   // CompactPacks merges a run of neighbouring small packs for one volume under packs/<volume>/ into one pack and deletes the inputs once the output is verified.
   rpc CompactPacks(CompactPacksRequest) returns (CompactPacksResponse);
+  // GarbageCollectVolume identifies and optionally deletes unreferenced packs under packs/<volume>/.
+  rpc GarbageCollectVolume(GarbageCollectVolumeRequest) returns (GarbageCollectVolumeResponse);
 }
 
 enum ConsistencyMode {
@@ -874,6 +876,27 @@ message CompactPacksResponse {
   int64 blobs_copied = 3;
   int64 bytes_read = 4;
   int64 bytes_written = 5;
+}
+
+message GarbageCollectVolumeRequest {
+  string volume_id = 1;
+  // When false (default), reports candidate packs and reclaimable bytes without
+  // deleting any pack objects. Set to true to delete unreferenced packs.
+  bool apply = 2;
+  // Minimum age in seconds for packs (and for soft-deletion of deleted volumes)
+  // before reclamation. When unset, defaults to the controller default (15m).
+  optional int64 grace_period_seconds = 3;
+}
+
+message GarbageCollectVolumeResponse {
+  bool applied = 1;
+  int64 packs_scanned = 2;
+  int64 packs_skipped_grace = 3;
+  int64 packs_retained = 4;
+  repeated string candidate_pack_keys = 5;
+  repeated string deleted_pack_keys = 6;
+  int64 reclaimable_bytes = 7;
+  int64 deleted_bytes = 8;
 }
 
 

@@ -33,48 +33,49 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	ObjectFSController_GetAttr_FullMethodName          = "/objectfs.v1alpha1.ObjectFSController/GetAttr"
-	ObjectFSController_SetAttr_FullMethodName          = "/objectfs.v1alpha1.ObjectFSController/SetAttr"
-	ObjectFSController_Lookup_FullMethodName           = "/objectfs.v1alpha1.ObjectFSController/Lookup"
-	ObjectFSController_ReadDir_FullMethodName          = "/objectfs.v1alpha1.ObjectFSController/ReadDir"
-	ObjectFSController_Mkdir_FullMethodName            = "/objectfs.v1alpha1.ObjectFSController/Mkdir"
-	ObjectFSController_CreateFile_FullMethodName       = "/objectfs.v1alpha1.ObjectFSController/CreateFile"
-	ObjectFSController_ReadFile_FullMethodName         = "/objectfs.v1alpha1.ObjectFSController/ReadFile"
-	ObjectFSController_WriteFile_FullMethodName        = "/objectfs.v1alpha1.ObjectFSController/WriteFile"
-	ObjectFSController_TruncateFile_FullMethodName     = "/objectfs.v1alpha1.ObjectFSController/TruncateFile"
-	ObjectFSController_PunchHole_FullMethodName        = "/objectfs.v1alpha1.ObjectFSController/PunchHole"
-	ObjectFSController_Unlink_FullMethodName           = "/objectfs.v1alpha1.ObjectFSController/Unlink"
-	ObjectFSController_Rmdir_FullMethodName            = "/objectfs.v1alpha1.ObjectFSController/Rmdir"
-	ObjectFSController_Rename_FullMethodName           = "/objectfs.v1alpha1.ObjectFSController/Rename"
-	ObjectFSController_Fsync_FullMethodName            = "/objectfs.v1alpha1.ObjectFSController/Fsync"
-	ObjectFSController_WatchVolume_FullMethodName      = "/objectfs.v1alpha1.ObjectFSController/WatchVolume"
-	ObjectFSController_Symlink_FullMethodName          = "/objectfs.v1alpha1.ObjectFSController/Symlink"
-	ObjectFSController_Readlink_FullMethodName         = "/objectfs.v1alpha1.ObjectFSController/Readlink"
-	ObjectFSController_Link_FullMethodName             = "/objectfs.v1alpha1.ObjectFSController/Link"
-	ObjectFSController_Open_FullMethodName             = "/objectfs.v1alpha1.ObjectFSController/Open"
-	ObjectFSController_Release_FullMethodName          = "/objectfs.v1alpha1.ObjectFSController/Release"
-	ObjectFSController_GetXAttr_FullMethodName         = "/objectfs.v1alpha1.ObjectFSController/GetXAttr"
-	ObjectFSController_SetXAttr_FullMethodName         = "/objectfs.v1alpha1.ObjectFSController/SetXAttr"
-	ObjectFSController_ListXAttr_FullMethodName        = "/objectfs.v1alpha1.ObjectFSController/ListXAttr"
-	ObjectFSController_RemoveXAttr_FullMethodName      = "/objectfs.v1alpha1.ObjectFSController/RemoveXAttr"
-	ObjectFSController_ListBlobs_FullMethodName        = "/objectfs.v1alpha1.ObjectFSController/ListBlobs"
-	ObjectFSController_GetBlob_FullMethodName          = "/objectfs.v1alpha1.ObjectFSController/GetBlob"
-	ObjectFSController_GetManifest_FullMethodName      = "/objectfs.v1alpha1.ObjectFSController/GetManifest"
-	ObjectFSController_ListVolumes_FullMethodName      = "/objectfs.v1alpha1.ObjectFSController/ListVolumes"
-	ObjectFSController_ListSnapshots_FullMethodName    = "/objectfs.v1alpha1.ObjectFSController/ListSnapshots"
-	ObjectFSController_CreateSnapshot_FullMethodName   = "/objectfs.v1alpha1.ObjectFSController/CreateSnapshot"
-	ObjectFSController_RestoreSnapshot_FullMethodName  = "/objectfs.v1alpha1.ObjectFSController/RestoreSnapshot"
-	ObjectFSController_DeleteSnapshot_FullMethodName   = "/objectfs.v1alpha1.ObjectFSController/DeleteSnapshot"
-	ObjectFSController_GetVolumeStats_FullMethodName   = "/objectfs.v1alpha1.ObjectFSController/GetVolumeStats"
-	ObjectFSController_Checkpoint_FullMethodName       = "/objectfs.v1alpha1.ObjectFSController/Checkpoint"
-	ObjectFSController_AckCheckpoint_FullMethodName    = "/objectfs.v1alpha1.ObjectFSController/AckCheckpoint"
-	ObjectFSController_AcquireExclusive_FullMethodName = "/objectfs.v1alpha1.ObjectFSController/AcquireExclusive"
-	ObjectFSController_RenewExclusive_FullMethodName   = "/objectfs.v1alpha1.ObjectFSController/RenewExclusive"
-	ObjectFSController_ReleaseExclusive_FullMethodName = "/objectfs.v1alpha1.ObjectFSController/ReleaseExclusive"
-	ObjectFSController_GetExclusiveHold_FullMethodName = "/objectfs.v1alpha1.ObjectFSController/GetExclusiveHold"
-	ObjectFSController_RepairVolume_FullMethodName     = "/objectfs.v1alpha1.ObjectFSController/RepairVolume"
-	ObjectFSController_DeleteVolume_FullMethodName     = "/objectfs.v1alpha1.ObjectFSController/DeleteVolume"
-	ObjectFSController_CompactPacks_FullMethodName     = "/objectfs.v1alpha1.ObjectFSController/CompactPacks"
+	ObjectFSController_GetAttr_FullMethodName              = "/objectfs.v1alpha1.ObjectFSController/GetAttr"
+	ObjectFSController_SetAttr_FullMethodName              = "/objectfs.v1alpha1.ObjectFSController/SetAttr"
+	ObjectFSController_Lookup_FullMethodName               = "/objectfs.v1alpha1.ObjectFSController/Lookup"
+	ObjectFSController_ReadDir_FullMethodName              = "/objectfs.v1alpha1.ObjectFSController/ReadDir"
+	ObjectFSController_Mkdir_FullMethodName                = "/objectfs.v1alpha1.ObjectFSController/Mkdir"
+	ObjectFSController_CreateFile_FullMethodName           = "/objectfs.v1alpha1.ObjectFSController/CreateFile"
+	ObjectFSController_ReadFile_FullMethodName             = "/objectfs.v1alpha1.ObjectFSController/ReadFile"
+	ObjectFSController_WriteFile_FullMethodName            = "/objectfs.v1alpha1.ObjectFSController/WriteFile"
+	ObjectFSController_TruncateFile_FullMethodName         = "/objectfs.v1alpha1.ObjectFSController/TruncateFile"
+	ObjectFSController_PunchHole_FullMethodName            = "/objectfs.v1alpha1.ObjectFSController/PunchHole"
+	ObjectFSController_Unlink_FullMethodName               = "/objectfs.v1alpha1.ObjectFSController/Unlink"
+	ObjectFSController_Rmdir_FullMethodName                = "/objectfs.v1alpha1.ObjectFSController/Rmdir"
+	ObjectFSController_Rename_FullMethodName               = "/objectfs.v1alpha1.ObjectFSController/Rename"
+	ObjectFSController_Fsync_FullMethodName                = "/objectfs.v1alpha1.ObjectFSController/Fsync"
+	ObjectFSController_WatchVolume_FullMethodName          = "/objectfs.v1alpha1.ObjectFSController/WatchVolume"
+	ObjectFSController_Symlink_FullMethodName              = "/objectfs.v1alpha1.ObjectFSController/Symlink"
+	ObjectFSController_Readlink_FullMethodName             = "/objectfs.v1alpha1.ObjectFSController/Readlink"
+	ObjectFSController_Link_FullMethodName                 = "/objectfs.v1alpha1.ObjectFSController/Link"
+	ObjectFSController_Open_FullMethodName                 = "/objectfs.v1alpha1.ObjectFSController/Open"
+	ObjectFSController_Release_FullMethodName              = "/objectfs.v1alpha1.ObjectFSController/Release"
+	ObjectFSController_GetXAttr_FullMethodName             = "/objectfs.v1alpha1.ObjectFSController/GetXAttr"
+	ObjectFSController_SetXAttr_FullMethodName             = "/objectfs.v1alpha1.ObjectFSController/SetXAttr"
+	ObjectFSController_ListXAttr_FullMethodName            = "/objectfs.v1alpha1.ObjectFSController/ListXAttr"
+	ObjectFSController_RemoveXAttr_FullMethodName          = "/objectfs.v1alpha1.ObjectFSController/RemoveXAttr"
+	ObjectFSController_ListBlobs_FullMethodName            = "/objectfs.v1alpha1.ObjectFSController/ListBlobs"
+	ObjectFSController_GetBlob_FullMethodName              = "/objectfs.v1alpha1.ObjectFSController/GetBlob"
+	ObjectFSController_GetManifest_FullMethodName          = "/objectfs.v1alpha1.ObjectFSController/GetManifest"
+	ObjectFSController_ListVolumes_FullMethodName          = "/objectfs.v1alpha1.ObjectFSController/ListVolumes"
+	ObjectFSController_ListSnapshots_FullMethodName        = "/objectfs.v1alpha1.ObjectFSController/ListSnapshots"
+	ObjectFSController_CreateSnapshot_FullMethodName       = "/objectfs.v1alpha1.ObjectFSController/CreateSnapshot"
+	ObjectFSController_RestoreSnapshot_FullMethodName      = "/objectfs.v1alpha1.ObjectFSController/RestoreSnapshot"
+	ObjectFSController_DeleteSnapshot_FullMethodName       = "/objectfs.v1alpha1.ObjectFSController/DeleteSnapshot"
+	ObjectFSController_GetVolumeStats_FullMethodName       = "/objectfs.v1alpha1.ObjectFSController/GetVolumeStats"
+	ObjectFSController_Checkpoint_FullMethodName           = "/objectfs.v1alpha1.ObjectFSController/Checkpoint"
+	ObjectFSController_AckCheckpoint_FullMethodName        = "/objectfs.v1alpha1.ObjectFSController/AckCheckpoint"
+	ObjectFSController_AcquireExclusive_FullMethodName     = "/objectfs.v1alpha1.ObjectFSController/AcquireExclusive"
+	ObjectFSController_RenewExclusive_FullMethodName       = "/objectfs.v1alpha1.ObjectFSController/RenewExclusive"
+	ObjectFSController_ReleaseExclusive_FullMethodName     = "/objectfs.v1alpha1.ObjectFSController/ReleaseExclusive"
+	ObjectFSController_GetExclusiveHold_FullMethodName     = "/objectfs.v1alpha1.ObjectFSController/GetExclusiveHold"
+	ObjectFSController_RepairVolume_FullMethodName         = "/objectfs.v1alpha1.ObjectFSController/RepairVolume"
+	ObjectFSController_DeleteVolume_FullMethodName         = "/objectfs.v1alpha1.ObjectFSController/DeleteVolume"
+	ObjectFSController_CompactPacks_FullMethodName         = "/objectfs.v1alpha1.ObjectFSController/CompactPacks"
+	ObjectFSController_GarbageCollectVolume_FullMethodName = "/objectfs.v1alpha1.ObjectFSController/GarbageCollectVolume"
 )
 
 // ObjectFSControllerClient is the client API for ObjectFSController service.
@@ -137,6 +138,8 @@ type ObjectFSControllerClient interface {
 	DeleteVolume(ctx context.Context, in *DeleteVolumeRequest, opts ...grpc.CallOption) (*DeleteVolumeResponse, error)
 	// CompactPacks merges a run of neighbouring small packs for one volume under packs/<volume>/ into one pack and deletes the inputs once the output is verified.
 	CompactPacks(ctx context.Context, in *CompactPacksRequest, opts ...grpc.CallOption) (*CompactPacksResponse, error)
+	// GarbageCollectVolume identifies and optionally deletes unreferenced packs under packs/<volume>/.
+	GarbageCollectVolume(ctx context.Context, in *GarbageCollectVolumeRequest, opts ...grpc.CallOption) (*GarbageCollectVolumeResponse, error)
 }
 
 type objectFSControllerClient struct {
@@ -585,6 +588,16 @@ func (c *objectFSControllerClient) CompactPacks(ctx context.Context, in *Compact
 	return out, nil
 }
 
+func (c *objectFSControllerClient) GarbageCollectVolume(ctx context.Context, in *GarbageCollectVolumeRequest, opts ...grpc.CallOption) (*GarbageCollectVolumeResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GarbageCollectVolumeResponse)
+	err := c.cc.Invoke(ctx, ObjectFSController_GarbageCollectVolume_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ObjectFSControllerServer is the server API for ObjectFSController service.
 // All implementations must embed UnimplementedObjectFSControllerServer
 // for forward compatibility.
@@ -645,6 +658,8 @@ type ObjectFSControllerServer interface {
 	DeleteVolume(context.Context, *DeleteVolumeRequest) (*DeleteVolumeResponse, error)
 	// CompactPacks merges a run of neighbouring small packs for one volume under packs/<volume>/ into one pack and deletes the inputs once the output is verified.
 	CompactPacks(context.Context, *CompactPacksRequest) (*CompactPacksResponse, error)
+	// GarbageCollectVolume identifies and optionally deletes unreferenced packs under packs/<volume>/.
+	GarbageCollectVolume(context.Context, *GarbageCollectVolumeRequest) (*GarbageCollectVolumeResponse, error)
 	mustEmbedUnimplementedObjectFSControllerServer()
 }
 
@@ -780,6 +795,9 @@ func (UnimplementedObjectFSControllerServer) DeleteVolume(context.Context, *Dele
 }
 func (UnimplementedObjectFSControllerServer) CompactPacks(context.Context, *CompactPacksRequest) (*CompactPacksResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method CompactPacks not implemented")
+}
+func (UnimplementedObjectFSControllerServer) GarbageCollectVolume(context.Context, *GarbageCollectVolumeRequest) (*GarbageCollectVolumeResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GarbageCollectVolume not implemented")
 }
 func (UnimplementedObjectFSControllerServer) mustEmbedUnimplementedObjectFSControllerServer() {}
 func (UnimplementedObjectFSControllerServer) testEmbeddedByValue()                            {}
@@ -1544,6 +1562,24 @@ func _ObjectFSController_CompactPacks_Handler(srv interface{}, ctx context.Conte
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ObjectFSController_GarbageCollectVolume_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GarbageCollectVolumeRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ObjectFSControllerServer).GarbageCollectVolume(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ObjectFSController_GarbageCollectVolume_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ObjectFSControllerServer).GarbageCollectVolume(ctx, req.(*GarbageCollectVolumeRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // ObjectFSController_ServiceDesc is the grpc.ServiceDesc for ObjectFSController service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -1710,6 +1746,10 @@ var ObjectFSController_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "CompactPacks",
 			Handler:    _ObjectFSController_CompactPacks_Handler,
+		},
+		{
+			MethodName: "GarbageCollectVolume",
+			Handler:    _ObjectFSController_GarbageCollectVolume_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{
