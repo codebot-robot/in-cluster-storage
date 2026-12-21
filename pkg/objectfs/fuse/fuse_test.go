@@ -19,6 +19,7 @@ package fuse
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"math/rand"
@@ -1798,23 +1799,21 @@ func TestFillAttrOutFromEmbeddedInode(t *testing.T) {
 	entry := &pb.EntryAttr{
 		Name: "test_entry",
 		Inode: &pb.Inode{
-			Ino:            proto.Uint64(42),
-			Mode:           0644,
-			Size:           12345,
-			Mtime:          timestamppb.New(mtime),
-			Atime:          timestamppb.New(atime),
-			Ctime:          timestamppb.New(ctime),
-			Uid:            1001,
-			Gid:            1002,
-			Nlink:          3,
-			Rdev:           0x0103,
-			IsDir:          false,
-			SymlinkTarget:  "target",
-			ContentSha256:  "sha-content",
-			ManifestSha256: "sha-manifest",
-			ParentIno:      proto.Uint64(1),
-			Etag:           "etag-val",
-			ChunkSize:      16384,
+			Ino:           proto.Uint64(42),
+			Mode:          0644,
+			Size:          12345,
+			Mtime:         timestamppb.New(mtime),
+			Atime:         timestamppb.New(atime),
+			Ctime:         timestamppb.New(ctime),
+			Uid:           1001,
+			Gid:           1002,
+			Nlink:         3,
+			Rdev:          0x0103,
+			IsDir:         false,
+			SymlinkTarget: "target",
+			ContentSha256: []byte("sha-content"),
+			ParentIno:     proto.Uint64(1),
+			ChunkSize:     16384,
 		},
 	}
 
@@ -4041,11 +4040,10 @@ func testPushDirtyChunksToStagingDrainAndRetryOnInitialENOSPC(t *testing.T, gate
 	// 1. Stage 64 KiB on File A directly via client.WriteFile without fsyncing,
 	// filling the controller's 64 KiB staging cap completely.
 	wResp, err := client.WriteFile(t.Context(), &pb.WriteFileRequest{
-		VolumeId:  volumeID,
-		Inode:     fileA,
-		Offset:    0,
-		Data:      make([]byte, 64*1024),
-		WriteMode: pb.WriteMode_LAZY,
+		VolumeId: volumeID,
+		Inode:    fileA,
+		Offset:   0,
+		Data:     make([]byte, 64*1024),
 	})
 	if err != nil || wResp.GetError() != 0 {
 		t.Fatalf("WriteFile A failed: %v, errCode=%d", err, wResp.GetError())
@@ -4548,11 +4546,10 @@ func TestTwoClientsCrossNodeWriteVisibleViaWatcher(t *testing.T) {
 	// Client B (simulating another node) writes and fsyncs version 2 directly to controller
 	dataV2 := []byte("version-2-updated-content-from-client-B")
 	wResp, err := clientB.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId:  volumeID,
-		Inode:     inode,
-		Offset:    0,
-		Data:      dataV2,
-		WriteMode: pb.WriteMode_FSYNC,
+		VolumeId: volumeID,
+		Inode:    inode,
+		Offset:   0,
+		Data:     dataV2,
 	})
 	if err != nil || wResp.GetError() != 0 {
 		t.Fatalf("Client B WriteFile failed: %v, code=%d", err, wResp.GetError())
@@ -4627,7 +4624,7 @@ func TestSharedDiskBlobCacheAcrossMounts(t *testing.T) {
 
 	// Create and write file in vol1 with specific content (100 bytes)
 	data := bytes.Repeat([]byte("A"), 100)
-	sha := shaString(data)
+	sha := sha256.Sum256(data)
 
 	var create1 fuse.CreateOut
 	if status := fs1.Create(nil, &fuse.CreateIn{
@@ -5075,11 +5072,10 @@ func TestFUSEFallocateStaleCacheAndConcurrentGrow(t *testing.T) {
 	// 3. Another client stages an unsynced write growing the file to 700 bytes on the controller.
 	dataC := bytes.Repeat([]byte("C"), 200)
 	writeResponse, err := client.WriteFile(t.Context(), &pb.WriteFileRequest{
-		VolumeId:  volumeID,
-		Inode:     fileID,
-		Offset:    500,
-		Data:      dataC,
-		WriteMode: pb.WriteMode_FSYNC,
+		VolumeId: volumeID,
+		Inode:    fileID,
+		Offset:   500,
+		Data:     dataC,
 	})
 	if err != nil || writeResponse.GetError() != 0 {
 		t.Fatalf("staged WriteFile failed: err=%v errno=%d", err, writeResponse.GetError())
@@ -5238,7 +5234,7 @@ func TestFUSEFallocatePunchHoleWholeChunks(t *testing.T) {
 
 	// Verify manifest before punch has all 3 chunks
 	mResp, err := client.GetManifest(t.Context(), &pb.GetManifestRequest{VolumeId: volumeID, Inode: fileID})
-	if err != nil || len(mResp.GetChunkSha256()) != 3 || mResp.GetChunkSha256()[1] == "" {
+	if err != nil || len(mResp.GetChunkSha256()) != 3 || len(mResp.GetChunkSha256()[1]) == 0 {
 		t.Fatalf("Unexpected manifest before punch: %v", mResp)
 	}
 
@@ -5267,10 +5263,10 @@ func TestFUSEFallocatePunchHoleWholeChunks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetManifest after punch failed: %v", err)
 	}
-	if mRespAfter.GetChunkSha256()[1] != "" {
-		t.Fatalf("Expected chunk 1 row to be deleted in manifest, got sha %s", mRespAfter.GetChunkSha256()[1])
+	if len(mRespAfter.GetChunkSha256()[1]) != 0 {
+		t.Fatalf("Expected chunk 1 row to be deleted in manifest, got sha %x", mRespAfter.GetChunkSha256()[1])
 	}
-	if mRespAfter.GetChunkSha256()[0] == "" || mRespAfter.GetChunkSha256()[2] == "" {
+	if len(mRespAfter.GetChunkSha256()[0]) == 0 || len(mRespAfter.GetChunkSha256()[2]) == 0 {
 		t.Fatalf("Expected chunks 0 and 2 to remain present in manifest")
 	}
 
@@ -7968,11 +7964,10 @@ func TestWriteAcrossTwoChunksPreservesBase(t *testing.T) {
 			interleave: func(t *testing.T, baseClient pb.ObjectFSControllerClient, volumeID string, _ *ObjectFS, cache *NodeCache, fileA, _ uint64, expected []byte) {
 				remoteUpdate := bytes.Repeat([]byte{0x5a}, 4096)
 				writeResponse, err := baseClient.WriteFile(t.Context(), &pb.WriteFileRequest{
-					VolumeId:  volumeID,
-					Inode:     fileA,
-					Offset:    0,
-					Data:      remoteUpdate,
-					WriteMode: pb.WriteMode_FSYNC,
+					VolumeId: volumeID,
+					Inode:    fileA,
+					Offset:   0,
+					Data:     remoteUpdate,
 				})
 				if err != nil || writeResponse.GetError() != 0 {
 					t.Errorf("remote WriteFile failed: err=%v errno=%d", err, writeResponse.GetError())

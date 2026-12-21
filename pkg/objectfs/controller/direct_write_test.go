@@ -86,11 +86,10 @@ func closeTestServer(t *testing.T, server *Server) {
 func mustWriteFileDirect(t *testing.T, ctx context.Context, server *Server, volumeID string, inodeID uint64, offset int64, data []byte) *pb.WriteFileResponse {
 	t.Helper()
 	response, err := server.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId:  volumeID,
-		Inode:     inodeID,
-		Offset:    offset,
-		Data:      data,
-		WriteMode: pb.WriteMode_LAZY,
+		VolumeId: volumeID,
+		Inode:    inodeID,
+		Offset:   offset,
+		Data:     data,
 	})
 	if err != nil || response.GetError() != 0 {
 		t.Fatalf("WriteFile(inode=%d, offset=%d) failed: err=%v code=%d", inodeID, offset, err, response.GetError())
@@ -116,8 +115,8 @@ func TestDirectWrite_InlineAndPromotion(t *testing.T) {
 			<-eventChannel
 
 			firstWrite := mustWriteFileDirect(t, ctx, server, volumeID, inodeID, 0, bytes.Repeat([]byte("A"), 512))
-			if firstWrite.GetStagingEpoch() != 0 || firstWrite.GetStreamPosition() == 0 {
-				t.Fatalf("WriteFile epoch=%d pos=%d, want epoch=0 pos>0", firstWrite.GetStagingEpoch(), firstWrite.GetStreamPosition())
+			if firstWrite.GetStreamPosition() == 0 {
+				t.Fatalf("WriteFile pos=%d, want pos>0", firstWrite.GetStreamPosition())
 			}
 			select {
 			case event := <-eventChannel:
@@ -200,8 +199,8 @@ func TestDirectWrite_BarrierHandlersAndExplicitFsync(t *testing.T) {
 
 			payload := makeIncompressiblePayload(128*1024, 42)
 			writeResponse := mustWriteFileDirect(t, ctx, server, volumeID, inodeID, 0, payload)
-			if writeResponse.GetStagingEpoch() != 0 || writeResponse.GetStreamPosition() == 0 {
-				t.Fatalf("WriteFile epoch=%d pos=%d, want epoch=0 pos>0", writeResponse.GetStagingEpoch(), writeResponse.GetStreamPosition())
+			if writeResponse.GetStreamPosition() == 0 {
+				t.Fatalf("WriteFile pos=%d, want pos>0", writeResponse.GetStreamPosition())
 			}
 
 			// Non-blocking CLOSE Fsync and all non-fsync handlers must see committed state without WAL waits.
@@ -225,7 +224,7 @@ func TestDirectWrite_BarrierHandlersAndExplicitFsync(t *testing.T) {
 			if err != nil || len(manifest.GetChunkSha256()) != 2 || len(manifest.GetChunkPackTimeUnixNano()) != 2 {
 				t.Fatalf("GetManifest chunks=%d packTimes=%d err=%v", len(manifest.GetChunkSha256()), len(manifest.GetChunkPackTimeUnixNano()), err)
 			}
-			chunkSHAs := append([]string(nil), manifest.GetChunkSha256()...)
+			chunkSHAs := append([][]byte(nil), manifest.GetChunkSha256()...)
 			chunkPackTimes := append([]int64(nil), manifest.GetChunkPackTimeUnixNano()...)
 
 			assertReadFileMatches(t, ctx, server, volumeID, inodeID, payload)
@@ -273,7 +272,11 @@ func TestDirectWrite_BarrierHandlersAndExplicitFsync(t *testing.T) {
 					if chunkPackTimes[i] <= 0 {
 						t.Fatalf("chunk %d packTimeUnixNano = %d, want > 0", i, chunkPackTimes[i])
 					}
-					blobStream, getErr := coldStore.GetBlobByPackTime(ctx, volumeID, sha, chunkPackTimes[i])
+					digest, ok, shaErr := sha256FromBytes(sha)
+					if shaErr != nil || !ok {
+						t.Fatalf("chunk %d sha len = %d (ok=%v err=%v), want 32", i, len(sha), ok, shaErr)
+					}
+					blobStream, getErr := coldStore.GetBlobByPackTime(ctx, volumeID, digest, chunkPackTimes[i])
 					if getErr != nil {
 						t.Fatalf("cold GetBlobByPackTime(chunk %d) failed: %v", i, getErr)
 					}
@@ -547,8 +550,8 @@ func TestDirectWrite_ObjectStore_InlineZeroPutsAndPromotion(t *testing.T) {
 	<-eventChannel
 
 	firstWrite := mustWriteFileDirect(t, ctx, server, volumeID, inodeID, 0, bytes.Repeat([]byte("A"), 512))
-	if firstWrite.GetStagingEpoch() != 0 || firstWrite.GetStreamPosition() == 0 {
-		t.Fatalf("WriteFile epoch=%d pos=%d, want epoch=0 pos>0", firstWrite.GetStagingEpoch(), firstWrite.GetStreamPosition())
+	if firstWrite.GetStreamPosition() == 0 {
+		t.Fatalf("WriteFile pos=%d, want pos>0", firstWrite.GetStreamPosition())
 	}
 	select {
 	case event := <-eventChannel:
@@ -580,9 +583,8 @@ func TestDirectWrite_ObjectStore_InlineZeroPutsAndPromotion(t *testing.T) {
 	const patchOffset = 64*1024 + 500
 	patch := []byte("PROMOTED-OBJ")
 	promotedWrite := mustWriteFileDirect(t, ctx, server, volumeID, inodeID, patchOffset, patch)
-	if promotedWrite.GetStagingEpoch() != 0 || promotedWrite.GetStreamPosition() == 0 {
-		t.Fatalf("promoted WriteFile epoch=%d pos=%d, want epoch=0 pos>0",
-			promotedWrite.GetStagingEpoch(), promotedWrite.GetStreamPosition())
+	if promotedWrite.GetStreamPosition() == 0 {
+		t.Fatalf("promoted WriteFile pos=%d, want pos>0", promotedWrite.GetStreamPosition())
 	}
 	if count := backend.getPackCount(); count != 1 {
 		t.Fatalf("chunked promotion WriteFile uploaded %d packs, want 1", count)
@@ -618,8 +620,8 @@ func TestDirectWrite_ObjectStore_AllOperationsObserveWithoutFsync(t *testing.T) 
 	const chunkSize = 64 * 1024
 	payload := makeIncompressiblePayload(2*chunkSize+1234, 42)
 	writeResponse := mustWriteFileDirect(t, ctx, server, volumeID, inodeID, 0, payload)
-	if writeResponse.GetStagingEpoch() != 0 || writeResponse.GetStreamPosition() == 0 {
-		t.Fatalf("WriteFile epoch=%d pos=%d, want epoch=0 pos>0", writeResponse.GetStagingEpoch(), writeResponse.GetStreamPosition())
+	if writeResponse.GetStreamPosition() == 0 {
+		t.Fatalf("WriteFile pos=%d, want pos>0", writeResponse.GetStreamPosition())
 	}
 	select {
 	case event := <-eventChannel:

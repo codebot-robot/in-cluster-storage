@@ -113,13 +113,13 @@ func TestWriteFile_InlineFileExtendedByTruncate(t *testing.T) {
 	}
 
 	inlineRows := 0
-	shaChunkIndices := make(map[uint32]string)
+	shaChunkIndices := make(map[uint32][]byte)
 	for _, msg := range chunkMsgs {
 		row := msg.(*pb.FileChunk)
 		if len(row.GetInlineData()) > 0 {
 			inlineRows++
 		}
-		if row.GetSha256() != "" {
+		if len(row.GetSha256()) > 0 {
 			shaChunkIndices[row.GetIndex()] = row.GetSha256()
 		}
 	}
@@ -127,7 +127,7 @@ func TestWriteFile_InlineFileExtendedByTruncate(t *testing.T) {
 		t.Fatalf("found %d inline FileChunk row(s) alongside %d sha chunk row(s) after sync",
 			inlineRows, len(shaChunkIndices))
 	}
-	if len(shaChunkIndices) != 2 || shaChunkIndices[0] == "" || shaChunkIndices[1] == "" {
+	if len(shaChunkIndices) != 2 || len(shaChunkIndices[0]) == 0 || len(shaChunkIndices[1]) == 0 {
 		t.Fatalf("expected sha chunk rows for indices 0 and 1, got %v", shaChunkIndices)
 	}
 }

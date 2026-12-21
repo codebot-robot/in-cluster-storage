@@ -88,7 +88,7 @@ func checkRPCError(name string, code int32, err error) error {
 }
 
 func writeTestFile(ctx context.Context, server *Server, volumeID string, inode uint64, offset int64, data []byte, fsync bool) error {
-	response, err := server.WriteFile(ctx, &pb.WriteFileRequest{VolumeId: volumeID, Inode: inode, Offset: offset, Data: data, WriteMode: pb.WriteMode_LAZY})
+	response, err := server.WriteFile(ctx, &pb.WriteFileRequest{VolumeId: volumeID, Inode: inode, Offset: offset, Data: data})
 	if err := checkRPCError("WriteFile", response.GetError(), err); err != nil || !fsync {
 		return err
 	}
@@ -325,13 +325,13 @@ func TestTruncateAndPunchHoleAttempts_NoMutationWhenBlobsMissing(t *testing.T) {
 		attempt     func(context.Context, *Volume, uint64) (*pb.EntryAttr, []chunkBlobRequest, error)
 	}{
 		{"TruncateInsideChunk", 2 * lockTestChunkSize, lockTestChunkSize + 500, func(ctx context.Context, volume *Volume, inode uint64) (*pb.EntryAttr, []chunkBlobRequest, error) {
-			return volume.truncateFileAttempt(ctx, inode, lockTestChunkSize+1000, false, map[string][]byte{})
+			return volume.truncateFileAttempt(ctx, inode, lockTestChunkSize+1000, false, map[[32]byte][]byte{})
 		}},
 		{"TruncateToInline", 10 * 1024, 500, func(ctx context.Context, volume *Volume, inode uint64) (*pb.EntryAttr, []chunkBlobRequest, error) {
-			return volume.truncateFileAttempt(ctx, inode, 2048, false, map[string][]byte{})
+			return volume.truncateFileAttempt(ctx, inode, 2048, false, map[[32]byte][]byte{})
 		}},
 		{"PunchHolePartialChunk", 2 * lockTestChunkSize, 0, func(ctx context.Context, volume *Volume, inode uint64) (*pb.EntryAttr, []chunkBlobRequest, error) {
-			return volume.punchHoleAttempt(ctx, inode, lockTestChunkSize+100, 100, true, map[string][]byte{})
+			return volume.punchHoleAttempt(ctx, inode, lockTestChunkSize+100, 100, true, map[[32]byte][]byte{})
 		}},
 	}
 

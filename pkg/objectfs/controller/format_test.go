@@ -96,9 +96,8 @@ func TestVolumeMetadataPinnedTypeIDs(t *testing.T) {
 		{name: "objectfs.v1alpha1.Inode", id: 16},
 		{name: "objectfs.v1alpha1.DirEntry", id: 17},
 		{name: "objectfs.v1alpha1.FileChunk", id: 18},
-		{name: "objectfs.v1alpha1.Content", id: 19},
-		{name: "objectfs.v1alpha1.VolumeStats", id: 20},
-		{name: "objectfs.v1alpha1.XAttr", id: 21},
+		{name: "objectfs.v1alpha1.VolumeStats", id: 19},
+		{name: "objectfs.v1alpha1.XAttr", id: 20},
 	}
 
 	for _, tc := range expectedPinned {
@@ -120,9 +119,9 @@ func TestVolumeMetadataPinnedTypeIDs(t *testing.T) {
 	}
 
 	// Verify all registered types: pinned types must have their exact IDs,
-	// and any future additions must be appended after XAttr (ID >= 22).
+	// and any future additions must be appended after XAttr (ID >= 21).
 	for _, def := range reg.Export().GetTypes() {
-		if def.GetId() <= 21 {
+		if def.GetId() <= 20 {
 			var found bool
 			for _, tc := range expectedPinned {
 				if tc.id == def.GetId() && tc.name == def.GetName() {
@@ -131,10 +130,10 @@ func TestVolumeMetadataPinnedTypeIDs(t *testing.T) {
 				}
 			}
 			if !found {
-				t.Errorf("unexpected type ID %d (%q) in pinned range [16..21]", def.GetId(), def.GetName())
+				t.Errorf("unexpected type ID %d (%q) in pinned range [16..20]", def.GetId(), def.GetName())
 			}
-		} else if def.GetId() < 22 {
-			t.Errorf("new table %q must be appended with ID >= 22, got %d", def.GetName(), def.GetId())
+		} else if def.GetId() < 21 {
+			t.Errorf("new table %q must be appended with ID >= 21, got %d", def.GetName(), def.GetId())
 		}
 	}
 
@@ -153,15 +152,15 @@ func TestVolumeMetadataPinnedTypeIDs(t *testing.T) {
 		}
 	}
 
-	// Simulate an older volume index where VolumeStats was registered at ID 19
-	// (e.g. before Content was introduced or due to a reordering).
-	statsDef, _, ok := reg.LookupByName("objectfs.v1alpha1.VolumeStats")
+	// Simulate an older volume index where XAttr was registered at ID 19
+	// instead of VolumeStats (due to a reordering).
+	xattrDef, _, ok := reg.LookupByName("objectfs.v1alpha1.XAttr")
 	if !ok {
-		t.Fatalf("VolumeStats not found")
+		t.Fatalf("XAttr not found")
 	}
-	conflictingStats := proto.CloneOf(statsDef)
-	conflictingStats.Id = 19
-	if err := conflictingReg.Register(conflictingStats); err != nil {
+	conflictingXAttr := proto.CloneOf(xattrDef)
+	conflictingXAttr.Id = 19
+	if err := conflictingReg.Register(conflictingXAttr); err != nil {
 		t.Fatalf("failed registering conflicting type: %v", err)
 	}
 
@@ -178,7 +177,6 @@ func TestVolumeMetadataImportOldToNewRegistry(t *testing.T) {
 		"objectfs.v1alpha1.Inode",
 		"objectfs.v1alpha1.DirEntry",
 		"objectfs.v1alpha1.FileChunk",
-		"objectfs.v1alpha1.Content",
 		"objectfs.v1alpha1.VolumeStats",
 	}
 	vol := MustNewVolume(t, "test-import-probe", NewMemoryBackend(), NewEventBroadcaster())
@@ -204,12 +202,12 @@ func TestVolumeMetadataImportOldToNewRegistry(t *testing.T) {
 		t.Fatalf("Import failed: %v", err)
 	}
 
-	// Verify XAttr was appended with ID 21 and all existing types retained their IDs
+	// Verify XAttr was appended with ID 20 and all existing types retained their IDs
 	xattrDef, _, ok := oldReg.LookupByName("objectfs.v1alpha1.XAttr")
-	if !ok || xattrDef.GetId() != 21 {
-		t.Fatalf("expected XAttr at ID 21, got ok=%v, def=%v", ok, xattrDef)
+	if !ok || xattrDef.GetId() != 20 {
+		t.Fatalf("expected XAttr at ID 20, got ok=%v, def=%v", ok, xattrDef)
 	}
-	for id := uint32(16); id <= 20; id++ {
+	for id := uint32(16); id <= 19; id++ {
 		def, _, ok := oldReg.LookupByID(id)
 		if !ok {
 			t.Fatalf("expected ID %d to be retained", id)

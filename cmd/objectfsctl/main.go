@@ -18,6 +18,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -166,11 +168,12 @@ func newBlobsListCommand(opts *options) *cobra.Command {
 					return fmt.Errorf("failed to list blobs: %w", err)
 				}
 
-				for _, sha := range resp.GetSha256() {
-					if _, err := fmt.Fprintln(out, sha); err != nil {
+				for _, rawSHA := range resp.GetSha256() {
+					shaHex := hex.EncodeToString(rawSHA)
+					if _, err := fmt.Fprintln(out, shaHex); err != nil {
 						return fmt.Errorf("failed writing to output: %w", err)
 					}
-					fromSHA = sha
+					fromSHA = shaHex
 					if remainingLimit > 0 {
 						remainingLimit--
 						if remainingLimit == 0 {
@@ -209,7 +212,11 @@ func newBlobsGetCommand(opts *options) *cobra.Command {
 				return fmt.Errorf("--server is required")
 			}
 
-			sha := args[0]
+			shaHex := args[0]
+			rawSHA, err := hex.DecodeString(shaHex)
+			if err != nil || len(rawSHA) != sha256.Size {
+				return fmt.Errorf("invalid sha256 %q: expected %d hex characters", shaHex, sha256.Size*2)
+			}
 			client, conn, err := dialServer(cmd.Context(), getOpts.options)
 			if err != nil {
 				return err
@@ -217,7 +224,7 @@ func newBlobsGetCommand(opts *options) *cobra.Command {
 			defer errutil.CloseAndLog(conn, "server connection")
 
 			stream, err := client.GetBlob(cmd.Context(), &pb.GetBlobRequest{
-				Sha256: sha,
+				Sha256: rawSHA,
 				Offset: getOpts.offset,
 				Limit:  getOpts.limit,
 			})

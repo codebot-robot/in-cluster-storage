@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -121,18 +122,6 @@ func newFakeMountSocketPair(t *testing.T) (int, int) {
 		}
 	})
 	return descriptors[0], descriptors[1]
-}
-
-func TestNodePublishVolume_InvalidWriteModeFails(t *testing.T) {
-	driver := setupTestDriver(t)
-	_, err := driver.NodePublishVolume(t.Context(), &csi.NodePublishVolumeRequest{
-		VolumeId:      "test-vol",
-		TargetPath:    t.TempDir(),
-		VolumeContext: map[string]string{"writeMode": "writethrough"},
-	})
-	if status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("got status %v, want InvalidArgument", status.Code(err))
-	}
 }
 
 func TestPluginInfo(t *testing.T) {
@@ -260,7 +249,6 @@ func newFakeHeldMount(target, volumeID, consistency string, mountDescriptor, pee
 			MaxRead:  128 * 1024,
 			Attributes: map[string]string{
 				"consistency": consistency,
-				"writeMode":   "fsync",
 			},
 		},
 		mountDescriptor: mountDescriptor,
@@ -558,7 +546,6 @@ func TestStartupReattach_ServesHeldMountsAndDuplicatePublishDoesNotMount(t *test
 					Mode:     volumemode.String(pb.VolumeMode_FUSE),
 					Attributes: map[string]string{
 						"consistency": "invalid-consistency",
-						"writeMode":   "fsync",
 					},
 				},
 			},
@@ -674,9 +661,6 @@ func TestStartupReattach_CloseToOpen(t *testing.T) {
 	}
 	if mount.consistencyMode != pb.ConsistencyMode_CLOSE_TO_OPEN {
 		t.Errorf("expected consistencyMode CLOSE_TO_OPEN, got %v", mount.consistencyMode)
-	}
-	if mount.writeMode != pb.WriteMode_FSYNC {
-		t.Errorf("expected writeMode FSYNC, got %v", mount.writeMode)
 	}
 }
 
@@ -847,5 +831,31 @@ func TestNodeUnpublishVolume_FlushesDirtyNodeCacheWithoutFsync(t *testing.T) {
 	}
 	if string(readResp.GetData()) != string(payload) {
 		t.Fatalf("controller ReadFile = %q, want %q", readResp.GetData(), payload)
+	}
+}
+
+func TestValidateManifestResponse(t *testing.T) {
+	validDigest := sha256.Sum256([]byte("chunk-0"))
+
+	if err := validateManifestResponse("/ok.bin", &pb.GetManifestResponse{
+		ChunkSha256:           [][]byte{validDigest[:], nil},
+		ChunkPackTimeUnixNano: []int64{123, 0},
+	}); err != nil {
+		t.Fatalf("validateManifestResponse valid manifest error = %v, want nil", err)
+	}
+
+	if err := validateManifestResponse("/bad-pack-times.bin", &pb.GetManifestResponse{
+		ChunkSha256:           [][]byte{validDigest[:], validDigest[:]},
+		ChunkPackTimeUnixNano: []int64{123},
+	}); err == nil {
+		t.Fatal("validateManifestResponse accepted mismatched pack times, want error")
+	}
+
+	for _, bad := range [][]byte{[]byte("short"), []byte(strings.Repeat("a", 64))} {
+		if err := validateManifestResponse("/bad-sha.bin", &pb.GetManifestResponse{
+			ChunkSha256: [][]byte{validDigest[:], bad},
+		}); err == nil {
+			t.Fatalf("validateManifestResponse accepted sha length %d, want error", len(bad))
+		}
 	}
 }

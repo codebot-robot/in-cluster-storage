@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -1756,7 +1757,7 @@ func (s *Server) WatchVolume(req *pb.WatchVolumeRequest, stream pb.ObjectFSContr
 }
 
 func (s *Server) ListBlobs(ctx context.Context, req *pb.ListBlobsRequest) (*pb.ListBlobsResponse, error) {
-	shas, endOfData, err := s.blobStore.ListBlobs(ctx, blob.ListBlobsOptions{
+	digests, endOfData, err := s.blobStore.ListBlobs(ctx, blob.ListBlobsOptions{
 		FromSHA:   req.GetFromSha(),
 		Limit:     int(req.GetLimit()),
 		SHAPrefix: req.GetShaPrefix(),
@@ -1764,8 +1765,12 @@ func (s *Server) ListBlobs(ctx context.Context, req *pb.ListBlobsRequest) (*pb.L
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to list blobs: %v", err)
 	}
+	rawDigests := make([][]byte, len(digests))
+	for i := range digests {
+		rawDigests[i] = digests[i][:]
+	}
 	return &pb.ListBlobsResponse{
-		Sha256:    shas,
+		Sha256:    rawDigests,
 		EndOfData: endOfData,
 	}, nil
 }
@@ -1822,10 +1827,16 @@ func (s *Server) CompactPacks(ctx context.Context, request *pb.CompactPacksReque
 }
 
 func (s *Server) GetBlob(req *pb.GetBlobRequest, stream pb.ObjectFSController_GetBlobServer) error {
-	sha := req.GetSha256()
-	if sha == "" {
+	rawSHA := req.GetSha256()
+	if len(rawSHA) == 0 {
 		return status.Error(codes.InvalidArgument, "sha256 is required")
 	}
+	if len(rawSHA) != sha256.Size {
+		return status.Errorf(codes.InvalidArgument, "invalid sha256 length %d: expected %d bytes", len(rawSHA), sha256.Size)
+	}
+	var digest [32]byte
+	copy(digest[:], rawSHA)
+
 	volumeID := req.GetVolumeId()
 	if volumeID != "" && !isValidVolumeID(volumeID) {
 		return status.Errorf(codes.InvalidArgument, "invalid volume ID %q (must match [A-Za-z0-9._-] and not be '.' or '..')", volumeID)
@@ -1841,23 +1852,23 @@ func (s *Server) GetBlob(req *pb.GetBlobRequest, stream pb.ObjectFSController_Ge
 	}
 
 	ctx := stream.Context()
-	blobStream, err := s.blobStore.GetBlobByPackTime(ctx, volumeID, sha, req.GetPackTimeUnixNano())
+	blobStream, err := s.blobStore.GetBlobByPackTime(ctx, volumeID, digest, req.GetPackTimeUnixNano())
 	if err != nil {
 		if errors.Is(err, blob.ErrNotFound) {
-			return status.Errorf(codes.NotFound, "blob %s not found", sha)
+			return status.Errorf(codes.NotFound, "blob %x not found", digest)
 		}
 		if errors.Is(err, objectstore.ErrUnavailable) {
 			return grpcutil.ResendStatus("object store unavailable", time.Second)
 		}
-		scoped.Log(ctx).Error(err, "failed to get blob", "sha256", sha)
-		return status.Errorf(codes.Internal, "failed to get blob %s", sha)
+		scoped.Log(ctx).Error(err, "failed to get blob", "sha256", fmt.Sprintf("%x", digest))
+		return status.Errorf(codes.Internal, "failed to get blob %x", digest)
 	}
 	defer errutil.CloseAndLog(blobStream, "blob stream")
 
 	if offset > 0 {
 		if _, err := blobStream.Seek(offset, io.SeekStart); err != nil {
-			scoped.Log(ctx).Error(err, "failed seeking blob", "sha256", sha, "offset", offset)
-			return status.Errorf(codes.Internal, "failed seeking blob %s", sha)
+			scoped.Log(ctx).Error(err, "failed seeking blob", "sha256", fmt.Sprintf("%x", digest), "offset", offset)
+			return status.Errorf(codes.Internal, "failed seeking blob %x", digest)
 		}
 	}
 
@@ -1871,16 +1882,16 @@ func (s *Server) GetBlob(req *pb.GetBlobRequest, stream pb.ObjectFSController_Ge
 		bytesRead, readErr := reader.Read(buffer)
 		if bytesRead > 0 {
 			if err := stream.Send(&pb.GetBlobResponse{Data: buffer[:bytesRead]}); err != nil {
-				scoped.Log(ctx).Error(err, "failed to send blob chunk", "sha256", sha)
-				return status.Errorf(codes.Internal, "failed to send blob %s", sha)
+				scoped.Log(ctx).Error(err, "failed to send blob chunk", "sha256", fmt.Sprintf("%x", digest))
+				return status.Errorf(codes.Internal, "failed to send blob %x", digest)
 			}
 		}
 		if readErr == io.EOF {
 			break
 		}
 		if readErr != nil {
-			scoped.Log(ctx).Error(readErr, "failed reading blob", "sha256", sha)
-			return status.Errorf(codes.Internal, "failed reading blob %s", sha)
+			scoped.Log(ctx).Error(readErr, "failed reading blob", "sha256", fmt.Sprintf("%x", digest))
+			return status.Errorf(codes.Internal, "failed reading blob %x", digest)
 		}
 	}
 

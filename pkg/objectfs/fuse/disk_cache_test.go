@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -38,7 +37,7 @@ import (
 type mockBlobControllerClient struct {
 	pb.ObjectFSControllerClient
 	mu       sync.Mutex
-	blobs    map[string][]byte
+	blobs    map[[32]byte][]byte
 	getCalls atomic.Int64
 	packTime atomic.Int64
 	volumeID string
@@ -70,9 +69,14 @@ func (m *mockBlobControllerClient) GetBlob(ctx context.Context, in *pb.GetBlobRe
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.volumeID = in.GetVolumeId()
-	data, ok := m.blobs[in.GetSha256()]
+	if len(in.GetSha256()) != sha256.Size {
+		return nil, fmt.Errorf("invalid sha256 length: %d", len(in.GetSha256()))
+	}
+	var digest [32]byte
+	copy(digest[:], in.GetSha256())
+	data, ok := m.blobs[digest]
 	if !ok {
-		return nil, fmt.Errorf("blob not found: %s", in.GetSha256())
+		return nil, fmt.Errorf("blob not found: %x", digest)
 	}
 	return &mockBlobStream{data: data}, nil
 }
@@ -84,16 +88,12 @@ func (m *mockBlobControllerClient) GetManifest(ctx context.Context, in *pb.GetMa
 func (m *mockBlobControllerClient) ListBlobs(ctx context.Context, in *pb.ListBlobsRequest, opts ...grpc.CallOption) (*pb.ListBlobsResponse, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	var shas []string
-	for sha := range m.blobs {
-		shas = append(shas, sha)
+	var shas [][]byte
+	for digest := range m.blobs {
+		d := digest
+		shas = append(shas, d[:])
 	}
 	return &pb.ListBlobsResponse{Sha256: shas, EndOfData: true}, nil
-}
-
-func shaString(data []byte) string {
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
 }
 
 func TestDiskBlobCachePutAndRead(t *testing.T) {
@@ -111,7 +111,7 @@ func TestDiskBlobCachePutAndRead(t *testing.T) {
 	defer cache.Close()
 
 	data := []byte("hello world, persistent disk blob cache!")
-	sha := shaString(data)
+	sha := sha256.Sum256(data)
 
 	if cache.HasBlob(sha) {
 		t.Fatalf("expected HasBlob to return false before put")
@@ -149,7 +149,7 @@ func TestDiskBlobCacheVerifyIntegrity(t *testing.T) {
 	defer cache.Close()
 
 	data := []byte("legitimate data")
-	wrongSha := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	wrongSha := sha256.Sum256([]byte("different data"))
 
 	err = cache.PutBlob(ctx, wrongSha, data)
 	if err == nil {
@@ -176,9 +176,9 @@ func TestDiskBlobCachePersistenceAcrossRestart(t *testing.T) {
 	defer os.RemoveAll(tempDir)
 
 	data1 := []byte("chunk 1 data")
-	sha1 := shaString(data1)
+	sha1 := sha256.Sum256(data1)
 	data2 := []byte("chunk 2 data")
-	sha2 := shaString(data2)
+	sha2 := sha256.Sum256(data2)
 
 	// Session 1: create cache, store blobs, close
 	cache1, err := NewDiskBlobCache(ctx, tempDir, 10*1024*1024)
@@ -237,7 +237,7 @@ func TestDiskBlobCacheLRUEviction(t *testing.T) {
 
 	// Add blob 1 (100 bytes)
 	data1 := bytes.Repeat([]byte("1"), 100)
-	sha1 := shaString(data1)
+	sha1 := sha256.Sum256(data1)
 	if err := cache.PutBlob(ctx, sha1, data1); err != nil {
 		t.Fatal(err)
 	}
@@ -245,7 +245,7 @@ func TestDiskBlobCacheLRUEviction(t *testing.T) {
 
 	// Add blob 2 (100 bytes)
 	data2 := bytes.Repeat([]byte("2"), 100)
-	sha2 := shaString(data2)
+	sha2 := sha256.Sum256(data2)
 	if err := cache.PutBlob(ctx, sha2, data2); err != nil {
 		t.Fatal(err)
 	}
@@ -253,7 +253,7 @@ func TestDiskBlobCacheLRUEviction(t *testing.T) {
 
 	// Add blob 3 (100 bytes) -> total 300 bytes, at capacity
 	data3 := bytes.Repeat([]byte("3"), 100)
-	sha3 := shaString(data3)
+	sha3 := sha256.Sum256(data3)
 	if err := cache.PutBlob(ctx, sha3, data3); err != nil {
 		t.Fatal(err)
 	}
@@ -267,7 +267,7 @@ func TestDiskBlobCacheLRUEviction(t *testing.T) {
 
 	// Add blob 4 (100 bytes) -> triggers eviction
 	data4 := bytes.Repeat([]byte("4"), 100)
-	sha4 := shaString(data4)
+	sha4 := sha256.Sum256(data4)
 	if err := cache.PutBlob(ctx, sha4, data4); err != nil {
 		t.Fatal(err)
 	}
@@ -295,10 +295,10 @@ func TestDiskBlobCacheFetchAndSingleflight(t *testing.T) {
 	defer os.RemoveAll(tempDir)
 
 	data := bytes.Repeat([]byte("A"), 65536)
-	sha := shaString(data)
+	sha := sha256.Sum256(data)
 
 	mockClient := &mockBlobControllerClient{
-		blobs: map[string][]byte{
+		blobs: map[[32]byte][]byte{
 			sha: data,
 		},
 	}
@@ -356,10 +356,20 @@ func TestDiskBlobCacheFetchAndSingleflight(t *testing.T) {
 }
 
 func TestGetOrLoadManifest_RejectsMismatchedPackTimes(t *testing.T) {
-	client := &mockBlobControllerClient{manifest: &pb.GetManifestResponse{Inode: 1, ChunkSha256: []string{"a", "b"}, ChunkPackTimeUnixNano: []int64{1}}}
+	shaA := sha256.Sum256([]byte("a"))
+	shaB := sha256.Sum256([]byte("b"))
+	client := &mockBlobControllerClient{manifest: &pb.GetManifestResponse{Inode: 1, ChunkSha256: [][]byte{shaA[:], shaB[:]}, ChunkPackTimeUnixNano: []int64{1}}}
 	fs := &ObjectFS{client: client, manifests: make(map[uint64]*fileManifest)}
 	if _, err := fs.getOrLoadManifest(t.Context(), 1); err == nil {
 		t.Fatal("expected error for mismatched chunk_pack_time_unix_nano length, got nil")
+	}
+}
+
+func TestGetOrLoadManifest_RejectsInvalidChunkSHALength(t *testing.T) {
+	client := &mockBlobControllerClient{manifest: &pb.GetManifestResponse{Inode: 1, ChunkSha256: [][]byte{[]byte("too-short")}}}
+	fs := &ObjectFS{client: client, manifests: make(map[uint64]*fileManifest)}
+	if _, err := fs.getOrLoadManifest(t.Context(), 1); err == nil {
+		t.Fatal("expected error for invalid chunk_sha256 length, got nil")
 	}
 }
 
@@ -382,10 +392,10 @@ func TestDiskBlobCacheFetchCloseError(t *testing.T) {
 	defer os.RemoveAll(tempDir)
 
 	data := []byte("test blob data for close error")
-	sha := shaString(data)
+	sha := sha256.Sum256(data)
 
 	mockClient := &mockBlobControllerClient{
-		blobs: map[string][]byte{
+		blobs: map[[32]byte][]byte{
 			sha: data,
 		},
 	}

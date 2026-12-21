@@ -81,13 +81,6 @@ service ObjectFSController {
   rpc CompactPacks(CompactPacksRequest) returns (CompactPacksResponse);
 }
 
-enum WriteMode {
-  WRITE_MODE_UNSPECIFIED = 0;
-  FSYNC = 1;
-  LAZY = 2;
-  EAGER = 3;
-}
-
 enum ConsistencyMode {
   CONSISTENCY_MODE_UNSPECIFIED = 0;
   STANDARD = 1;
@@ -254,20 +247,24 @@ message ReadFileResponse {
 }
 
 message WriteFileRequest {
+  reserved 5;
+  reserved "write_mode";
+
   string volume_id = 1;
   uint64 inode = 2;
   int64 offset = 3;
   bytes data = 4;
-  WriteMode write_mode = 5;
   string lease_id = 6;
 }
 
 message WriteFileResponse {
+  reserved 5;
+  reserved "staging_epoch";
+
   int64 bytes_written = 1;
   int64 new_size = 2;
   google.protobuf.Timestamp mod_time = 3;
   int32 error = 4;
-  int64 staging_epoch = 5;
   uint64 stream_position = 6;
 }
 
@@ -351,10 +348,12 @@ message RenameResponse {
 }
 
 message FsyncRequest {
+  reserved 4;
+  reserved "staging_epoch";
+
   string volume_id = 1;
   uint64 inode = 2;
   bool blocking = 3;
-  int64 staging_epoch = 4;
 
   enum SyncTrigger {
     // The sender did not specify why the sync was requested.
@@ -374,9 +373,11 @@ message FsyncRequest {
 }
 
 message FsyncResponse {
+  reserved 3;
+  reserved "staging_epoch";
+
   bool success = 1;
   int32 error = 2;
-  int64 staging_epoch = 3;
   uint64 stream_position = 4;
 }
 
@@ -540,12 +541,14 @@ message ListBlobsRequest {
 }
 
 message ListBlobsResponse {
-  repeated string sha256 = 1;
+  // Raw 32-byte SHA-256 digests.
+  repeated bytes sha256 = 1;
   bool end_of_data = 2;
 }
 
 message GetBlobRequest {
-  string sha256 = 1;
+  // Raw 32-byte SHA-256 digest.
+  bytes sha256 = 1;
   int64 offset = 2;
   int64 limit = 3;
   // Pack seal time (Unix nanoseconds) from the chunk reference; 0 means no
@@ -569,7 +572,8 @@ message GetManifestResponse {
   uint64 inode = 1;
   uint32 chunk_size = 2;
   int64 total_size = 3;
-  repeated string chunk_sha256 = 4;
+  // Raw 32-byte SHA-256 digests; empty entry represents a sparse/hole chunk.
+  repeated bytes chunk_sha256 = 4;
   bytes inline_data = 5;
   int32 error = 6;
   // Pack seal times (Unix nanoseconds), paired by index with chunk_sha256:
@@ -586,9 +590,11 @@ message ListVolumesRequest {
 
 message Degraded {
   enum Code {
+    reserved 2;
+    reserved "CATALOG_UNREADABLE";
+
     DEGRADED_CODE_UNSPECIFIED = 0;
     WAL_STREAM_DEGRADED = 1;
-    CATALOG_UNREADABLE = 2;
   }
 
   Code code = 1;
@@ -783,15 +789,16 @@ message LeaseLost {
 message Inode {
   option (sds.v1.primary_key) = { fields: [1] };
 
+  reserved 6, 7, 8;
+  reserved "sha256", "etag", "manifest_sha256";
+
   optional uint64 ino = 1;
   uint32 mode = 2;
   int64 size = 3;
   google.protobuf.Timestamp mtime = 4;
   bool is_dir = 5;
-  string sha256 = 6;
-  string etag = 7;
-  string manifest_sha256 = 8;
-  string content_sha256 = 9;
+  // Raw 32-byte SHA-256 digest; empty means unset/unknown.
+  bytes content_sha256 = 9;
   uint32 chunk_size = 10;
   uint32 uid = 11;
   uint32 gid = 12;
@@ -826,17 +833,13 @@ message DirEntry {
   bytes request_id = 6;
 }
 
-message Content {
-  optional string sha256 = 1;
-  bytes data = 2;
-}
-
 message FileChunk {
   option (sds.v1.primary_key) = { fields: [1, 2] };
 
   optional uint64 ino = 1;
   optional uint32 index = 2;
-  string sha256 = 3;
+  // Raw 32-byte SHA-256 digest; empty means inline/hole.
+  bytes sha256 = 3;
   bytes inline_data = 4;
   int64 pack_time_unix_nano = 5;
 }

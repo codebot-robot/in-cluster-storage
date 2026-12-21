@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"fmt"
 	"iter"
 	"sync"
 	"sync/atomic"
@@ -55,12 +54,12 @@ func (b *countingBlockableBackend) ListObjects(ctx context.Context, volumeID, pr
 	return b.ObjectStorageBackend.ListObjects(ctx, volumeID, prefix)
 }
 
-func seedPackedBlob(t *testing.T, payload []byte) (ObjectStorageBackend, string) {
+func seedPackedBlob(t *testing.T, payload []byte) (*MemoryBackend, [32]byte) {
 	t.Helper()
 	backend := NewMemoryBackend()
-	hash := fmt.Sprintf("%x", sha256.Sum256(payload))
+	hash := sha256.Sum256(payload)
 	store := blob.NewStore(backend, 1024*1024)
-	if err := store.PutBlobs(t.Context(), "test-volume", store.Now(), map[string]blob.ByteStream{
+	if err := store.PutBlobs(t.Context(), "test-volume", store.Now(), map[[32]byte]blob.ByteStream{
 		hash: blob.NewByteStreamFromBytes(payload),
 	}); err != nil {
 		t.Fatalf("PutBlobs failed: %v", err)
@@ -104,7 +103,7 @@ func TestBackgroundIndexRefresh_ReadyAndJoin(t *testing.T) {
 
 		stream := &testGetBlobServer{ctx: t.Context()}
 		getBlobErr := make(chan error, 1)
-		go func() { getBlobErr <- server.GetBlob(&pb.GetBlobRequest{Sha256: hash}, stream) }()
+		go func() { getBlobErr <- server.GetBlob(&pb.GetBlobRequest{Sha256: hash[:]}, stream) }()
 
 		synctest.Wait()
 		if got := backend.listCalls.Load(); got != 1 {
@@ -152,7 +151,7 @@ func TestBackgroundIndexRefresh_StartFailsThenReadSucceeds(t *testing.T) {
 
 		backend.failList.Store(false)
 		stream := &testGetBlobServer{ctx: t.Context()}
-		if err := server.GetBlob(&pb.GetBlobRequest{Sha256: hash}, stream); err != nil {
+		if err := server.GetBlob(&pb.GetBlobRequest{Sha256: hash[:]}, stream); err != nil {
 			t.Fatalf("GetBlob after backend recovery failed: %v", err)
 		}
 		if got := bytes.Join(stream.chunks, nil); !bytes.Equal(got, payload) {

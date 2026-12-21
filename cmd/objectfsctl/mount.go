@@ -29,7 +29,6 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/consistency"
 	objectfuse "github.com/gke-labs/in-cluster-storage/pkg/objectfs/fuse"
-	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/writemode"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	gofuse "github.com/hanwen/go-fuse/v2/fuse"
 	"github.com/spf13/cobra"
@@ -38,7 +37,6 @@ import (
 type mountOptions struct {
 	*options
 	volumeID        string
-	writeMode       pb.WriteMode
 	consistencyMode pb.ConsistencyMode
 	cacheSizeMB     int64
 	nodeID          string
@@ -51,7 +49,7 @@ type mountOptions struct {
 // newMountCommand mounts a volume via FUSE directly, without going through the
 // CSI node daemon. It is intended for local development and debugging.
 func newMountCommand(opts *options) *cobra.Command {
-	mountOpts := &mountOptions{options: opts, writeMode: pb.WriteMode_FSYNC}
+	mountOpts := &mountOptions{options: opts}
 	cmd := &cobra.Command{
 		Use:   "mount <mountpoint>",
 		Short: "Mount a volume via FUSE (blocks until interrupted)",
@@ -61,7 +59,6 @@ func newMountCommand(opts *options) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&mountOpts.volumeID, "volume", "", "Volume ID to mount (required)")
-	cmd.Flags().Var(writemode.NewValue(&mountOpts.writeMode), "write-mode", "Write mode: fsync, lazy or eager")
 	cmd.Flags().Var(consistency.NewValue(&mountOpts.consistencyMode), "consistency", "Consistency mode: standard or close-to-open")
 	cmd.Flags().Int64Var(&mountOpts.cacheSizeMB, "cache-size-mb", 128, "Local cache size in MB")
 	cmd.Flags().StringVar(&mountOpts.nodeID, "node-id", "", "Node ID reported to the controller (defaults to the hostname)")
@@ -79,7 +76,6 @@ func runMount(ctx context.Context, opts *mountOptions, mountpoint string) error 
 	if opts.volumeID == "" {
 		return fmt.Errorf("--volume is required")
 	}
-	writeMode := opts.writeMode
 	nodeID := opts.nodeID
 	if nodeID == "" {
 		var err error
@@ -138,7 +134,7 @@ func runMount(ctx context.Context, opts *mountOptions, mountpoint string) error 
 	defer cancelWatch()
 	objectfuse.StartWatcher(watchCtx, client, opts.volumeID, nodeID, opts.consistencyMode, nodeCache, rawFS)
 
-	fmt.Fprintf(os.Stderr, "Mounted volume %s at %s (writeMode=%v); press Ctrl-C to unmount\n", opts.volumeID, mountpoint, writeMode)
+	fmt.Fprintf(os.Stderr, "Mounted volume %s at %s; press Ctrl-C to unmount\n", opts.volumeID, mountpoint)
 
 	// Exit when the mount is torn down externally (e.g. umount) or when interrupted.
 	served := make(chan struct{})

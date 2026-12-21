@@ -28,6 +28,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -369,15 +370,15 @@ func TestBlobStoreOperations(t *testing.T) {
 	smallData2 := []byte("hello small blob 2")
 	largeData := []byte(strings.Repeat("large data blob exceeding threshold ", 30)) // > 1000 bytes
 
-	smallSHA1 := fmt.Sprintf("%x", sha256.Sum256(smallData1))
-	smallSHA2 := fmt.Sprintf("%x", sha256.Sum256(smallData2))
-	largeSHA := fmt.Sprintf("%x", sha256.Sum256(largeData))
+	smallSHA1 := sha256.Sum256(smallData1)
+	smallSHA2 := sha256.Sum256(smallData2)
+	largeSHA := sha256.Sum256(largeData)
 
 	// 1. PutBlobs batch
-	batch := map[string]ByteStream{
-		"small1": NewByteStreamFromBytes(smallData1),
-		"small2": NewByteStreamFromBytes(smallData2),
-		"large":  NewByteStreamFromBytes(largeData),
+	batch := map[[32]byte]ByteStream{
+		smallSHA1: NewByteStreamFromBytes(smallData1),
+		smallSHA2: NewByteStreamFromBytes(smallData2),
+		largeSHA:  NewByteStreamFromBytes(largeData),
 	}
 	if err := store.PutBlobs(ctx, "test-volume", store.Now(), batch); err != nil {
 		t.Fatalf("PutBlobs failed: %v", err)
@@ -447,11 +448,13 @@ func TestBlobStoreOperations(t *testing.T) {
 	if len(shas) != 3 {
 		t.Fatalf("expected 3 blobs listed, got %d (%v)", len(shas), shas)
 	}
-	allExpected := []string{smallSHA1, smallSHA2, largeSHA}
-	sort.Strings(allExpected)
+	allExpected := [][32]byte{smallSHA1, smallSHA2, largeSHA}
+	slices.SortFunc(allExpected, func(left, right [32]byte) int {
+		return bytes.Compare(left[:], right[:])
+	})
 	for i, s := range shas {
 		if s != allExpected[i] {
-			t.Fatalf("sorted list mismatch at index %d: got %s, expected %s", i, s, allExpected[i])
+			t.Fatalf("sorted list mismatch at index %d: got %x, expected %x", i, s, allExpected[i])
 		}
 	}
 
@@ -467,7 +470,7 @@ func TestBlobStoreOperations(t *testing.T) {
 		t.Fatalf("unexpected page 1: %v", page1)
 	}
 
-	page2, endOfData2, err := freshStore.ListBlobs(ctx, ListBlobsOptions{FromSHA: page1[1], Limit: 2})
+	page2, endOfData2, err := freshStore.ListBlobs(ctx, ListBlobsOptions{FromSHA: fmt.Sprintf("%x", page1[1]), Limit: 2})
 	if err != nil {
 		t.Fatalf("ListBlobs page 2 failed: %v", err)
 	}
@@ -479,14 +482,14 @@ func TestBlobStoreOperations(t *testing.T) {
 	}
 
 	// 6. Test ListBlobs prefix
-	prefix := allExpected[0][:4]
+	prefix := fmt.Sprintf("%x", allExpected[0])[:4]
 	prefixResults, _, err := freshStore.ListBlobs(ctx, ListBlobsOptions{SHAPrefix: prefix})
 	if err != nil {
 		t.Fatalf("ListBlobs prefix failed: %v", err)
 	}
 	for _, s := range prefixResults {
-		if !strings.HasPrefix(s, prefix) {
-			t.Fatalf("result %s does not match prefix %s", s, prefix)
+		if !strings.HasPrefix(fmt.Sprintf("%x", s), prefix) {
+			t.Fatalf("result %x does not match prefix %s", s, prefix)
 		}
 	}
 }
@@ -571,10 +574,10 @@ func TestStoreChunkedManifestInPacks(t *testing.T) {
 		t.Fatalf("EncodeManifest failed: %v", err)
 	}
 
-	blobsMap := map[string]ByteStream{
-		fmt.Sprintf("%x", c1Sha): NewByteStreamFromBytes(c1Data),
-		fmt.Sprintf("%x", c2Sha): NewByteStreamFromBytes(c2Data),
-		manifestBlob.SHA256Hex(): manifestBlob.Stream,
+	blobsMap := map[[32]byte]ByteStream{
+		c1Sha:               NewByteStreamFromBytes(c1Data),
+		c2Sha:               NewByteStreamFromBytes(c2Data),
+		manifestBlob.SHA256: manifestBlob.Stream,
 	}
 
 	if err := store.PutBlobs(ctx, "test-volume", store.Now(), blobsMap); err != nil {
@@ -582,7 +585,7 @@ func TestStoreChunkedManifestInPacks(t *testing.T) {
 	}
 
 	// Read back manifest blob from store
-	mStream, err := store.GetBlob(ctx, manifestBlob.SHA256Hex())
+	mStream, err := store.GetBlob(ctx, manifestBlob.SHA256)
 	if err != nil {
 		t.Fatalf("GetBlob on manifest failed: %v", err)
 	}
@@ -597,7 +600,7 @@ func TestStoreChunkedManifestInPacks(t *testing.T) {
 	}
 
 	// Read back chunks
-	c1Stream, err := store.GetBlob(ctx, fmt.Sprintf("%x", c1Sha))
+	c1Stream, err := store.GetBlob(ctx, c1Sha)
 	if err != nil {
 		t.Fatalf("GetBlob on c1 failed: %v", err)
 	}
@@ -1078,10 +1081,10 @@ func TestPackfileV1FixtureRead(t *testing.T) {
 	}
 
 	for i, expected := range expectedBlobs {
-		shaHex := fmt.Sprintf("%x", sha256.Sum256(expected))
-		stream, err := store.GetBlob(ctx, shaHex)
+		digest := sha256.Sum256(expected)
+		stream, err := store.GetBlob(ctx, digest)
 		if err != nil {
-			t.Fatalf("store.GetBlob on v1 fixture blob %d (%s) failed: %v", i, shaHex, err)
+			t.Fatalf("store.GetBlob on v1 fixture blob %d (%x) failed: %v", i, digest, err)
 		}
 		got, err := io.ReadAll(stream)
 		_ = stream.Close()
@@ -1100,13 +1103,13 @@ func TestMixedStoreV1V2(t *testing.T) {
 
 	v1Data1 := []byte("v1-blob-one-mixed-store-test")
 	v1Data2 := []byte("v1-blob-two-repetitive-" + strings.Repeat("hello ", 20))
-	v1SHA1 := fmt.Sprintf("%x", sha256.Sum256(v1Data1))
-	v1SHA2 := fmt.Sprintf("%x", sha256.Sum256(v1Data2))
+	v1SHA1 := sha256.Sum256(v1Data1)
+	v1SHA2 := sha256.Sum256(v1Data2)
 
 	v2Data1 := []byte("v2-blob-one-mixed-store-test")
 	v2Data2 := []byte("v2-blob-two-repetitive-" + strings.Repeat("world ", 20))
-	v2SHA1 := fmt.Sprintf("%x", sha256.Sum256(v2Data1))
-	v2SHA2 := fmt.Sprintf("%x", sha256.Sum256(v2Data2))
+	v2SHA1 := sha256.Sum256(v2Data1)
+	v2SHA2 := sha256.Sum256(v2Data2)
 
 	// Write v1 packfile
 	prepV1_1, err := EncodeBlob(t.Context(), NewByteStreamFromBytes(v1Data1), true)
@@ -1149,25 +1152,25 @@ func TestMixedStoreV1V2(t *testing.T) {
 	}
 
 	// Verify GetBlob works for all 4 blobs
-	expectedMap := map[string][]byte{
+	expectedMap := map[[32]byte][]byte{
 		v1SHA1: v1Data1,
 		v1SHA2: v1Data2,
 		v2SHA1: v2Data1,
 		v2SHA2: v2Data2,
 	}
 
-	for shaHex, expected := range expectedMap {
-		stream, err := store.GetBlob(ctx, shaHex)
+	for digest, expected := range expectedMap {
+		stream, err := store.GetBlob(ctx, digest)
 		if err != nil {
-			t.Fatalf("GetBlob failed for %s: %v", shaHex, err)
+			t.Fatalf("GetBlob failed for %x: %v", digest, err)
 		}
 		got, err := io.ReadAll(stream)
 		_ = stream.Close()
 		if err != nil {
-			t.Fatalf("ReadAll failed for %s: %v", shaHex, err)
+			t.Fatalf("ReadAll failed for %x: %v", digest, err)
 		}
 		if !bytes.Equal(got, expected) {
-			t.Fatalf("mismatch for blob %s: got %q, expected %q", shaHex, string(got), string(expected))
+			t.Fatalf("mismatch for blob %x: got %q, expected %q", digest, string(got), string(expected))
 		}
 	}
 
@@ -1182,11 +1185,13 @@ func TestMixedStoreV1V2(t *testing.T) {
 	if len(allSHAs) != 4 {
 		t.Fatalf("expected 4 blobs listed, got %d", len(allSHAs))
 	}
-	expectedSHAList := []string{v1SHA1, v1SHA2, v2SHA1, v2SHA2}
-	sort.Strings(expectedSHAList)
+	expectedSHAList := [][32]byte{v1SHA1, v1SHA2, v2SHA1, v2SHA2}
+	slices.SortFunc(expectedSHAList, func(left, right [32]byte) int {
+		return bytes.Compare(left[:], right[:])
+	})
 	for i, s := range allSHAs {
 		if s != expectedSHAList[i] {
-			t.Fatalf("sorted list mismatch at index %d: got %s, expected %s", i, s, expectedSHAList[i])
+			t.Fatalf("sorted list mismatch at index %d: got %x, expected %x", i, s, expectedSHAList[i])
 		}
 	}
 }
@@ -1228,7 +1233,7 @@ func TestPackfileV2CorruptEntry_Raw(t *testing.T) {
 	}
 
 	shaHex := prep.SHA256Hex()
-	stream, err := store.GetBlob(ctx, shaHex)
+	stream, err := store.GetBlob(ctx, prep.SHA256)
 	if err == nil {
 		if stream != nil {
 			_ = stream.Close()
@@ -1301,7 +1306,7 @@ func TestPackfileV2CorruptEntry_Compressed(t *testing.T) {
 	}
 
 	shaHex := prep.SHA256Hex()
-	stream, err := store.GetBlob(ctx, shaHex)
+	stream, err := store.GetBlob(ctx, prep.SHA256)
 	if err == nil {
 		if stream != nil {
 			_ = stream.Close()
@@ -1349,7 +1354,7 @@ func TestPackfileV2CorruptEntry_ShortRangeRead(t *testing.T) {
 	}
 
 	shaHex := prep.SHA256Hex()
-	stream, err := store.GetBlob(ctx, shaHex)
+	stream, err := store.GetBlob(ctx, prep.SHA256)
 	if err == nil {
 		if stream != nil {
 			_ = stream.Close()
@@ -1391,8 +1396,7 @@ func TestPackfileV2CorruptEntry_ChecksumMismatch(t *testing.T) {
 		t.Fatalf("RefreshIndexes failed: %v", err)
 	}
 
-	shaHex := prep.SHA256Hex()
-	stream, err := store.GetBlob(ctx, shaHex)
+	stream, err := store.GetBlob(ctx, prep.SHA256)
 	if err == nil {
 		if stream != nil {
 			_ = stream.Close()
@@ -1854,16 +1858,16 @@ func (b *refreshCountingBackend) GetObject(ctx context.Context, volumeID, key st
 	return b.ObjectStorageBackend.GetObject(ctx, volumeID, key, offset, length, writer)
 }
 
-func runCountingRefreshTest(t *testing.T, packCount int, run func(t *testing.T, store *Store, releaseList chan struct{}, hashes []string, payloads [][]byte)) {
+func runCountingRefreshTest(t *testing.T, packCount int, run func(t *testing.T, store *Store, releaseList chan struct{}, hashes [][32]byte, payloads [][]byte)) {
 	t.Helper()
 	memoryBackend := newTestMemoryBackend()
 	writerStore := NewStore(memoryBackend, 1000)
-	hashes := make([]string, packCount)
+	hashes := make([][32]byte, packCount)
 	payloads := make([][]byte, packCount)
 	for i := range packCount {
 		data := fmt.Appendf(nil, "pack-blob-payload-%d", i)
-		hash := fmt.Sprintf("%x", sha256.Sum256(data))
-		if err := writerStore.PutBlobs(t.Context(), "test-volume", writerStore.Now(), map[string]ByteStream{hash: NewByteStreamFromBytes(data)}); err != nil {
+		hash := sha256.Sum256(data)
+		if err := writerStore.PutBlobs(t.Context(), "test-volume", writerStore.Now(), map[[32]byte]ByteStream{hash: NewByteStreamFromBytes(data)}); err != nil {
 			t.Fatalf("PutBlobs(%d) failed: %v", i, err)
 		}
 		hashes[i] = hash
@@ -1882,7 +1886,7 @@ func runCountingRefreshTest(t *testing.T, packCount int, run func(t *testing.T, 
 	})
 }
 
-func startGetBlob(ctx context.Context, store *Store, hash string, want []byte) <-chan error {
+func startGetBlob(ctx context.Context, store *Store, hash [32]byte, want []byte) <-chan error {
 	result := make(chan error, 1)
 	go func() {
 		stream, err := store.GetBlob(ctx, hash)
@@ -1899,7 +1903,7 @@ func startGetBlob(ctx context.Context, store *Store, hash string, want []byte) <
 }
 
 func TestRefreshIndexes_ConcurrentMissesShareRefresh(t *testing.T) {
-	runCountingRefreshTest(t, 8, func(t *testing.T, store *Store, releaseList chan struct{}, hashes []string, payloads [][]byte) {
+	runCountingRefreshTest(t, 8, func(t *testing.T, store *Store, releaseList chan struct{}, hashes [][32]byte, payloads [][]byte) {
 		results := make([]<-chan error, len(hashes))
 		for i := range hashes {
 			results[i] = startGetBlob(t.Context(), store, hashes[i], payloads[i])
@@ -1916,7 +1920,7 @@ func TestRefreshIndexes_ConcurrentMissesShareRefresh(t *testing.T) {
 }
 
 func TestRefreshIndexes_WaiterCancelLeavesOthersServed(t *testing.T) {
-	runCountingRefreshTest(t, 4, func(t *testing.T, store *Store, releaseList chan struct{}, hashes []string, payloads [][]byte) {
+	runCountingRefreshTest(t, 4, func(t *testing.T, store *Store, releaseList chan struct{}, hashes [][32]byte, payloads [][]byte) {
 		firstCtx, cancelFirst := context.WithCancel(t.Context())
 		defer cancelFirst()
 		firstResult := startGetBlob(firstCtx, store, hashes[0], payloads[0])
@@ -1988,7 +1992,7 @@ func TestStore_ZeroLengthBlobInMiddleOfPack(t *testing.T) {
 
 	store := NewStore(backend, DefaultLargeBlobThreshold)
 	for i, payload := range payloads {
-		stream, err := store.GetBlob(ctx, encoded[i].SHA256Hex())
+		stream, err := store.GetBlob(ctx, encoded[i].SHA256)
 		if err != nil {
 			t.Fatalf("GetBlob(%d) failed: %v", i, err)
 		}
@@ -2081,10 +2085,9 @@ func TestStore_RegisterLocalPackAndUploadPackFile(t *testing.T) {
 		t.Fatalf("LastRead = %v, want %v", pack.LastRead(), packTime)
 	}
 	for i, payload := range payloads {
-		shaHex := entries[i].SHA256Hex()
-		stream, err := store.GetBlob(ctx, shaHex)
+		stream, err := store.GetBlob(ctx, entries[i].SHA256)
 		assertRead(stream, err, payload)
-		stream, err = store.GetBlobByPackTime(ctx, volumeID, shaHex, packTime.UnixNano())
+		stream, err = store.GetBlobByPackTime(ctx, volumeID, entries[i].SHA256, packTime.UnixNano())
 		assertRead(stream, err, payload)
 	}
 	if backend.putCalls.Load() != 0 || backend.getCalls.Load() != 0 {
@@ -2092,12 +2095,12 @@ func TestStore_RegisterLocalPackAndUploadPackFile(t *testing.T) {
 	}
 
 	// A miss triggers listVolumePacks; local pack ranges must remain available for local reads.
-	missingSHA := fmt.Sprintf("%x", sha256.Sum256([]byte("missing-blob")))
+	missingSHA := sha256.Sum256([]byte("missing-blob"))
 	if _, err := store.GetBlobByPackTime(ctx, volumeID, missingSHA, packTime.UnixNano()); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("GetBlobByPackTime(missing) err = %v, want ErrNotFound", err)
 	}
 	getsBeforeRecheck := backend.getCalls.Load()
-	stream, err := store.GetBlobByPackTime(ctx, volumeID, entries[0].SHA256Hex(), packTime.UnixNano())
+	stream, err := store.GetBlobByPackTime(ctx, volumeID, entries[0].SHA256, packTime.UnixNano())
 	assertRead(stream, err, payloads[0])
 	if got := backend.getCalls.Load() - getsBeforeRecheck; got != 0 {
 		t.Fatalf("GetObject calls after relist = %d, want 0", got)
@@ -2118,7 +2121,7 @@ func TestStore_RegisterLocalPackAndUploadPackFile(t *testing.T) {
 		t.Fatalf("pack.Close: %v", err)
 	}
 	getsBeforeFallback := backend.getCalls.Load()
-	stream, err = store.GetBlobByPackTime(ctx, volumeID, entries[1].SHA256Hex(), packTime.UnixNano())
+	stream, err = store.GetBlobByPackTime(ctx, volumeID, entries[1].SHA256, packTime.UnixNano())
 	assertRead(stream, err, payloads[1])
 	if backend.getCalls.Load() <= getsBeforeFallback {
 		t.Fatalf("expected backend GetObject after UnregisterLocalPack")
@@ -2132,7 +2135,7 @@ func TestStore_RegisterLocalPackAndUploadPackFile(t *testing.T) {
 	if err := failingStore.PutPackFile(ctx, packKey, NewByteStreamFromBytes(packBytes), pack.Entries(), nil); err == nil {
 		t.Fatal("PutPackFile succeeded despite upload error")
 	}
-	if _, err := failingStore.GetBlob(ctx, entries[0].SHA256Hex()); !errors.Is(err, ErrNotFound) {
+	if _, err := failingStore.GetBlob(ctx, entries[0].SHA256); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("GetBlob after failed PutPackFile err = %v, want ErrNotFound", err)
 	}
 }
@@ -2203,10 +2206,10 @@ func TestStore_RemoveLocalOnlyPack(t *testing.T) {
 	}
 
 	// Unique blob must return ErrNotFound; shared blob must remain readable from the surviving V1 pack.
-	if _, err := store.GetBlob(ctx, uniqueEntry.SHA256Hex()); !errors.Is(err, ErrNotFound) {
+	if _, err := store.GetBlob(ctx, uniqueEntry.SHA256); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("GetBlob(unique) err = %v, want ErrNotFound", err)
 	}
-	stream, err := store.GetBlob(ctx, sharedEntry.SHA256Hex())
+	stream, err := store.GetBlob(ctx, sharedEntry.SHA256)
 	if err != nil {
 		t.Fatalf("GetBlob(shared) after RemoveLocalOnlyPack failed: %v", err)
 	}
@@ -2239,7 +2242,7 @@ func TestStore_OpenLocalPackConcurrentAppendReadAndPromote(t *testing.T) {
 	store.RegisterOpenLocalPack(openKey, pack)
 
 	type item struct {
-		shaHex    string
+		sha256    [32]byte
 		payload   []byte
 		writeTime int64
 	}
@@ -2251,9 +2254,9 @@ func TestStore_OpenLocalPackConcurrentAppendReadAndPromote(t *testing.T) {
 			getErr error
 		)
 		if useHint {
-			stream, getErr = target.GetBlobByPackTime(ctx, volumeID, entry.shaHex, entry.writeTime)
+			stream, getErr = target.GetBlobByPackTime(ctx, volumeID, entry.sha256, entry.writeTime)
 		} else {
-			stream, getErr = target.GetBlob(ctx, entry.shaHex)
+			stream, getErr = target.GetBlob(ctx, entry.sha256)
 		}
 		if getErr != nil {
 			return getErr
@@ -2320,7 +2323,7 @@ func TestStore_OpenLocalPackConcurrentAppendReadAndPromote(t *testing.T) {
 			store.RegisterOpenPackEntry(openKey, entry) // duplicate registration is idempotent
 		}
 		writtenMu.Lock()
-		written = append(written, item{shaHex: entry.SHA256Hex(), payload: payload, writeTime: openedAt.Add(time.Duration(i) * time.Second).UnixNano()})
+		written = append(written, item{sha256: entry.SHA256, payload: payload, writeTime: openedAt.Add(time.Duration(i) * time.Second).UnixNano()})
 		writtenMu.Unlock()
 	}
 
@@ -2372,8 +2375,8 @@ func TestStore_OpenLocalPackRemoveLocalOnlyRestoresShared(t *testing.T) {
 	ctx := t.Context()
 	store := NewStore(newTestMemoryBackend(), DefaultLargeBlobThreshold)
 	shared, openOnly := []byte("shared-payload"), []byte("open-only-payload")
-	if err := store.PutBlobs(ctx, "vol-open-remove", time.Date(2026, 12, 20, 11, 0, 0, 0, time.UTC), map[string]ByteStream{
-		fmt.Sprintf("%x", sha256.Sum256(shared)): NewByteStreamFromBytes(shared),
+	if err := store.PutBlobs(ctx, "vol-open-remove", time.Date(2026, 12, 20, 11, 0, 0, 0, time.UTC), map[[32]byte]ByteStream{
+		sha256.Sum256(shared): NewByteStreamFromBytes(shared),
 	}); err != nil {
 		t.Fatalf("PutBlobs: %v", err)
 	}
@@ -2401,37 +2404,15 @@ func TestStore_OpenLocalPackRemoveLocalOnlyRestoresShared(t *testing.T) {
 	store.RegisterOpenPackEntry(openKey, openOnlyEntry)
 	store.RemoveLocalOnlyPack(openKey)
 
-	if _, err := store.GetBlob(ctx, openOnlyEntry.SHA256Hex()); !errors.Is(err, ErrNotFound) {
+	if _, err := store.GetBlob(ctx, openOnlyEntry.SHA256); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("GetBlob(openOnly) = %v, want ErrNotFound", err)
 	}
-	stream, err := store.GetBlob(ctx, sharedEntry.SHA256Hex())
+	stream, err := store.GetBlob(ctx, sharedEntry.SHA256)
 	if err != nil {
 		t.Fatalf("GetBlob(shared): %v", err)
 	}
 	got, readErr := io.ReadAll(stream)
 	if closeErr := stream.Close(); readErr != nil || closeErr != nil || !bytes.Equal(got, shared) {
 		t.Fatalf("GetBlob(shared) mismatch: read=%v close=%v got=%q", readErr, closeErr, got)
-	}
-}
-
-func TestStore_GetBlobInvalidSHA256(t *testing.T) {
-	ctx := t.Context()
-	store := NewStore(newTestMemoryBackend(), DefaultLargeBlobThreshold)
-	packTime := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC).UnixNano()
-
-	invalidInputs := []string{
-		"",
-		"abcd",
-		strings.Repeat("a", 63),
-		strings.Repeat("a", 65),
-		strings.Repeat("z", 64),
-	}
-	for _, input := range invalidInputs {
-		if _, err := store.GetBlob(ctx, input); err == nil || errors.Is(err, ErrNotFound) {
-			t.Errorf("GetBlob(%q) err = %v, want non-ErrNotFound error", input, err)
-		}
-		if _, err := store.GetBlobByPackTime(ctx, "vol-invalid", input, packTime); err == nil || errors.Is(err, ErrNotFound) {
-			t.Errorf("GetBlobByPackTime(%q) err = %v, want non-ErrNotFound error", input, err)
-		}
 	}
 }

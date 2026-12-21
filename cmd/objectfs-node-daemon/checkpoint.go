@@ -1119,12 +1119,11 @@ func ReplayOperations(ctx context.Context, client pb.ObjectFSControllerClient, v
 				return 0, fmt.Errorf("resolve inode for write %s: %w", op.Path, err)
 			}
 			writeRequest := &pb.WriteFileRequest{
-				VolumeId:  volumeID,
-				Inode:     ino,
-				Offset:    op.Offset,
-				Data:      op.Data,
-				WriteMode: pb.WriteMode_FSYNC,
-				LeaseId:   leaseID,
+				VolumeId: volumeID,
+				Inode:    ino,
+				Offset:   op.Offset,
+				Data:     op.Data,
+				LeaseId:  leaseID,
 			}
 			resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.WriteFileResponse, error) {
 				return client.WriteFile(ctx, writeRequest)

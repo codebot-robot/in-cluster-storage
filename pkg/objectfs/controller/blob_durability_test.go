@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"strings"
 	"sync/atomic"
@@ -384,9 +383,7 @@ func TestBlobDurabilityNone_DeleteVolumePreservesSharedDurableBlob(t *testing.T)
 	sharedChunk := bytes.Repeat([]byte{0xAB}, chunkSize)
 	uniqueChunk := bytes.Repeat([]byte{0xCD}, chunkSize)
 	sharedDigest := sha256.Sum256(sharedChunk)
-	sharedSHA := hex.EncodeToString(sharedDigest[:])
 	uniqueDigest := sha256.Sum256(uniqueChunk)
-	uniqueSHA := hex.EncodeToString(uniqueDigest[:])
 
 	// Write the shared chunk to the durable volume first, then write both the
 	// shared chunk and a unique chunk to the NONE volume so RegisterLocalPack
@@ -402,7 +399,7 @@ func TestBlobDurabilityNone_DeleteVolumePreservesSharedDurableBlob(t *testing.T)
 
 	// Fallback GetBlob without a pack-time hint must still serve the shared chunk from the durable volume.
 	sharedStream := &testGetBlobServer{ctx: ctx}
-	if err := server.GetBlob(&pb.GetBlobRequest{Sha256: sharedSHA}, sharedStream); err != nil {
+	if err := server.GetBlob(&pb.GetBlobRequest{Sha256: sharedDigest[:]}, sharedStream); err != nil {
 		t.Fatalf("GetBlob(shared) without pack-time hint failed after deleting NONE volume: %v", err)
 	}
 	if !bytes.Equal(bytes.Join(sharedStream.chunks, nil), sharedChunk) {
@@ -422,7 +419,7 @@ func TestBlobDurabilityNone_DeleteVolumePreservesSharedDurableBlob(t *testing.T)
 
 	// A blob unique to the deleted NONE volume must return codes.NotFound (not codes.Internal).
 	uniqueStream := &testGetBlobServer{ctx: ctx}
-	err = server.GetBlob(&pb.GetBlobRequest{Sha256: uniqueSHA}, uniqueStream)
+	err = server.GetBlob(&pb.GetBlobRequest{Sha256: uniqueDigest[:]}, uniqueStream)
 	if status.Code(err) != codes.NotFound {
 		t.Fatalf("GetBlob(unique) code = %v, want NotFound (err=%v)", status.Code(err), err)
 	}

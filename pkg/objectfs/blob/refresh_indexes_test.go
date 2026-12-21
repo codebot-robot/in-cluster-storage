@@ -85,7 +85,7 @@ func (b *countingRefreshBackend) GetObject(ctx context.Context, volumeID, key st
 	return b.ObjectStorageBackend.GetObject(ctx, volumeID, key, offset, length, writer)
 }
 
-func seedPackForRefreshTest(t *testing.T, backend ObjectStorageBackend, key string, payload []byte, slots uint32) string {
+func seedPackForRefreshTest(t *testing.T, backend ObjectStorageBackend, key string, payload []byte, slots uint32) [32]byte {
 	t.Helper()
 	ctx := t.Context()
 	encoded, err := EncodeBlob(ctx, NewByteStreamFromBytes(payload), false)
@@ -99,7 +99,7 @@ func seedPackForRefreshTest(t *testing.T, backend ObjectStorageBackend, key stri
 	if _, err := backend.PutObject(ctx, "", key, NewByteStreamFromBytes(packBytes)); err != nil {
 		t.Fatalf("PutObject %s: %v", key, err)
 	}
-	return fmt.Sprintf("%x", sha256.Sum256(payload))
+	return sha256.Sum256(payload)
 }
 
 func TestRefreshIndexes_RequestCountAndConcurrency(t *testing.T) {
@@ -108,7 +108,7 @@ func TestRefreshIndexes_RequestCountAndConcurrency(t *testing.T) {
 
 	defaultPackCount := refreshIndexConcurrency * 2
 	defaultKeys := make([]string, defaultPackCount)
-	var sampleDefaultSHA string
+	var sampleDefaultSHA [32]byte
 	sampleDefaultPayload := []byte("default-pack-payload-0")
 	for i := range defaultPackCount {
 		key := fmt.Sprintf("blobs/default-%03d-1.pack", i)
@@ -160,13 +160,13 @@ func TestRefreshIndexes_RequestCountAndConcurrency(t *testing.T) {
 		t.Errorf("max concurrent reads = %d, want %d", got, refreshIndexConcurrency)
 	}
 
-	for sha, want := range map[string][]byte{
+	for sha, want := range map[[32]byte][]byte{
 		sampleDefaultSHA: sampleDefaultPayload,
 		oversizedSHA:     oversizedPayload,
 	} {
 		stream, err := store.GetBlob(ctx, sha)
 		if err != nil {
-			t.Fatalf("GetBlob(%s): %v", sha, err)
+			t.Fatalf("GetBlob(%x): %v", sha, err)
 		}
 		got, readErr := io.ReadAll(stream)
 		if closeErr := stream.Close(); closeErr != nil {
@@ -176,7 +176,7 @@ func TestRefreshIndexes_RequestCountAndConcurrency(t *testing.T) {
 			t.Fatalf("ReadAll: %v", readErr)
 		}
 		if !bytes.Equal(got, want) {
-			t.Errorf("GetBlob(%s) = %q, want %q", sha, got, want)
+			t.Errorf("GetBlob(%x) = %q, want %q", sha, got, want)
 		}
 	}
 }
@@ -185,7 +185,7 @@ func TestRefreshIndexes_ContextCancellation(t *testing.T) {
 	memoryBackend := newTestMemoryBackend()
 
 	packCount := refreshIndexConcurrency * 3
-	keyToSHA := make(map[string]string, packCount)
+	keyToSHA := make(map[string][32]byte, packCount)
 	keyToPayload := make(map[string][]byte, packCount)
 	for i := range packCount {
 		key := fmt.Sprintf("blobs/cancel-%03d-1.pack", i)
@@ -282,9 +282,11 @@ func TestRefreshIndexes_Span(t *testing.T) {
 
 	// Seed pack 1 (2 blobs) and warm the local pack table cache with it.
 	writerStore := NewStore(backend, 0)
-	if err := writerStore.PutBlobs(ctx, "test-volume", writerStore.Now(), map[string]ByteStream{
-		"blob-a": NewByteStreamFromBytes([]byte("pack-one-blob-a")),
-		"blob-b": NewByteStreamFromBytes([]byte("pack-one-blob-b")),
+	blobA := []byte("pack-one-blob-a")
+	blobB := []byte("pack-one-blob-b")
+	if err := writerStore.PutBlobs(ctx, "test-volume", writerStore.Now(), map[[32]byte]ByteStream{
+		sha256.Sum256(blobA): NewByteStreamFromBytes(blobA),
+		sha256.Sum256(blobB): NewByteStreamFromBytes(blobB),
 	}); err != nil {
 		t.Fatalf("PutBlobs pack 1: %v", err)
 	}
@@ -295,14 +297,16 @@ func TestRefreshIndexes_Span(t *testing.T) {
 	}
 
 	// Seed pack 2 (1 blob, uncached) and 1 standalone loose blob.
-	if err := writerStore.PutBlobs(ctx, "test-volume", writerStore.Now(), map[string]ByteStream{
-		"blob-c": NewByteStreamFromBytes([]byte("pack-two-blob-c")),
+	blobC := []byte("pack-two-blob-c")
+	if err := writerStore.PutBlobs(ctx, "test-volume", writerStore.Now(), map[[32]byte]ByteStream{
+		sha256.Sum256(blobC): NewByteStreamFromBytes(blobC),
 	}); err != nil {
 		t.Fatalf("PutBlobs pack 2: %v", err)
 	}
 	looseStore := NewStore(backend, 1)
-	if err := looseStore.PutBlobs(ctx, "test-volume", looseStore.Now(), map[string]ByteStream{
-		"loose": NewByteStreamFromBytes([]byte("standalone-loose-blob")),
+	loosePayload := []byte("standalone-loose-blob")
+	if err := looseStore.PutBlobs(ctx, "test-volume", looseStore.Now(), map[[32]byte]ByteStream{
+		sha256.Sum256(loosePayload): NewByteStreamFromBytes(loosePayload),
 	}); err != nil {
 		t.Fatalf("PutBlobs loose: %v", err)
 	}
@@ -412,14 +416,14 @@ func TestGetBlobByPackTime(t *testing.T) {
 		}
 		return key
 	}
-	assertRead := func(store *Store, sha string, packTime int64, want []byte, wantOutcome string) {
+	assertRead := func(store *Store, digest [32]byte, packTime int64, want []byte, wantOutcome string) {
 		t.Helper()
 		exporter.Reset()
 		spanCtx, span := scoped.StartSpan(ctx, "test.read")
-		stream, err := store.GetBlobByPackTime(spanCtx, volumeID, sha, packTime)
+		stream, err := store.GetBlobByPackTime(spanCtx, volumeID, digest, packTime)
 		scoped.EndSpan(span, &err)
 		if err != nil {
-			t.Fatalf("GetBlobByPackTime(%s, %d): %v", sha, packTime, err)
+			t.Fatalf("GetBlobByPackTime(%x, %d): %v", digest, packTime, err)
 		}
 		got, readErr := io.ReadAll(stream)
 		if closeErr := stream.Close(); readErr != nil || closeErr != nil || !bytes.Equal(got, want) {
@@ -444,32 +448,35 @@ func TestGetBlobByPackTime(t *testing.T) {
 	t2, t3 := t1.Add(time.Minute), t1.Add(2*time.Minute)
 	payload1, payload2, payload3 := []byte("blob-1"), []byte("blob-2"), []byte("blob-3")
 	loose := bytes.Repeat([]byte("L"), 128)
+	payload1Digest := sha256.Sum256(payload1)
+	payload2Digest := sha256.Sum256(payload2)
+	payload3Digest := sha256.Sum256(payload3)
+	looseDigest := sha256.Sum256(loose)
 
 	store := NewStore(backend, 64)
 	store.SetPackTableCacheDirectory(t.TempDir())
-	if err := store.PutBlobs(ctx, volumeID, t1, map[string]ByteStream{shaHex(payload1): NewByteStreamFromBytes(payload1)}); err != nil {
+	if err := store.PutBlobs(ctx, volumeID, t1, map[[32]byte]ByteStream{payload1Digest: NewByteStreamFromBytes(payload1)}); err != nil {
 		t.Fatalf("PutBlobs t1: %v", err)
 	}
-	if err := store.PutBlobs(ctx, volumeID, t2, map[string]ByteStream{
-		shaHex(payload2): NewByteStreamFromBytes(payload2),
-		shaHex(loose):    NewByteStreamFromBytes(loose),
+	if err := store.PutBlobs(ctx, volumeID, t2, map[[32]byte]ByteStream{
+		payload2Digest: NewByteStreamFromBytes(payload2),
+		looseDigest:    NewByteStreamFromBytes(loose),
 	}); err != nil {
 		t.Fatalf("PutBlobs t2: %v", err)
 	}
 
 	// Range hit with in-memory map emptied for payload1's pack.
-	payload1Digest := sha256.Sum256(payload1)
 	store.mu.Lock()
 	pack1Key := store.shaToLocation[payload1Digest].PackKey
 	delete(store.shaToLocation, payload1Digest)
 	delete(store.packIndexes, pack1Key)
 	store.mu.Unlock()
-	assertRead(store, shaHex(payload1), t1.UnixNano(), payload1, lookupOutcomeRange)
+	assertRead(store, payload1Digest, t1.UnixNano(), payload1, lookupOutcomeRange)
 
 	// Stale time and loose blob miss the hint; zero time has no hint.
-	assertRead(store, shaHex(payload2), t1.UnixNano(), payload2, lookupOutcomeHintMissed)
-	assertRead(store, shaHex(loose), t2.UnixNano(), loose, lookupOutcomeHintMissed)
-	assertRead(store, shaHex(payload2), 0, payload2, lookupOutcomeNoHint)
+	assertRead(store, payload2Digest, t1.UnixNano(), payload2, lookupOutcomeHintMissed)
+	assertRead(store, looseDigest, t2.UnixNano(), loose, lookupOutcomeHintMissed)
+	assertRead(store, payload2Digest, 0, payload2, lookupOutcomeNoHint)
 
 	// Re-list after compaction replaces pack1 with a wider range [t1-10s, t2].
 	if err := store.RefreshIndexes(ctx); err != nil {
@@ -483,21 +490,21 @@ func TestGetBlobByPackTime(t *testing.T) {
 	clear(store.shaToLocation)
 	clear(store.packIndexes)
 	store.mu.Unlock()
-	assertRead(store, shaHex(payload1), t1.UnixNano(), payload1, lookupOutcomeRelist)
+	assertRead(store, payload1Digest, t1.UnixNano(), payload1, lookupOutcomeRelist)
 
 	// Overlapping ranges: all packs containing t2 are checked on a cold store,
 	// and tables loaded via per-volume listing stay in packIndexes.
 	putPack(t2, t3, payload3)
 	countingBackend := newCountingRefreshBackend(backend)
 	coldStore := NewStore(countingBackend, DefaultLargeBlobThreshold)
-	assertRead(coldStore, shaHex(payload2), t2.UnixNano(), payload2, lookupOutcomeRelist)
-	assertRead(coldStore, shaHex(payload3), t2.UnixNano(), payload3, lookupOutcomeRange)
+	assertRead(coldStore, payload2Digest, t2.UnixNano(), payload2, lookupOutcomeRelist)
+	assertRead(coldStore, payload3Digest, t2.UnixNano(), payload3, lookupOutcomeRange)
 	readsBeforeRepeat := countingBackend.totalReads.Load()
-	assertRead(coldStore, shaHex(payload3), t2.UnixNano(), payload3, lookupOutcomeRange)
+	assertRead(coldStore, payload3Digest, t2.UnixNano(), payload3, lookupOutcomeRange)
 	if got := countingBackend.totalReads.Load() - readsBeforeRepeat; got != 1 {
 		t.Fatalf("repeat range read GetObject count = %d, want 1", got)
 	}
-	assertRead(coldStore, shaHex(payload1), 0, payload1, lookupOutcomeNoHint)
+	assertRead(coldStore, payload1Digest, 0, payload1, lookupOutcomeNoHint)
 
 	// Corrupt candidate packs record span error events naming their pack keys
 	// while another valid candidate serves the blob.
@@ -514,7 +521,7 @@ func TestGetBlobByPackTime(t *testing.T) {
 	if err := coldStore.listVolumePacks(ctx, volumeID); err != nil {
 		t.Fatalf("listVolumePacks: %v", err)
 	}
-	assertRead(coldStore, shaHex(payload3), t3.UnixNano(), payload3, lookupOutcomeRange)
+	assertRead(coldStore, payload3Digest, t3.UnixNano(), payload3, lookupOutcomeRange)
 	eventPacks := make(map[string]bool)
 	for _, event := range exporter.GetSpans()[len(exporter.GetSpans())-1].Events {
 		attributes := attribute.NewSet(event.Attributes...)

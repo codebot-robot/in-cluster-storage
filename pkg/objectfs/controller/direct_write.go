@@ -61,7 +61,7 @@ type directChunkPayload struct {
 
 type directWrittenChunk struct {
 	index            int
-	sha256           string
+	sha256           [32]byte
 	packTimeUnixNano int64
 }
 
@@ -359,7 +359,7 @@ func (v *Volume) appendChunksToOpenLocalPack(ctx context.Context, payloads []dir
 
 		written = append(written, directWrittenChunk{
 			index:            payload.index,
-			sha256:           entry.SHA256Hex(),
+			sha256:           entry.SHA256,
 			packTimeUnixNano: appendTime.UnixNano(),
 		})
 		v.sealActivePackIfFullLocked(isLocalDurability)
@@ -397,7 +397,7 @@ func (v *Volume) writeFileDirect(ctx context.Context, inodeID uint64, offset int
 	defer unlockInode()
 
 	dataLength := int64(len(data))
-	prefetchedBlobs := make(map[string][]byte)
+	prefetchedBlobs := make(map[[32]byte][]byte)
 	for attempt := 0; ; attempt++ {
 		if err := v.rejectMutation(); err != nil {
 			return 0, 0, time.Time{}, 0, err
@@ -444,7 +444,7 @@ func (v *Volume) writeFileDirect(ctx context.Context, inodeID uint64, offset int
 	}
 }
 
-func (v *Volume) inspectDirectWrite(ctx context.Context, inodeID uint64, offset, dataLength int64, prefetchedBlobs map[string][]byte) (int64, time.Time, bool, *directChunkWritePlan, error) {
+func (v *Volume) inspectDirectWrite(ctx context.Context, inodeID uint64, offset, dataLength int64, prefetchedBlobs map[[32]byte][]byte) (int64, time.Time, bool, *directChunkWritePlan, error) {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
 
@@ -471,7 +471,7 @@ func (v *Volume) inspectDirectWrite(ctx context.Context, inodeID uint64, offset,
 	return currentSize, time.Time{}, false, plan, err
 }
 
-func (v *Volume) planDirectChunkedWriteLocked(ctx context.Context, inodeRow *pb.Inode, offset, dataLength, calculatedSize int64, prefetchedBlobs map[string][]byte) (*directChunkWritePlan, error) {
+func (v *Volume) planDirectChunkedWriteLocked(ctx context.Context, inodeRow *pb.Inode, offset, dataLength, calculatedSize int64, prefetchedBlobs map[[32]byte][]byte) (*directChunkWritePlan, error) {
 	inodeID := inodeRow.GetIno()
 	chunkSize := v.effectiveChunkSizeLocked(inodeRow)
 	startChunk := int(offset / chunkSize)
@@ -494,7 +494,7 @@ func (v *Volume) planDirectChunkedWriteLocked(ctx context.Context, inodeRow *pb.
 		if err != nil {
 			return nil, err
 		}
-		if request.sha256 != "" {
+		if request.sha256 != [32]byte{} {
 			plan.missing = append(plan.missing, request)
 			continue
 		}
@@ -557,13 +557,13 @@ func (v *Volume) putChunksToObjectStore(ctx context.Context, payloads []directCh
 	if err := v.rejectMutation(); err != nil {
 		return nil, err
 	}
-	blobs := make(map[string]blob.ByteStream, len(payloads))
-	chunkHashes := make([]string, len(payloads))
+	blobs := make(map[[32]byte]blob.ByteStream, len(payloads))
+	chunkHashes := make([][32]byte, len(payloads))
 	for i, payload := range payloads {
-		hashHex := fmt.Sprintf("%x", sha256.Sum256(payload.data))
-		chunkHashes[i] = hashHex
-		if _, exists := blobs[hashHex]; !exists {
-			blobs[hashHex] = blob.NewByteStreamFromBytes(payload.data)
+		digest := sha256.Sum256(payload.data)
+		chunkHashes[i] = digest
+		if _, exists := blobs[digest]; !exists {
+			blobs[digest] = blob.NewByteStreamFromBytes(payload.data)
 		}
 	}
 
@@ -681,7 +681,7 @@ func (v *Volume) commitDirectWriteTx(
 	return newSize, now, commitSeq, v.toEntryAttr(node.Row, "", node.RedirectURL), v.makeMetadataWaitFn(commitSeq), nil, nil
 }
 
-func (v *Volume) writeFileDirectInline(ctx context.Context, inodeID uint64, offset int64, data []byte, prefetchedBlobs map[string][]byte) (int64, time.Time, uint64, []chunkBlobRequest, error) {
+func (v *Volume) writeFileDirectInline(ctx context.Context, inodeID uint64, offset int64, data []byte, prefetchedBlobs map[[32]byte][]byte) (int64, time.Time, uint64, []chunkBlobRequest, error) {
 	dataLength := int64(len(data))
 	return v.commitDirectWrite(ctx, inodeID, func(tx *sds.Tx, node *CachedInode, now, ctime time.Time) (int64, []chunkBlobRequest, error) {
 		calculatedSize := max(node.Row.GetSize(), offset+dataLength)
@@ -692,7 +692,7 @@ func (v *Volume) writeFileDirectInline(ctx context.Context, inodeID uint64, offs
 		if err != nil {
 			return 0, nil, err
 		}
-		if request.sha256 != "" {
+		if request.sha256 != [32]byte{} {
 			return 0, []chunkBlobRequest{request}, nil
 		}
 
@@ -710,14 +710,13 @@ func (v *Volume) writeFileDirectInline(ctx context.Context, inodeID uint64, offs
 		}); err != nil {
 			return 0, nil, fmt.Errorf("failed to log inline FileChunk: %w", err)
 		}
+		contentSHA := sha256.Sum256(inlineData)
 		node.mutate(func(row *pb.Inode) {
 			row.ChunkSize = uint32(chunkSize)
 			row.Mtime = timestamppb.New(now)
 			row.Ctime = timestamppb.New(ctime)
 			row.Size = calculatedSize
-			row.ContentSha256 = fmt.Sprintf("%x", sha256.Sum256(inlineData))
-			row.Sha256 = ""
-			row.ManifestSha256 = ""
+			row.ContentSha256 = sha256Bytes(contentSHA)
 		})
 		return calculatedSize, nil, nil
 	})
@@ -740,26 +739,18 @@ func (v *Volume) commitDirectChunkedWrite(ctx context.Context, inodeID uint64, p
 			if _, err := tx.Insert(ctx, &pb.FileChunk{
 				Ino:              proto.Uint64(inodeID),
 				Index:            proto.Uint32(uint32(writtenChunk.index)),
-				Sha256:           writtenChunk.sha256,
+				Sha256:           sha256Bytes(writtenChunk.sha256),
 				PackTimeUnixNano: writtenChunk.packTimeUnixNano,
 			}); err != nil {
 				return 0, nil, fmt.Errorf("failed to log FileChunk: %w", err)
 			}
-		}
-		manifestHex, err := encodeChunkManifestSHA256(node.Chunks, plan.chunkSize, plan.calculatedSize)
-		if err != nil {
-			return 0, nil, err
 		}
 		node.mutate(func(row *pb.Inode) {
 			row.ChunkSize = uint32(plan.chunkSize)
 			row.Mtime = timestamppb.New(now)
 			row.Ctime = timestamppb.New(ctime)
 			row.Size = plan.calculatedSize
-			row.ContentSha256 = ""
-			row.Sha256 = ""
-			if manifestHex != "" {
-				row.ManifestSha256 = manifestHex
-			}
+			row.ContentSha256 = nil
 		})
 		return plan.calculatedSize, nil, nil
 	})

@@ -317,11 +317,10 @@ func TestWatchVolume_GracefulStopReachesShutdown(t *testing.T) {
 	}
 	stagedData := []byte("staged data drained after watch stream closes")
 	writeResponse, err := client.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId:  volumeID,
-		Inode:     createResponse.GetAttr().GetInode().GetIno(),
-		Offset:    0,
-		Data:      stagedData,
-		WriteMode: pb.WriteMode_FSYNC,
+		VolumeId: volumeID,
+		Inode:    createResponse.GetAttr().GetInode().GetIno(),
+		Offset:   0,
+		Data:     stagedData,
 	})
 	if err != nil || writeResponse.GetError() != 0 {
 		t.Fatalf("WriteFile failed: %v (code %d)", err, writeResponse.GetError())

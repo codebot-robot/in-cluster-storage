@@ -217,7 +217,7 @@ func TestCreateIdempotency_ExclusiveRegularFileAcrossSnapshotReload(t *testing.T
 	assertHandles("initial", volume1, inodeID, 1)
 
 	payload := []byte("written-between-retries")
-	if written, err := server1.WriteFile(ctx, &pb.WriteFileRequest{VolumeId: volumeID, Inode: inodeID, Offset: 0, Data: payload, WriteMode: pb.WriteMode_FSYNC}); err != nil || written.GetError() != 0 {
+	if written, err := server1.WriteFile(ctx, &pb.WriteFileRequest{VolumeId: volumeID, Inode: inodeID, Offset: 0, Data: payload}); err != nil || written.GetError() != 0 {
 		t.Fatalf("WriteFile: err=%v errno=%d", err, written.GetError())
 	}
 	if synced, err := server1.Fsync(ctx, &pb.FsyncRequest{VolumeId: volumeID, Inode: inodeID}); err != nil || synced.GetError() != 0 {

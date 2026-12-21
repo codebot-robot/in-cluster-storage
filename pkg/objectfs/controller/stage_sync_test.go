@@ -19,7 +19,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -161,17 +160,16 @@ func TestStageAndSync_CrossNodeVisibility(t *testing.T) {
 	// Client A writes new data (commits directly on controller)
 	updatedContent := []byte("updated-by-client-a-content-here")
 	wResp, err := server.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId:  volumeID,
-		Inode:     ino,
-		Offset:    0,
-		Data:      updatedContent,
-		WriteMode: pb.WriteMode_LAZY,
+		VolumeId: volumeID,
+		Inode:    ino,
+		Offset:   0,
+		Data:     updatedContent,
 	})
 	if err != nil || wResp.GetError() != 0 {
 		t.Fatalf("WriteFile failed: %v", err)
 	}
-	if wResp.GetStagingEpoch() != 0 || wResp.GetStreamPosition() == 0 {
-		t.Fatalf("WriteFile response = (epoch=%d, pos=%d), want (0, >0)", wResp.GetStagingEpoch(), wResp.GetStreamPosition())
+	if wResp.GetStreamPosition() == 0 {
+		t.Fatalf("WriteFile stream_position = %d, want >0", wResp.GetStreamPosition())
 	}
 
 	// Client B reads from controller immediately without Fsync: must see updated content and new size
@@ -529,11 +527,10 @@ func TestFsyncDurability_WithWAL_DurableAcrossRestart(t *testing.T) {
 
 	// 2. Write "hello" and blocking Fsync
 	wResp, err := server1.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId:  volumeID,
-		Inode:     fIno,
-		Offset:    0,
-		Data:      []byte("hello"),
-		WriteMode: pb.WriteMode_LAZY,
+		VolumeId: volumeID,
+		Inode:    fIno,
+		Offset:   0,
+		Data:     []byte("hello"),
 	})
 	if err != nil || wResp.GetError() != 0 {
 		t.Fatalf("WriteFile failed: %v", err)
@@ -757,10 +754,9 @@ func TestLocalPackRead_NoBackendRoundTripOnCommittedRead(t *testing.T) {
 	}
 
 	// 2. Controller GetBlob RPC (used by FUSE disk cache fill)
-	hasher := sha256.New()
-	hasher.Write(payload)
+	digest := sha256.Sum256(payload)
 	stream := &testGetBlobServer{ctx: ctx}
-	if err := server.GetBlob(&pb.GetBlobRequest{Sha256: hex.EncodeToString(hasher.Sum(nil))}, stream); err != nil || !bytes.Equal(bytes.Join(stream.chunks, nil), payload) {
+	if err := server.GetBlob(&pb.GetBlobRequest{Sha256: digest[:]}, stream); err != nil || !bytes.Equal(bytes.Join(stream.chunks, nil), payload) {
 		t.Fatalf("GetBlob failed: %v", err)
 	}
 	if count := backend.getPackGetCount(); count != 0 {

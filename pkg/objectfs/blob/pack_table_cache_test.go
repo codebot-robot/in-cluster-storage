@@ -21,7 +21,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
-	"fmt"
 	"io"
 	"iter"
 	"os"
@@ -62,11 +61,11 @@ func refreshWithCounts(t *testing.T, backend *countingBackend, cacheDirectory st
 	return store
 }
 
-func putTestPack(t *testing.T, backend ObjectStorageBackend, payload []byte) (packKey, cacheKey, blobSHA string) {
+func putTestPack(t *testing.T, backend ObjectStorageBackend, payload []byte) (packKey, cacheKey string, blobSHA [32]byte) {
 	t.Helper()
-	blobSHA = fmt.Sprintf("%x", sha256.Sum256(payload))
+	blobSHA = sha256.Sum256(payload)
 	store := NewStore(backend, 0)
-	if err := store.PutBlobs(t.Context(), "test-volume", store.Now(), map[string]ByteStream{
+	if err := store.PutBlobs(t.Context(), "test-volume", store.Now(), map[[32]byte]ByteStream{
 		blobSHA: NewByteStreamFromBytes(payload),
 	}); err != nil {
 		t.Fatalf("PutBlobs failed: %v", err)
@@ -80,19 +79,19 @@ func putTestPack(t *testing.T, backend ObjectStorageBackend, payload []byte) (pa
 	return packKey, path.Base(packKey), blobSHA
 }
 
-func assertBlobContent(t *testing.T, store *Store, blobSHA string, expected []byte) {
+func assertBlobContent(t *testing.T, store *Store, blobSHA [32]byte, expected []byte) {
 	t.Helper()
 	stream, err := store.GetBlob(t.Context(), blobSHA)
 	if err != nil {
-		t.Fatalf("GetBlob(%s) failed: %v", blobSHA, err)
+		t.Fatalf("GetBlob(%x) failed: %v", blobSHA, err)
 	}
 	actual, readErr := io.ReadAll(stream)
 	closeErr := stream.Close()
 	if readErr != nil || closeErr != nil {
-		t.Fatalf("reading blob %s failed: read=%v close=%v", blobSHA, readErr, closeErr)
+		t.Fatalf("reading blob %x failed: read=%v close=%v", blobSHA, readErr, closeErr)
 	}
 	if !bytes.Equal(actual, expected) {
-		t.Fatalf("blob %s content mismatch: got %q, want %q", blobSHA, actual, expected)
+		t.Fatalf("blob %x content mismatch: got %q, want %q", blobSHA, actual, expected)
 	}
 }
 

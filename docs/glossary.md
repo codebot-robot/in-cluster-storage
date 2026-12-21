@@ -47,7 +47,7 @@ On-disk WAL segment files stored locally before object-storage flush and cleanup
 
 ### Degraded stream / volume
 - **Degraded stream:** a `pkg/wal/client` stream that encountered an unrecoverable local storage error (such as failing to truncate local segments during divergence reconciliation due to a read-only filesystem, `ENOSPC`, or permissions) and records a `*walclient.DegradedError`. While degraded, `Append`, `Wait`, and `Flush` fail immediately while a background loop retries truncation with exponential backoff.
-- **Degraded volume:** an ObjectFS volume reporting a structured `Degraded` status (`GetVolumeStats` / `ListVolumes` in `proto/objectfs.proto`), either `WAL_STREAM_DEGRADED` (its WAL stream is degraded) or `CATALOG_UNREADABLE` (its `volumes/<id>/volumeinfo.json` catalogue object cannot be decoded). A `WAL_STREAM_DEGRADED` volume stays readable while failing mutating/fsync operations with `EIO`, and can recover automatically once the local fault clears or manually via `objectfsctl volumes repair` (`RepairVolume`), which moves local segment files aside into `*.degraded/` and reopens from the witness watermark.
+- **Degraded volume:** an ObjectFS volume reporting a structured `Degraded` status (`GetVolumeStats` / `ListVolumes` in `proto/objectfs.proto`) with code `WAL_STREAM_DEGRADED` (its WAL stream is degraded). A degraded volume stays readable while failing mutating/fsync operations with `EIO`, and can recover automatically once the local fault clears or manually via `objectfsctl volumes repair` (`RepairVolume`), which moves local segment files aside into `*.degraded/` and reopens from the witness watermark.
 
 ---
 

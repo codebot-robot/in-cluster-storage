@@ -111,11 +111,10 @@ func TestParallelReadFile_SleepingBackend(t *testing.T) {
 
 	// Write chunks to controller staging
 	wResp, err := server.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId:  volumeID,
-		Inode:     ino,
-		Offset:    0,
-		Data:      payload,
-		WriteMode: pb.WriteMode_LAZY,
+		VolumeId: volumeID,
+		Inode:    ino,
+		Offset:   0,
+		Data:     payload,
 	})
 	if err != nil || wResp.GetError() != 0 {
 		t.Fatalf("WriteFile failed: %v", err)
@@ -199,12 +198,12 @@ func TestParallelReadFile_DropVolumeLockDuringBlobIO(t *testing.T) {
 	dataB := bytes.Repeat([]byte("B"), chunkSize)
 
 	if _, err := server.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId: volumeID, Inode: inoA, Offset: 0, Data: dataA, WriteMode: pb.WriteMode_LAZY,
+		VolumeId: volumeID, Inode: inoA, Offset: 0, Data: dataA,
 	}); err != nil {
 		t.Fatalf("WriteFile A failed: %v", err)
 	}
 	if _, err := server.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId: volumeID, Inode: inoB, Offset: 0, Data: dataB, WriteMode: pb.WriteMode_LAZY,
+		VolumeId: volumeID, Inode: inoB, Offset: 0, Data: dataB,
 	}); err != nil {
 		t.Fatalf("WriteFile B failed: %v", err)
 	}
@@ -296,7 +295,7 @@ func TestWriteFileWithEpoch_DoesNotHoldStagingMuDuringBaseChunkGet(t *testing.T)
 	chunkSize := 64 * 1024
 	dataA := bytes.Repeat([]byte("A"), chunkSize)
 	if _, err := server.WriteFile(ctx, &pb.WriteFileRequest{
-		VolumeId: volumeID, Inode: inoA, Offset: 0, Data: dataA, WriteMode: pb.WriteMode_LAZY,
+		VolumeId: volumeID, Inode: inoA, Offset: 0, Data: dataA,
 	}); err != nil {
 		t.Fatalf("WriteFile A failed: %v", err)
 	}
