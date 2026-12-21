@@ -50,6 +50,7 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/sds/projection/table"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds/record"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds/view"
+	"github.com/gke-labs/in-cluster-storage/pkg/tempfile"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
@@ -7949,6 +7950,14 @@ func (v *Volume) InitFromSnapshot(ctx context.Context, sourceVolumeID, snapshotN
 		return err
 	}
 
+	if err := v.copySnapshotBlobsLocked(ctx, restoredIndex, sourceVolumeID); err != nil {
+		copyErr := fmt.Errorf("failed to copy snapshot blobs: %w", err)
+		if closeErr := restoredIndex.Close(); closeErr != nil {
+			return errors.Join(copyErr, fmt.Errorf("close restored index: %w", closeErr))
+		}
+		return copyErr
+	}
+
 	if err := v.initMetadataViewLocked(ctx, restoredIndex); err != nil {
 		return fmt.Errorf("failed to init metadata view from restored snapshot: %w", err)
 	}
@@ -8000,4 +8009,256 @@ func (v *Volume) InitFromSnapshot(ctx context.Context, sourceVolumeID, snapshotN
 
 	v.snapshotPointers = append(v.snapshotPointers, pointer)
 	return nil
+}
+
+type clonedSnapshotChunk struct {
+	row    *pb.FileChunk
+	digest [32]byte
+	op     sds.Op
+}
+
+type clonedSnapshotRefs struct {
+	chunks           []clonedSnapshotChunk
+	uniqueDigests    [][32]byte
+	sourcePackTimes  map[[32]byte]int64
+	legacyChunkCount int64
+}
+
+func (r *clonedSnapshotRefs) recordDigest(digest [32]byte, packTime int64) {
+	if existing, seen := r.sourcePackTimes[digest]; !seen {
+		r.sourcePackTimes[digest] = packTime
+		r.uniqueDigests = append(r.uniqueDigests, digest)
+	} else if existing == 0 && packTime > 0 {
+		r.sourcePackTimes[digest] = packTime
+	}
+}
+
+// copySnapshotBlobsLocked copies every live blob referenced by restoredIndex
+// into durable sealed packfiles under packs/<v.volumeID>/ and rewrites the
+// restored chunk rows with the new pack times. Requires v.mu held.
+func (v *Volume) copySnapshotBlobsLocked(ctx context.Context, restoredIndex sds.LocalIndex, sourceVolumeID string) error {
+	refs, err := collectSnapshotBlobRefs(ctx, restoredIndex)
+	if err != nil || len(refs.uniqueDigests) == 0 {
+		return err
+	}
+	newPackTimes, err := v.copySnapshotBlobBatches(ctx, sourceVolumeID, refs)
+	if err != nil {
+		return err
+	}
+	if err := applyClonedChunkPackTimes(ctx, restoredIndex, refs, newPackTimes); err != nil {
+		return err
+	}
+	scoped.Log(ctx).V(1).Info("copied snapshot blobs into cloned volume prefix",
+		"volume", v.volumeID, "sourceVolume", sourceVolumeID,
+		"blobs", len(refs.uniqueDigests), "chunks", len(refs.chunks))
+	return nil
+}
+
+func collectSnapshotBlobRefs(ctx context.Context, restoredIndex sds.LocalIndex) (*clonedSnapshotRefs, error) {
+	refs := &clonedSnapshotRefs{sourcePackTimes: make(map[[32]byte]int64)}
+	inodesWithChunks := make(map[uint64]struct{})
+
+	for message, err := range restoredIndex.Scan(ctx, FileChunkTypeName, nil) {
+		if err != nil {
+			return nil, fmt.Errorf("scan chunk rows: %w", err)
+		}
+		chunk, ok := message.(*pb.FileChunk)
+		if !ok || chunk == nil {
+			continue
+		}
+		inodesWithChunks[chunk.GetIno()] = struct{}{}
+		digest, hasDigest, err := sha256FromBytes(chunk.GetSha256())
+		if err != nil {
+			return nil, fmt.Errorf("inode %d chunk %d: %w", chunk.GetIno(), chunk.GetIndex(), err)
+		}
+		if hasDigest {
+			refs.chunks = append(refs.chunks, clonedSnapshotChunk{row: proto.CloneOf(chunk), digest: digest, op: sds.OpUpdate})
+			refs.recordDigest(digest, chunk.GetPackTimeUnixNano())
+		}
+	}
+
+	for message, err := range restoredIndex.Scan(ctx, InodeTypeName, nil) {
+		if err != nil {
+			return nil, fmt.Errorf("scan inode rows: %w", err)
+		}
+		inode, ok := message.(*pb.Inode)
+		if !ok || inode == nil || inode.GetIsDir() || inode.GetSize() <= 0 {
+			continue
+		}
+		if _, hasChunks := inodesWithChunks[inode.GetIno()]; hasChunks {
+			continue
+		}
+		digest, hasDigest, err := sha256FromBytes(inode.GetContentSha256())
+		if err != nil {
+			return nil, fmt.Errorf("inode %d content_sha256: %w", inode.GetIno(), err)
+		}
+		if hasDigest {
+			refs.chunks = append(refs.chunks, clonedSnapshotChunk{
+				row:    &pb.FileChunk{Ino: proto.Uint64(inode.GetIno()), Index: proto.Uint32(0), Sha256: sha256Bytes(digest)},
+				digest: digest,
+				op:     sds.OpCreate,
+			})
+			refs.legacyChunkCount++
+			refs.recordDigest(digest, 0)
+		}
+	}
+	return refs, nil
+}
+
+func (v *Volume) copySnapshotBlobBatches(ctx context.Context, sourceVolumeID string, refs *clonedSnapshotRefs) (map[[32]byte]int64, error) {
+	maxPackBytes := v.limits.maxPackBytes
+	if maxPackBytes <= 0 {
+		maxPackBytes = defaultMaxLocalPackBytes
+	}
+
+	newPackTimes := make(map[[32]byte]int64, len(refs.uniqueDigests))
+	var batch []*blob.EncodedBlob
+	var batchBytes int64
+	defer func() {
+		for _, encoded := range batch {
+			errutil.CloseAndLog(encoded, "cloned encoded blob")
+		}
+	}()
+
+	for _, digest := range refs.uniqueDigests {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		stream, err := v.blobStore.GetBlobByPackTime(ctx, sourceVolumeID, digest, refs.sourcePackTimes[digest])
+		if err != nil {
+			return nil, fmt.Errorf("read source blob %x: %w", digest, err)
+		}
+		encoded, err := blob.EncodeBlob(ctx, stream, true)
+		if err != nil {
+			errutil.CloseAndLog(stream, "cloned source blob stream")
+			return nil, fmt.Errorf("encode source blob %x: %w", digest, err)
+		}
+		if encoded.Stream != stream {
+			errutil.CloseAndLog(stream, "cloned source blob stream")
+		}
+		if encoded.SHA256 != digest {
+			errutil.CloseAndLog(encoded, "cloned encoded blob")
+			return nil, fmt.Errorf("source blob %x checksum mismatch: got %x", digest, encoded.SHA256)
+		}
+		if len(batch) > 0 && (len(batch) >= int(blob.DefaultPackSlots) || batchBytes+int64(encoded.StoredLength) > maxPackBytes) {
+			err = v.uploadClonedPack(ctx, batch, newPackTimes)
+			batch, batchBytes = batch[:0], 0
+			if err != nil {
+				errutil.CloseAndLog(encoded, "cloned encoded blob")
+				return nil, err
+			}
+		}
+		batch = append(batch, encoded)
+		batchBytes += int64(encoded.StoredLength)
+	}
+	if len(batch) > 0 {
+		err := v.uploadClonedPack(ctx, batch, newPackTimes)
+		batch = batch[:0]
+		if err != nil {
+			return nil, err
+		}
+	}
+	return newPackTimes, nil
+}
+
+func (v *Volume) uploadClonedPack(ctx context.Context, batch []*blob.EncodedBlob, newPackTimes map[[32]byte]int64) error {
+	defer func() {
+		for _, encoded := range batch {
+			errutil.CloseAndLog(encoded, "cloned encoded blob")
+		}
+	}()
+
+	tempPackFile, err := tempfile.Create("", "objectfs-clone-pack-*")
+	if err != nil {
+		return fmt.Errorf("create temp packfile: %w", err)
+	}
+	defer tempPackFile.CloseAndLog(ctx)
+
+	packFile, err := blob.WritePackfileWithSlots(ctx, tempPackFile.File, batch, uint32(len(batch)))
+	if err != nil {
+		return fmt.Errorf("write packfile: %w", err)
+	}
+	if _, err := tempPackFile.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("seek temp packfile: %w", err)
+	}
+	packHasher := sha256.New()
+	packSize, err := io.Copy(packHasher, tempPackFile.File)
+	if err != nil {
+		return fmt.Errorf("hash temp packfile: %w", err)
+	}
+	if _, err := tempPackFile.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("rewind temp packfile: %w", err)
+	}
+
+	packTime := v.now()
+	packKey := blob.PackKey(v.volumeID, packTime, packTime, hex.EncodeToString(packHasher.Sum(nil)))
+	packStream := blob.NewByteStreamFromReadSeekCloser(tempPackFile, packSize)
+	if err := v.blobStore.PutPackFile(ctx, packKey, packStream, packFile.Entries, nil); err != nil {
+		return err
+	}
+	packTimeUnixNano := packTime.UnixNano()
+	for _, encoded := range batch {
+		newPackTimes[encoded.SHA256] = packTimeUnixNano
+	}
+	return nil
+}
+
+func buildClonedIndexChange(registry *record.Registry, typeName string, op sds.Op, row proto.Message) (sds.Change, error) {
+	definition, _, ok := registry.LookupByName(typeName)
+	if !ok {
+		return sds.Change{}, fmt.Errorf("metadata type %s not registered", typeName)
+	}
+	keyBytes, valueBytes, err := sds.SplitKeyAndNonKey(row, definition.GetKeyFields())
+	if err != nil {
+		return sds.Change{}, fmt.Errorf("split %s row: %w", typeName, err)
+	}
+	return sds.Change{
+		TypeName: typeName,
+		TypeID:   definition.GetId(),
+		Op:       op,
+		Key:      sds.NewKeyFromBytes(keyBytes),
+		RawKey:   keyBytes,
+		RawVal:   valueBytes,
+		Row:      row,
+	}, nil
+}
+
+func applyClonedChunkPackTimes(ctx context.Context, restoredIndex sds.LocalIndex, refs *clonedSnapshotRefs, newPackTimes map[[32]byte]int64) error {
+	registry := restoredIndex.Registry()
+	changes := make([]sds.Change, 0, len(refs.chunks)+1)
+	for _, entry := range refs.chunks {
+		entry.row.PackTimeUnixNano = newPackTimes[entry.digest]
+		change, err := buildClonedIndexChange(registry, FileChunkTypeName, entry.op, entry.row)
+		if err != nil {
+			return err
+		}
+		changes = append(changes, change)
+	}
+
+	if refs.legacyChunkCount > 0 {
+		statsDefinition, _, ok := registry.LookupByName(VolumeStatsTypeName)
+		if !ok {
+			return fmt.Errorf("metadata type %s not registered", VolumeStatsTypeName)
+		}
+		statsKeyBytes, _, err := sds.SplitKeyAndNonKey(&pb.VolumeStats{Name: VolumeStatsRowName}, statsDefinition.GetKeyFields())
+		if err != nil {
+			return fmt.Errorf("encode volume stats key: %w", err)
+		}
+		message, exists, err := restoredIndex.Get(ctx, VolumeStatsTypeName, sds.NewKeyFromBytes(statsKeyBytes))
+		if err != nil {
+			return fmt.Errorf("read restored volume stats: %w", err)
+		}
+		if exists {
+			if stats, ok := message.(*pb.VolumeStats); ok && stats != nil {
+				updatedStats := proto.CloneOf(stats)
+				updatedStats.FileChunks += refs.legacyChunkCount
+				change, err := buildClonedIndexChange(registry, VolumeStatsTypeName, sds.OpUpdate, updatedStats)
+				if err != nil {
+					return err
+				}
+				changes = append(changes, change)
+			}
+		}
+	}
+	return restoredIndex.ApplyBatch(ctx, changes)
 }
