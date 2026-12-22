@@ -288,7 +288,7 @@ func TestHolderMountFUSE(t *testing.T) {
 		}
 	}()
 
-	targetDirectory := t.TempDir()
+	targetDirectory := filepath.Join(t.TempDir(), "mount")
 	fd, err := client.Mount(MountRequest{
 		Entry: Entry{
 			Target:   targetDirectory,
@@ -333,7 +333,7 @@ func TestHolderReplacementSurvivesPredecessorStop(t *testing.T) {
 	socketPath := filepath.Join(temporaryDirectory, "fuse-holder.sock")
 
 	// 1. Start holder A
-	listenerA, err := Listen(socketPath)
+	listenerA, err := Listen(socketPath, -1)
 	if err != nil {
 		t.Fatalf("failed to listen for holder A: %v", err)
 	}
@@ -361,7 +361,7 @@ func TestHolderReplacementSurvivesPredecessorStop(t *testing.T) {
 	}
 
 	// 2. Start holder B on the same final socket path
-	listenerB, err := Listen(socketPath)
+	listenerB, err := Listen(socketPath, -1)
 	if err != nil {
 		t.Fatalf("failed to listen for holder B: %v", err)
 	}
@@ -457,7 +457,7 @@ func TestDialRetryDelayedListener(t *testing.T) {
 		// Wait until the initial dial attempt has failed with ENOENT before starting the listener
 		<-dialAttempted
 
-		listener, err := Listen(socketPath)
+		listener, err := Listen(socketPath, -1)
 		if err != nil {
 			t.Errorf("failed to listen on socket %s: %v", socketPath, err)
 			return
@@ -523,7 +523,7 @@ func TestDialRetryConnectionRefused(t *testing.T) {
 
 	// Create and immediately close a listener so the socket file exists on disk
 	// but nothing is listening, causing dial to return ECONNREFUSED.
-	initialListener, err := Listen(socketPath)
+	initialListener, err := Listen(socketPath, -1)
 	if err != nil {
 		t.Fatalf("failed to create initial listener: %v", err)
 	}
@@ -556,7 +556,7 @@ func TestDialRetryConnectionRefused(t *testing.T) {
 		// Wait until the initial dial attempt has failed with ECONNREFUSED before replacing the socket
 		<-dialAttempted
 
-		replacementListener, err := Listen(socketPath)
+		replacementListener, err := Listen(socketPath, -1)
 		if err != nil {
 			t.Errorf("failed to listen on replacement socket %s: %v", socketPath, err)
 			return
@@ -753,4 +753,34 @@ func TestEntryDefensiveCloning(t *testing.T) {
 		}
 	}
 	wg.Wait()
+}
+
+func TestListenSocketGroupID(t *testing.T) {
+	socketPath := filepath.Join(t.TempDir(), "fuse-holder.sock")
+	groupID := os.Getgid()
+
+	listener, err := Listen(socketPath, groupID)
+	if err != nil {
+		t.Fatalf("Listen(%s, %d) failed: %v", socketPath, groupID, err)
+	}
+	defer func() {
+		if closeErr := listener.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Errorf("failed to close listener: %v", closeErr)
+		}
+	}()
+
+	info, err := os.Stat(socketPath)
+	if err != nil {
+		t.Fatalf("stat %s: %v", socketPath, err)
+	}
+	if perm := info.Mode().Perm(); perm != 0660 {
+		t.Fatalf("socket mode = %04o, want 0660", perm)
+	}
+	var stat unix.Stat_t
+	if err := unix.Stat(socketPath, &stat); err != nil {
+		t.Fatalf("unix.Stat %s: %v", socketPath, err)
+	}
+	if int(stat.Gid) != groupID {
+		t.Fatalf("socket gid = %d, want %d", stat.Gid, groupID)
+	}
 }
