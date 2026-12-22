@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -216,6 +217,7 @@ type fuseHolderClient interface {
 	Mount(request fuseholder.MountRequest) (int, error)
 	Get(target string) (int, fuseholder.Entry, error)
 	List() ([]fuseholder.Entry, error)
+	SetAttributes(target string, attributes map[string]string) error
 	Unmount(target string, detach bool) error
 	Close() error
 }
@@ -322,6 +324,7 @@ func (d *objectFSDriver) unmountFUSEViaHolder(ctx context.Context, targetPath st
 
 const (
 	volumeAttributeConsistency = "consistency"
+	volumeAttributeFuseInit    = "fuse_init"
 )
 
 func parseConsistencyMode(values map[string]string) (pb.ConsistencyMode, error) {
@@ -330,6 +333,35 @@ func parseConsistencyMode(values map[string]string) (pb.ConsistencyMode, error) 
 		return pb.ConsistencyMode_CONSISTENCY_MODE_UNSPECIFIED, fmt.Errorf("invalid consistency: %w", err)
 	}
 	return consistencyMode, nil
+}
+
+func encodeReattachConn(conn *gofuse.Conn) (string, error) {
+	if conn == nil {
+		return "", errors.New("missing negotiated FUSE connection state")
+	}
+	payload, err := json.Marshal(gofuse.ReattachConn{
+		In:  conn.In(),
+		Out: conn.Out(),
+	})
+	if err != nil {
+		return "", fmt.Errorf("encode FUSE INIT state: %w", err)
+	}
+	return string(payload), nil
+}
+
+func parseReattachConn(values map[string]string) (*gofuse.ReattachConn, error) {
+	raw, ok := values[volumeAttributeFuseInit]
+	if !ok || raw == "" {
+		return nil, fmt.Errorf("missing %q attribute", volumeAttributeFuseInit)
+	}
+	var state gofuse.ReattachConn
+	if err := json.Unmarshal([]byte(raw), &state); err != nil {
+		return nil, fmt.Errorf("invalid %q attribute: %w", volumeAttributeFuseInit, err)
+	}
+	if state.In.Major == 0 || state.Out.Major == 0 {
+		return nil, fmt.Errorf("invalid %q attribute: missing negotiated FUSE protocol version", volumeAttributeFuseInit)
+	}
+	return &state, nil
 }
 
 // reattachHeldMounts queries the FUSE holder for active mounts and re-serves them.
@@ -369,6 +401,11 @@ func (d *objectFSDriver) reattachHeldMounts(ctx context.Context) (err error) {
 			mountLogger.Error(err, "skipping held mount: invalid mount modes")
 			continue
 		}
+		reattachConn, err := parseReattachConn(entry.Attributes)
+		if err != nil {
+			mountLogger.Error(err, "refusing to reattach held mount: missing or invalid FUSE INIT state")
+			continue
+		}
 
 		descriptor, _, err := holder.Get(entry.Target)
 		if err != nil {
@@ -380,7 +417,7 @@ func (d *objectFSDriver) reattachHeldMounts(ctx context.Context) (err error) {
 			maxWrite = 128 * 1024
 		}
 		mountCtx := scoped.WithLog(ctx, mountLogger)
-		if err := d.serveFUSE(mountCtx, entry.Target, entry.VolumeID, descriptor, maxWrite, consistencyMode); err != nil {
+		if err := d.serveFUSE(mountCtx, entry.Target, entry.VolumeID, descriptor, maxWrite, consistencyMode, reattachConn, nil); err != nil {
 			mountLogger.Error(err, "failed to serve reattached mount")
 			continue
 		}
@@ -407,7 +444,9 @@ func (d *objectFSDriver) newObjectFS(ctx context.Context, volumeID string, consi
 }
 
 // serveFUSE creates and serves a go-fuse server for the volume mounted at targetPath.
-func (d *objectFSDriver) serveFUSE(ctx context.Context, targetPath, volumeID string, descriptor int, maxWrite int, consistencyMode pb.ConsistencyMode) error {
+// When reattachConn is non-nil, go-fuse seeds connection state from it instead of reading FUSE_INIT.
+// When onConnect is non-nil, it is called with the negotiated Conn after NewServer succeeds.
+func (d *objectFSDriver) serveFUSE(ctx context.Context, targetPath, volumeID string, descriptor int, maxWrite int, consistencyMode pb.ConsistencyMode, reattachConn *gofuse.ReattachConn, onConnect func(*gofuse.Conn) error) error {
 	client, nodeCache, rawFS, err := d.newObjectFS(ctx, volumeID, consistencyMode)
 	if err != nil {
 		if closeErr := unix.Close(descriptor); closeErr != nil {
@@ -417,12 +456,13 @@ func (d *objectFSDriver) serveFUSE(ctx context.Context, targetPath, volumeID str
 	}
 
 	mountOptions := &gofuse.MountOptions{
-		AllowOther: true,
-		FsName:     "objectfs",
-		Name:       "objectfs",
-		Options:    []string{"default_permissions", "allow_other"},
-		MaxWrite:   maxWrite,
-		Debug:      d.debug,
+		AllowOther:   true,
+		FsName:       "objectfs",
+		Name:         "objectfs",
+		Options:      []string{"default_permissions", "allow_other"},
+		MaxWrite:     maxWrite,
+		Debug:        d.debug,
+		ReattachConn: reattachConn,
 	}
 
 	mountLogger := scoped.Log(context.Background()).WithValues("volume", volumeID, "target", targetPath)
@@ -431,17 +471,23 @@ func (d *objectFSDriver) serveFUSE(ctx context.Context, targetPath, volumeID str
 	mountPoint := fmt.Sprintf("/dev/fd/%d", descriptor)
 	server, err := gofuse.NewServer(rawFS, mountPoint, mountOptions)
 	if err != nil {
-		if closeErr := unix.Close(descriptor); closeErr != nil {
+		if closeErr := unix.Close(descriptor); closeErr != nil && !errors.Is(closeErr, unix.EBADF) {
 			scoped.Log(ctx).Info("failed to close descriptor after NewServer error", "descriptor", descriptor, "err", closeErr)
 		}
 		return fmt.Errorf("failed to create FUSE server for %s at %s: %w", targetPath, mountPoint, err)
 	}
+	conn := rawFS.Conn()
 	go server.Serve()
 	if err := server.WaitMount(); err != nil {
 		// WaitMount is unreachable for /dev/fd/N mountpoints because go-fuse closes
 		// ready during mount before Serve runs, but the error check is kept for
 		// symmetry with the fusermount path.
 		return fmt.Errorf("failed waiting for FUSE mount at %s: %w", targetPath, err)
+	}
+	if onConnect != nil {
+		if err := onConnect(conn); err != nil {
+			return fmt.Errorf("failed to record negotiated FUSE connection state for %s: %w", targetPath, err)
+		}
 	}
 
 	watchCtx, cancel := context.WithCancel(scoped.WithLog(context.Background(), mountLogger))
@@ -704,6 +750,10 @@ func (d *objectFSDriver) NodePublishVolume(ctx context.Context, req *csi.NodePub
 		}
 	}
 
+	var freshMount bool
+	var reattachConn *gofuse.ReattachConn
+	var onConnect func(*gofuse.Conn) error
+
 	descriptor, heldEntry, err := holder.Get(targetPath)
 	if errors.Is(err, fuseholder.ErrNotFound) {
 		descriptor, err = holder.Mount(fuseholder.MountRequest{
@@ -723,6 +773,16 @@ func (d *objectFSDriver) NodePublishVolume(ctx context.Context, req *csi.NodePub
 		if err != nil {
 			return nil, fmt.Errorf("failed to mount FUSE filesystem at %s via holder: %w", targetPath, err)
 		}
+		freshMount = true
+		onConnect = func(conn *gofuse.Conn) error {
+			encoded, err := encodeReattachConn(conn)
+			if err != nil {
+				return err
+			}
+			return holder.SetAttributes(targetPath, map[string]string{
+				volumeAttributeFuseInit: encoded,
+			})
+		}
 	} else if err != nil {
 		return nil, fmt.Errorf("failed to check existing mount for %s via holder: %w", targetPath, err)
 	} else if heldEntry.VolumeID != "" && heldEntry.VolumeID != volumeID {
@@ -730,13 +790,25 @@ func (d *objectFSDriver) NodePublishVolume(ctx context.Context, req *csi.NodePub
 			log.Info("failed to close descriptor", "descriptor", descriptor, "target", targetPath, "err", closeErr)
 		}
 		return nil, status.Errorf(codes.AlreadyExists, "target %s is already held for volume %s, not %s", targetPath, heldEntry.VolumeID, volumeID)
-	} else if heldEntry.MaxRead > 0 {
-		maxWrite = heldEntry.MaxRead
+	} else {
+		if heldEntry.MaxRead > 0 {
+			maxWrite = heldEntry.MaxRead
+		}
+		reattachConn, err = parseReattachConn(heldEntry.Attributes)
+		if err != nil {
+			if closeErr := unix.Close(descriptor); closeErr != nil {
+				log.Info("failed to close descriptor", "descriptor", descriptor, "target", targetPath, "err", closeErr)
+			}
+			log.Error(err, "refusing to reattach held mount: missing or invalid FUSE INIT state", "target", targetPath)
+			return nil, fmt.Errorf("refusing to reattach held FUSE mount at %s: %w", targetPath, err)
+		}
 	}
 
-	if err := d.serveFUSE(scoped.WithLog(ctx, log), targetPath, volumeID, descriptor, maxWrite, consistencyMode); err != nil {
-		if unmountErr := holder.Unmount(targetPath, false); unmountErr != nil {
-			log.Info("failed to unmount via holder after serve error", "target", targetPath, "err", unmountErr)
+	if err := d.serveFUSE(scoped.WithLog(ctx, log), targetPath, volumeID, descriptor, maxWrite, consistencyMode, reattachConn, onConnect); err != nil {
+		if freshMount {
+			if unmountErr := holder.Unmount(targetPath, false); unmountErr != nil {
+				log.Info("failed to unmount via holder after serve error", "target", targetPath, "err", unmountErr)
+			}
 		}
 		return nil, fmt.Errorf("failed to serve FUSE mount for %s: %w", targetPath, err)
 	}
