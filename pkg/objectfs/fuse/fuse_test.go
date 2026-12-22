@@ -8373,3 +8373,13 @@ func TestObjectFS_RequestContextCancellation(t *testing.T) {
 		t.Fatalf("Write with canceled context = (%d, %v), want (0, EINTR)", written, status)
 	}
 }
+
+func TestResendNegotiated(t *testing.T) {
+	resendFlags2 := uint32(fuse.CAP_HAS_RESEND >> 32)
+	if ResendNegotiated(nil) || ResendNegotiated(&fuse.ReattachConn{In: fuse.InitIn{Flags2: resendFlags2}}) {
+		t.Fatal("ResendNegotiated returned true without both In and Out flags")
+	}
+	if !ResendNegotiated(&fuse.ReattachConn{In: fuse.InitIn{Flags2: resendFlags2}, Out: fuse.InitOut{Flags2: resendFlags2}}) {
+		t.Fatal("ResendNegotiated returned false with both In and Out flags")
+	}
+}
