@@ -41,7 +41,10 @@ var (
 	sharedSingleNodeOTelDeployed bool
 )
 
-const sharedSingleNodeClusterName = "objectfs-shared-single"
+const (
+	sharedSingleNodeClusterName = "objectfs-shared-single"
+	e2eTestClientImage          = "images.local/e2e-test-client:e2e"
+)
 
 // requireE2EGroup skips the test unless RUN_E2E is set and OBJECTFS_E2E_GROUP matches.
 // When OBJECTFS_E2E_GROUP is empty or unset, it matches only "core".
@@ -471,7 +474,8 @@ spec:
   restartPolicy: Never
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "echo 'hello objectfs' > /data/hello.txt && sync && sleep 10"]
       volumeMounts:
         - name: data
@@ -508,7 +512,8 @@ spec:
   restartPolicy: Never
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "cat /data/hello.txt && mkdir /data/nested && echo 'nested data' > /data/nested/data.txt && echo 'updated objectfs' > /data/hello.txt && sync && sleep 10"]
       volumeMounts:
         - name: data
@@ -548,7 +553,8 @@ metadata:
 spec:
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "cat /data/hello.txt && cat /data/nested/data.txt && sleep 3600"]
       volumeMounts:
         - name: data
@@ -794,7 +800,8 @@ metadata:
 spec:
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "echo 'post-rotation data' > /data/post-rotation.txt && cat /data/post-rotation.txt && sleep 3600"]
       volumeMounts:
         - name: data
@@ -917,14 +924,16 @@ spec:
     spec:
       initContainers:
         - name: init
-          image: debian:bookworm-slim
+          image: `+e2eTestClientImage+`
+          imagePullPolicy: Never
           command: ["/bin/sh", "-c", "mkdir -p /vscode-server/workspace"]
           volumeMounts:
             - name: dev-vscode-data
               mountPath: /vscode-server
       containers:
         - name: app
-          image: debian:bookworm-slim
+          image: `+e2eTestClientImage+`
+          imagePullPolicy: Never
           ports:
             - containerPort: 80
           volumeMounts:
@@ -936,7 +945,7 @@ spec:
                 secretKeyRef:
                   name: dev-vscode
                   key: password
-          command: ["/bin/sh", "-c", "sleep infinity"]
+          command: ["/bin/sh", "-c", "sleep 3600"]
   volumeClaimTemplates:
     - metadata:
         name: dev-vscode-data
@@ -1043,7 +1052,8 @@ spec:
   restartPolicy: Never
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "echo 'root-persistent-data' > /data/root.txt && mkdir /data/models && echo 'model-weights-persisted' > /data/models/weights.bin && sync && sleep 10"]
       volumeMounts:
         - name: data
@@ -1089,7 +1099,8 @@ spec:
   restartPolicy: Never
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "cat /data/root.txt && cat /data/models/weights.bin && echo 'after-restart-file' > /data/models/config.json && echo 'updated-root-data' > /data/root.txt && sync && sleep 10"]
       volumeMounts:
         - name: data
@@ -1137,7 +1148,8 @@ metadata:
 spec:
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "cat /data/root.txt && cat /data/models/config.json && sleep 3600"]
       volumeMounts:
         - name: data
@@ -1209,7 +1221,8 @@ spec:
   restartPolicy: Never
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "sleep 300"]
       volumeMounts:
         - name: data
@@ -1461,7 +1474,8 @@ spec:
     fsGroup: 2000
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "sleep 3600"]
       volumeMounts:
         - name: data
@@ -1550,7 +1564,8 @@ spec:
   terminationGracePeriodSeconds: 1
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "sleep 3600"]
       volumeMounts:
         - name: data
@@ -2117,7 +2132,8 @@ spec:
     kubernetes.io/hostname: %s
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "echo 'node1-file-content' > /data/file1.txt && mkdir /data/nested && echo 'nested-data-1' > /data/nested/data.txt && sync && sleep 3600"]
       volumeMounts:
         - name: data
@@ -2164,7 +2180,8 @@ spec:
     kubernetes.io/hostname: %s
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "cat /data/file1.txt && cat /data/nested/data.txt && echo 'node2-file-content' > /data/file2.txt && sync && sleep 3600"]
       volumeMounts:
         - name: data
@@ -2321,7 +2338,8 @@ spec:
     kubernetes.io/hostname: %s
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "sleep 3600"]
       volumeMounts:
         - name: data
@@ -2345,7 +2363,8 @@ spec:
     kubernetes.io/hostname: %s
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "sleep 3600"]
       volumeMounts:
         - name: data
@@ -2762,7 +2781,8 @@ spec:
     kubernetes.io/hostname: %s
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "sleep 3600"]
       volumeMounts:
         - name: data
@@ -2787,7 +2807,8 @@ spec:
     kubernetes.io/hostname: %s
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "sleep 3600"]
       volumeMounts:
         - name: data
@@ -2911,7 +2932,8 @@ spec:
     kubernetes.io/hostname: %s
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "sleep 3600"]
       volumeMounts:
         - name: data
@@ -3070,7 +3092,8 @@ spec:
     kubernetes.io/hostname: %s
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "sleep 3600"]
       volumeMounts:
         - name: data
@@ -3137,7 +3160,8 @@ spec:
     kubernetes.io/hostname: %s
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "sleep 3600"]
       volumeMounts:
         - name: data
@@ -3221,7 +3245,8 @@ spec:
     kubernetes.io/hostname: %s
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "sleep 3600"]
       volumeMounts:
         - name: data
@@ -3283,7 +3308,8 @@ spec:
     kubernetes.io/hostname: %s
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "sleep 3600"]
       volumeMounts:
         - name: data
@@ -3307,7 +3333,8 @@ spec:
     kubernetes.io/hostname: %s
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "sleep 3600"]
       volumeMounts:
         - name: data
@@ -3454,7 +3481,8 @@ spec:
     kubernetes.io/hostname: %s
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "sleep 3600"]
       volumeMounts:
         - name: data
@@ -3670,7 +3698,8 @@ spec:
     kubernetes.io/hostname: %s
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "sleep 3600"]
       volumeMounts:
         - name: data
@@ -3866,7 +3895,7 @@ func TestObjectFSNodeDaemonKillAndRestartE2E(t *testing.T) {
 		return strings.TrimSpace(output)
 	}
 	applyVolumePod := func(podName, nodeName string) {
-		manifest := fmt.Sprintf("apiVersion: v1\nkind: Pod\nmetadata:\n  name: %s\nspec:\n  nodeSelector:\n    kubernetes.io/hostname: %s\n  containers:\n    - name: app\n      image: alpine\n      command: [\"/bin/sh\", \"-c\", \"sleep 3600\"]\n      volumeMounts:\n        - name: data\n          mountPath: /data\n  volumes:\n    - name: data\n      csi:\n        driver: objectfs.labs.gke.io\n        volumeAttributes:\n          volumeID: %s\n", podName, nodeName, volumeID)
+		manifest := fmt.Sprintf("apiVersion: v1\nkind: Pod\nmetadata:\n  name: %s\nspec:\n  nodeSelector:\n    kubernetes.io/hostname: %s\n  containers:\n    - name: app\n      image: "+e2eTestClientImage+"\n      imagePullPolicy: Never\n      command: [\"/bin/sh\", \"-c\", \"sleep 3600\"]\n      volumeMounts:\n        - name: data\n          mountPath: /data\n  volumes:\n    - name: data\n      csi:\n        driver: objectfs.labs.gke.io\n        volumeAttributes:\n          volumeID: %s\n", podName, nodeName, volumeID)
 		harness.KubectlApplyContent(podName, manifest)
 		if waitErr := harness.WaitForPodReady(podName, "default", 1*time.Minute); waitErr != nil {
 			t.Fatalf("Pod %s on %s failed to start: %v", podName, nodeName, waitErr)
@@ -4179,7 +4208,8 @@ spec:
     kubernetes.io/hostname: %s
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "sleep 3600"]
       volumeMounts:
         - name: data
@@ -4219,7 +4249,8 @@ spec:
     kubernetes.io/hostname: %s
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "sleep 3600"]
       volumeMounts:
         - name: data
@@ -4269,7 +4300,8 @@ spec:
     kubernetes.io/hostname: %s
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "sleep 3600"]
       volumeMounts:
         - name: data
@@ -4347,7 +4379,8 @@ spec:
     kubernetes.io/hostname: %s
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "sleep 3600"]
       volumeMounts:
         - name: data
@@ -4406,7 +4439,8 @@ spec:
     kubernetes.io/hostname: %s
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "sleep 3600"]
       volumeMounts:
         - name: data
@@ -4500,7 +4534,8 @@ spec:
     kubernetes.io/hostname: %s
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "sleep 3600"]
       volumeMounts:
         - name: data
@@ -4534,7 +4569,8 @@ spec:
     kubernetes.io/hostname: %s
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "sleep 3600"]
       volumeMounts:
         - name: data
@@ -4677,7 +4713,8 @@ spec:
     kubernetes.io/hostname: %s
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "sleep 3600"]
       volumeMounts:
         - name: data
@@ -4767,7 +4804,8 @@ spec:
     kubernetes.io/hostname: %s
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "sleep 3600"]
       volumeMounts:
         - name: data
@@ -5001,7 +5039,8 @@ spec:
   securityContext: {runAsUser: 1000, runAsGroup: 1000, fsGroup: 2000}
   containers:
   - name: app
-    image: alpine
+    image: `+e2eTestClientImage+`
+    imagePullPolicy: Never
     command: ["/bin/sh", "-c", "sleep 3600"]
     volumeMounts: [{name: data, mountPath: /data}]
   volumes:

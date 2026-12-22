@@ -1140,7 +1140,8 @@ spec:
     kubernetes.io/hostname: %s
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "sleep 7200"]
       volumeMounts:
         - name: data
@@ -1163,7 +1164,8 @@ spec:
     kubernetes.io/hostname: %s
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "sleep 7200"]
       volumeMounts:
         - name: data
@@ -1990,7 +1992,8 @@ spec:
     kubernetes.io/hostname: %s
   containers:
     - name: app
-      image: alpine
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
       command: ["/bin/sh", "-c", "sleep 3600"]
       volumeMounts:
         - name: data
