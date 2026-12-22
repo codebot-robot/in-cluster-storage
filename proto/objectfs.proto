@@ -82,6 +82,8 @@ service ObjectFSController {
   rpc CompactPacks(CompactPacksRequest) returns (CompactPacksResponse);
   // GarbageCollectVolume identifies and optionally deletes unreferenced packs under packs/<volume>/.
   rpc GarbageCollectVolume(GarbageCollectVolumeRequest) returns (GarbageCollectVolumeResponse);
+  // VerifyVolume performs a read-only integrity check of a volume's metadata and referenced object-storage blobs.
+  rpc VerifyVolume(VerifyVolumeRequest) returns (VerifyVolumeResponse);
 }
 
 enum ConsistencyMode {
@@ -955,6 +957,45 @@ message GarbageCollectVolumeResponse {
   int64 deleted_bytes = 8;
   // Number of partially-dead packs rewritten (or eligible for rewrite in dry-run).
   int64 rewritten_packs = 9;
+}
+
+message VerifyVolumeRequest {
+  string volume_id = 1;
+  // When true, also verify chunks referenced by all retained snapshots.
+  bool include_snapshots = 2;
+  // Optional snapshot names to verify in addition to live metadata.
+  repeated string snapshot_names = 3;
+}
+
+message VerifyVolumeIssue {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    MISSING_BLOB = 1;
+    CORRUPT_BLOB = 2;
+    PACK_ERROR = 3;
+    INVALID_DIGEST = 4;
+    SNAPSHOT_ERROR = 5;
+  }
+
+  Kind kind = 1;
+  // Empty for live metadata, or the snapshot name/location when sourced from a snapshot.
+  string snapshot = 2;
+  uint64 inode = 3;
+  int64 offset = 4;
+  string sha256 = 5;
+  string object_key = 6;
+  string message = 7;
+}
+
+message VerifyVolumeResponse {
+  bool healthy = 1;
+  int64 files_checked = 2;
+  int64 chunks_checked = 3;
+  int64 snapshots_checked = 4;
+  int64 packs_checked = 5;
+  int64 blobs_verified = 6;
+  int64 bytes_verified = 7;
+  repeated VerifyVolumeIssue issues = 8;
 }
 
 
