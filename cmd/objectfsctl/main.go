@@ -17,9 +17,11 @@ limitations under the License.
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -32,6 +34,7 @@ import (
 	"github.com/spf13/cobra"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -339,8 +342,108 @@ func newVolumesCommand(opts *options) *cobra.Command {
 	volumesCmd.AddCommand(newVolumesRepairCommand(opts))
 	volumesCmd.AddCommand(newVolumesDeleteCommand(opts))
 	volumesCmd.AddCommand(newVolumesGCCommand(opts))
+	volumesCmd.AddCommand(newVolumesVerifyCommand(opts))
 
 	return volumesCmd
+}
+
+func newVolumesVerifyCommand(baseOptions *options) *cobra.Command {
+	var includeSnapshots bool
+	var snapshotNames []string
+	outputFormat := "text"
+
+	command := &cobra.Command{
+		Use:   "verify <volume-id>",
+		Short: "Verify a volume's metadata and object-storage blobs (read-only)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(command *cobra.Command, args []string) error {
+			if outputFormat != "text" && outputFormat != "json" {
+				return fmt.Errorf("invalid --output %q: expected \"text\" or \"json\"", outputFormat)
+			}
+			volumeID := args[0]
+
+			client, connection, err := dialServer(command.Context(), baseOptions)
+			if err != nil {
+				return err
+			}
+			defer errutil.CloseAndLog(connection, "server connection")
+
+			response, err := client.VerifyVolume(command.Context(), &pb.VerifyVolumeRequest{
+				VolumeId:         volumeID,
+				IncludeSnapshots: includeSnapshots,
+				SnapshotNames:    snapshotNames,
+			})
+			if err != nil {
+				return fmt.Errorf("failed to verify volume %s: %w", volumeID, err)
+			}
+
+			if err := writeVerifyVolumeOutput(command.OutOrStdout(), outputFormat, response); err != nil {
+				return err
+			}
+			if !response.GetHealthy() {
+				return fmt.Errorf("volume %s verification failed (%d issues)", volumeID, len(response.GetIssues()))
+			}
+			return nil
+		},
+	}
+	command.Flags().BoolVar(&includeSnapshots, "include-snapshots", false, "Verify all retained snapshots in addition to live state")
+	command.Flags().StringArrayVar(&snapshotNames, "snapshot", nil, "Specific snapshot name to verify in addition to live state (repeatable)")
+	command.Flags().StringVarP(&outputFormat, "output", "o", "text", "Output format: text or json")
+	return command
+}
+
+func writeVerifyVolumeOutput(output io.Writer, outputFormat string, response *pb.VerifyVolumeResponse) error {
+	if outputFormat == "json" {
+		encoded, err := (protojson.MarshalOptions{EmitUnpopulated: true}).Marshal(response)
+		if err != nil {
+			return fmt.Errorf("failed to marshal verification result as json: %w", err)
+		}
+		var formatted bytes.Buffer
+		if err := json.Indent(&formatted, encoded, "", "  "); err != nil {
+			return fmt.Errorf("failed to format verification result as json: %w", err)
+		}
+		if _, err := fmt.Fprintf(output, "%s\n", formatted.Bytes()); err != nil {
+			return fmt.Errorf("failed writing to output: %w", err)
+		}
+		return nil
+	}
+
+	if _, err := fmt.Fprintf(output,
+		"Healthy:           %t\nFiles checked:     %d\nChunks checked:    %d\nSnapshots checked: %d\nPacks checked:     %d\nBlobs verified:    %d\nBytes verified:    %d\nIssues:            %d\n",
+		response.GetHealthy(), response.GetFilesChecked(), response.GetChunksChecked(),
+		response.GetSnapshotsChecked(), response.GetPacksChecked(),
+		response.GetBlobsVerified(), response.GetBytesVerified(), len(response.GetIssues()),
+	); err != nil {
+		return fmt.Errorf("failed writing to output: %w", err)
+	}
+	for _, issue := range response.GetIssues() {
+		if _, err := fmt.Fprintf(output, "  %s\n", formatVerifyIssue(issue)); err != nil {
+			return fmt.Errorf("failed writing to output: %w", err)
+		}
+	}
+	return nil
+}
+
+func formatVerifyIssue(issue *pb.VerifyVolumeIssue) string {
+	parts := []string{issue.GetKind().String()}
+	if snapshot := issue.GetSnapshot(); snapshot != "" {
+		parts = append(parts, "snapshot="+snapshot)
+	}
+	if inode := issue.GetInode(); inode != 0 {
+		parts = append(parts, fmt.Sprintf("inode=%d offset=%d", inode, issue.GetOffset()))
+	} else if offset := issue.GetOffset(); offset != 0 {
+		parts = append(parts, fmt.Sprintf("offset=%d", offset))
+	}
+	if digest := issue.GetSha256(); digest != "" {
+		parts = append(parts, "sha256="+digest)
+	}
+	if objectKey := issue.GetObjectKey(); objectKey != "" {
+		parts = append(parts, "object_key="+objectKey)
+	}
+	if message := issue.GetMessage(); message != "" {
+		parts = append(parts, "detail="+message)
+	}
+	return strings.Join(parts, " ")
 }
 
 func newVolumesGCCommand(baseOptions *options) *cobra.Command {

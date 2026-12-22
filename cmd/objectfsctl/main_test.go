@@ -24,6 +24,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -39,6 +40,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
 )
 
 type fakeObjectFSControllerServer struct {
@@ -54,6 +56,9 @@ type fakeObjectFSControllerServer struct {
 	lastGCRequest             *pb.GarbageCollectVolumeRequest
 	gcResponse                *pb.GarbageCollectVolumeResponse
 	gcError                   error
+	lastVerifyRequest         *pb.VerifyVolumeRequest
+	verifyResponse            *pb.VerifyVolumeResponse
+	verifyError               error
 }
 
 func (s *fakeObjectFSControllerServer) DeleteVolume(ctx context.Context, request *pb.DeleteVolumeRequest) (*pb.DeleteVolumeResponse, error) {
@@ -1241,5 +1246,117 @@ func TestVolumesGCCommand(t *testing.T) {
 	}
 	if _, err := executeCommand("--server", serverAddress, "volumes", "gc", volumeID, "--grace-period=500ms"); err == nil {
 		t.Fatalf("expected error for sub-second --grace-period")
+	}
+}
+
+func (s *fakeObjectFSControllerServer) VerifyVolume(ctx context.Context, request *pb.VerifyVolumeRequest) (*pb.VerifyVolumeResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastVerifyRequest = request
+	if s.verifyError != nil {
+		return nil, s.verifyError
+	}
+	if s.verifyResponse != nil {
+		return s.verifyResponse, nil
+	}
+	return s.Server.VerifyVolume(ctx, request)
+}
+
+func TestVolumesVerifyCommand(t *testing.T) {
+	server, serverAddress, cleanup := startTestServer(t)
+	defer cleanup()
+
+	setVerify := func(response *pb.VerifyVolumeResponse, verifyError error) {
+		server.mu.Lock()
+		defer server.mu.Unlock()
+		server.verifyResponse, server.verifyError = response, verifyError
+	}
+	unmarshalVerify := func(raw string) *pb.VerifyVolumeResponse {
+		t.Helper()
+		decoded := &pb.VerifyVolumeResponse{}
+		if err := protojson.Unmarshal([]byte(raw), decoded); err != nil {
+			t.Fatalf("failed to unmarshal JSON output: %v\n%s", err, raw)
+		}
+		return decoded
+	}
+
+	const volumeID = "cli-verify-vol"
+	for _, invalidCase := range []struct {
+		arguments []string
+		wantError string
+	}{
+		{[]string{"volumes", "verify", volumeID}, "--server is required"},
+		{[]string{"--server", serverAddress, "volumes", "verify"}, "accepts 1 arg"},
+		{[]string{"--server", serverAddress, "volumes", "verify", volumeID, "--output", "yaml"}, "invalid --output"},
+	} {
+		if _, err := executeCommand(invalidCase.arguments...); err == nil || !strings.Contains(err.Error(), invalidCase.wantError) {
+			t.Fatalf("args %v: got err=%v, want %q", invalidCase.arguments, err, invalidCase.wantError)
+		}
+	}
+
+	healthyResponse := &pb.VerifyVolumeResponse{
+		Healthy: true, FilesChecked: 2, ChunksChecked: 3, SnapshotsChecked: 2,
+		PacksChecked: 1, BlobsVerified: 3, BytesVerified: 12288,
+	}
+	setVerify(healthyResponse, nil)
+	healthyOutput, err := executeCommand("--server", serverAddress, "volumes", "verify", volumeID, "--include-snapshots", "--snapshot", "snap-a", "--snapshot", "snap-b")
+	if err != nil {
+		t.Fatalf("volumes verify healthy failed: %v", err)
+	}
+	server.mu.Lock()
+	request := server.lastVerifyRequest
+	server.mu.Unlock()
+	if request == nil || request.GetVolumeId() != volumeID || !request.GetIncludeSnapshots() || !slices.Equal(request.GetSnapshotNames(), []string{"snap-a", "snap-b"}) {
+		t.Fatalf("unexpected verify request: %+v", request)
+	}
+	for _, want := range []string{"Healthy:           true", "Files checked:     2", "Chunks checked:    3", "Snapshots checked: 2", "Packs checked:     1", "Blobs verified:    3", "Bytes verified:    12288", "Issues:            0"} {
+		if !strings.Contains(healthyOutput, want) {
+			t.Errorf("healthy output missing %q:\n%s", want, healthyOutput)
+		}
+	}
+
+	unhealthyResponse := &pb.VerifyVolumeResponse{
+		Healthy: false, FilesChecked: 1, ChunksChecked: 2, SnapshotsChecked: 1,
+		PacksChecked: 2, BlobsVerified: 1, BytesVerified: 4096,
+		Issues: []*pb.VerifyVolumeIssue{
+			{Kind: pb.VerifyVolumeIssue_CORRUPT_BLOB, Snapshot: "snap-a", Inode: 42, Offset: 65536, Sha256: "deadbeef", ObjectKey: "packs/cli-verify-vol/1.pack", Message: "sha256 mismatch"},
+			{Kind: pb.VerifyVolumeIssue_PACK_ERROR, ObjectKey: "packs/cli-verify-vol/2.pack", Message: "corrupt footer"},
+		},
+	}
+	setVerify(unhealthyResponse, nil)
+	unhealthyOutput, err := executeCommand("--server", serverAddress, "volumes", "verify", volumeID)
+	if err == nil {
+		t.Fatalf("expected non-zero error for unhealthy volume, got nil")
+	}
+	for _, want := range []string{
+		"Healthy:           false", "Issues:            2",
+		"CORRUPT_BLOB snapshot=snap-a inode=42 offset=65536 sha256=deadbeef object_key=packs/cli-verify-vol/1.pack detail=sha256 mismatch",
+		"PACK_ERROR object_key=packs/cli-verify-vol/2.pack detail=corrupt footer",
+	} {
+		if !strings.Contains(unhealthyOutput, want) {
+			t.Errorf("unhealthy output missing %q:\n%s", want, unhealthyOutput)
+		}
+	}
+
+	jsonOutput, err := executeCommand("--server", serverAddress, "volumes", "verify", volumeID, "--output", "json")
+	if err == nil || !strings.Contains(jsonOutput, `"healthy": false`) {
+		t.Fatalf("expected unhealthy error and explicit healthy=false JSON, got err=%v output:\n%s", err, jsonOutput)
+	}
+	if decoded := unmarshalVerify(jsonOutput); decoded.GetHealthy() || len(decoded.GetIssues()) != 2 || decoded.GetIssues()[0].GetKind() != pb.VerifyVolumeIssue_CORRUPT_BLOB || decoded.GetIssues()[0].GetInode() != 42 {
+		t.Fatalf("unexpected decoded JSON response: %+v", decoded)
+	}
+
+	setVerify(healthyResponse, nil)
+	healthyJSON, err := executeCommand("--server", serverAddress, "volumes", "verify", volumeID, "--output", "json")
+	if err != nil {
+		t.Fatalf("volumes verify healthy --output json failed: %v", err)
+	}
+	if decoded := unmarshalVerify(healthyJSON); !decoded.GetHealthy() || decoded.GetBytesVerified() != 12288 {
+		t.Fatalf("unexpected decoded healthy JSON response: %+v", decoded)
+	}
+
+	setVerify(nil, status.Error(codes.NotFound, "volume not found"))
+	if _, err := executeCommand("--server", serverAddress, "volumes", "verify", volumeID); err == nil || !strings.Contains(err.Error(), "volume not found") || !strings.Contains(err.Error(), volumeID) {
+		t.Fatalf("expected propagated NotFound error with volume ID, got: %v", err)
 	}
 }
