@@ -106,7 +106,7 @@ type ObjectFS struct {
 	consistencyMode        pb.ConsistencyMode
 	cache                  *NodeCache
 	diskCache              *DiskBlobCache
-	server                 *fuse.Server
+	conn                   *fuse.Conn
 	rpcTimeout             time.Duration
 	syncTimeout            time.Duration
 	backgroundSyncInterval time.Duration
@@ -460,8 +460,12 @@ func (fs *ObjectFS) String() string {
 	return fmt.Sprintf("ObjectFS(%s)", fs.volumeID)
 }
 
-func (fs *ObjectFS) Init(server *fuse.Server) {
-	fs.server = server
+func (fs *ObjectFS) OnConnect(conn *fuse.Conn) {
+	fs.conn = conn
+}
+
+func (fs *ObjectFS) Conn() *fuse.Conn {
+	return fs.conn
 }
 
 func (fs *ObjectFS) SetEntryTimeout(d time.Duration) {
@@ -696,29 +700,22 @@ func (fs *ObjectFS) SweepInvalidateAll(ctx context.Context) {
 	}
 }
 
-func (fs *ObjectFS) makeContext(cancel <-chan struct{}) (context.Context, context.CancelFunc) {
-	return fs.makeContextWithTimeout(cancel, fs.rpcTimeout, DefaultRPCTimeout)
+func (fs *ObjectFS) makeContext(requestCtx context.Context) (context.Context, context.CancelFunc) {
+	return fs.makeContextWithTimeout(requestCtx, fs.rpcTimeout, DefaultRPCTimeout)
 }
 
-func (fs *ObjectFS) makeSyncContext(cancel <-chan struct{}) (context.Context, context.CancelFunc) {
-	return fs.makeContextWithTimeout(cancel, fs.syncTimeout, DefaultSyncTimeout)
+func (fs *ObjectFS) makeSyncContext(requestCtx context.Context) (context.Context, context.CancelFunc) {
+	return fs.makeContextWithTimeout(requestCtx, fs.syncTimeout, DefaultSyncTimeout)
 }
 
-func (fs *ObjectFS) makeContextWithTimeout(cancel <-chan struct{}, timeout, defaultTimeout time.Duration) (context.Context, context.CancelFunc) {
+func (fs *ObjectFS) makeContextWithTimeout(requestCtx context.Context, timeout, defaultTimeout time.Duration) (context.Context, context.CancelFunc) {
 	if timeout <= 0 {
 		timeout = defaultTimeout
 	}
-	ctx, cancelFunc := context.WithTimeout(scoped.WithLog(context.Background(), fs.Logger()), timeout)
-	if cancel != nil {
-		go func() {
-			select {
-			case <-cancel:
-				cancelFunc()
-			case <-ctx.Done():
-			}
-		}()
+	if requestCtx == nil {
+		requestCtx = context.Background()
 	}
-	return ctx, cancelFunc
+	return context.WithTimeout(scoped.WithLog(requestCtx, fs.Logger()), timeout)
 }
 
 func (fs *ObjectFS) logRPCError(ctx context.Context, op string, err error) {
@@ -985,11 +982,11 @@ func (fs *ObjectFS) fillEntryOut(attr *pb.EntryAttr, out *fuse.EntryOut, parent 
 	}
 }
 
-func (fs *ObjectFS) Lookup(cancel <-chan struct{}, header *fuse.InHeader, name string, out *fuse.EntryOut) fuse.Status {
+func (fs *ObjectFS) Lookup(requestCtx context.Context, header *fuse.InHeader, name string, out *fuse.EntryOut) fuse.Status {
 	if len(name) > MaxNameLength {
 		return fuse.Status(syscall.ENAMETOOLONG)
 	}
-	ctx, cancelFunc := fs.makeContext(cancel)
+	ctx, cancelFunc := fs.makeContext(requestCtx)
 	defer cancelFunc()
 
 	request := &pb.LookupRequest{
@@ -1014,8 +1011,8 @@ func (fs *ObjectFS) Lookup(cancel <-chan struct{}, header *fuse.InHeader, name s
 	return fuse.OK
 }
 
-func (fs *ObjectFS) GetAttr(cancel <-chan struct{}, input *fuse.GetAttrIn, out *fuse.AttrOut) fuse.Status {
-	ctx, cancelFunc := fs.makeContext(cancel)
+func (fs *ObjectFS) GetAttr(requestCtx context.Context, input *fuse.GetAttrIn, out *fuse.AttrOut) fuse.Status {
+	ctx, cancelFunc := fs.makeContext(requestCtx)
 	defer cancelFunc()
 
 	request := &pb.GetAttrRequest{
@@ -1040,8 +1037,8 @@ func (fs *ObjectFS) GetAttr(cancel <-chan struct{}, input *fuse.GetAttrIn, out *
 	return fuse.OK
 }
 
-func (fs *ObjectFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse.AttrOut) fuse.Status {
-	ctx, cancelFunc := fs.makeContext(cancel)
+func (fs *ObjectFS) SetAttr(requestCtx context.Context, input *fuse.SetAttrIn, out *fuse.AttrOut) fuse.Status {
+	ctx, cancelFunc := fs.makeContext(requestCtx)
 	defer cancelFunc()
 
 	var finalAttr *pb.EntryAttr
@@ -1052,7 +1049,7 @@ func (fs *ObjectFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *
 			defer unlock()
 
 			if fs.cache != nil && fs.cache.IsInodeDirty(input.NodeId) {
-				syncCtx, syncCancel := fs.makeSyncContext(cancel)
+				syncCtx, syncCancel := fs.makeSyncContext(requestCtx)
 				err := fs.flushInodeToControllerLocked(syncCtx, input.NodeId)
 				syncCancel()
 				if err != nil {
@@ -1104,7 +1101,7 @@ func (fs *ObjectFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *
 			// attributes so a later flush cannot overwrite the requested mtime (or
 			// move ctime backwards) and fillAttrOut reflects the updated attributes.
 			if fs.cache != nil && fs.cache.IsInodeDirty(input.NodeId) {
-				syncCtx, syncCancel := fs.makeSyncContext(cancel)
+				syncCtx, syncCancel := fs.makeSyncContext(requestCtx)
 				err := fs.flushInodeToControllerLocked(syncCtx, input.NodeId)
 				syncCancel()
 				if err != nil {
@@ -1194,7 +1191,7 @@ const (
 	fallocUnshareRange  uint32 = 0x40
 )
 
-func (fs *ObjectFS) Fallocate(cancel <-chan struct{}, input *fuse.FallocateIn) fuse.Status {
+func (fs *ObjectFS) Fallocate(requestCtx context.Context, input *fuse.FallocateIn) fuse.Status {
 	// 1. Check for unsupported modes: COLLAPSE_RANGE, INSERT_RANGE, UNSHARE_RANGE, and any unknown flags.
 	if input.Mode&(fallocCollapseRange|fallocInsertRange|fallocUnshareRange) != 0 {
 		return fuse.Status(syscall.EOPNOTSUPP)
@@ -1231,7 +1228,7 @@ func (fs *ObjectFS) Fallocate(cancel <-chan struct{}, input *fuse.FallocateIn) f
 			defer unlock()
 
 			if fs.cache != nil && fs.cache.IsInodeDirty(input.NodeId) {
-				syncCtx, syncCancel := fs.makeSyncContext(cancel)
+				syncCtx, syncCancel := fs.makeSyncContext(requestCtx)
 				err := fs.flushInodeToControllerLocked(syncCtx, input.NodeId)
 				syncCancel()
 				if err != nil {
@@ -1239,7 +1236,7 @@ func (fs *ObjectFS) Fallocate(cancel <-chan struct{}, input *fuse.FallocateIn) f
 				}
 			}
 
-			ctx, cancelFunc := fs.makeContext(cancel)
+			ctx, cancelFunc := fs.makeContext(requestCtx)
 			defer cancelFunc()
 
 			request := &pb.PunchHoleRequest{
@@ -1282,7 +1279,7 @@ func (fs *ObjectFS) Fallocate(cancel <-chan struct{}, input *fuse.FallocateIn) f
 			defer unlock()
 
 			if fs.cache != nil && fs.cache.IsInodeDirty(input.NodeId) {
-				syncCtx, syncCancel := fs.makeSyncContext(cancel)
+				syncCtx, syncCancel := fs.makeSyncContext(requestCtx)
 				err := fs.flushInodeToControllerLocked(syncCtx, input.NodeId)
 				syncCancel()
 				if err != nil {
@@ -1290,7 +1287,7 @@ func (fs *ObjectFS) Fallocate(cancel <-chan struct{}, input *fuse.FallocateIn) f
 				}
 			}
 
-			ctx, cancelFunc := fs.makeContext(cancel)
+			ctx, cancelFunc := fs.makeContext(requestCtx)
 			defer cancelFunc()
 
 			truncateRequest := &pb.TruncateFileRequest{
@@ -1352,11 +1349,11 @@ func nextRequestID() []byte {
 	return key[:]
 }
 
-func (fs *ObjectFS) Mkdir(cancel <-chan struct{}, input *fuse.MkdirIn, name string, out *fuse.EntryOut) fuse.Status {
+func (fs *ObjectFS) Mkdir(requestCtx context.Context, input *fuse.MkdirIn, name string, out *fuse.EntryOut) fuse.Status {
 	if len(name) > MaxNameLength {
 		return fuse.Status(syscall.ENAMETOOLONG)
 	}
-	ctx, cancelFunc := fs.makeContext(cancel)
+	ctx, cancelFunc := fs.makeContext(requestCtx)
 	defer cancelFunc()
 
 	request := &pb.MkdirRequest{
@@ -1388,11 +1385,11 @@ func (fs *ObjectFS) Mkdir(cancel <-chan struct{}, input *fuse.MkdirIn, name stri
 	return fuse.OK
 }
 
-func (fs *ObjectFS) Create(cancel <-chan struct{}, input *fuse.CreateIn, name string, out *fuse.CreateOut) fuse.Status {
+func (fs *ObjectFS) Create(requestCtx context.Context, input *fuse.CreateIn, name string, out *fuse.CreateOut) fuse.Status {
 	if len(name) > MaxNameLength {
 		return fuse.Status(syscall.ENAMETOOLONG)
 	}
-	ctx, cancelFunc := fs.makeContext(cancel)
+	ctx, cancelFunc := fs.makeContext(requestCtx)
 	defer cancelFunc()
 
 	truncate := input.Flags&syscall.O_TRUNC != 0
@@ -1468,11 +1465,11 @@ func (fs *ObjectFS) Create(cancel <-chan struct{}, input *fuse.CreateIn, name st
 	return fuse.OK
 }
 
-func (fs *ObjectFS) Mknod(cancel <-chan struct{}, input *fuse.MknodIn, name string, out *fuse.EntryOut) fuse.Status {
+func (fs *ObjectFS) Mknod(requestCtx context.Context, input *fuse.MknodIn, name string, out *fuse.EntryOut) fuse.Status {
 	if len(name) > MaxNameLength {
 		return fuse.Status(syscall.ENAMETOOLONG)
 	}
-	ctx, cancelFunc := fs.makeContext(cancel)
+	ctx, cancelFunc := fs.makeContext(requestCtx)
 	defer cancelFunc()
 
 	request := &pb.CreateFileRequest{
@@ -1507,11 +1504,11 @@ func (fs *ObjectFS) Mknod(cancel <-chan struct{}, input *fuse.MknodIn, name stri
 	return fuse.OK
 }
 
-func (fs *ObjectFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name string) fuse.Status {
+func (fs *ObjectFS) Unlink(requestCtx context.Context, header *fuse.InHeader, name string) fuse.Status {
 	if len(name) > MaxNameLength {
 		return fuse.Status(syscall.ENAMETOOLONG)
 	}
-	ctx, cancelFunc := fs.makeContext(cancel)
+	ctx, cancelFunc := fs.makeContext(requestCtx)
 	defer cancelFunc()
 
 	request := &pb.UnlinkRequest{
@@ -1538,11 +1535,11 @@ func (fs *ObjectFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name s
 	return fuse.OK
 }
 
-func (fs *ObjectFS) Rmdir(cancel <-chan struct{}, header *fuse.InHeader, name string) fuse.Status {
+func (fs *ObjectFS) Rmdir(requestCtx context.Context, header *fuse.InHeader, name string) fuse.Status {
 	if len(name) > MaxNameLength {
 		return fuse.Status(syscall.ENAMETOOLONG)
 	}
-	ctx, cancelFunc := fs.makeContext(cancel)
+	ctx, cancelFunc := fs.makeContext(requestCtx)
 	defer cancelFunc()
 
 	request := &pb.RmdirRequest{
@@ -1566,11 +1563,11 @@ func (fs *ObjectFS) Rmdir(cancel <-chan struct{}, header *fuse.InHeader, name st
 	return fuse.OK
 }
 
-func (fs *ObjectFS) Rename(cancel <-chan struct{}, input *fuse.RenameIn, oldName string, newName string) fuse.Status {
+func (fs *ObjectFS) Rename(requestCtx context.Context, input *fuse.RenameIn, oldName string, newName string) fuse.Status {
 	if len(oldName) > MaxNameLength || len(newName) > MaxNameLength {
 		return fuse.Status(syscall.ENAMETOOLONG)
 	}
-	ctx, cancelFunc := fs.makeContext(cancel)
+	ctx, cancelFunc := fs.makeContext(requestCtx)
 	defer cancelFunc()
 
 	var resp *pb.RenameResponse
@@ -1581,7 +1578,7 @@ func (fs *ObjectFS) Rename(cancel <-chan struct{}, input *fuse.RenameIn, oldName
 				defer unlock()
 
 				if fs.cache.IsInodeDirty(trackedSource) {
-					syncCtx, syncCancel := fs.makeSyncContext(cancel)
+					syncCtx, syncCancel := fs.makeSyncContext(requestCtx)
 					err := fs.flushInodeToControllerLocked(syncCtx, trackedSource)
 					syncCancel()
 					if err != nil {
@@ -1640,8 +1637,8 @@ func (fs *ObjectFS) Rename(cancel <-chan struct{}, input *fuse.RenameIn, oldName
 	return fuse.OK
 }
 
-func (fs *ObjectFS) Open(cancel <-chan struct{}, input *fuse.OpenIn, out *fuse.OpenOut) fuse.Status {
-	ctx, cancelFunc := fs.makeContext(cancel)
+func (fs *ObjectFS) Open(requestCtx context.Context, input *fuse.OpenIn, out *fuse.OpenOut) fuse.Status {
+	ctx, cancelFunc := fs.makeContext(requestCtx)
 	defer cancelFunc()
 
 	request := &pb.OpenRequest{
@@ -1699,13 +1696,13 @@ func (fs *ObjectFS) Open(cancel <-chan struct{}, input *fuse.OpenIn, out *fuse.O
 	return fuse.OK
 }
 
-func (fs *ObjectFS) OpenDir(cancel <-chan struct{}, input *fuse.OpenIn, out *fuse.OpenOut) fuse.Status {
+func (fs *ObjectFS) OpenDir(requestCtx context.Context, input *fuse.OpenIn, out *fuse.OpenOut) fuse.Status {
 	out.Fh = input.NodeId
 	return fuse.OK
 }
 
-func (fs *ObjectFS) ReadDir(cancel <-chan struct{}, input *fuse.ReadIn, out *fuse.DirEntryList) fuse.Status {
-	ctx, cancelFunc := fs.makeContext(cancel)
+func (fs *ObjectFS) ReadDir(requestCtx context.Context, input *fuse.ReadIn, out *fuse.DirEntryList) fuse.Status {
+	ctx, cancelFunc := fs.makeContext(requestCtx)
 	defer cancelFunc()
 
 	request := &pb.ReadDirRequest{
@@ -1744,8 +1741,8 @@ func (fs *ObjectFS) ReadDir(cancel <-chan struct{}, input *fuse.ReadIn, out *fus
 	return fuse.OK
 }
 
-func (fs *ObjectFS) ReadDirPlus(cancel <-chan struct{}, input *fuse.ReadIn, out *fuse.DirEntryList) fuse.Status {
-	ctx, cancelFunc := fs.makeContext(cancel)
+func (fs *ObjectFS) ReadDirPlus(requestCtx context.Context, input *fuse.ReadIn, out *fuse.DirEntryList) fuse.Status {
+	ctx, cancelFunc := fs.makeContext(requestCtx)
 	defer cancelFunc()
 
 	request := &pb.ReadDirRequest{
@@ -1786,11 +1783,11 @@ func (fs *ObjectFS) ReadDirPlus(cancel <-chan struct{}, input *fuse.ReadIn, out 
 	return fuse.OK
 }
 
-func (fs *ObjectFS) Symlink(cancel <-chan struct{}, header *fuse.InHeader, pointedTo string, linkName string, out *fuse.EntryOut) fuse.Status {
+func (fs *ObjectFS) Symlink(requestCtx context.Context, header *fuse.InHeader, pointedTo string, linkName string, out *fuse.EntryOut) fuse.Status {
 	if len(linkName) > MaxNameLength {
 		return fuse.Status(syscall.ENAMETOOLONG)
 	}
-	ctx, cancelFunc := fs.makeContext(cancel)
+	ctx, cancelFunc := fs.makeContext(requestCtx)
 	defer cancelFunc()
 
 	request := &pb.SymlinkRequest{
@@ -1822,8 +1819,8 @@ func (fs *ObjectFS) Symlink(cancel <-chan struct{}, header *fuse.InHeader, point
 	return fuse.OK
 }
 
-func (fs *ObjectFS) Readlink(cancel <-chan struct{}, header *fuse.InHeader) ([]byte, fuse.Status) {
-	ctx, cancelFunc := fs.makeContext(cancel)
+func (fs *ObjectFS) Readlink(requestCtx context.Context, header *fuse.InHeader) ([]byte, fuse.Status) {
+	ctx, cancelFunc := fs.makeContext(requestCtx)
 	defer cancelFunc()
 
 	request := &pb.ReadlinkRequest{
@@ -1842,18 +1839,18 @@ func (fs *ObjectFS) Readlink(cancel <-chan struct{}, header *fuse.InHeader) ([]b
 	return []byte(resp.GetTarget()), fuse.OK
 }
 
-func (fs *ObjectFS) Link(cancel <-chan struct{}, input *fuse.LinkIn, filename string, out *fuse.EntryOut) fuse.Status {
+func (fs *ObjectFS) Link(requestCtx context.Context, input *fuse.LinkIn, filename string, out *fuse.EntryOut) fuse.Status {
 	if len(filename) > MaxNameLength {
 		return fuse.Status(syscall.ENAMETOOLONG)
 	}
-	ctx, cancelFunc := fs.makeContext(cancel)
+	ctx, cancelFunc := fs.makeContext(requestCtx)
 	defer cancelFunc()
 
 	unlock := fs.lockInodeSync(input.Oldnodeid)
 	defer unlock()
 
 	if fs.cache != nil && fs.cache.IsInodeDirty(input.Oldnodeid) {
-		syncCtx, syncCancel := fs.makeSyncContext(cancel)
+		syncCtx, syncCancel := fs.makeSyncContext(requestCtx)
 		err := fs.flushInodeToControllerLocked(syncCtx, input.Oldnodeid)
 		syncCancel()
 		if err != nil {
@@ -1890,12 +1887,12 @@ func (fs *ObjectFS) Link(cancel <-chan struct{}, input *fuse.LinkIn, filename st
 	return fuse.OK
 }
 
-func (fs *ObjectFS) GetXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr string, dest []byte) (uint32, fuse.Status) {
+func (fs *ObjectFS) GetXAttr(requestCtx context.Context, header *fuse.InHeader, attr string, dest []byte) (uint32, fuse.Status) {
 	if fs.isXattrCountZero(header.NodeId) {
 		return 0, fuse.Status(syscall.ENODATA)
 	}
 
-	ctx, cancelFunc := fs.makeContext(cancel)
+	ctx, cancelFunc := fs.makeContext(requestCtx)
 	defer cancelFunc()
 
 	request := &pb.GetXAttrRequest{
@@ -1925,12 +1922,12 @@ func (fs *ObjectFS) GetXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr
 	return needed, fuse.OK
 }
 
-func (fs *ObjectFS) ListXAttr(cancel <-chan struct{}, header *fuse.InHeader, dest []byte) (uint32, fuse.Status) {
+func (fs *ObjectFS) ListXAttr(requestCtx context.Context, header *fuse.InHeader, dest []byte) (uint32, fuse.Status) {
 	if fs.isXattrCountZero(header.NodeId) {
 		return 0, fuse.OK
 	}
 
-	ctx, cancelFunc := fs.makeContext(cancel)
+	ctx, cancelFunc := fs.makeContext(requestCtx)
 	defer cancelFunc()
 
 	request := &pb.ListXAttrRequest{
@@ -1964,8 +1961,8 @@ func (fs *ObjectFS) ListXAttr(cancel <-chan struct{}, header *fuse.InHeader, des
 	return needed, fuse.OK
 }
 
-func (fs *ObjectFS) SetXAttr(cancel <-chan struct{}, input *fuse.SetXAttrIn, attr string, data []byte) fuse.Status {
-	ctx, cancelFunc := fs.makeContext(cancel)
+func (fs *ObjectFS) SetXAttr(requestCtx context.Context, input *fuse.SetXAttrIn, attr string, data []byte) fuse.Status {
+	ctx, cancelFunc := fs.makeContext(requestCtx)
 	defer cancelFunc()
 
 	var flags pb.SetXAttrRequest_Flags
@@ -1984,7 +1981,7 @@ func (fs *ObjectFS) SetXAttr(cancel <-chan struct{}, input *fuse.SetXAttrIn, att
 	defer unlock()
 
 	if fs.cache != nil && fs.cache.IsInodeDirty(input.NodeId) {
-		syncCtx, syncCancel := fs.makeSyncContext(cancel)
+		syncCtx, syncCancel := fs.makeSyncContext(requestCtx)
 		err := fs.flushInodeToControllerLocked(syncCtx, input.NodeId)
 		syncCancel()
 		if err != nil {
@@ -2013,15 +2010,15 @@ func (fs *ObjectFS) SetXAttr(cancel <-chan struct{}, input *fuse.SetXAttrIn, att
 	return fuse.OK
 }
 
-func (fs *ObjectFS) RemoveXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr string) fuse.Status {
-	ctx, cancelFunc := fs.makeContext(cancel)
+func (fs *ObjectFS) RemoveXAttr(requestCtx context.Context, header *fuse.InHeader, attr string) fuse.Status {
+	ctx, cancelFunc := fs.makeContext(requestCtx)
 	defer cancelFunc()
 
 	unlock := fs.lockInodeSync(header.NodeId)
 	defer unlock()
 
 	if fs.cache != nil && fs.cache.IsInodeDirty(header.NodeId) {
-		syncCtx, syncCancel := fs.makeSyncContext(cancel)
+		syncCtx, syncCancel := fs.makeSyncContext(requestCtx)
 		err := fs.flushInodeToControllerLocked(syncCtx, header.NodeId)
 		syncCancel()
 		if err != nil {
@@ -2048,7 +2045,7 @@ func (fs *ObjectFS) RemoveXAttr(cancel <-chan struct{}, header *fuse.InHeader, a
 	return fuse.OK
 }
 
-func (fs *ObjectFS) Read(cancel <-chan struct{}, input *fuse.ReadIn, buf []byte) (fuse.ReadResult, fuse.Status) {
+func (fs *ObjectFS) Read(requestCtx context.Context, input *fuse.ReadIn, buf []byte) (fuse.ReadResult, fuse.Status) {
 	// Read serves data through four source tiers:
 	// Tier 1: In-memory NodeCache (unflushed dirty writes must win so local updates are immediately visible).
 	// Tier 2: File manifest inline data (small files stored directly within the metadata store).
@@ -2065,7 +2062,7 @@ func (fs *ObjectFS) Read(cancel <-chan struct{}, input *fuse.ReadIn, buf []byte)
 		return fuse.ReadResultData(cachedBytes), fuse.OK
 	}
 
-	ctx, cancelFunc := fs.makeContext(cancel)
+	ctx, cancelFunc := fs.makeContext(requestCtx)
 	defer cancelFunc()
 
 	var manifest *fileManifest
@@ -2321,29 +2318,27 @@ func (fs *ObjectFS) Read(cancel <-chan struct{}, input *fuse.ReadIn, buf []byte)
 	return fuse.ReadResultData(result), fuse.OK
 }
 
-func (fs *ObjectFS) Write(cancel <-chan struct{}, input *fuse.WriteIn, data []byte) (uint32, fuse.Status) {
+func (fs *ObjectFS) Write(requestCtx context.Context, input *fuse.WriteIn, data []byte) (uint32, fuse.Status) {
 	if len(data) == 0 {
 		return 0, fuse.OK
 	}
 	for {
-		select {
-		case <-cancel:
+		if requestCtx != nil && requestCtx.Err() != nil {
 			return 0, fuse.EINTR
-		default:
 		}
-		written, status, applied := fs.writeAttempt(cancel, input, data)
+		written, status, applied := fs.writeAttempt(requestCtx, input, data)
 		if applied || status != fuse.OK {
 			return written, status
 		}
 	}
 }
 
-func (fs *ObjectFS) writeAttempt(cancel <-chan struct{}, input *fuse.WriteIn, data []byte) (uint32, fuse.Status, bool) {
+func (fs *ObjectFS) writeAttempt(requestCtx context.Context, input *fuse.WriteIn, data []byte) (uint32, fuse.Status, bool) {
 	origLen := uint32(len(data))
 	baseGeneration := fs.cache.GetGeneration(input.NodeId)
 	knownSize, hasSize := fs.cache.GetSize(input.NodeId)
 	if !hasSize {
-		ctx, cancelFunc := fs.makeSyncContext(cancel)
+		ctx, cancelFunc := fs.makeSyncContext(requestCtx)
 		request := &pb.GetAttrRequest{
 			VolumeId: fs.volumeID,
 			Inode:    input.NodeId,
@@ -2381,7 +2376,7 @@ func (fs *ObjectFS) writeAttempt(cancel <-chan struct{}, input *fuse.WriteIn, da
 		if cachedSize, ok := fs.cache.GetSize(input.NodeId); ok {
 			knownSize = cachedSize
 		}
-		syncCtx, cancelFunc := fs.makeSyncContext(cancel)
+		syncCtx, cancelFunc := fs.makeSyncContext(requestCtx)
 		if err := fs.FlushDirty(syncCtx); err != nil {
 			cancelFunc()
 			return 0, fs.grpcErrorToStatus(syncCtx, "Write.Flush", err), false
@@ -2415,7 +2410,7 @@ func (fs *ObjectFS) writeAttempt(cancel <-chan struct{}, input *fuse.WriteIn, da
 			continue
 		}
 
-		ctx, cancelFunc := fs.makeSyncContext(cancel)
+		ctx, cancelFunc := fs.makeSyncContext(requestCtx)
 		request := &pb.ReadFileRequest{
 			VolumeId: fs.volumeID,
 			Inode:    input.NodeId,
@@ -2656,8 +2651,8 @@ func (fs *ObjectFS) FlushDirty(ctx context.Context) error {
 	return nil
 }
 
-func (fs *ObjectFS) Flush(cancel <-chan struct{}, input *fuse.FlushIn) fuse.Status {
-	ctx, cancelFunc := fs.makeSyncContext(cancel)
+func (fs *ObjectFS) Flush(requestCtx context.Context, input *fuse.FlushIn) fuse.Status {
+	ctx, cancelFunc := fs.makeSyncContext(requestCtx)
 	defer cancelFunc()
 
 	if err := fs.flushInodeToController(ctx, input.NodeId); err != nil {
@@ -2666,8 +2661,8 @@ func (fs *ObjectFS) Flush(cancel <-chan struct{}, input *fuse.FlushIn) fuse.Stat
 	return fuse.OK
 }
 
-func (fs *ObjectFS) Fsync(cancel <-chan struct{}, input *fuse.FsyncIn) fuse.Status {
-	ctx, cancelFunc := fs.makeSyncContext(cancel)
+func (fs *ObjectFS) Fsync(requestCtx context.Context, input *fuse.FsyncIn) fuse.Status {
+	ctx, cancelFunc := fs.makeSyncContext(requestCtx)
 	defer cancelFunc()
 
 	unlock := fs.lockInodeSync(input.NodeId)
@@ -2710,8 +2705,8 @@ func (fs *ObjectFS) Fsync(cancel <-chan struct{}, input *fuse.FsyncIn) fuse.Stat
 // directory inode: the RPC does not refresh local dentries, so recording the
 // volume's stream position here could suppress watch invalidations for remote
 // directory mutations.
-func (fs *ObjectFS) FsyncDir(cancel <-chan struct{}, input *fuse.FsyncIn) fuse.Status {
-	ctx, cancelFunc := fs.makeSyncContext(cancel)
+func (fs *ObjectFS) FsyncDir(requestCtx context.Context, input *fuse.FsyncIn) fuse.Status {
+	ctx, cancelFunc := fs.makeSyncContext(requestCtx)
 	defer cancelFunc()
 
 	request := &pb.FsyncRequest{
@@ -2732,7 +2727,7 @@ func (fs *ObjectFS) FsyncDir(cancel <-chan struct{}, input *fuse.FsyncIn) fuse.S
 	return fuse.OK
 }
 
-func (fs *ObjectFS) Release(cancel <-chan struct{}, input *fuse.ReleaseIn) {
+func (fs *ObjectFS) Release(requestCtx context.Context, input *fuse.ReleaseIn) {
 	fh := input.Fh
 	fs.prefetchMu.Lock()
 	if handle, ok := fs.activePrefetches[fh]; ok {
@@ -2743,7 +2738,7 @@ func (fs *ObjectFS) Release(cancel <-chan struct{}, input *fuse.ReleaseIn) {
 	delete(fs.furthestPrefetched, fh)
 	fs.prefetchMu.Unlock()
 
-	ctx, cancelFunc := fs.makeContext(cancel)
+	ctx, cancelFunc := fs.makeContext(requestCtx)
 	defer cancelFunc()
 
 	request := &pb.ReleaseRequest{
@@ -2764,7 +2759,7 @@ func (fs *ObjectFS) Release(cancel <-chan struct{}, input *fuse.ReleaseIn) {
 	}
 }
 
-func (fs *ObjectFS) StatFs(cancel <-chan struct{}, input *fuse.InHeader, out *fuse.StatfsOut) fuse.Status {
+func (fs *ObjectFS) StatFs(requestCtx context.Context, input *fuse.InHeader, out *fuse.StatfsOut) fuse.Status {
 	fs.statfsMu.Lock()
 	if time.Now().Before(fs.statfsExpiry) {
 		*out = fs.statfsCache
@@ -2777,7 +2772,7 @@ func (fs *ObjectFS) StatFs(cancel <-chan struct{}, input *fuse.InHeader, out *fu
 		return fuse.EIO
 	}
 
-	ctx, cancelFunc := fs.makeContext(cancel)
+	ctx, cancelFunc := fs.makeContext(requestCtx)
 	defer cancelFunc()
 
 	request := &pb.GetVolumeStatsRequest{VolumeId: fs.volumeID}
@@ -2833,7 +2828,7 @@ func (fs *ObjectFS) StatFs(cancel <-chan struct{}, input *fuse.InHeader, out *fu
 	return fuse.OK
 }
 
-func (fs *ObjectFS) Access(cancel <-chan struct{}, input *fuse.AccessIn) fuse.Status {
+func (fs *ObjectFS) Access(requestCtx context.Context, input *fuse.AccessIn) fuse.Status {
 	return fuse.OK
 }
 
@@ -2851,8 +2846,8 @@ func (fs *ObjectFS) notifyInode(ctx context.Context, ino uint64, off, length int
 	if fs.notifyHook != nil {
 		fs.notifyHook(notifyEvent{Op: "inode", Inode: ino, Off: off, Length: length})
 	}
-	if fs.server != nil {
-		if st := fs.server.InodeNotify(ino, off, length); !st.Ok() {
+	if fs.conn != nil {
+		if st := fs.conn.Notify().InvalInode(ino, off, length); !st.Ok() {
 			if st == fuse.ENOENT {
 				scoped.Log(ctx).V(4).Info("InodeNotify returned ENOENT (kernel does not cache inode)", "inode", ino, "offset", off, "length", length)
 			} else {
@@ -2866,8 +2861,8 @@ func (fs *ObjectFS) notifyEntry(ctx context.Context, parent uint64, name string)
 	if fs.notifyHook != nil {
 		fs.notifyHook(notifyEvent{Op: "entry", Parent: parent, Name: name})
 	}
-	if fs.server != nil {
-		if st := fs.server.EntryNotify(parent, name); !st.Ok() {
+	if fs.conn != nil {
+		if st := fs.conn.Notify().InvalEntry(parent, name); !st.Ok() {
 			if st == fuse.ENOENT {
 				scoped.Log(ctx).V(4).Info("EntryNotify returned ENOENT (kernel does not cache entry)", "parent", parent, "name", name)
 			} else {
@@ -2881,8 +2876,8 @@ func (fs *ObjectFS) notifyDelete(ctx context.Context, parent, child uint64, name
 	if fs.notifyHook != nil {
 		fs.notifyHook(notifyEvent{Op: "delete", Parent: parent, Child: child, Name: name})
 	}
-	if fs.server != nil {
-		if st := fs.server.DeleteNotify(parent, child, name); !st.Ok() {
+	if fs.conn != nil {
+		if st := fs.conn.Notify().Delete(parent, child, name); !st.Ok() {
 			if st == fuse.ENOENT {
 				scoped.Log(ctx).V(4).Info("DeleteNotify returned ENOENT (kernel does not cache entry)", "parent", parent, "child", child, "name", name)
 			} else {
