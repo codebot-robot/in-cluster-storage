@@ -21,17 +21,23 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/healthz"
+	"github.com/gke-labs/in-cluster-storage/pkg/lifecycle"
+	"github.com/gke-labs/in-cluster-storage/pkg/lifecycle/grpcrunnable"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/consistency"
 	objectfuse "github.com/gke-labs/in-cluster-storage/pkg/objectfs/fuse"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/fuseholder"
@@ -72,6 +78,9 @@ const (
 	spanStartup               = "objectfs.node_daemon.startup"
 	spanReattach              = "objectfs.node_daemon.reattach"
 	spanReadoptExclusiveLocal = "objectfs.node_daemon.readopt_exclusive_local"
+
+	grpcGracefulStopTimeout = 2 * time.Second
+	shutdownFlushTimeout    = 20 * time.Second
 )
 
 func main() {
@@ -143,6 +152,9 @@ func startup(ctx context.Context) (listener net.Listener, server *grpc.Server, d
 }
 
 func run(ctx context.Context) error {
+	ctx, stopSignals := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
+	defer stopSignals()
+
 	healthServer, err := healthz.Start(ctx, *healthAddress)
 	if err != nil {
 		return fmt.Errorf("failed to start health server: %w", err)
@@ -169,16 +181,34 @@ func run(ctx context.Context) error {
 	}
 	defer func() {
 		if closeErr := driver.Close(); closeErr != nil {
-			scoped.Log(ctx).V(4).Info("driver close error", "err", closeErr)
+			scoped.Log(ctx).Error(closeErr, "failed to close driver")
 		}
 	}()
 
+	var servers lifecycle.Group
+	servers.Add("csi", grpcrunnable.New(server, listener, grpcGracefulStopTimeout))
+	if err := servers.Start(context.WithoutCancel(ctx)); err != nil {
+		return fmt.Errorf("failed to start CSI server: %w", err)
+	}
+
 	healthServer.SetReady(true)
 	scoped.Log(ctx).Info("ObjectFS CSI driver listening", "endpoint", *endpoint, "elapsed", time.Since(scoped.ProcessStartTime()))
-	serveErr := server.Serve(listener)
+
+	select {
+	case <-ctx.Done():
+		scoped.Log(ctx).Info("shutting down ObjectFS node daemon")
+	case <-servers.Done():
+	}
+
 	healthServer.SetReady(false)
-	if serveErr != nil {
-		return fmt.Errorf("failed to serve: %w", serveErr)
+	servers.Stop()
+
+	flushCtx, cancelFlush := context.WithTimeout(context.WithoutCancel(ctx), shutdownFlushTimeout)
+	defer cancelFlush()
+	driver.shutdown(flushCtx)
+
+	if err := servers.Err(); err != nil {
+		return fmt.Errorf("failed to serve: %w", err)
 	}
 	return nil
 }
@@ -296,10 +326,53 @@ func newDriver(ctx context.Context, nodeID, controllerAddress, cacheDir string, 
 func (d *objectFSDriver) Close() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	var closeErrors []error
 	if d.diskCache != nil {
-		return d.diskCache.Close()
+		if err := d.diskCache.Close(); err != nil {
+			closeErrors = append(closeErrors, fmt.Errorf("close disk cache: %w", err))
+		}
+		d.diskCache = nil
 	}
-	return nil
+	if d.clientConn != nil {
+		if err := d.clientConn.Close(); err != nil {
+			closeErrors = append(closeErrors, fmt.Errorf("close controller connection: %w", err))
+		}
+		d.clientConn = nil
+	}
+	return errors.Join(closeErrors...)
+}
+
+// shutdown stops background goroutines for active mounts and flushes dirty FUSE
+// caches to the controller without unmounting held FUSE or exclusive-local
+// mounts so a replacement daemon can re-attach or re-adopt them.
+func (d *objectFSDriver) shutdown(ctx context.Context) {
+	d.mu.Lock()
+	mounts := maps.Clone(d.mounts)
+	d.mu.Unlock()
+
+	targets := slices.Sorted(maps.Keys(mounts))
+	for _, targetPath := range targets {
+		mount := mounts[targetPath]
+		if mount == nil {
+			continue
+		}
+		if mount.cancelFunc != nil {
+			mount.cancelFunc()
+		}
+		if mount.renewCancel != nil {
+			mount.renewCancel()
+		}
+	}
+	for _, targetPath := range targets {
+		mount := mounts[targetPath]
+		if mount == nil || mount.rawFS == nil {
+			continue
+		}
+		mountLog := scoped.Log(ctx).WithValues("volume", mount.volumeID, "target", targetPath)
+		if err := mount.rawFS.FlushDirty(scoped.WithLog(ctx, mountLog)); err != nil {
+			mountLog.Error(err, "failed to flush dirty FUSE cache on shutdown")
+		}
+	}
 }
 
 // unmountFUSEViaHolder unmounts the FUSE filesystem at targetPath via the FUSE holder service.

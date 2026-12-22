@@ -834,6 +834,64 @@ func TestNodeUnpublishVolume_FlushesDirtyNodeCacheWithoutFsync(t *testing.T) {
 	}
 }
 
+func TestDriverShutdown_FlushesDirtyFUSECachesWithoutUnmounting(t *testing.T) {
+	ctx := t.Context()
+	driver := setupTestDriver(t)
+	baseClient, err := driver.getClient(ctx)
+	if err != nil {
+		t.Fatalf("getClient failed: %v", err)
+	}
+
+	writeDirty := func(client pb.ObjectFSControllerClient, volumeID string, payload []byte) (*objectfuse.NodeCache, *objectfuse.ObjectFS, uint64) {
+		cache := objectfuse.NewNodeCache(4 * 1024 * 1024)
+		rawFS := objectfuse.NewObjectFS(client, volumeID, cache)
+		var created gofuse.CreateOut
+		if fuseStatus := rawFS.Create(nil, &gofuse.CreateIn{InHeader: gofuse.InHeader{NodeId: gofuse.FUSE_ROOT_ID}, Mode: 0644}, "dirty.txt", &created); fuseStatus != gofuse.OK {
+			t.Fatalf("Create(%s) failed: %v", volumeID, fuseStatus)
+		}
+		if written, fuseStatus := rawFS.Write(nil, &gofuse.WriteIn{InHeader: gofuse.InHeader{NodeId: created.EntryOut.NodeId}, Fh: created.OpenOut.Fh}, payload); fuseStatus != gofuse.OK || int(written) != len(payload) {
+			t.Fatalf("Write(%s) failed: written=%d status=%v", volumeID, written, fuseStatus)
+		}
+		return cache, rawFS, created.EntryOut.NodeId
+	}
+
+	_, failingFS, _ := writeDirty(&unpublishTraceClient{ObjectFSControllerClient: baseClient, failWrite: true}, "vol-shutdown-fail", []byte("failing-write"))
+	payload := []byte("buffered-across-sigterm")
+	healthyCache, healthyFS, healthyInode := writeDirty(baseClient, "vol-shutdown-ok", payload)
+	if healthyCache.GetDirtyBytes() == 0 {
+		t.Fatalf("expected dirty bytes > 0 before shutdown")
+	}
+
+	watchCtx, watchCancel := context.WithCancel(ctx)
+	exclusiveCtx, exclusiveCancel := context.WithCancel(ctx)
+	renewCtx, renewCancel := context.WithCancel(ctx)
+	fakeHolder := &fakeHolderClient{}
+	driver.dialHolder = func(socketPath string) (fuseHolderClient, error) { return fakeHolder, nil }
+
+	root := t.TempDir()
+	driver.mu.Lock()
+	driver.mounts[filepath.Join(root, "a-failing")] = &activeMount{rawFS: failingFS, volumeID: "vol-shutdown-fail", mode: volumemode.String(pb.VolumeMode_FUSE)}
+	driver.mounts[filepath.Join(root, "b-healthy")] = &activeMount{rawFS: healthyFS, cancelFunc: watchCancel, volumeID: "vol-shutdown-ok", mode: volumemode.String(pb.VolumeMode_FUSE)}
+	driver.mounts[filepath.Join(root, "c-exclusive")] = &activeMount{cancelFunc: exclusiveCancel, renewCancel: renewCancel, volumeID: "vol-shutdown-exclusive", mode: volumemode.String(pb.VolumeMode_EXCLUSIVE_LOCAL)}
+	driver.mu.Unlock()
+
+	driver.shutdown(ctx)
+
+	if watchCtx.Err() == nil || exclusiveCtx.Err() == nil || renewCtx.Err() == nil {
+		t.Fatalf("expected mount background contexts to be cancelled on shutdown")
+	}
+	if healthyCache.GetDirtyBytes() != 0 {
+		t.Fatalf("expected NodeCache dirty bytes to be 0 after shutdown, got %d", healthyCache.GetDirtyBytes())
+	}
+	if fakeHolder.unmountCalled {
+		t.Fatalf("expected holder.Unmount not to be called during shutdown")
+	}
+	readResponse, err := baseClient.ReadFile(ctx, &pb.ReadFileRequest{VolumeId: "vol-shutdown-ok", Inode: healthyInode, Size: int64(len(payload))})
+	if err != nil || readResponse.GetError() != 0 || string(readResponse.GetData()) != string(payload) {
+		t.Fatalf("controller ReadFile = (%q, err=%v, errno=%d), want %q", readResponse.GetData(), err, readResponse.GetError(), payload)
+	}
+}
+
 func TestValidateManifestResponse(t *testing.T) {
 	validDigest := sha256.Sum256([]byte("chunk-0"))
 
