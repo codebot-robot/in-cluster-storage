@@ -16,56 +16,57 @@ limitations under the License.
 
 package fuse
 
-import "github.com/hanwen/go-fuse/v2/fuse"
+import (
+	"context"
 
-// SetDebug is a deprecated go-fuse debug toggle; no-op, so applications are unaffected (debug logging uses MountOptions.Debug and SetLogger).
-func (fs *ObjectFS) SetDebug(debug bool) {}
+	"github.com/hanwen/go-fuse/v2/fuse"
+)
 
 // Tmpfile creates an unnamed temporary file (open with O_TMPFILE); returning ENOSYS makes the kernel fail with EOPNOTSUPP without asking again.
-func (fs *ObjectFS) Tmpfile(cancel <-chan struct{}, input *fuse.CreateIn, output *fuse.CreateOut) fuse.Status {
+func (fs *ObjectFS) Tmpfile(ctx context.Context, input *fuse.CreateIn, output *fuse.CreateOut) fuse.Status {
 	return fuse.ENOSYS
 }
 
 // Lseek locates data or hole extents (SEEK_DATA/SEEK_HOLE); returning ENOSYS makes the kernel treat the whole file as data with a hole at EOF without asking again.
-func (fs *ObjectFS) Lseek(cancel <-chan struct{}, input *fuse.LseekIn, output *fuse.LseekOut) fuse.Status {
+func (fs *ObjectFS) Lseek(ctx context.Context, input *fuse.LseekIn, output *fuse.LseekOut) fuse.Status {
 	return fuse.ENOSYS
 }
 
 // GetLk tests POSIX byte-range locks (fcntl F_GETLK); with EnableLocks false the kernel checks locks node-locally (invisible across nodes), otherwise fails with ENOSYS.
-func (fs *ObjectFS) GetLk(cancel <-chan struct{}, input *fuse.LkIn, output *fuse.LkOut) fuse.Status {
+func (fs *ObjectFS) GetLk(ctx context.Context, input *fuse.LkIn, output *fuse.LkOut) fuse.Status {
 	return fuse.ENOSYS
 }
 
 // SetLk acquires or releases advisory locks non-blocking (fcntl F_SETLK/flock); with EnableLocks false the kernel enforces locks node-locally only, otherwise fails with ENOSYS.
-func (fs *ObjectFS) SetLk(cancel <-chan struct{}, input *fuse.LkIn) fuse.Status {
+func (fs *ObjectFS) SetLk(ctx context.Context, input *fuse.LkIn) fuse.Status {
 	return fuse.ENOSYS
 }
 
 // SetLkw acquires or releases advisory locks blocking (fcntl F_SETLKW/flock); with EnableLocks false the kernel enforces locks node-locally only, otherwise fails with ENOSYS.
-func (fs *ObjectFS) SetLkw(cancel <-chan struct{}, input *fuse.LkIn) fuse.Status {
+func (fs *ObjectFS) SetLkw(ctx context.Context, input *fuse.LkIn) fuse.Status {
 	return fuse.ENOSYS
 }
 
 // Writev is go-fuse's vectored FUSE_WRITE hook; returning ENOSYS makes go-fuse fall back to Write transparently.
-func (fs *ObjectFS) Writev(cancel <-chan struct{}, input *fuse.WriteIn, data [][]byte) (uint32, fuse.Status) {
+func (fs *ObjectFS) Writev(ctx context.Context, input *fuse.WriteIn, data [][]byte) (uint32, fuse.Status) {
 	return 0, fuse.ENOSYS
 }
 
 // CopyFileRange copies a byte range server-side (copy_file_range); returning ENOSYS makes the kernel fall back to read+write without asking again.
-func (fs *ObjectFS) CopyFileRange(cancel <-chan struct{}, input *fuse.CopyFileRangeIn) (uint32, fuse.Status) {
+func (fs *ObjectFS) CopyFileRange(ctx context.Context, input *fuse.CopyFileRangeIn) (uint32, fuse.Status) {
 	return 0, fuse.ENOSYS
 }
 
 // Ioctl handles filesystem-specific ioctl requests; returning ENOSYS makes the kernel fail the ioctl with ENOTTY.
-func (fs *ObjectFS) Ioctl(cancel <-chan struct{}, input *fuse.IoctlIn, inputBuffer []byte, output *fuse.IoctlOut, outputBuffer []byte) fuse.Status {
+func (fs *ObjectFS) Ioctl(ctx context.Context, input *fuse.IoctlIn, inputBuffer []byte, output *fuse.IoctlOut, outputBuffer []byte) fuse.Status {
 	return fuse.ENOSYS
 }
 
 // ReleaseDir closes an open directory handle (closedir); no-op because OpenDir allocates no per-handle state, so closedir succeeds normally.
-func (fs *ObjectFS) ReleaseDir(input *fuse.ReleaseIn) {}
+func (fs *ObjectFS) ReleaseDir(ctx context.Context, input *fuse.ReleaseIn) {}
 
 // Statx returns extended file attributes such as birth time (statx); returning ENOSYS makes the kernel fall back to GetAttr without asking again.
-func (fs *ObjectFS) Statx(cancel <-chan struct{}, input *fuse.StatxIn, output *fuse.StatxOut) fuse.Status {
+func (fs *ObjectFS) Statx(ctx context.Context, input *fuse.StatxIn, output *fuse.StatxOut) fuse.Status {
 	return fuse.ENOSYS
 }
 

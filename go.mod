@@ -123,3 +123,5 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
 )
+
+replace github.com/hanwen/go-fuse/v2 => github.com/justinsb/go-fuse/v2 v2.0.0-20261106202135-b9923c1cb9f3
