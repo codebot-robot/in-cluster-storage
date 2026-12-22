@@ -345,7 +345,7 @@ func garbageCollectError(volumeID string, err error) error {
 	return status.Errorf(codes.Internal, "garbage collect volume %s: %v", volumeID, err)
 }
 
-func (v *Volume) collectLiveBlobs(ctx context.Context, liveBlobs map[[32]byte]struct{}) error {
+func (v *Volume) withLiveMetadataScanner(ctx context.Context, visit func(blobRowScanner, *record.Registry) error) error {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
 
@@ -364,7 +364,13 @@ func (v *Volume) collectLiveBlobs(ctx context.Context, liveBlobs map[[32]byte]st
 	if index := v.metadataView.Index(); index != nil {
 		registry = index.Registry()
 	}
-	return collectBlobsFromScanner(ctx, v.metadataView, registry, liveBlobs)
+	return visit(v.metadataView, registry)
+}
+
+func (v *Volume) collectLiveBlobs(ctx context.Context, liveBlobs map[[32]byte]struct{}) error {
+	return v.withLiveMetadataScanner(ctx, func(scanner blobRowScanner, registry *record.Registry) error {
+		return collectBlobsFromScanner(ctx, scanner, registry, liveBlobs)
+	})
 }
 
 func (s *Server) listRetainedSnapshots(ctx context.Context, volumeID string, streamID uuid.UUID) (map[string]string, error) {
@@ -431,12 +437,12 @@ func snapshotFormatFromKey(location string) string {
 	return ""
 }
 
-func (s *Server) scanSnapshotBlobs(ctx context.Context, streamID string, snapshotBackend ObjectStorageBackend, location, format string, liveBlobs map[[32]byte]struct{}, volumeKey [aead.KeySize]byte, snapshotDEKs map[string][aead.KeySize]byte) error {
+func (s *Server) withRestoredSnapshot(ctx context.Context, streamID string, snapshotBackend ObjectStorageBackend, location, format string, visit func(blobRowScanner, *record.Registry) error) error {
 	factory, err := sds.GetIndexFactory(format)
 	if err != nil {
 		return fmt.Errorf("resolve index factory for snapshot %q (format %q): %w", location, format, err)
 	}
-	temporaryDirectory, err := os.MkdirTemp("", "objectfs-gc-snapshot-*")
+	temporaryDirectory, err := os.MkdirTemp("", "objectfs-snapshot-*")
 	if err != nil {
 		return fmt.Errorf("create temp directory for snapshot %q: %w", location, err)
 	}
@@ -450,15 +456,20 @@ func (s *Server) scanSnapshotBlobs(ctx context.Context, streamID string, snapsho
 	if err != nil {
 		return fmt.Errorf("restore snapshot %q: %w", location, err)
 	}
-	defer errutil.CloseAndLog(restoredIndex, "restored gc snapshot index")
+	defer errutil.CloseAndLog(restoredIndex, "restored snapshot index")
+	return visit(restoredIndex, restoredIndex.Registry())
+}
 
-	if err := collectBlobsFromScanner(ctx, restoredIndex, restoredIndex.Registry(), liveBlobs); err != nil {
-		return err
-	}
-	if snapshotDEKs != nil {
-		return collectSnapshotDEKs(ctx, restoredIndex, restoredIndex.Registry(), volumeKey, snapshotDEKs)
-	}
-	return nil
+func (s *Server) scanSnapshotBlobs(ctx context.Context, streamID string, snapshotBackend ObjectStorageBackend, location, format string, liveBlobs map[[32]byte]struct{}, volumeKey [aead.KeySize]byte, snapshotDEKs map[string][aead.KeySize]byte) error {
+	return s.withRestoredSnapshot(ctx, streamID, snapshotBackend, location, format, func(scanner blobRowScanner, registry *record.Registry) error {
+		if err := collectBlobsFromScanner(ctx, scanner, registry, liveBlobs); err != nil {
+			return err
+		}
+		if snapshotDEKs != nil {
+			return collectSnapshotDEKs(ctx, scanner, registry, volumeKey, snapshotDEKs)
+		}
+		return nil
+	})
 }
 
 func collectSnapshotDEKs(ctx context.Context, scanner blobRowScanner, registry *record.Registry, volumeKey [aead.KeySize]byte, snapshotDEKs map[string][aead.KeySize]byte) error {
@@ -484,28 +495,13 @@ func collectSnapshotDEKs(ctx context.Context, scanner blobRowScanner, registry *
 	return nil
 }
 
-func collectBlobsFromScanner(ctx context.Context, scanner blobRowScanner, registry *record.Registry, liveBlobs map[[32]byte]struct{}) error {
+func scanBlobRows(ctx context.Context, scanner blobRowScanner, registry *record.Registry, onInode func(*pb.Inode) error, onChunk func(*pb.FileChunk) error) error {
 	typeRegistered := func(typeName string) bool {
 		if registry == nil {
 			return true
 		}
 		_, _, ok := registry.LookupByName(typeName)
 		return ok
-	}
-
-	if typeRegistered(FileChunkTypeName) {
-		for message, err := range scanner.Scan(ctx, FileChunkTypeName, nil) {
-			if err != nil {
-				return fmt.Errorf("scan %s: %w", FileChunkTypeName, err)
-			}
-			chunk, ok := message.(*pb.FileChunk)
-			if !ok {
-				return fmt.Errorf("unexpected %s row type %T", FileChunkTypeName, message)
-			}
-			if err := recordLiveBlobDigest(chunk.GetSha256(), liveBlobs); err != nil {
-				return fmt.Errorf("file chunk inode %d index %d: %w", chunk.GetIno(), chunk.GetIndex(), err)
-			}
-		}
 	}
 
 	if typeRegistered(InodeTypeName) {
@@ -517,12 +513,44 @@ func collectBlobsFromScanner(ctx context.Context, scanner blobRowScanner, regist
 			if !ok {
 				return fmt.Errorf("unexpected %s row type %T", InodeTypeName, message)
 			}
-			if err := recordLiveBlobDigest(inode.GetContentSha256(), liveBlobs); err != nil {
-				return fmt.Errorf("inode %d: %w", inode.GetIno(), err)
+			if err := onInode(inode); err != nil {
+				return err
+			}
+		}
+	}
+
+	if typeRegistered(FileChunkTypeName) {
+		for message, err := range scanner.Scan(ctx, FileChunkTypeName, nil) {
+			if err != nil {
+				return fmt.Errorf("scan %s: %w", FileChunkTypeName, err)
+			}
+			chunk, ok := message.(*pb.FileChunk)
+			if !ok {
+				return fmt.Errorf("unexpected %s row type %T", FileChunkTypeName, message)
+			}
+			if err := onChunk(chunk); err != nil {
+				return err
 			}
 		}
 	}
 	return nil
+}
+
+func collectBlobsFromScanner(ctx context.Context, scanner blobRowScanner, registry *record.Registry, liveBlobs map[[32]byte]struct{}) error {
+	return scanBlobRows(ctx, scanner, registry,
+		func(inode *pb.Inode) error {
+			if err := recordLiveBlobDigest(inode.GetContentSha256(), liveBlobs); err != nil {
+				return fmt.Errorf("inode %d: %w", inode.GetIno(), err)
+			}
+			return nil
+		},
+		func(chunk *pb.FileChunk) error {
+			if err := recordLiveBlobDigest(chunk.GetSha256(), liveBlobs); err != nil {
+				return fmt.Errorf("file chunk inode %d index %d: %w", chunk.GetIno(), chunk.GetIndex(), err)
+			}
+			return nil
+		},
+	)
 }
 
 func recordLiveBlobDigest(raw []byte, liveBlobs map[[32]byte]struct{}) error {
