@@ -339,8 +339,86 @@ func newVolumesCommand(opts *options) *cobra.Command {
 	volumesCmd.AddCommand(newVolumesRepairCommand(opts))
 	volumesCmd.AddCommand(newVolumesDeleteCommand(opts))
 	volumesCmd.AddCommand(newVolumesGCCommand(opts))
+	volumesCmd.AddCommand(newVolumesVerifyCommand(opts))
 
 	return volumesCmd
+}
+
+func newVolumesVerifyCommand(baseOptions *options) *cobra.Command {
+	var includeSnapshots bool
+
+	command := &cobra.Command{
+		Use:   "verify <volume-id>",
+		Short: "Verify volume metadata and object-storage integrity (read-only fsck)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(command *cobra.Command, args []string) error {
+			volumeID := args[0]
+
+			client, connection, err := dialServer(command.Context(), baseOptions)
+			if err != nil {
+				return err
+			}
+			defer errutil.CloseAndLog(connection, "server connection")
+
+			response, err := client.VerifyVolume(command.Context(), &pb.VerifyVolumeRequest{
+				VolumeId:         volumeID,
+				IncludeSnapshots: includeSnapshots,
+			})
+			if err != nil {
+				return fmt.Errorf("failed to verify volume %s: %w", volumeID, err)
+			}
+			if err := writeVerifySummary(command.OutOrStdout(), volumeID, includeSnapshots, response); err != nil {
+				return err
+			}
+			if issueCount := len(response.GetIssues()); issueCount > 0 {
+				return fmt.Errorf("volume %s verification failed: %d issue(s) found", volumeID, issueCount)
+			}
+			return nil
+		},
+	}
+	command.Flags().BoolVar(&includeSnapshots, "snapshots", false, "Also verify chunk references in all named snapshots")
+	return command
+}
+
+func writeVerifySummary(output io.Writer, volumeID string, includeSnapshots bool, response *pb.VerifyVolumeResponse) error {
+	if _, err := fmt.Fprintf(output,
+		"Volume:            %s\nFiles checked:     %d\nChunks checked:    %d\nBytes verified:    %d\n",
+		volumeID, response.GetFilesChecked(), response.GetChunksChecked(), response.GetBytesVerified(),
+	); err != nil {
+		return fmt.Errorf("failed writing to output: %w", err)
+	}
+	if includeSnapshots || response.GetSnapshotsChecked() > 0 {
+		if _, err := fmt.Fprintf(output, "Snapshots checked: %d\n", response.GetSnapshotsChecked()); err != nil {
+			return fmt.Errorf("failed writing to output: %w", err)
+		}
+	}
+	issues := response.GetIssues()
+	if _, err := fmt.Fprintf(output, "Issues found:      %d\n", len(issues)); err != nil {
+		return fmt.Errorf("failed writing to output: %w", err)
+	}
+	for _, issue := range issues {
+		var details []string
+		if issue.GetSnapshot() != "" {
+			details = append(details, fmt.Sprintf("snapshot=%s", issue.GetSnapshot()))
+		}
+		if issue.GetInode() != 0 {
+			details = append(details, fmt.Sprintf("inode=%d", issue.GetInode()), fmt.Sprintf("offset=%d", issue.GetOffset()))
+		}
+		if len(issue.GetSha256()) > 0 {
+			details = append(details, fmt.Sprintf("sha256=%s", hex.EncodeToString(issue.GetSha256())))
+		}
+		if issue.GetPackKey() != "" {
+			details = append(details, fmt.Sprintf("pack=%s", issue.GetPackKey()))
+		}
+		prefix := strings.Join(details, " ")
+		if prefix != "" {
+			prefix += ": "
+		}
+		if _, err := fmt.Fprintf(output, "  %s%s\n", prefix, issue.GetReason()); err != nil {
+			return fmt.Errorf("failed writing to output: %w", err)
+		}
+	}
+	return nil
 }
 
 func newVolumesGCCommand(baseOptions *options) *cobra.Command {

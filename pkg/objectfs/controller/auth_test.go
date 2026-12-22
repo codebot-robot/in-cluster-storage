@@ -381,6 +381,7 @@ func TestAuthMethodClassificationDriftGuard(t *testing.T) {
 		pb.ObjectFSController_DeleteVolume_FullMethodName:         RoleAdmin,
 		pb.ObjectFSController_CompactPacks_FullMethodName:         RoleAdmin,
 		pb.ObjectFSController_GarbageCollectVolume_FullMethodName: RoleAdmin,
+		pb.ObjectFSController_VerifyVolume_FullMethodName:         RoleAdmin,
 
 		// Volume meta resolution and lease operations (node-allowed)
 		pb.ObjectFSMeta_ResolveVolume_FullMethodName: RoleNode,

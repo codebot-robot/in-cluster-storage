@@ -54,6 +54,9 @@ type fakeObjectFSControllerServer struct {
 	lastGCRequest             *pb.GarbageCollectVolumeRequest
 	gcResponse                *pb.GarbageCollectVolumeResponse
 	gcError                   error
+	lastVerifyRequest         *pb.VerifyVolumeRequest
+	verifyResponse            *pb.VerifyVolumeResponse
+	verifyError               error
 }
 
 func (s *fakeObjectFSControllerServer) DeleteVolume(ctx context.Context, request *pb.DeleteVolumeRequest) (*pb.DeleteVolumeResponse, error) {
@@ -1241,5 +1244,100 @@ func TestVolumesGCCommand(t *testing.T) {
 	}
 	if _, err := executeCommand("--server", serverAddress, "volumes", "gc", volumeID, "--grace-period=500ms"); err == nil {
 		t.Fatalf("expected error for sub-second --grace-period")
+	}
+}
+
+func (s *fakeObjectFSControllerServer) VerifyVolume(ctx context.Context, request *pb.VerifyVolumeRequest) (*pb.VerifyVolumeResponse, error) {
+	s.mu.Lock()
+	s.lastVerifyRequest = request
+	verifyError := s.verifyError
+	verifyResponse := s.verifyResponse
+	s.mu.Unlock()
+	if verifyError != nil {
+		return nil, verifyError
+	}
+	if verifyResponse != nil {
+		return verifyResponse, nil
+	}
+	return s.Server.VerifyVolume(ctx, request)
+}
+
+func (s *fakeObjectFSControllerServer) setVerifyResponse(response *pb.VerifyVolumeResponse) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.verifyResponse = response
+}
+
+func (s *fakeObjectFSControllerServer) getLastVerifyRequest() *pb.VerifyVolumeRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastVerifyRequest
+}
+
+func TestVolumesVerifyCommand(t *testing.T) {
+	server, serverAddress, cleanup := startTestServer(t)
+	defer cleanup()
+
+	const volumeID = "cli-verify-vol"
+	payload := bytes.Repeat([]byte("V"), 70*1024)
+	if _, err := server.CreateFile(t.Context(), &pb.CreateFileRequest{
+		VolumeId:       volumeID,
+		ParentInode:    1,
+		Name:           "data.bin",
+		Mode:           0644,
+		InitialContent: payload,
+	}); err != nil {
+		t.Fatalf("CreateFile: %v", err)
+	}
+	if _, err := server.CreateSnapshot(t.Context(), &pb.CreateSnapshotRequest{
+		VolumeId: volumeID,
+		Name:     "snap-a",
+	}); err != nil {
+		t.Fatalf("CreateSnapshot: %v", err)
+	}
+
+	// Real end-to-end verification succeeds with 0 issues.
+	cleanOutput, err := executeCommand("--server", serverAddress, "volumes", "verify", volumeID, "--snapshots")
+	if err != nil {
+		t.Fatalf("volumes verify failed on clean volume: %v (output=%s)", err, cleanOutput)
+	}
+	verifyRequest := server.getLastVerifyRequest()
+	if verifyRequest == nil || verifyRequest.GetVolumeId() != volumeID || !verifyRequest.GetIncludeSnapshots() {
+		t.Fatalf("unexpected verify request: %+v", verifyRequest)
+	}
+	if !strings.Contains(cleanOutput, "Volume:            "+volumeID) ||
+		!strings.Contains(cleanOutput, "Snapshots checked: 1") ||
+		!strings.Contains(cleanOutput, "Issues found:      0") {
+		t.Fatalf("unexpected clean verify output:\n%s", cleanOutput)
+	}
+
+	// Discrepancies produce detailed context and return a non-nil error (non-zero exit).
+	missingDigest := sha256.Sum256([]byte("missing-chunk"))
+	server.setVerifyResponse(&pb.VerifyVolumeResponse{
+		FilesChecked:     2,
+		ChunksChecked:    3,
+		BytesVerified:    65536,
+		SnapshotsChecked: 1,
+		Issues: []*pb.VerifyIssue{
+			{
+				Snapshot: "snap-a",
+				Inode:    42,
+				Offset:   65536,
+				Sha256:   missingDigest[:],
+				PackKey:  "packs/cli-verify-vol/1-1-corrupt.pack",
+				Reason:   "checksum mismatch",
+			},
+		},
+	})
+	failedOutput, err := executeCommand("--server", serverAddress, "volumes", "verify", volumeID, "--snapshots")
+	if err == nil {
+		t.Fatalf("expected non-zero error when verification reports issues; output:\n%s", failedOutput)
+	}
+	if !strings.Contains(failedOutput, "Issues found:      1") ||
+		!strings.Contains(failedOutput, "snapshot=snap-a") ||
+		!strings.Contains(failedOutput, "inode=42 offset=65536") ||
+		!strings.Contains(failedOutput, "pack=packs/cli-verify-vol/1-1-corrupt.pack") ||
+		!strings.Contains(failedOutput, "checksum mismatch") {
+		t.Fatalf("unexpected failure verify output:\n%s", failedOutput)
 	}
 }
