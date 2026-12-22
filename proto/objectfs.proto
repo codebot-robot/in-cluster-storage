@@ -620,6 +620,8 @@ message VolumeInfo {
   // RPC-only: populated from live controller state; never persisted to volumeinfo.json or the meta stream.
   Degraded degraded = 3;
   ConsistencyMode consistency_mode = 4;
+  // Snapshot retention: N > 0 keeps N newest, 0 keeps none (preserving newest
+  // recovery snapshot), -1 keeps all, unset uses controller default; < -1 invalid.
   optional int32 retention = 6;
   MetadataDurability metadata_durability = 7;
   WalDurability wal_durability = 8;

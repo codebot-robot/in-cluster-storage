@@ -69,6 +69,8 @@ message CreateVolumeRequest {
   MetadataDurability metadata_durability = 4;
   WalDurability wal_durability = 5;
   ConsistencyMode consistency_mode = 6;
+  // Snapshot retention: N > 0 keeps N newest, 0 keeps none (preserving newest
+  // recovery snapshot), -1 keeps all, unset uses controller default; < -1 invalid.
   optional int32 retention = 7;
 }
 
