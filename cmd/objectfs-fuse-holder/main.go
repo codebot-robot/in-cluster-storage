@@ -30,7 +30,10 @@ import (
 	"k8s.io/klog/v2"
 )
 
-var socketPath = flag.String("socket-path", "/run/objectfs/fuse-holder.sock", "Path to Unix domain socket")
+var (
+	socketPath    = flag.String("socket-path", "/run/objectfs/fuse-holder.sock", "Path to Unix domain socket")
+	socketGroupID = flag.Int("socket-gid", -1, "Optional group ID for the Unix socket; when >= 0 sets group ownership and mode 0660")
+)
 
 func main() {
 	klog.InitFlags(nil)
@@ -42,7 +45,7 @@ func main() {
 		klog.Fatal("--socket-path is required")
 	}
 
-	listener, err := fuseholder.Listen(*socketPath)
+	listener, err := fuseholder.Listen(*socketPath, *socketGroupID)
 	if err != nil {
 		klog.Fatalf("failed to listen on socket %s: %v", *socketPath, err)
 	}

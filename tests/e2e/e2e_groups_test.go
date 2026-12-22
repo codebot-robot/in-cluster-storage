@@ -20,6 +20,7 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -837,6 +838,64 @@ spec:
 `
 	if _, err := injectNodeDaemonGRPCLogging(missingContainerManifest); err == nil {
 		t.Fatal("injectNodeDaemonGRPCLogging succeeded on DaemonSet without objectfs-node-daemon container; want error")
+	}
+
+	if _, err := exec.LookPath("kubectl"); err == nil {
+		t.Run("fuse_only_overlay", func(t *testing.T) {
+			overlayPath := filepath.Join("..", "..", "k8s-overlays", "fuse-only")
+			rendered, err := renderKustomizeOverlay(overlayPath)
+			if err != nil {
+				t.Fatalf("renderKustomizeOverlay(%s): %v", overlayPath, err)
+			}
+			adapted := strings.ReplaceAll(rendered, "namespace: kube-objectfs-system", "namespace: default")
+			adapted = prependEnvBefore(adapted, "OBJECT_STORAGE_BACKEND", [][2]string{
+				{"AWS_ACCESS_KEY_ID", "fakes3"},
+				{"AWS_SECRET_ACCESS_KEY", "fakes3"},
+				{"AWS_REGION", "us-east-1"},
+			})
+			withOTel, _ := injectOTelEnvironment(adapted, string(walBytes), otelEndpoint)
+			gotOverlay, err := injectNodeDaemonGRPCLogging(withOTel)
+			if err != nil {
+				t.Fatalf("injectNodeDaemonGRPCLogging on fuse-only overlay failed: %v", err)
+			}
+
+			var overlayOTelCount, overlayGRPCCount int
+			for _, rawDocument := range splitYAMLDocuments(gotOverlay) {
+				var document map[string]any
+				if err := yaml.Unmarshal([]byte(rawDocument), &document); err != nil {
+					t.Fatalf("unmarshaling fuse-only overlay document: %v", err)
+				}
+				containers, err := podTemplateContainers(document)
+				if err != nil {
+					continue
+				}
+				for _, item := range containers {
+					container, ok := item.(map[string]any)
+					if !ok {
+						continue
+					}
+					envList, _ := container["env"].([]any)
+					for _, envItem := range envList {
+						envVar, ok := envItem.(map[string]any)
+						if !ok {
+							continue
+						}
+						switch envVar["name"] {
+						case "OTEL_EXPORTER_OTLP_ENDPOINT":
+							overlayOTelCount++
+						case "GRPC_GO_LOG_SEVERITY_LEVEL":
+							overlayGRPCCount++
+						}
+					}
+				}
+			}
+			if overlayOTelCount != 2 {
+				t.Fatalf("fuse-only overlay OTEL_EXPORTER_OTLP_ENDPOINT count = %d; want 2", overlayOTelCount)
+			}
+			if overlayGRPCCount != 1 {
+				t.Fatalf("fuse-only overlay GRPC_GO_LOG_SEVERITY_LEVEL count = %d; want 1", overlayGRPCCount)
+			}
+		})
 	}
 }
 

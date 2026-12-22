@@ -17,6 +17,7 @@ limitations under the License.
 package e2e
 
 import (
+	"bytes"
 	"fmt"
 	"math/rand"
 	"os"
@@ -85,6 +86,17 @@ func TestMain(m *testing.M) {
 	}
 
 	os.Exit(code)
+}
+
+func renderKustomizeOverlay(overlayPath string) (string, error) {
+	command := exec.Command("kubectl", "kustomize", overlayPath)
+	var stdout, stderr bytes.Buffer
+	command.Stdout = &stdout
+	command.Stderr = &stderr
+	if err := command.Run(); err != nil {
+		return "", fmt.Errorf("failed to render overlay %s: %w\n%s", overlayPath, err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.String(), nil
 }
 
 func splitYAMLDocuments(manifest string) []string {
@@ -263,30 +275,24 @@ spec:
 
 		s3BackendURL := "s3://objectfs-bucket?endpoint=http://fakes3:9000&region=us-east-1&s3ForcePathStyle=true"
 
-		// Read and adapt ObjectFS manifest with S3 backend
-		objectfsManifestPath := filepath.Join(gitRoot, "k8s/objectfs.yaml")
-		b, err := os.ReadFile(objectfsManifestPath)
+		// Render and adapt the unprivileged FUSE-only ObjectFS overlay with S3 backend
+		overlayPath := filepath.Join(gitRoot, "k8s-overlays/fuse-only")
+		objectfsManifest, err := renderKustomizeOverlay(overlayPath)
 		if err != nil {
-			sharedSingleNodeErr = fmt.Errorf("failed to read objectfs manifest: %w", err)
+			sharedSingleNodeErr = err
 			return
 		}
-		objectfsManifest := string(b)
 		objectfsManifest = strings.ReplaceAll(objectfsManifest, "namespace: kube-objectfs-system", "namespace: default")
 		objectfsManifest = strings.ReplaceAll(objectfsManifest, `backend: ""`, fmt.Sprintf("backend: %q", s3BackendURL))
-
-		awsEnvController := `env:
-            - name: AWS_ACCESS_KEY_ID
-              value: "fakes3"
-            - name: AWS_SECRET_ACCESS_KEY
-              value: "fakes3"
-            - name: AWS_REGION
-              value: "us-east-1"
-            - name: OBJECT_STORAGE_BACKEND`
-		objectfsManifest = strings.ReplaceAll(objectfsManifest, "env:\n            - name: OBJECT_STORAGE_BACKEND", awsEnvController)
+		objectfsManifest = prependEnvBefore(objectfsManifest, "OBJECT_STORAGE_BACKEND", [][2]string{
+			{"AWS_ACCESS_KEY_ID", "fakes3"},
+			{"AWS_SECRET_ACCESS_KEY", "fakes3"},
+			{"AWS_REGION", "us-east-1"},
+		})
 
 		// Read and adapt WAL buffer manifest
 		walManifestPath := filepath.Join(gitRoot, "k8s/wal.yaml")
-		b, err = os.ReadFile(walManifestPath)
+		b, err := os.ReadFile(walManifestPath)
 		if err != nil {
 			sharedSingleNodeErr = fmt.Errorf("failed to read wal manifest: %w", err)
 			return
@@ -401,10 +407,56 @@ spec:
 	return h, ns
 }
 
+func assertUnprivilegedFUSEOnlyNodeDaemon(t *testing.T, h *Harness) {
+	t.Helper()
+
+	pods := h.getPodNames("app=objectfs-node-daemon", "default")
+	if len(pods) == 0 {
+		t.Fatalf("expected at least one objectfs-node-daemon pod")
+	}
+	podName := pods[0]
+
+	specOutput, err := exec.Command("kubectl", "get", "pod", podName, "-n", "default", "-o", "jsonpath={.spec.hostPID}|{.spec.volumes[*].name}|{.spec.containers[?(@.name==\"objectfs-node-daemon\")].securityContext}|{.spec.containers[?(@.name==\"objectfs-node-daemon\")].volumeMounts[*].mountPath}|{.spec.containers[?(@.name==\"objectfs-node-daemon\")].volumeMounts[*].mountPropagation}").CombinedOutput()
+	if err != nil {
+		t.Fatalf("failed to inspect pod %s spec: %v (%s)", podName, err, strings.TrimSpace(string(specOutput)))
+	}
+	parts := strings.Split(string(specOutput), "|")
+	if len(parts) != 5 {
+		t.Fatalf("unexpected pod spec inspection output: %q", string(specOutput))
+	}
+	hostPID, volumes, securityContext, mountPaths, propagations := parts[0], parts[1], parts[2], parts[3], parts[4]
+	if hostPID == "true" {
+		t.Fatalf("objectfs-node-daemon pod %s must not enable hostPID", podName)
+	}
+	if strings.Contains(volumes, "kubelet-dir") || strings.Contains(mountPaths, "/var/lib/kubelet") || strings.Contains(propagations, "Bidirectional") {
+		t.Fatalf("objectfs-node-daemon pod %s must not mount /var/lib/kubelet (volumes=%q mountPaths=%q propagations=%q)", podName, volumes, mountPaths, propagations)
+	}
+	for _, want := range []string{`"privileged":false`, `"allowPrivilegeEscalation":false`, `"runAsNonRoot":true`, `"readOnlyRootFilesystem":true`, `"drop":["ALL"]`} {
+		if !strings.Contains(securityContext, want) {
+			t.Fatalf("objectfs-node-daemon securityContext %s missing %s", securityContext, want)
+		}
+	}
+	if strings.Contains(securityContext, `"add"`) {
+		t.Fatalf("objectfs-node-daemon securityContext must not add capabilities: %s", securityContext)
+	}
+
+	statusOutput, err := exec.Command("kubectl", "exec", podName, "-n", "default", "-c", "objectfs-node-daemon", "--", "cat", "/proc/1/status").CombinedOutput()
+	if err != nil {
+		t.Fatalf("failed to read /proc/1/status from %s: %v (%s)", podName, err, strings.TrimSpace(string(statusOutput)))
+	}
+	statusText := string(statusOutput)
+	for _, want := range []string{"Uid:\t65532\t65532\t65532\t65532", "CapEff:\t0000000000000000", "CapPrm:\t0000000000000000"} {
+		if !strings.Contains(statusText, want) {
+			t.Fatalf("objectfs-node-daemon /proc/1/status missing %q:\n%s", want, statusText)
+		}
+	}
+}
+
 func TestObjectFSE2E(t *testing.T) {
 	requireE2EGroup(t, "core")
 
 	h, ns := setupSharedObjectFSCluster(t)
+	assertUnprivilegedFUSEOnlyNodeDaemon(t, h)
 	volumeID := fmt.Sprintf("objectfs-test-vol-%s", ns)
 
 	// Step 1: Run Pod 1 that writes a file

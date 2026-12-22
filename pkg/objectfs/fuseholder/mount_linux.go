@@ -20,12 +20,16 @@ package fuseholder
 
 import (
 	"fmt"
+	"os"
 	"strings"
 
 	"golang.org/x/sys/unix"
 )
 
 func mountFUSE(request MountRequest) (int, error) {
+	if err := os.MkdirAll(request.Target, 0755); err != nil {
+		return -1, fmt.Errorf("create target %s: %w", request.Target, err)
+	}
 	var stat unix.Stat_t
 	if err := unix.Stat(request.Target, &stat); err != nil {
 		return -1, fmt.Errorf("stat target: %w", err)

@@ -41,9 +41,11 @@ type heldMount struct {
 // Listen creates a Unix domain socket listener that publishes atomically to socketPath.
 // It listens on a temporary path in the same directory and renames it over socketPath,
 // disabling unlink-on-close so shutting down the listener does not remove a successor's socket.
+// When socketGroupID >= 0, the socket's group is set to socketGroupID with mode 0660 before
+// publishing so an unprivileged daemon in that group can connect.
 // A temporary socket left behind by a process crash between listen and rename is never
 // swept; this is harmless because each listener uses a unique filename.
-func Listen(socketPath string) (net.Listener, error) {
+func Listen(socketPath string, socketGroupID int) (net.Listener, error) {
 	directory := filepath.Dir(socketPath)
 	if err := os.MkdirAll(directory, 0755); err != nil {
 		return nil, fmt.Errorf("create socket directory: %w", err)
@@ -60,25 +62,35 @@ func Listen(socketPath string) (net.Listener, error) {
 		return nil, fmt.Errorf("listen on temporary socket %s: %w", temporaryPath, err)
 	}
 
-	unixListener, ok := listener.(*net.UnixListener)
-	if !ok {
-		if closeErr := listener.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+	cleanupTemporary := func(closer net.Listener) {
+		if closeErr := closer.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
 			klog.Warningf("failed to close listener: %v", closeErr)
 		}
 		if removeErr := os.Remove(temporaryPath); removeErr != nil && !os.IsNotExist(removeErr) {
 			klog.Warningf("failed to remove temporary socket %s: %v", temporaryPath, removeErr)
 		}
+	}
+
+	unixListener, ok := listener.(*net.UnixListener)
+	if !ok {
+		cleanupTemporary(listener)
 		return nil, errors.New("listener is not a Unix listener")
 	}
 	unixListener.SetUnlinkOnClose(false)
 
+	if socketGroupID >= 0 {
+		if err := os.Chown(temporaryPath, -1, socketGroupID); err != nil {
+			cleanupTemporary(unixListener)
+			return nil, fmt.Errorf("chown socket %s to group %d: %w", temporaryPath, socketGroupID, err)
+		}
+		if err := os.Chmod(temporaryPath, 0660); err != nil {
+			cleanupTemporary(unixListener)
+			return nil, fmt.Errorf("chmod socket %s: %w", temporaryPath, err)
+		}
+	}
+
 	if err := os.Rename(temporaryPath, socketPath); err != nil {
-		if closeErr := unixListener.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
-			klog.Warningf("failed to close listener after rename failure: %v", closeErr)
-		}
-		if removeErr := os.Remove(temporaryPath); removeErr != nil && !os.IsNotExist(removeErr) {
-			klog.Warningf("failed to remove temporary socket %s: %v", temporaryPath, removeErr)
-		}
+		cleanupTemporary(unixListener)
 		return nil, fmt.Errorf("rename socket from %s to %s: %w", temporaryPath, socketPath, err)
 	}
 

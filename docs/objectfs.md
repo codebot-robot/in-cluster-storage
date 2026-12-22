@@ -415,6 +415,19 @@ ObjectFS enforces network isolation, transport encryption, and role-based mutual
      objectfsctl --server objectfs-controller:50051 checkpoint <volume_id>
      ```
 
+6. **Node Privilege Separation & Unprivileged FUSE-Only Profile (`k8s-overlays/fuse-only`):**
+   - `objectfs-fuse-holder` isolates `/dev/fuse` opens, `mount(2)`/`umount(2)`, target directory creation under `/var/lib/kubelet`, and `Bidirectional` mount propagation into a small stdlib-only `DaemonSet` with no network listeners, passing `/dev/fuse` file descriptors to `objectfs-node-daemon` over a Unix socket (`SCM_RIGHTS`).
+   - The default manifest (`k8s/objectfs.yaml`) still grants `objectfs-node-daemon` `privileged: true`, `CAP_SYS_ADMIN`, `hostPID: true`, and `/var/lib/kubelet` (`Bidirectional`) solely to mount and manage `exclusive-local` OverlayFS volumes.
+   - For deployments that only use FUSE volumes, apply the Kustomize overlay at `k8s-overlays/fuse-only` (`kubectl apply -k k8s-overlays/fuse-only`), which removes `objectfs-exclusive-local` and enforces the privilege boundary:
+
+     | Component / Profile | `privileged` / Capabilities | User / RootFS | `hostPID` | Host Mounts |
+     | :--- | :--- | :--- | :--- | :--- |
+     | `objectfs-fuse-holder` | `privileged: true` | UID 0 | `false` | `/var/run/objectfs`, `/var/lib/kubelet` (`Bidirectional`) |
+     | `objectfs-node-daemon` (`k8s/objectfs.yaml`, full) | `privileged: true`, `SYS_ADMIN` | UID 0 | `true` | CSI socket, holder socket, cache dir, `/var/lib/kubelet` (`Bidirectional`), SPIFFE client cert |
+     | `objectfs-node-daemon` (`k8s-overlays/fuse-only`) | `privileged: false`, `drop: ["ALL"]`, `RuntimeDefault` seccomp | `runAsNonRoot: true` (`65532:65532`), `readOnlyRootFilesystem: true` | `false` | CSI socket, holder socket, cache dir, SPIFFE client cert only |
+
+   - In the `k8s-overlays/fuse-only` profile, `objectfs-fuse-holder` runs with `--socket-gid=65532` (atomically publishing `/run/objectfs/fuse-holder.sock` as group `65532`, mode `0660`), a short-lived unprivileged `prepare-dirs` init container (dropping all capabilities except `CHOWN`) ensures `/csi` and `/var/cache/objectfs` are owned by `65532:65532`, and `objectfs-node-daemon` runs with `--fuse-only` so accidental `exclusive-local` requests fail fast with `FailedPrecondition`.
+
 ### 4. Trying It Locally
 
 `dev/tasks/fuse-start` runs the whole stack on one machine with no cloud credentials: it starts `objectfs-controller` against a `file://` object store in a temp directory and mounts a volume there with `objectfsctl mount`. On Linux it runs natively; on macOS it cross-compiles Linux binaries and runs them in a Docker container with `/dev/fuse`, opening a shell inside the container where the mount is visible. See the header of the script for the environment variables it accepts (volume ID, data directory, extra `objectfsctl mount` flags such as `--debug`).
