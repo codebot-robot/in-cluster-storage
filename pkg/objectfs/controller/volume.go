@@ -154,6 +154,9 @@ type volumeSettings struct {
 
 	// blobDurability controls where blobs must be stored before metadata rows reference them.
 	blobDurability pb.BlobDurability
+
+	// snapshotPolicy controls automatic snapshot scheduling and tiered retention.
+	snapshotPolicy *pb.SnapshotPolicy
 }
 
 // volumeLimits groups construction-time timeouts and byte bounds.
@@ -189,6 +192,9 @@ func resolveEffectiveSettings(configured, defaults volumeSettings) volumeSetting
 	}
 	if effective.blobDurability == pb.BlobDurability_BLOB_DURABILITY_UNSPECIFIED {
 		effective.blobDurability = defaults.blobDurability
+	}
+	if effective.snapshotPolicy == nil {
+		effective.snapshotPolicy = defaults.snapshotPolicy
 	}
 	return effective
 }
@@ -447,6 +453,15 @@ func WithBlobDurability(durability pb.BlobDurability) VolumeOption {
 	}
 }
 
+// WithSnapshotPolicy sets the default snapshot retention policy for the volume.
+func WithSnapshotPolicy(policy *pb.SnapshotPolicy) VolumeOption {
+	return func(v *Volume) {
+		if policy != nil {
+			v.defaults.snapshotPolicy = proto.CloneOf(policy)
+		}
+	}
+}
+
 func withConfiguredVolumeInfo(info *pb.VolumeInfo) VolumeOption {
 	return func(v *Volume) {
 		v.configured = volumeSettings{
@@ -454,6 +469,7 @@ func withConfiguredVolumeInfo(info *pb.VolumeInfo) VolumeOption {
 			metadataDurability: info.GetMetadataDurability(),
 			walDurability:      info.GetWalDurability(),
 			blobDurability:     info.GetBlobDurability(),
+			snapshotPolicy:     proto.CloneOf(info.GetSnapshotPolicy()),
 		}
 	}
 }
@@ -6449,18 +6465,21 @@ func (v *Volume) flushToBackendLocked(ctx context.Context) (uint64, error) {
 			return 0, fmt.Errorf("failed to publish index snapshot: %w", err)
 		}
 		if v.metadataStream != nil && snapKey != "" {
-			ptr := &sdsv1.SnapshotPointer{
+			pointer := &sdsv1.SnapshotPointer{
 				Position:  actualPos,
 				Format:    v.indexFactory.Format(),
 				Location:  snapKey,
 				Name:      path.Base(snapKey),
-				CreatedAt: timestamppb.Now(),
+				CreatedAt: timestamppb.New(v.now().UTC()),
 			}
-			if _, err := v.metadataStream.AppendSnapshotPointer(ctx, ptr); err != nil {
+			if _, err := v.metadataStream.AppendSnapshotPointer(ctx, pointer); err != nil {
 				return 0, fmt.Errorf("failed to append snapshot pointer: %w", err)
 			}
-			v.snapshotPointers = append(v.snapshotPointers, ptr)
+			v.snapshotPointers = append(v.snapshotPointers, pointer)
 			snapshotPosition = actualPos
+			if err := v.pruneSnapshotsLocked(ctx); err != nil {
+				return snapshotPosition, err
+			}
 		}
 	}
 
@@ -7520,18 +7539,18 @@ func (v *Volume) writeSnapshotPointer(ctx context.Context, name string) (string,
 		snapshotName = path.Base(snapKey)
 	}
 
-	ptr := &sdsv1.SnapshotPointer{
+	pointer := &sdsv1.SnapshotPointer{
 		Position:  actualPos,
 		Format:    v.indexFactory.Format(),
 		Location:  snapKey,
 		Name:      snapshotName,
-		CreatedAt: timestamppb.Now(),
+		CreatedAt: timestamppb.New(v.now().UTC()),
 	}
 
 	var sequence uint64
 	var snapshotPosition uint64
 	if v.metadataStream != nil && snapKey != "" {
-		appendedSequence, err := v.metadataStream.AppendSnapshotPointer(ctx, ptr)
+		appendedSequence, err := v.metadataStream.AppendSnapshotPointer(ctx, pointer)
 		if err != nil {
 			return "", 0, 0, fmt.Errorf("failed to append snapshot pointer: %w", err)
 		}
@@ -7539,11 +7558,16 @@ func (v *Volume) writeSnapshotPointer(ctx context.Context, name string) (string,
 		snapshotPosition = actualPos
 	}
 	if name != "" && snapKey != "" {
-		if err := v.putSnapshotCatalogEntryLocked(ctx, ptr); err != nil {
+		if err := v.putSnapshotCatalogEntryLocked(ctx, pointer); err != nil {
 			return "", 0, 0, err
 		}
 	}
-	v.snapshotPointers = append(v.snapshotPointers, ptr)
+	v.snapshotPointers = append(v.snapshotPointers, pointer)
+	if name == "" && snapKey != "" {
+		if err := v.pruneSnapshotsLocked(ctx); err != nil {
+			return "", 0, 0, err
+		}
+	}
 
 	return snapshotName, snapshotPosition, sequence, nil
 }
@@ -7674,13 +7698,16 @@ func (v *Volume) listSnapshotsWithMissingLocked(ctx context.Context) ([]*sdsv1.S
 			if parseErr != nil {
 				return nil, nil, nil, fmt.Errorf("failed to parse snapshot key %q: %w", key, parseErr)
 			}
-			ptr := &sdsv1.SnapshotPointer{
+			pointer := &sdsv1.SnapshotPointer{
 				Position: pos,
 				Format:   format,
 				Location: key,
 				Name:     path.Base(key),
 			}
-			pointersByLoc[key] = ptr
+			if !entry.LastModified.IsZero() {
+				pointer.CreatedAt = timestamppb.New(entry.LastModified.UTC())
+			}
+			pointersByLoc[key] = pointer
 		}
 	}
 
@@ -7809,6 +7836,10 @@ func (v *Volume) DeleteSnapshot(ctx context.Context, name string) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
+	return v.deleteSnapshotLocked(ctx, name)
+}
+
+func (v *Volume) deleteSnapshotLocked(ctx context.Context, name string) error {
 	pointers, missing, catalog, err := v.listSnapshotsWithMissingLocked(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to list snapshots: %w", err)
@@ -7877,6 +7908,44 @@ func (v *Volume) DeleteSnapshot(ctx context.Context, name string) error {
 	}
 	v.snapshotPointers = remainingPointers
 
+	return nil
+}
+
+// pruneSnapshotsLocked deletes unnamed snapshots excluded by the volume's effective
+// SnapshotPolicy. Named catalogue snapshots, the newest snapshot, and any snapshot
+// pinned by live recovery are preserved; backend delete errors are propagated without
+// dropping in-memory pointers. Requires v.snapshotMu and v.mu held.
+func (v *Volume) pruneSnapshotsLocked(ctx context.Context) error {
+	policy := v.effective.snapshotPolicy
+	if policy == nil || (policy.GetKeepLast() == 0 && len(policy.GetTiers()) == 0) {
+		return nil
+	}
+	pointers, _, catalog, err := v.listSnapshotsWithMissingLocked(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to list snapshots for pruning: %w", err)
+	}
+	catalogLocations := make(map[string]bool, len(catalog))
+	for _, entry := range catalog {
+		if entry.GetLocation() != "" {
+			catalogLocations[entry.GetLocation()] = true
+		}
+	}
+	candidates := selectSnapshotsToPrune(pointers, policy)
+	for _, candidate := range candidates {
+		if catalogLocations[candidate.GetLocation()] {
+			continue
+		}
+		target := candidate.GetLocation()
+		if target == "" {
+			target = candidate.GetName()
+		}
+		if err := v.deleteSnapshotLocked(ctx, target); err != nil {
+			if errors.Is(err, ErrNewestSnapshot) || errors.Is(err, ErrSnapshotInUse) {
+				continue
+			}
+			return err
+		}
+	}
 	return nil
 }
 

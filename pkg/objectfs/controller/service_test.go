@@ -2345,7 +2345,7 @@ func TestListVolumesPaginationAndNoBackendScan(t *testing.T) {
 	if _, err := server.MetaServer().CreateVolume(ctx, &pb.CreateVolumeRequest{
 		VolumeId:        "vol",
 		ConsistencyMode: pb.ConsistencyMode_CLOSE_TO_OPEN,
-		Retention:       proto.Int32(14),
+		SnapshotPolicy:  &pb.SnapshotPolicy{KeepLast: 14},
 	}); err != nil {
 		t.Fatalf("CreateVolume(vol) failed: %v", err)
 	}
@@ -2360,7 +2360,7 @@ func TestListVolumesPaginationAndNoBackendScan(t *testing.T) {
 			len(fullResponse.GetVolumes()), fullResponse.GetEndOfData(), len(wantVolumes))
 	}
 	lastVolume := fullResponse.GetVolumes()[len(fullResponse.GetVolumes())-1]
-	if lastVolume.GetVolumeId() != "vol" || lastVolume.GetConsistencyMode() != pb.ConsistencyMode_CLOSE_TO_OPEN || lastVolume.GetRetention() != 14 {
+	if lastVolume.GetVolumeId() != "vol" || lastVolume.GetConsistencyMode() != pb.ConsistencyMode_CLOSE_TO_OPEN || lastVolume.GetSnapshotPolicy().GetKeepLast() != 14 {
 		t.Fatalf("unexpected last volume entry: %+v", lastVolume)
 	}
 
@@ -8115,11 +8115,11 @@ func TestDeleteVolume_RPCAndCSI(t *testing.T) {
 	}
 
 	// 1. Delete via RPC: records deleted_at in meta stream, preserves existing objects, idempotent, unloads volume.
-	// Seed vol-delete-csi with a known Retention field to verify pre-existing settings survive delete.
+	// Seed vol-delete-csi with a known SnapshotPolicy field to verify pre-existing settings survive delete.
 	server1 := newServer(t)
 	if _, err := server1.MetaServer().CreateVolume(ctx, &pb.CreateVolumeRequest{
-		VolumeId:  "vol-delete-csi",
-		Retention: proto.Int32(7),
+		VolumeId:       "vol-delete-csi",
+		SnapshotPolicy: &pb.SnapshotPolicy{KeepLast: 7},
 	}); err != nil {
 		t.Fatalf("MetaServer.CreateVolume(vol-delete-csi) failed: %v", err)
 	}
@@ -8183,8 +8183,8 @@ func TestDeleteVolume_RPCAndCSI(t *testing.T) {
 		t.Fatalf("expected 0 streams opened on server2, got %d", streamsOpened.Load())
 	}
 	deletedCSI := assertMetaDeleted(t, server2, "vol-delete-csi")
-	if deletedCSI.GetRetention() != 7 {
-		t.Fatalf("expected retention=7 to survive DeleteVolume, got %+v", deletedCSI)
+	if deletedCSI.GetSnapshotPolicy().GetKeepLast() != 7 {
+		t.Fatalf("expected snapshot_policy.keep_last=7 to survive DeleteVolume, got %+v", deletedCSI)
 	}
 	assertMetaDeleted(t, server2, "vol-unflushed")
 	if err := server2.Close(); err != nil {
@@ -8212,8 +8212,8 @@ func TestUpdateVolumeInfoOmitsDegraded(t *testing.T) {
 	server := NewTestServer(t, NewMemoryBackend())
 
 	if _, err := server.MetaServer().CreateVolume(ctx, &pb.CreateVolumeRequest{
-		VolumeId:  "vol-degraded",
-		Retention: proto.Int32(7),
+		VolumeId:       "vol-degraded",
+		SnapshotPolicy: &pb.SnapshotPolicy{KeepLast: 7},
 	}); err != nil {
 		t.Fatalf("MetaServer.CreateVolume failed: %v", err)
 	}
@@ -8227,8 +8227,8 @@ func TestUpdateVolumeInfoOmitsDegraded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MetaServer.GetVolume failed: %v", err)
 	}
-	if got.GetVolume().GetDegraded() != nil || got.GetVolume().GetRetention() != 7 {
-		t.Fatalf("expected degraded omitted and retention=7 preserved, got %+v", got.GetVolume())
+	if got.GetVolume().GetDegraded() != nil || got.GetVolume().GetSnapshotPolicy().GetKeepLast() != 7 {
+		t.Fatalf("expected degraded omitted and snapshot_policy.keep_last=7 preserved, got %+v", got.GetVolume())
 	}
 }
 

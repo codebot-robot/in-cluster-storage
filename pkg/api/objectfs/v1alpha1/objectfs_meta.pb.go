@@ -216,7 +216,7 @@ type CreateVolumeRequest struct {
 	MetadataDurability MetadataDurability     `protobuf:"varint,4,opt,name=metadata_durability,json=metadataDurability,proto3,enum=objectfs.v1alpha1.MetadataDurability" json:"metadata_durability,omitempty"`
 	WalDurability      WalDurability          `protobuf:"varint,5,opt,name=wal_durability,json=walDurability,proto3,enum=objectfs.v1alpha1.WalDurability" json:"wal_durability,omitempty"`
 	ConsistencyMode    ConsistencyMode        `protobuf:"varint,6,opt,name=consistency_mode,json=consistencyMode,proto3,enum=objectfs.v1alpha1.ConsistencyMode" json:"consistency_mode,omitempty"`
-	Retention          *int32                 `protobuf:"varint,7,opt,name=retention,proto3,oneof" json:"retention,omitempty"`
+	SnapshotPolicy     *SnapshotPolicy        `protobuf:"bytes,8,opt,name=snapshot_policy,json=snapshotPolicy,proto3" json:"snapshot_policy,omitempty"`
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
 }
@@ -293,11 +293,11 @@ func (x *CreateVolumeRequest) GetConsistencyMode() ConsistencyMode {
 	return ConsistencyMode_CONSISTENCY_MODE_UNSPECIFIED
 }
 
-func (x *CreateVolumeRequest) GetRetention() int32 {
-	if x != nil && x.Retention != nil {
-		return *x.Retention
+func (x *CreateVolumeRequest) GetSnapshotPolicy() *SnapshotPolicy {
+	if x != nil {
+		return x.SnapshotPolicy
 	}
-	return 0
+	return nil
 }
 
 type CreateVolumeResponse struct {
@@ -1270,17 +1270,15 @@ const file_proto_objectfs_meta_proto_rawDesc = "" +
 	"\x13replication_buddies\x18\x04 \x03(\tR\x12replicationBuddies\x12;\n" +
 	"\vassigned_at\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
 	"assignedAt:\a\x82\xb5\x18\x03\n" +
-	"\x01\x01\"\xbc\x03\n" +
+	"\x01\x01\"\xe8\x03\n" +
 	"\x13CreateVolumeRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x1b\n" +
 	"\tstream_id\x18\x02 \x01(\tR\bstreamId\x12J\n" +
 	"\x0fblob_durability\x18\x03 \x01(\x0e2!.objectfs.v1alpha1.BlobDurabilityR\x0eblobDurability\x12V\n" +
 	"\x13metadata_durability\x18\x04 \x01(\x0e2%.objectfs.v1alpha1.MetadataDurabilityR\x12metadataDurability\x12G\n" +
 	"\x0ewal_durability\x18\x05 \x01(\x0e2 .objectfs.v1alpha1.WalDurabilityR\rwalDurability\x12M\n" +
-	"\x10consistency_mode\x18\x06 \x01(\x0e2\".objectfs.v1alpha1.ConsistencyModeR\x0fconsistencyMode\x12!\n" +
-	"\tretention\x18\a \x01(\x05H\x00R\tretention\x88\x01\x01B\f\n" +
-	"\n" +
-	"_retention\"M\n" +
+	"\x10consistency_mode\x18\x06 \x01(\x0e2\".objectfs.v1alpha1.ConsistencyModeR\x0fconsistencyMode\x12J\n" +
+	"\x0fsnapshot_policy\x18\b \x01(\v2!.objectfs.v1alpha1.SnapshotPolicyR\x0esnapshotPolicyJ\x04\b\a\x10\bR\tretention\"M\n" +
 	"\x14CreateVolumeResponse\x125\n" +
 	"\x06volume\x18\x01 \x01(\v2\x1d.objectfs.v1alpha1.VolumeInfoR\x06volume\"X\n" +
 	"\x10GetVolumeRequest\x12\x1b\n" +
@@ -1390,7 +1388,8 @@ var file_proto_objectfs_meta_proto_goTypes = []any{
 	(MetadataDurability)(0),                  // 24: objectfs.v1alpha1.MetadataDurability
 	(WalDurability)(0),                       // 25: objectfs.v1alpha1.WalDurability
 	(ConsistencyMode)(0),                     // 26: objectfs.v1alpha1.ConsistencyMode
-	(*VolumeInfo)(nil),                       // 27: objectfs.v1alpha1.VolumeInfo
+	(*SnapshotPolicy)(nil),                   // 27: objectfs.v1alpha1.SnapshotPolicy
+	(*VolumeInfo)(nil),                       // 28: objectfs.v1alpha1.VolumeInfo
 }
 var file_proto_objectfs_meta_proto_depIdxs = []int32{
 	22, // 0: objectfs.v1alpha1.VolumeLease.acquired_at:type_name -> google.protobuf.Timestamp
@@ -1400,39 +1399,40 @@ var file_proto_objectfs_meta_proto_depIdxs = []int32{
 	24, // 4: objectfs.v1alpha1.CreateVolumeRequest.metadata_durability:type_name -> objectfs.v1alpha1.MetadataDurability
 	25, // 5: objectfs.v1alpha1.CreateVolumeRequest.wal_durability:type_name -> objectfs.v1alpha1.WalDurability
 	26, // 6: objectfs.v1alpha1.CreateVolumeRequest.consistency_mode:type_name -> objectfs.v1alpha1.ConsistencyMode
-	27, // 7: objectfs.v1alpha1.CreateVolumeResponse.volume:type_name -> objectfs.v1alpha1.VolumeInfo
-	27, // 8: objectfs.v1alpha1.GetVolumeResponse.volume:type_name -> objectfs.v1alpha1.VolumeInfo
-	27, // 9: objectfs.v1alpha1.MetaListVolumesResponse.volumes:type_name -> objectfs.v1alpha1.VolumeInfo
-	27, // 10: objectfs.v1alpha1.ResolveVolumeResponse.volume:type_name -> objectfs.v1alpha1.VolumeInfo
-	1,  // 11: objectfs.v1alpha1.ResolveVolumeResponse.assignment:type_name -> objectfs.v1alpha1.VolumeAssignment
-	0,  // 12: objectfs.v1alpha1.AcquireLeaseResponse.lease:type_name -> objectfs.v1alpha1.VolumeLease
-	0,  // 13: objectfs.v1alpha1.RenewLeaseResponse.lease:type_name -> objectfs.v1alpha1.VolumeLease
-	0,  // 14: objectfs.v1alpha1.GetLeaseResponse.lease:type_name -> objectfs.v1alpha1.VolumeLease
-	2,  // 15: objectfs.v1alpha1.ObjectFSMeta.CreateVolume:input_type -> objectfs.v1alpha1.CreateVolumeRequest
-	4,  // 16: objectfs.v1alpha1.ObjectFSMeta.GetVolume:input_type -> objectfs.v1alpha1.GetVolumeRequest
-	6,  // 17: objectfs.v1alpha1.ObjectFSMeta.ListVolumes:input_type -> objectfs.v1alpha1.MetaListVolumesRequest
-	8,  // 18: objectfs.v1alpha1.ObjectFSMeta.DeleteVolume:input_type -> objectfs.v1alpha1.MetaDeleteVolumeRequest
-	10, // 19: objectfs.v1alpha1.ObjectFSMeta.RegisterVolumeController:input_type -> objectfs.v1alpha1.RegisterVolumeControllerRequest
-	12, // 20: objectfs.v1alpha1.ObjectFSMeta.ResolveVolume:input_type -> objectfs.v1alpha1.ResolveVolumeRequest
-	14, // 21: objectfs.v1alpha1.ObjectFSMeta.AcquireLease:input_type -> objectfs.v1alpha1.AcquireLeaseRequest
-	16, // 22: objectfs.v1alpha1.ObjectFSMeta.RenewLease:input_type -> objectfs.v1alpha1.RenewLeaseRequest
-	18, // 23: objectfs.v1alpha1.ObjectFSMeta.ReleaseLease:input_type -> objectfs.v1alpha1.ReleaseLeaseRequest
-	20, // 24: objectfs.v1alpha1.ObjectFSMeta.GetLease:input_type -> objectfs.v1alpha1.GetLeaseRequest
-	3,  // 25: objectfs.v1alpha1.ObjectFSMeta.CreateVolume:output_type -> objectfs.v1alpha1.CreateVolumeResponse
-	5,  // 26: objectfs.v1alpha1.ObjectFSMeta.GetVolume:output_type -> objectfs.v1alpha1.GetVolumeResponse
-	7,  // 27: objectfs.v1alpha1.ObjectFSMeta.ListVolumes:output_type -> objectfs.v1alpha1.MetaListVolumesResponse
-	9,  // 28: objectfs.v1alpha1.ObjectFSMeta.DeleteVolume:output_type -> objectfs.v1alpha1.MetaDeleteVolumeResponse
-	11, // 29: objectfs.v1alpha1.ObjectFSMeta.RegisterVolumeController:output_type -> objectfs.v1alpha1.RegisterVolumeControllerResponse
-	13, // 30: objectfs.v1alpha1.ObjectFSMeta.ResolveVolume:output_type -> objectfs.v1alpha1.ResolveVolumeResponse
-	15, // 31: objectfs.v1alpha1.ObjectFSMeta.AcquireLease:output_type -> objectfs.v1alpha1.AcquireLeaseResponse
-	17, // 32: objectfs.v1alpha1.ObjectFSMeta.RenewLease:output_type -> objectfs.v1alpha1.RenewLeaseResponse
-	19, // 33: objectfs.v1alpha1.ObjectFSMeta.ReleaseLease:output_type -> objectfs.v1alpha1.ReleaseLeaseResponse
-	21, // 34: objectfs.v1alpha1.ObjectFSMeta.GetLease:output_type -> objectfs.v1alpha1.GetLeaseResponse
-	25, // [25:35] is the sub-list for method output_type
-	15, // [15:25] is the sub-list for method input_type
-	15, // [15:15] is the sub-list for extension type_name
-	15, // [15:15] is the sub-list for extension extendee
-	0,  // [0:15] is the sub-list for field type_name
+	27, // 7: objectfs.v1alpha1.CreateVolumeRequest.snapshot_policy:type_name -> objectfs.v1alpha1.SnapshotPolicy
+	28, // 8: objectfs.v1alpha1.CreateVolumeResponse.volume:type_name -> objectfs.v1alpha1.VolumeInfo
+	28, // 9: objectfs.v1alpha1.GetVolumeResponse.volume:type_name -> objectfs.v1alpha1.VolumeInfo
+	28, // 10: objectfs.v1alpha1.MetaListVolumesResponse.volumes:type_name -> objectfs.v1alpha1.VolumeInfo
+	28, // 11: objectfs.v1alpha1.ResolveVolumeResponse.volume:type_name -> objectfs.v1alpha1.VolumeInfo
+	1,  // 12: objectfs.v1alpha1.ResolveVolumeResponse.assignment:type_name -> objectfs.v1alpha1.VolumeAssignment
+	0,  // 13: objectfs.v1alpha1.AcquireLeaseResponse.lease:type_name -> objectfs.v1alpha1.VolumeLease
+	0,  // 14: objectfs.v1alpha1.RenewLeaseResponse.lease:type_name -> objectfs.v1alpha1.VolumeLease
+	0,  // 15: objectfs.v1alpha1.GetLeaseResponse.lease:type_name -> objectfs.v1alpha1.VolumeLease
+	2,  // 16: objectfs.v1alpha1.ObjectFSMeta.CreateVolume:input_type -> objectfs.v1alpha1.CreateVolumeRequest
+	4,  // 17: objectfs.v1alpha1.ObjectFSMeta.GetVolume:input_type -> objectfs.v1alpha1.GetVolumeRequest
+	6,  // 18: objectfs.v1alpha1.ObjectFSMeta.ListVolumes:input_type -> objectfs.v1alpha1.MetaListVolumesRequest
+	8,  // 19: objectfs.v1alpha1.ObjectFSMeta.DeleteVolume:input_type -> objectfs.v1alpha1.MetaDeleteVolumeRequest
+	10, // 20: objectfs.v1alpha1.ObjectFSMeta.RegisterVolumeController:input_type -> objectfs.v1alpha1.RegisterVolumeControllerRequest
+	12, // 21: objectfs.v1alpha1.ObjectFSMeta.ResolveVolume:input_type -> objectfs.v1alpha1.ResolveVolumeRequest
+	14, // 22: objectfs.v1alpha1.ObjectFSMeta.AcquireLease:input_type -> objectfs.v1alpha1.AcquireLeaseRequest
+	16, // 23: objectfs.v1alpha1.ObjectFSMeta.RenewLease:input_type -> objectfs.v1alpha1.RenewLeaseRequest
+	18, // 24: objectfs.v1alpha1.ObjectFSMeta.ReleaseLease:input_type -> objectfs.v1alpha1.ReleaseLeaseRequest
+	20, // 25: objectfs.v1alpha1.ObjectFSMeta.GetLease:input_type -> objectfs.v1alpha1.GetLeaseRequest
+	3,  // 26: objectfs.v1alpha1.ObjectFSMeta.CreateVolume:output_type -> objectfs.v1alpha1.CreateVolumeResponse
+	5,  // 27: objectfs.v1alpha1.ObjectFSMeta.GetVolume:output_type -> objectfs.v1alpha1.GetVolumeResponse
+	7,  // 28: objectfs.v1alpha1.ObjectFSMeta.ListVolumes:output_type -> objectfs.v1alpha1.MetaListVolumesResponse
+	9,  // 29: objectfs.v1alpha1.ObjectFSMeta.DeleteVolume:output_type -> objectfs.v1alpha1.MetaDeleteVolumeResponse
+	11, // 30: objectfs.v1alpha1.ObjectFSMeta.RegisterVolumeController:output_type -> objectfs.v1alpha1.RegisterVolumeControllerResponse
+	13, // 31: objectfs.v1alpha1.ObjectFSMeta.ResolveVolume:output_type -> objectfs.v1alpha1.ResolveVolumeResponse
+	15, // 32: objectfs.v1alpha1.ObjectFSMeta.AcquireLease:output_type -> objectfs.v1alpha1.AcquireLeaseResponse
+	17, // 33: objectfs.v1alpha1.ObjectFSMeta.RenewLease:output_type -> objectfs.v1alpha1.RenewLeaseResponse
+	19, // 34: objectfs.v1alpha1.ObjectFSMeta.ReleaseLease:output_type -> objectfs.v1alpha1.ReleaseLeaseResponse
+	21, // 35: objectfs.v1alpha1.ObjectFSMeta.GetLease:output_type -> objectfs.v1alpha1.GetLeaseResponse
+	26, // [26:36] is the sub-list for method output_type
+	16, // [16:26] is the sub-list for method input_type
+	16, // [16:16] is the sub-list for extension type_name
+	16, // [16:16] is the sub-list for extension extendee
+	0,  // [0:16] is the sub-list for field type_name
 }
 
 func init() { file_proto_objectfs_meta_proto_init() }
@@ -1441,7 +1441,6 @@ func file_proto_objectfs_meta_proto_init() {
 		return
 	}
 	file_proto_objectfs_proto_init()
-	file_proto_objectfs_meta_proto_msgTypes[2].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

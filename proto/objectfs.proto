@@ -18,6 +18,7 @@ package objectfs.v1alpha1;
 
 option go_package = "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1";
 
+import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
 import "proto/sds.proto";
 
@@ -608,19 +609,58 @@ message Degraded {
   google.protobuf.Timestamp since = 3;
 }
 
+// SnapshotRetentionPeriod identifies the UTC calendar unit used to group unnamed snapshots.
+enum SnapshotRetentionPeriod {
+  SNAPSHOT_RETENTION_PERIOD_UNSPECIFIED = 0;
+  HOURLY = 1;
+  DAILY = 2;
+  WEEKLY = 3;
+  MONTHLY = 4;
+  YEARLY = 5;
+}
+
+// SnapshotPolicy defines automatic snapshot scheduling and calendar-aligned retention for a volume.
+message SnapshotPolicy {
+  // Optional automatic snapshot interval (unset = manual/flush-only; wired in PR 2).
+  google.protobuf.Duration interval = 1;
+
+  // Always retain at least the N newest unnamed snapshots (0 = no count floor).
+  // Named snapshots (CSI VolumeSnapshots / explicit named snapshots) are always kept.
+  uint32 keep_last = 2;
+
+  // Calendar-aligned retention tiers (union across tiers).
+  // If both keep_last == 0 and tiers is empty, all snapshots are kept.
+  repeated SnapshotRetentionTier tiers = 3;
+}
+
+// SnapshotRetentionTier groups unnamed snapshots into UTC calendar buckets and
+// retains the oldest snapshot in each of the most recent non-empty buckets.
+message SnapshotRetentionTier {
+  // Calendar unit for UTC bucket boundaries (hour start, midnight 00:00 daily,
+  // Monday 00:00 weekly, 1st of month 00:00 monthly, Jan 1st 00:00 yearly).
+  SnapshotRetentionPeriod period = 1;
+
+  // Optional positive multiple of period (e.g. 2 with WEEKLY = every 2 weeks,
+  // 6 with HOURLY = every 6 hours). Unset or 0 defaults to 1; negative values are rejected.
+  int32 multiple = 2;
+
+  // Optional number of most recent non-empty calendar buckets to keep for this tier.
+  // Unset retains every bucket forever; when set, must be > 0.
+  optional int32 keep_count = 3;
+}
+
 // VolumeInfo holds volume-level metadata, stored as protojson at
 // volumes/<id>/volumeinfo.json (or in the meta SDS stream) and returned by ListVolumes.
 message VolumeInfo {
   option (sds.v1.primary_key) = { fields: [1] };
 
-  reserved 2, 5;
-  reserved "degraded_reason", "deleted";
+  reserved 2, 5, 6;
+  reserved "degraded_reason", "deleted", "retention";
 
   string volume_id = 1;
   // RPC-only: populated from live controller state; never persisted to volumeinfo.json or the meta stream.
   Degraded degraded = 3;
   ConsistencyMode consistency_mode = 4;
-  optional int32 retention = 6;
   MetadataDurability metadata_durability = 7;
   WalDurability wal_durability = 8;
   google.protobuf.Timestamp deleted_at = 9;
@@ -629,6 +669,7 @@ message VolumeInfo {
   google.protobuf.Timestamp created_at = 12;
   bytes wrapped_volume_key = 13;
   string kek_id = 14;
+  SnapshotPolicy snapshot_policy = 15;
 }
 
 message ListVolumesResponse {

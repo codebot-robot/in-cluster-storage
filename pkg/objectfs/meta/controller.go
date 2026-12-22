@@ -548,6 +548,45 @@ func replayAndInitWriter(ctx context.Context, stream walclient.Stream, store *me
 	return writer, highestSequence, nil
 }
 
+// ValidateSnapshotPolicy validates that policy has a non-negative interval and
+// tiers with a supported calendar period, non-negative multiple, and positive keep_count when set.
+func ValidateSnapshotPolicy(policy *pb.SnapshotPolicy) error {
+	if policy == nil {
+		return nil
+	}
+	if interval := policy.GetInterval(); interval != nil {
+		if err := interval.CheckValid(); err != nil {
+			return fmt.Errorf("invalid interval: %w", err)
+		}
+		if interval.AsDuration() < 0 {
+			return fmt.Errorf("interval must be non-negative, got %v", interval.AsDuration())
+		}
+	}
+	for index, tier := range policy.GetTiers() {
+		if tier == nil {
+			return fmt.Errorf("tier %d must not be nil", index)
+		}
+		switch tier.GetPeriod() {
+		case pb.SnapshotRetentionPeriod_HOURLY,
+			pb.SnapshotRetentionPeriod_DAILY,
+			pb.SnapshotRetentionPeriod_WEEKLY,
+			pb.SnapshotRetentionPeriod_MONTHLY,
+			pb.SnapshotRetentionPeriod_YEARLY:
+		case pb.SnapshotRetentionPeriod_SNAPSHOT_RETENTION_PERIOD_UNSPECIFIED:
+			return fmt.Errorf("tier %d period is required", index)
+		default:
+			return fmt.Errorf("tier %d unsupported period %v", index, tier.GetPeriod())
+		}
+		if tier.GetMultiple() < 0 {
+			return fmt.Errorf("tier %d multiple must be non-negative, got %d", index, tier.GetMultiple())
+		}
+		if tier.KeepCount != nil && tier.GetKeepCount() <= 0 {
+			return fmt.Errorf("tier %d keep_count must be positive when set, got %d", index, tier.GetKeepCount())
+		}
+	}
+	return nil
+}
+
 // CreateVolume creates a volume record durably in the meta stream.
 func (c *Controller) CreateVolume(ctx context.Context, request *pb.CreateVolumeRequest) (*pb.CreateVolumeResponse, error) {
 	if err := c.checkLeadership(); err != nil {
@@ -562,6 +601,9 @@ func (c *Controller) CreateVolume(ctx context.Context, request *pb.CreateVolumeR
 		streamID = uuid.NewString()
 	} else if _, err := uuid.Parse(streamID); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid stream_id %q: %v", streamID, err)
+	}
+	if err := ValidateSnapshotPolicy(request.GetSnapshotPolicy()); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid snapshot_policy: %v", err)
 	}
 
 	c.mu.Lock()
@@ -585,7 +627,7 @@ func (c *Controller) CreateVolume(ctx context.Context, request *pb.CreateVolumeR
 		MetadataDurability: request.GetMetadataDurability(),
 		WalDurability:      request.GetWalDurability(),
 		ConsistencyMode:    request.GetConsistencyMode(),
-		Retention:          request.Retention,
+		SnapshotPolicy:     proto.CloneOf(request.GetSnapshotPolicy()),
 		CreatedAt:          timestamppb.New(c.clock.Now().UTC()),
 	}
 	if err := c.populateVolumeKeyLocked(volumeInfo); err != nil {
@@ -758,6 +800,9 @@ func (c *Controller) UpdateVolume(ctx context.Context, volumeID string, mutate f
 		if err != nil {
 			return nil, err
 		}
+	}
+	if err := ValidateSnapshotPolicy(volumeInfo.GetSnapshotPolicy()); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid snapshot_policy: %v", err)
 	}
 
 	volumeInfo.VolumeId = volumeID
