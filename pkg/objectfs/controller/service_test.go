@@ -2694,10 +2694,10 @@ func TestSnapshotRetention(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name                string
-		serverRet, wantInfo int32
-		volRet              *int32
-		count, wantKeep     int
+		name                      string
+		serverRetention, wantInfo int32
+		volumeRetention           *int32
+		count, wantKeep           int
 	}{
 		{"keep_all", DefaultSnapshotRetention, -1, nil, 3, 3},
 		{"keep_n", 2, 2, nil, 4, 2},
@@ -2705,21 +2705,31 @@ func TestSnapshotRetention(t *testing.T) {
 		{"volume_override", DefaultSnapshotRetention, 1, proto.Int32(1), 3, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			server := NewTestServer(t, NewMemoryBackend(), WithServerRetainSnapshots(tc.serverRet))
+			server := NewTestServer(t, NewMemoryBackend(), WithServerRetainSnapshots(tc.serverRetention))
 			volumeID := "vol-" + tc.name
-			if tc.volRet != nil {
-				if _, err := server.MetaServer().CreateVolume(ctx, &pb.CreateVolumeRequest{VolumeId: volumeID, Retention: tc.volRet}); err != nil {
+			if tc.volumeRetention != nil {
+				if _, err := server.MetaServer().CreateVolume(ctx, &pb.CreateVolumeRequest{VolumeId: volumeID, Retention: tc.volumeRetention}); err != nil {
 					t.Fatalf("CreateVolume failed: %v", err)
 				}
 				if _, err := server.MetaServer().CreateVolume(ctx, &pb.CreateVolumeRequest{VolumeId: "bad-" + tc.name, Retention: proto.Int32(-2)}); status.Code(err) != codes.InvalidArgument {
 					t.Fatalf("CreateVolume(-2) = %v, want InvalidArgument", err)
 				}
 			}
+			var preserved []string
+			if tc.serverRetention == 2 {
+				if _, err := testCreateFile(ctx, server, volumeID, "/named.txt", 0644, []byte("keep"), 0, 0); err != nil {
+					t.Fatalf("testCreateFile(/named.txt) failed: %v", err)
+				}
+				if _, err := server.CreateSnapshot(ctx, &pb.CreateSnapshotRequest{VolumeId: volumeID, Name: "keep-me"}); err != nil {
+					t.Fatalf("CreateSnapshot(keep-me) failed: %v", err)
+				}
+				preserved = []string{"keep-me"}
+			}
 			var created []string
 			for i := range tc.count {
 				created = append(created, createTestSnapshot(t, ctx, server, volumeID, fmt.Sprintf("/f%d.txt", i), fmt.Sprintf("d%d", i)))
 			}
-			if got, want := listedSnapshotNames(t, ctx, server, volumeID), created[len(created)-tc.wantKeep:]; !slices.Equal(got, want) {
+			if got, want := listedSnapshotNames(t, ctx, server, volumeID), append(preserved, created[len(created)-tc.wantKeep:]...); !slices.Equal(got, want) {
 				t.Fatalf("snapshots = %v, want %v", got, want)
 			}
 			list, err := server.ListVolumes(ctx, &pb.ListVolumesRequest{})

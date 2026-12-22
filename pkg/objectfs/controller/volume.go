@@ -7910,18 +7910,26 @@ func (v *Volume) deleteSnapshotLocked(ctx context.Context, name string) error {
 	return nil
 }
 
-// pruneSnapshotsLocked applies the volume's creation-time snapshot retention policy.
+// pruneSnapshotsLocked applies the volume's creation-time snapshot retention policy
+// to unnamed snapshots only; explicit named snapshots in the catalogue are never auto-pruned.
 // Requires v.snapshotMu and v.mu held.
 func (v *Volume) pruneSnapshotsLocked(ctx context.Context) error {
 	if v.effective.snapshotRetention == nil || *v.effective.snapshotRetention < 0 {
 		return nil
 	}
-	pointers, err := v.listSnapshotsLocked(ctx)
+	pointers, _, catalog, err := v.listSnapshotsWithMissingLocked(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to list snapshots for pruning: %w", err)
 	}
+	var unnamed []*sdsv1.SnapshotPointer
+	for _, pointer := range pointers {
+		if entry, inCatalog := catalog[pointer.GetName()]; inCatalog && entry.GetLocation() == pointer.GetLocation() {
+			continue
+		}
+		unnamed = append(unnamed, pointer)
+	}
 	keep := max(int(*v.effective.snapshotRetention), 1)
-	for _, pointer := range pointers[:max(len(pointers)-keep, 0)] {
+	for _, pointer := range unnamed[:max(len(unnamed)-keep, 0)] {
 		name := pointer.GetName()
 		if name == "" {
 			name = pointer.GetLocation()

@@ -138,17 +138,17 @@ func TestRetainSnapshotsFlag(t *testing.T) {
 	options := NewOptions()
 	flagSet := flag.NewFlagSet("test", flag.ContinueOnError)
 	options.AddFlags(flagSet)
-	if f := flagSet.Lookup("retain-snapshots"); f == nil || f.DefValue != "-1" {
-		t.Fatalf("--retain-snapshots flag = %v, want default -1", f)
+	if registeredFlag := flagSet.Lookup("retain-snapshots"); registeredFlag == nil || registeredFlag.DefValue != "-1" {
+		t.Fatalf("--retain-snapshots flag = %v, want default -1", registeredFlag)
 	}
 	options.Backend, options.MetadataDir, options.WALDir, options.WALTarget, options.Insecure = "memory://", "/tmp/m", "/tmp/w", "127.0.0.1:1", true
 	for _, tc := range []struct {
-		v       int
+		value   int
 		wantErr bool
 	}{{-1, false}, {0, false}, {3, false}, {-2, true}} {
-		options.RetainSnapshots = tc.v
+		options.RetainSnapshots = tc.value
 		if err := options.Validate(); (err != nil) != tc.wantErr {
-			t.Fatalf("Validate(%d) = %v, wantErr=%v", tc.v, err, tc.wantErr)
+			t.Fatalf("Validate(%d) = %v, wantErr=%v", tc.value, err, tc.wantErr)
 		}
 	}
 }
