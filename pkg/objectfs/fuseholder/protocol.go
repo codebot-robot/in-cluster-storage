@@ -69,12 +69,19 @@ type UnmountRequest struct {
 	Detach bool   `json:"detach,omitempty"`
 }
 
-// Request envelopes the four holder request types.
+// SetAttributesRequest merges opaque attributes onto an existing held mount entry.
+type SetAttributesRequest struct {
+	Target     string            `json:"target"`
+	Attributes map[string]string `json:"attributes"`
+}
+
+// Request envelopes the holder request types.
 type Request struct {
-	Mount   *MountRequest   `json:"mount,omitempty"`
-	Get     *GetRequest     `json:"get,omitempty"`
-	List    *ListRequest    `json:"list,omitempty"`
-	Unmount *UnmountRequest `json:"unmount,omitempty"`
+	Mount         *MountRequest         `json:"mount,omitempty"`
+	Get           *GetRequest           `json:"get,omitempty"`
+	List          *ListRequest          `json:"list,omitempty"`
+	Unmount       *UnmountRequest       `json:"unmount,omitempty"`
+	SetAttributes *SetAttributesRequest `json:"set_attributes,omitempty"`
 }
 
 // Response represents a reply from the holder.

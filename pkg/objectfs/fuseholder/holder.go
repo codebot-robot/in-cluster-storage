@@ -22,9 +22,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 
@@ -102,6 +104,12 @@ func New() *Holder {
 	}
 }
 
+func cloneEntry(entry Entry) Entry {
+	entry.Options = slices.Clone(entry.Options)
+	entry.Attributes = maps.Clone(entry.Attributes)
+	return entry
+}
+
 // Mount mounts a FUSE filesystem at target and tracks the descriptor.
 func (h *Holder) Mount(request MountRequest) (int, error) {
 	h.mu.Lock()
@@ -116,7 +124,7 @@ func (h *Holder) Mount(request MountRequest) (int, error) {
 	}
 
 	h.mounts[request.Target] = &heldMount{
-		entry: request.Entry,
+		entry: cloneEntry(request.Entry),
 		fd:    fd,
 	}
 	return fd, nil
@@ -130,7 +138,7 @@ func (h *Holder) Get(target string) (int, Entry, error) {
 	if !ok {
 		return -1, Entry{}, ErrNotFound
 	}
-	return held.fd, held.entry, nil
+	return held.fd, cloneEntry(held.entry), nil
 }
 
 // List returns metadata for all held mounts sorted by target path.
@@ -139,12 +147,29 @@ func (h *Holder) List() []Entry {
 	defer h.mu.Unlock()
 	entries := make([]Entry, 0, len(h.mounts))
 	for _, held := range h.mounts {
-		entries = append(entries, held.entry)
+		entries = append(entries, cloneEntry(held.entry))
 	}
 	sort.Slice(entries, func(i, j int) bool {
 		return entries[i].Target < entries[j].Target
 	})
 	return entries
+}
+
+// SetAttributes merges opaque attributes into an existing held mount entry.
+func (h *Holder) SetAttributes(target string, attributes map[string]string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	held, ok := h.mounts[target]
+	if !ok {
+		return ErrNotFound
+	}
+	if held.entry.Attributes == nil {
+		held.entry.Attributes = make(map[string]string, len(attributes))
+	}
+	for key, value := range attributes {
+		held.entry.Attributes[key] = value
+	}
+	return nil
 }
 
 // Unmount unmounts the target, closes the held descriptor, and removes the entry.
@@ -257,6 +282,11 @@ func (h *Holder) dispatch(request Request) (Response, int) {
 		return Response{Entries: h.List()}, -1
 	case request.Unmount != nil:
 		if err := h.Unmount(request.Unmount.Target, request.Unmount.Detach); err != nil {
+			return Response{Error: err.Error()}, -1
+		}
+		return Response{}, -1
+	case request.SetAttributes != nil:
+		if err := h.SetAttributes(request.SetAttributes.Target, request.SetAttributes.Attributes); err != nil {
 			return Response{Error: err.Error()}, -1
 		}
 		return Response{}, -1

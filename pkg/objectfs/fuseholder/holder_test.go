@@ -630,3 +630,98 @@ func TestDialRetryTimeout(t *testing.T) {
 		t.Fatalf("expected error wrapping ENOENT, got: %v", err)
 	}
 }
+
+func TestHolderSetAttributes(t *testing.T) {
+	temporaryDirectory := t.TempDir()
+	socketPath := filepath.Join(temporaryDirectory, "fuse-holder.sock")
+
+	listener, err := Listen(socketPath)
+	if err != nil {
+		t.Fatalf("Listen failed: %v", err)
+	}
+	defer func() {
+		if closeErr := listener.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Errorf("failed to close listener: %v", closeErr)
+		}
+	}()
+
+	mockReader, mockWriter, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe failed: %v", err)
+	}
+	defer func() {
+		if closeErr := mockWriter.Close(); closeErr != nil {
+			t.Errorf("failed to close mock writer: %v", closeErr)
+		}
+	}()
+
+	holder := New()
+	holder.mountFunc = func(request MountRequest) (int, error) {
+		return int(mockReader.Fd()), nil
+	}
+	defer func() {
+		if closeErr := holder.Close(); closeErr != nil {
+			t.Errorf("failed to close holder: %v", closeErr)
+		}
+	}()
+	go func() {
+		if serveErr := holder.Serve(listener); serveErr != nil && !errors.Is(serveErr, net.ErrClosed) {
+			t.Errorf("holder Serve failed: %v", serveErr)
+		}
+	}()
+
+	client, err := Dial(socketPath)
+	if err != nil {
+		t.Fatalf("Dial failed: %v", err)
+	}
+	defer func() {
+		if closeErr := client.Close(); closeErr != nil {
+			t.Errorf("failed to close client: %v", closeErr)
+		}
+	}()
+
+	if err := client.SetAttributes("/missing", map[string]string{"k": "v"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing target, got %v", err)
+	}
+
+	fd, err := client.Mount(MountRequest{
+		Entry: Entry{
+			Target:     "/mnt/vol",
+			VolumeID:   "vol-1",
+			Mode:       "fuse",
+			Attributes: map[string]string{"consistency": "close-to-open"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Mount failed: %v", err)
+	}
+	if closeErr := unix.Close(fd); closeErr != nil {
+		t.Errorf("failed to close received mount descriptor: %v", closeErr)
+	}
+
+	if err := client.SetAttributes("/mnt/vol", map[string]string{"fuse_init": `{"In":{},"Out":{}}`}); err != nil {
+		t.Fatalf("SetAttributes failed: %v", err)
+	}
+
+	gotFd, entry, err := client.Get("/mnt/vol")
+	if err != nil {
+		t.Fatalf("Get failed: %v", err)
+	}
+	if closeErr := unix.Close(gotFd); closeErr != nil {
+		t.Errorf("failed to close received get descriptor: %v", closeErr)
+	}
+	if entry.Attributes["consistency"] != "close-to-open" {
+		t.Fatalf("expected existing consistency attribute preserved, got %+v", entry.Attributes)
+	}
+	if entry.Attributes["fuse_init"] != `{"In":{},"Out":{}}` {
+		t.Fatalf("expected fuse_init attribute recorded, got %+v", entry.Attributes)
+	}
+
+	entries, err := client.List()
+	if err != nil {
+		t.Fatalf("List failed: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Attributes["fuse_init"] != `{"In":{},"Out":{}}` {
+		t.Fatalf("expected List to reflect updated attributes, got %+v", entries)
+	}
+}
