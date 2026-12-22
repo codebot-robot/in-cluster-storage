@@ -76,6 +76,7 @@ const (
 	ObjectFSController_DeleteVolume_FullMethodName         = "/objectfs.v1alpha1.ObjectFSController/DeleteVolume"
 	ObjectFSController_CompactPacks_FullMethodName         = "/objectfs.v1alpha1.ObjectFSController/CompactPacks"
 	ObjectFSController_GarbageCollectVolume_FullMethodName = "/objectfs.v1alpha1.ObjectFSController/GarbageCollectVolume"
+	ObjectFSController_VerifyVolume_FullMethodName         = "/objectfs.v1alpha1.ObjectFSController/VerifyVolume"
 )
 
 // ObjectFSControllerClient is the client API for ObjectFSController service.
@@ -140,6 +141,8 @@ type ObjectFSControllerClient interface {
 	CompactPacks(ctx context.Context, in *CompactPacksRequest, opts ...grpc.CallOption) (*CompactPacksResponse, error)
 	// GarbageCollectVolume identifies and optionally deletes unreferenced packs under packs/<volume>/.
 	GarbageCollectVolume(ctx context.Context, in *GarbageCollectVolumeRequest, opts ...grpc.CallOption) (*GarbageCollectVolumeResponse, error)
+	// VerifyVolume performs a read-only integrity check of a volume's metadata and referenced object-storage blobs.
+	VerifyVolume(ctx context.Context, in *VerifyVolumeRequest, opts ...grpc.CallOption) (*VerifyVolumeResponse, error)
 }
 
 type objectFSControllerClient struct {
@@ -598,6 +601,16 @@ func (c *objectFSControllerClient) GarbageCollectVolume(ctx context.Context, in 
 	return out, nil
 }
 
+func (c *objectFSControllerClient) VerifyVolume(ctx context.Context, in *VerifyVolumeRequest, opts ...grpc.CallOption) (*VerifyVolumeResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(VerifyVolumeResponse)
+	err := c.cc.Invoke(ctx, ObjectFSController_VerifyVolume_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ObjectFSControllerServer is the server API for ObjectFSController service.
 // All implementations must embed UnimplementedObjectFSControllerServer
 // for forward compatibility.
@@ -660,6 +673,8 @@ type ObjectFSControllerServer interface {
 	CompactPacks(context.Context, *CompactPacksRequest) (*CompactPacksResponse, error)
 	// GarbageCollectVolume identifies and optionally deletes unreferenced packs under packs/<volume>/.
 	GarbageCollectVolume(context.Context, *GarbageCollectVolumeRequest) (*GarbageCollectVolumeResponse, error)
+	// VerifyVolume performs a read-only integrity check of a volume's metadata and referenced object-storage blobs.
+	VerifyVolume(context.Context, *VerifyVolumeRequest) (*VerifyVolumeResponse, error)
 	mustEmbedUnimplementedObjectFSControllerServer()
 }
 
@@ -798,6 +813,9 @@ func (UnimplementedObjectFSControllerServer) CompactPacks(context.Context, *Comp
 }
 func (UnimplementedObjectFSControllerServer) GarbageCollectVolume(context.Context, *GarbageCollectVolumeRequest) (*GarbageCollectVolumeResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GarbageCollectVolume not implemented")
+}
+func (UnimplementedObjectFSControllerServer) VerifyVolume(context.Context, *VerifyVolumeRequest) (*VerifyVolumeResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method VerifyVolume not implemented")
 }
 func (UnimplementedObjectFSControllerServer) mustEmbedUnimplementedObjectFSControllerServer() {}
 func (UnimplementedObjectFSControllerServer) testEmbeddedByValue()                            {}
@@ -1580,6 +1598,24 @@ func _ObjectFSController_GarbageCollectVolume_Handler(srv interface{}, ctx conte
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ObjectFSController_VerifyVolume_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(VerifyVolumeRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ObjectFSControllerServer).VerifyVolume(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ObjectFSController_VerifyVolume_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ObjectFSControllerServer).VerifyVolume(ctx, req.(*VerifyVolumeRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // ObjectFSController_ServiceDesc is the grpc.ServiceDesc for ObjectFSController service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -1750,6 +1786,10 @@ var ObjectFSController_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GarbageCollectVolume",
 			Handler:    _ObjectFSController_GarbageCollectVolume_Handler,
+		},
+		{
+			MethodName: "VerifyVolume",
+			Handler:    _ObjectFSController_VerifyVolume_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{
