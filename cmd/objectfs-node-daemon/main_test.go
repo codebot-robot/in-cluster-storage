@@ -22,6 +22,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"path/filepath"
 	"sort"
@@ -240,6 +241,8 @@ type fakeHeldMount struct {
 	peerDescriptor  int
 }
 
+const testFUSEInitJSON = `{"In":{"Major":7,"Minor":36,"MaxReadAhead":131072},"Out":{"Major":7,"Minor":36,"MaxWrite":131072}}`
+
 func newFakeHeldMount(target, volumeID, consistency string, mountDescriptor, peerDescriptor int) *fakeHeldMount {
 	return &fakeHeldMount{
 		entry: fuseholder.Entry{
@@ -248,7 +251,8 @@ func newFakeHeldMount(target, volumeID, consistency string, mountDescriptor, pee
 			Mode:     volumemode.String(pb.VolumeMode_FUSE),
 			MaxRead:  128 * 1024,
 			Attributes: map[string]string{
-				"consistency": consistency,
+				volumeAttributeConsistency: consistency,
+				holderAttributeFUSEInit:    testFUSEInitJSON,
 			},
 		},
 		mountDescriptor: mountDescriptor,
@@ -257,15 +261,16 @@ func newFakeHeldMount(target, volumeID, consistency string, mountDescriptor, pee
 }
 
 type fakeHolderClient struct {
-	mountDescriptor int
-	peerDescriptor  int
-	mountRequest    fuseholder.MountRequest
-	mountCalled     bool
-	unmountTarget   string
-	unmountCalled   bool
-	unmountError    error
-	closeCalled     bool
-	heldMounts      map[string]*fakeHeldMount
+	mountDescriptor    int
+	peerDescriptor     int
+	mountRequest       fuseholder.MountRequest
+	mountCalled        bool
+	setAttributesError error
+	unmountTarget      string
+	unmountCalled      bool
+	unmountError       error
+	closeCalled        bool
+	heldMounts         map[string]*fakeHeldMount
 }
 
 func sendFakeInit(peerDescriptor int) error {
@@ -297,8 +302,10 @@ func (f *fakeHolderClient) Mount(request fuseholder.MountRequest) (int, error) {
 		}
 	}
 	if f.heldMounts != nil {
+		entry := request.Entry
+		entry.Attributes = maps.Clone(request.Entry.Attributes)
 		f.heldMounts[request.Target] = &fakeHeldMount{
-			entry:           request.Entry,
+			entry:           entry,
 			mountDescriptor: f.mountDescriptor,
 			peerDescriptor:  f.peerDescriptor,
 		}
@@ -309,11 +316,6 @@ func (f *fakeHolderClient) Mount(request fuseholder.MountRequest) (int, error) {
 func (f *fakeHolderClient) Get(target string) (int, fuseholder.Entry, error) {
 	if f.heldMounts != nil {
 		if held, ok := f.heldMounts[target]; ok {
-			if held.peerDescriptor != 0 {
-				if err := sendFakeInit(held.peerDescriptor); err != nil {
-					return -1, fuseholder.Entry{}, err
-				}
-			}
 			return held.mountDescriptor, held.entry, nil
 		}
 	}
@@ -332,6 +334,24 @@ func (f *fakeHolderClient) List() ([]fuseholder.Entry, error) {
 		return entries, nil
 	}
 	return nil, nil
+}
+
+func (f *fakeHolderClient) SetAttributes(target string, attributes map[string]string) error {
+	if f.setAttributesError != nil {
+		return f.setAttributesError
+	}
+	if f.heldMounts != nil {
+		held, ok := f.heldMounts[target]
+		if !ok {
+			return fuseholder.ErrNotFound
+		}
+		if held.entry.Attributes == nil {
+			held.entry.Attributes = maps.Clone(attributes)
+		} else {
+			maps.Copy(held.entry.Attributes, attributes)
+		}
+	}
+	return nil
 }
 
 func (f *fakeHolderClient) Unmount(target string, detach bool) error {
@@ -708,6 +728,132 @@ func TestNodePublishVolume_ServesAlreadyHeldTarget(t *testing.T) {
 	expectedVolumeDir := filepath.Join(driver.cacheDir, "vol-lost-reply")
 	if active.volumeID != "vol-lost-reply" || active.mode != "fuse" || active.volumeDir != expectedVolumeDir {
 		t.Errorf("active mount: got volumeID=%s mode=%s volumeDir=%s; want vol-lost-reply, fuse, %s", active.volumeID, active.mode, active.volumeDir, expectedVolumeDir)
+	}
+}
+
+func TestFUSEInit_RecordAndReattach(t *testing.T) {
+	ctx := t.Context()
+	driver := setupTestDriver(t)
+	mountDescriptor, peerDescriptor := newFakeMountSocketPair(t)
+	targetDirectory := t.TempDir()
+	fakeHolder := &fakeHolderClient{
+		mountDescriptor: mountDescriptor,
+		peerDescriptor:  peerDescriptor,
+		heldMounts:      make(map[string]*fakeHeldMount),
+	}
+	driver.dialHolder = func(string) (fuseHolderClient, error) { return fakeHolder, nil }
+
+	publish := func(volumeID, target string) error {
+		_, err := driver.NodePublishVolume(ctx, &csi.NodePublishVolumeRequest{
+			VolumeId:      volumeID,
+			TargetPath:    target,
+			VolumeContext: map[string]string{"mode": "fuse"},
+		})
+		return err
+	}
+	if err := publish("vol-fuse-init", targetDirectory); err != nil {
+		t.Fatalf("NodePublishVolume failed: %v", err)
+	}
+	recorded, err := parseFUSEInitAttribute(fakeHolder.heldMounts[targetDirectory].entry.Attributes)
+	if err != nil || recorded.In.Major != 7 || recorded.In.Minor != 36 || recorded.Out.Major != 7 {
+		t.Fatalf("recorded FUSE_INIT = %+v (err=%v), want major 7 minor 36", recorded, err)
+	}
+
+	// Simulate daemon restart on a fresh socket pair with no second FUSE_INIT sent.
+	driver.mu.Lock()
+	oldMount := driver.mounts[targetDirectory]
+	delete(driver.mounts, targetDirectory)
+	driver.mu.Unlock()
+	oldMount.cancelFunc()
+
+	fakeHolder.heldMounts[targetDirectory].mountDescriptor, fakeHolder.heldMounts[targetDirectory].peerDescriptor = newFakeMountSocketPair(t)
+	if err := driver.reattachHeldMounts(ctx); err != nil {
+		t.Fatalf("reattachHeldMounts failed: %v", err)
+	}
+	driver.mu.Lock()
+	reattached := driver.mounts[targetDirectory]
+	driver.mu.Unlock()
+	if reattached == nil || !reattached.server.KernelSettings().SupportsNotify(gofuse.NOTIFY_INVAL_INODE) {
+		t.Fatalf("expected reattached server with SupportsNotify(NOTIFY_INVAL_INODE) == true, got %v", reattached)
+	}
+
+	// Fresh mount must tear down via holder.Unmount when recording fuse_init fails.
+	failMountDescriptor, failPeerDescriptor := newFakeMountSocketPair(t)
+	failTarget := t.TempDir()
+	failHolder := &fakeHolderClient{
+		mountDescriptor:    failMountDescriptor,
+		peerDescriptor:     failPeerDescriptor,
+		setAttributesError: errors.New("set attributes failed"),
+		heldMounts:         make(map[string]*fakeHeldMount),
+	}
+	driver.dialHolder = func(string) (fuseHolderClient, error) { return failHolder, nil }
+	if err := publish("vol-fuse-init-fail", failTarget); err == nil {
+		t.Fatal("expected NodePublishVolume to fail when SetAttributes fails")
+	}
+	if !failHolder.unmountCalled || failHolder.unmountTarget != failTarget {
+		t.Errorf("expected failed fresh mount to be unmounted, got unmountCalled=%v target=%q", failHolder.unmountCalled, failHolder.unmountTarget)
+	}
+	driver.mu.Lock()
+	_, activeAfterFail := driver.mounts[failTarget]
+	driver.mu.Unlock()
+	if activeAfterFail {
+		t.Errorf("expected no active mount for %s after SetAttributes failure", failTarget)
+	}
+}
+
+func TestReattach_RefusesInvalidFUSEInit(t *testing.T) {
+	cases := []struct {
+		name  string
+		value string
+		set   bool
+	}{
+		{name: "missing", set: false},
+		{name: "malformed", value: "{not-json", set: true},
+		{name: "zero version", value: "{}", set: true},
+		{name: "invalid protocol version", value: `{"In":{"Major":7,"Minor":5},"Out":{"Major":7,"Minor":5}}`, set: true},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			ctx := t.Context()
+			driver := setupTestDriver(t)
+			makeHeld := func(target string) *fakeHolderClient {
+				mountDescriptor, peerDescriptor := newFakeMountSocketPair(t)
+				held := newFakeHeldMount(target, "vol-invalid-init", "", mountDescriptor, peerDescriptor)
+				if testCase.set {
+					held.entry.Attributes[holderAttributeFUSEInit] = testCase.value
+				} else {
+					delete(held.entry.Attributes, holderAttributeFUSEInit)
+				}
+				return &fakeHolderClient{heldMounts: map[string]*fakeHeldMount{target: held}}
+			}
+
+			reattachHolder := makeHeld(t.TempDir())
+			driver.dialHolder = func(string) (fuseHolderClient, error) { return reattachHolder, nil }
+			if err := driver.reattachHeldMounts(ctx); err != nil {
+				t.Fatalf("reattachHeldMounts failed: %v", err)
+			}
+
+			publishTarget := t.TempDir()
+			publishHolder := makeHeld(publishTarget)
+			driver.dialHolder = func(string) (fuseHolderClient, error) { return publishHolder, nil }
+			if _, err := driver.NodePublishVolume(ctx, &csi.NodePublishVolumeRequest{
+				VolumeId:      "vol-invalid-init",
+				TargetPath:    publishTarget,
+				VolumeContext: map[string]string{"mode": "fuse"},
+			}); err == nil {
+				t.Errorf("expected NodePublishVolume to refuse held mount with %s fuse_init", testCase.name)
+			}
+			if reattachHolder.unmountCalled || publishHolder.unmountCalled {
+				t.Errorf("refused re-attach must not unmount held mount")
+			}
+			driver.mu.Lock()
+			activeCount := len(driver.mounts)
+			driver.mu.Unlock()
+			if activeCount != 0 {
+				t.Errorf("expected 0 active mounts after refused re-attach, got %d", activeCount)
+			}
+		})
 	}
 }
 
