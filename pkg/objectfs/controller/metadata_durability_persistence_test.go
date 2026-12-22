@@ -24,7 +24,6 @@ import (
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
-	"google.golang.org/protobuf/proto"
 )
 
 // durabilityTestEnvironment manages shared backend, metadata, and buffer state across controller restarts.
@@ -89,8 +88,8 @@ func assertStoredVolumeFields(ctx context.Context, t *testing.T, server *Server,
 	if storedVolumeInfo.GetMetadataDurability() != expectedDurability {
 		t.Fatalf("expected MetadataDurability %v, got %v", expectedDurability, storedVolumeInfo.GetMetadataDurability())
 	}
-	if storedVolumeInfo.GetRetention() != 42 {
-		t.Fatalf("expected Retention=42 to survive read-modify-write, got %d", storedVolumeInfo.GetRetention())
+	if storedVolumeInfo.GetSnapshotPolicy().GetKeepLast() != 42 {
+		t.Fatalf("expected snapshot_policy.keep_last=42 to survive read-modify-write, got %d", storedVolumeInfo.GetSnapshotPolicy().GetKeepLast())
 	}
 }
 
@@ -178,9 +177,9 @@ func TestMetadataDurability_PreExistingFieldsSurviveReadModifyWrite(t *testing.T
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
 
-	// Seed pre-existing field Retention=42 in the meta controller's volume catalogue.
+	// Seed pre-existing SnapshotPolicy in the meta controller's volume catalogue.
 	if err := server.updateVolumeInfo(ctx, volumeID, func(info *pb.VolumeInfo) (bool, error) {
-		info.Retention = proto.Int32(42)
+		info.SnapshotPolicy = &pb.SnapshotPolicy{KeepLast: 42}
 		return true, nil
 	}); err != nil {
 		t.Fatalf("updateVolumeInfo seed failed: %v", err)

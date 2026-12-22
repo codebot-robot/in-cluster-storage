@@ -36,6 +36,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 type fakeStarter struct {
@@ -177,7 +178,7 @@ func TestVolumeCataloguePersistsAcrossRestart(t *testing.T) {
 		MetadataDurability: pb.MetadataDurability_OPERATION,
 		WalDurability:      pb.WalDurability_WITNESS,
 		ConsistencyMode:    pb.ConsistencyMode_CLOSE_TO_OPEN,
-		Retention:          proto.Int32(7),
+		SnapshotPolicy:     &pb.SnapshotPolicy{KeepLast: 7},
 	})
 	if err != nil {
 		t.Fatalf("CreateVolume(vol-a): %v", err)
@@ -241,7 +242,7 @@ func TestVolumeCataloguePersistsAcrossRestart(t *testing.T) {
 		gotA.GetVolume().GetMetadataDurability() != pb.MetadataDurability_OPERATION ||
 		gotA.GetVolume().GetWalDurability() != pb.WalDurability_WITNESS ||
 		gotA.GetVolume().GetConsistencyMode() != pb.ConsistencyMode_CLOSE_TO_OPEN ||
-		gotA.GetVolume().GetRetention() != 7 ||
+		gotA.GetVolume().GetSnapshotPolicy().GetKeepLast() != 7 ||
 		gotA.GetVolume().GetDegraded() != nil {
 		t.Fatalf("restarted vol-a mismatch: %+v", gotA.GetVolume())
 	}
@@ -764,7 +765,7 @@ func TestUpdateVolume(t *testing.T) {
 
 	// Mutating settings persists changes, preserves StreamId/CreatedAt, and strips Degraded.
 	updated, err := controller.UpdateVolume(ctx, "vol-1", func(info *pb.VolumeInfo) (bool, error) {
-		info.Retention = proto.Int32(14)
+		info.SnapshotPolicy = &pb.SnapshotPolicy{KeepLast: 14}
 		info.ConsistencyMode = pb.ConsistencyMode_CLOSE_TO_OPEN
 		info.Degraded = &pb.Degraded{Code: pb.Degraded_WAL_STREAM_DEGRADED, Message: "transient"}
 		return true, nil
@@ -772,7 +773,7 @@ func TestUpdateVolume(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpdateVolume mutate: %v", err)
 	}
-	if updated.GetStreamId() != created.GetStreamId() || updated.GetRetention() != 14 ||
+	if updated.GetStreamId() != created.GetStreamId() || updated.GetSnapshotPolicy().GetKeepLast() != 14 ||
 		updated.GetConsistencyMode() != pb.ConsistencyMode_CLOSE_TO_OPEN || updated.GetDegraded() != nil {
 		t.Fatalf("unexpected updated VolumeInfo: %+v", updated)
 	}
@@ -786,7 +787,7 @@ func TestUpdateVolume(t *testing.T) {
 	if err != nil {
 		t.Fatalf("restarted GetVolume: %v", err)
 	}
-	if got.GetVolume().GetStreamId() != created.GetStreamId() || got.GetVolume().GetRetention() != 14 ||
+	if got.GetVolume().GetStreamId() != created.GetStreamId() || got.GetVolume().GetSnapshotPolicy().GetKeepLast() != 14 ||
 		got.GetVolume().GetConsistencyMode() != pb.ConsistencyMode_CLOSE_TO_OPEN || got.GetVolume().GetDegraded() != nil {
 		t.Fatalf("restarted VolumeInfo mismatch: %+v", got.GetVolume())
 	}
@@ -1213,4 +1214,48 @@ func TestAttachDetachPersistenceAcrossRestart(t *testing.T) {
 	if err := controller3.AttachVolume(ctx, "vol-attach", "node-2"); err != nil {
 		t.Fatalf("AttachVolume(node-2) after restart: %v", err)
 	}
+}
+
+func TestSnapshotPolicyValidation(t *testing.T) {
+	ctx := t.Context()
+	serverTest, _ := streamservertest.Start(ctx, t)
+	clock := streamservertest.NewFakeClock(time.Date(2026, time.December, 22, 12, 0, 0, 0, time.UTC))
+	controller, closeController := openMetaController(ctx, t, serverTest, clock, nil, 0)
+	defer closeController()
+
+	invalidPolicies := []*pb.SnapshotPolicy{
+		{Interval: durationpb.New(-time.Minute)},
+		{Tiers: []*pb.SnapshotRetentionTier{{}}},
+		{Tiers: []*pb.SnapshotRetentionTier{{Period: pb.SnapshotRetentionPeriod(99)}}},
+		{Tiers: []*pb.SnapshotRetentionTier{{Period: pb.SnapshotRetentionPeriod_DAILY, Multiple: -1}}},
+		{Tiers: []*pb.SnapshotRetentionTier{{Period: pb.SnapshotRetentionPeriod_DAILY, KeepCount: proto.Int32(0)}}},
+		{Tiers: []*pb.SnapshotRetentionTier{{Period: pb.SnapshotRetentionPeriod_WEEKLY, KeepCount: proto.Int32(-2)}}},
+	}
+	for index, policy := range invalidPolicies {
+		_, err := controller.CreateVolume(ctx, &pb.CreateVolumeRequest{
+			VolumeId:       fmt.Sprintf("vol-invalid-%d", index),
+			SnapshotPolicy: policy,
+		})
+		assertStatusCode(t, err, codes.InvalidArgument)
+	}
+
+	if _, err := controller.CreateVolume(ctx, &pb.CreateVolumeRequest{
+		VolumeId: "vol-valid",
+		SnapshotPolicy: &pb.SnapshotPolicy{
+			KeepLast: 3,
+			Tiers: []*pb.SnapshotRetentionTier{
+				{Period: pb.SnapshotRetentionPeriod_DAILY, KeepCount: proto.Int32(7)},
+				{Period: pb.SnapshotRetentionPeriod_WEEKLY, Multiple: 2},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateVolume(vol-valid): %v", err)
+	}
+	_, err := controller.UpdateVolume(ctx, "vol-valid", func(info *pb.VolumeInfo) (bool, error) {
+		info.SnapshotPolicy = &pb.SnapshotPolicy{
+			Tiers: []*pb.SnapshotRetentionTier{{Period: pb.SnapshotRetentionPeriod_MONTHLY, KeepCount: proto.Int32(0)}},
+		}
+		return true, nil
+	})
+	assertStatusCode(t, err, codes.InvalidArgument)
 }

@@ -604,6 +604,16 @@ spec:
 
 The new volume starts with the point-in-time state of the snapshot and shares content-addressed blobs without copying payload data; subsequent writes to the clone and source volumes remain isolated.
 
+### Snapshot Retention (`SnapshotPolicy` and `--snapshot-policy`)
+
+Unnamed/automatic snapshots published during flushes or unnamed `CreateSnapshot` calls can be pruned automatically using a structured `SnapshotPolicy` (stored per volume on `VolumeInfo.snapshot_policy`, with a controller-wide default via `--snapshot-policy`, defaulting to empty = keep all):
+
+- **`keep_last`:** Always retain at least the `N` newest unnamed snapshots (`0` = no count floor).
+- **`tiers`:** Composable calendar-aligned rules `{period, multiple, keep_count}` where `period` is one of `HOURLY`, `DAILY`, `WEEKLY`, `MONTHLY`, or `YEARLY`, `multiple` optionally groups multiples of that period (default `1`, e.g. `multiple: 2` with `WEEKLY` for biweekly), and `keep_count` retains the `N` most recent non-empty UTC calendar buckets (unset = retain forever). Buckets align to UTC calendar boundaries (hour start, midnight `00:00` daily, Monday `00:00` weekly, 1st of month `00:00` monthly, Jan 1st `00:00` yearly) and keep the **oldest** unnamed snapshot in each retained bucket (midnight, 1st of month, Jan 1st).
+- **Union & safety invariants:** An unnamed snapshot is kept if any rule or tier retains it. Explicit named catalogue snapshots (such as Kubernetes `VolumeSnapshot`s), the single newest snapshot, and any snapshot required by live WAL recovery are never pruned. If both `keep_last == 0` and `tiers` is empty, all snapshots are kept.
+- **`--snapshot-policy` syntax:** Encoded as `protojson` (JSON), for example:
+  `--snapshot-policy='{"keep_last":5,"tiers":[{"period":"HOURLY","keep_count":168},{"period":"DAILY","keep_count":30},{"period":"MONTHLY","keep_count":12},{"period":"YEARLY"}]}'`.
+
 ---
 
 ## Degraded Volumes & Recovery Runbook

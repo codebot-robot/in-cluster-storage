@@ -108,6 +108,7 @@ type Options struct {
 	AcceptUnversionedSegments bool
 	TrimWALHistory            bool
 	EncryptionKeyFile         string
+	SnapshotPolicy            string
 }
 
 // NewOptions returns an Options struct populated with defaults.
@@ -199,6 +200,7 @@ func (o *Options) AddFlags(flagSet *flag.FlagSet) {
 	flagSet.BoolVar(&o.AcceptUnversionedSegments, "accept-unversioned-segments", o.AcceptUnversionedSegments, "Accept unversioned WAL segments, streams and snapshots for one-time upgrade")
 	flagSet.BoolVar(&o.TrimWALHistory, "trim-wal-history", o.TrimWALHistory, "Trim covered sealed WAL stream files from object storage after durable snapshots")
 	flagSet.StringVar(&o.EncryptionKeyFile, "encryption-key-file", o.EncryptionKeyFile, "Path to JSON key ring file for client-side AEAD encryption (empty disables)")
+	flagSet.StringVar(&o.SnapshotPolicy, "snapshot-policy", o.SnapshotPolicy, `Default snapshot retention policy as protojson for volumes without an explicit policy (e.g. {"keep_last":5,"tiers":[{"period":"DAILY","keep_count":30}]}; empty keeps all)`)
 }
 
 // Validate validates that the configured options are valid.
@@ -232,6 +234,9 @@ func (o *Options) Validate() error {
 	}
 	if o.VolumeIdleTimeout < 0 {
 		return fmt.Errorf("invalid configuration: --volume-idle-timeout must be non-negative, got %v", o.VolumeIdleTimeout)
+	}
+	if _, err := controller.ParseSnapshotPolicy(o.SnapshotPolicy); err != nil {
+		return fmt.Errorf("invalid configuration: --snapshot-policy: %w", err)
 	}
 	if !o.Insecure {
 		if err := spiffe.ValidateTrustDomain(o.TrustDomain); err != nil {
@@ -481,6 +486,13 @@ func startup(ctx context.Context, options Options) (started *startedController, 
 	}
 	serverOptions = append(serverOptions, controller.WithServerTrimWALHistory(options.TrimWALHistory))
 	serverOptions = append(serverOptions, controller.WithServerMetadataDurability(options.MetadataDurability))
+	snapshotPolicy, err := controller.ParseSnapshotPolicy(options.SnapshotPolicy)
+	if err != nil {
+		return nil, fmt.Errorf("invalid --snapshot-policy: %w", err)
+	}
+	if snapshotPolicy != nil {
+		serverOptions = append(serverOptions, controller.WithServerSnapshotPolicy(snapshotPolicy))
+	}
 	walDurabilityLevel, err := waldurability.ToLevel(options.WALDurability)
 	if err != nil {
 		return nil, fmt.Errorf("invalid WAL durability: %w", err)

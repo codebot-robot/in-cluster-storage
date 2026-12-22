@@ -52,6 +52,7 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"k8s.io/klog/v2"
 )
@@ -337,6 +338,8 @@ type Server struct {
 	acceptUnversioned bool
 	// defaultBlobDurability configures the default blob durability level for volumes whose catalogue info leaves it unspecified.
 	defaultBlobDurability pb.BlobDurability
+	// defaultSnapshotPolicy configures the default snapshot retention policy for volumes whose catalogue info leaves it unset.
+	defaultSnapshotPolicy *pb.SnapshotPolicy
 	// keyProvider wraps and unwraps per-volume root keys (K_vol); nil disables encryption.
 	keyProvider aead.KeyProvider
 
@@ -617,6 +620,13 @@ func WithServerBlobDurability(durability pb.BlobDurability) ServerOption {
 	}
 }
 
+// WithServerSnapshotPolicy configures the default snapshot retention policy for volumes on this server.
+func WithServerSnapshotPolicy(policy *pb.SnapshotPolicy) ServerOption {
+	return func(s *Server) {
+		s.defaultSnapshotPolicy = proto.CloneOf(policy)
+	}
+}
+
 // WithServerWithoutFsync configures the server's WAL client streams to skip per-record fsync.
 // This is intended only for tests and benchmarks.
 func WithServerWithoutFsync() ServerOption {
@@ -686,6 +696,9 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) (*Server, err
 	s.background.Add("indexRefresh", lifecycle.RunnableFunc(s.refreshBlobIndexes))
 	for _, opt := range opts {
 		opt(s)
+	}
+	if err := meta.ValidateSnapshotPolicy(s.defaultSnapshotPolicy); err != nil {
+		return nil, fmt.Errorf("invalid snapshot policy: %w", err)
 	}
 	if s.compactInterval > 0 {
 		s.background.Add("compactPacks", lifecycle.RunnableFunc(s.compactPacksLoop))
@@ -831,6 +844,9 @@ func (s *Server) createVolumeInstance(ctx context.Context, volumeID string, volu
 	volumeOptions = append(volumeOptions, WithWalDurability(waldurability.FromLevel(s.wal.defaultDurability)))
 	volumeOptions = append(volumeOptions, WithMetadataDurability(s.metadata.defaultDurability))
 	volumeOptions = append(volumeOptions, WithBlobDurability(s.defaultBlobDurability))
+	if s.defaultSnapshotPolicy != nil {
+		volumeOptions = append(volumeOptions, WithSnapshotPolicy(s.defaultSnapshotPolicy))
+	}
 	volumeOptions = append(volumeOptions, withConfiguredVolumeInfo(volumeInfo))
 	if s.metadata.index != "" {
 		volumeOptions = append(volumeOptions, WithMetadataIndex(s.metadata.index))

@@ -536,3 +536,45 @@ func TestStartupEncryptionKeyFile(t *testing.T) {
 		}
 	})
 }
+
+func TestSnapshotPolicyFlag(t *testing.T) {
+	options := NewOptions()
+	flagSet := flag.NewFlagSet("test", flag.ContinueOnError)
+	options.AddFlags(flagSet)
+	policyFlag := flagSet.Lookup("snapshot-policy")
+	if policyFlag == nil {
+		t.Fatal("flag --snapshot-policy not registered")
+	}
+	if policyFlag.DefValue != "" {
+		t.Fatalf("default value = %q, want empty", policyFlag.DefValue)
+	}
+
+	validOptions := func(policy string) *Options {
+		opts := NewOptions()
+		opts.Backend = "memory://"
+		opts.MetadataDir = t.TempDir()
+		opts.WALDir = t.TempDir()
+		opts.WALTarget = "127.0.0.1:9000"
+		opts.Insecure = true
+		opts.SnapshotPolicy = policy
+		return opts
+	}
+
+	for _, accepted := range []string{
+		"",
+		`{"keep_last":5}`,
+		`{"keep_last":5,"tiers":[{"period":"DAILY","keep_count":30},{"period":"YEARLY"}]}`,
+	} {
+		if err := validOptions(accepted).Validate(); err != nil {
+			t.Errorf("Validate(%q) failed: %v", accepted, err)
+		}
+	}
+	for _, rejected := range []string{
+		"keep_last=5",
+		`{"tiers":[{"period":"DAILY","keep_count":0}]}`,
+	} {
+		if err := validOptions(rejected).Validate(); err == nil || !strings.Contains(err.Error(), "--snapshot-policy") {
+			t.Errorf("Validate(%q) = %v, want error mentioning --snapshot-policy", rejected, err)
+		}
+	}
+}
