@@ -17,6 +17,7 @@ limitations under the License.
 package blob
 
 import (
+	"bufio"
 	"cmp"
 	"compress/zlib"
 	"context"
@@ -652,39 +653,55 @@ func (s *Store) copyInputPack(ctx context.Context, pack compactInputPack, output
 
 func verifyAndCopyBlob(source io.Reader, destination io.Writer, entry BlobEntry) (int64, error) {
 	payloadLength := int64(entry.StoredLength)
-	finalLength := int64(entry.FinalLength)
 	limited := &io.LimitedReader{R: source, N: payloadLength}
-	hasher := sha256.New()
-	var decodedBytes int64
-	var err error
-
-	switch entry.Encoding {
-	case EncodingRaw, EncodingChunked:
-		decodedBytes, err = io.Copy(io.MultiWriter(destination, hasher), limited)
-	case EncodingCompressed:
-		var zlibReader io.ReadCloser
-		zlibReader, err = zlib.NewReader(io.TeeReader(limited, destination))
-		if err == nil {
-			decodedBytes, err = io.Copy(hasher, zlibReader)
-			err = errors.Join(err, zlibReader.Close())
-		}
-	default:
-		return 0, fmt.Errorf("blob %x unsupported encoding %d", entry.SHA256, entry.Encoding)
-	}
+	err := verifyAndCopyPayload(limited, destination, entry.SHA256, entry.Encoding, int64(entry.FinalLength))
 	readBytes := payloadLength - limited.N
 	if err != nil {
-		return readBytes, fmt.Errorf("verify blob %x: %w", entry.SHA256, err)
+		return readBytes, err
 	}
 	if limited.N != 0 {
 		return readBytes, fmt.Errorf("blob %x has %d unread payload bytes", entry.SHA256, limited.N)
 	}
+	return readBytes, nil
+}
+
+func verifyAndCopyPayload(source io.Reader, destination io.Writer, expectedSHA [32]byte, encoding uint32, finalLength int64) error {
+	hasher := sha256.New()
+	var decodedBytes int64
+	var err error
+
+	switch encoding {
+	case EncodingRaw, EncodingChunked:
+		decodedBytes, err = io.Copy(io.MultiWriter(destination, hasher), source)
+	case EncodingCompressed:
+		buffered := bufio.NewReader(io.TeeReader(source, destination))
+		var zlibReader io.ReadCloser
+		zlibReader, err = zlib.NewReader(buffered)
+		if err == nil {
+			decodedBytes, err = io.Copy(hasher, zlibReader)
+			err = errors.Join(err, zlibReader.Close())
+			if err == nil {
+				var trailing [1]byte
+				if count, trailErr := buffered.Read(trailing[:]); count > 0 {
+					err = errors.New("unexpected trailing bytes after zlib stream")
+				} else if trailErr != nil && trailErr != io.EOF {
+					err = trailErr
+				}
+			}
+		}
+	default:
+		return fmt.Errorf("blob %x unsupported encoding %d", expectedSHA, encoding)
+	}
+	if err != nil {
+		return fmt.Errorf("verify blob %x: %w", expectedSHA, err)
+	}
 	if decodedBytes != finalLength {
-		return readBytes, fmt.Errorf("blob %x length mismatch: got %d, want %d", entry.SHA256, decodedBytes, finalLength)
+		return fmt.Errorf("blob %x length mismatch: got %d, want %d", expectedSHA, decodedBytes, finalLength)
 	}
 	var actualSHA [32]byte
 	copy(actualSHA[:], hasher.Sum(nil))
-	if actualSHA != entry.SHA256 {
-		return readBytes, fmt.Errorf("blob %x checksum mismatch: got %x", entry.SHA256, actualSHA)
+	if actualSHA != expectedSHA {
+		return fmt.Errorf("blob %x checksum mismatch: got %x", expectedSHA, actualSHA)
 	}
-	return readBytes, nil
+	return nil
 }
