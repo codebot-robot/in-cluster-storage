@@ -37,6 +37,8 @@ import (
 	objectfuse "github.com/gke-labs/in-cluster-storage/pkg/objectfs/fuse"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/fuseholder"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/volumemode"
+	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
+	"github.com/go-logr/logr"
 	gofuse "github.com/hanwen/go-fuse/v2/fuse"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
@@ -263,6 +265,8 @@ func newFakeHeldMount(target, volumeID, consistency string, mountDescriptor, pee
 type fakeHolderClient struct {
 	mountDescriptor    int
 	peerDescriptor     int
+	initMinor          uint32
+	initFlags          uint64
 	mountRequest       fuseholder.MountRequest
 	mountCalled        bool
 	setAttributesError error
@@ -273,15 +277,20 @@ type fakeHolderClient struct {
 	heldMounts         map[string]*fakeHeldMount
 }
 
-func sendFakeInit(peerDescriptor int) error {
-	packet := make([]byte, 56)
-	binary.LittleEndian.PutUint32(packet[0:4], 56)
-	binary.LittleEndian.PutUint32(packet[4:8], 26) // _OP_INIT
-	binary.LittleEndian.PutUint64(packet[8:16], 1)
-	binary.LittleEndian.PutUint64(packet[16:24], 1)
-	binary.LittleEndian.PutUint32(packet[40:44], 7)
-	binary.LittleEndian.PutUint32(packet[44:48], 36)
-	binary.LittleEndian.PutUint32(packet[48:52], 128*1024)
+func sendFakeInit(peerDescriptor int, minor uint32, flags uint64) error {
+	if minor == 0 {
+		minor = 36
+	}
+	packet := make([]byte, 104)
+	binary.NativeEndian.PutUint32(packet[0:4], uint32(len(packet)))
+	binary.NativeEndian.PutUint32(packet[4:8], 26) // _OP_INIT
+	binary.NativeEndian.PutUint64(packet[8:16], 1)
+	binary.NativeEndian.PutUint64(packet[16:24], 1)
+	binary.NativeEndian.PutUint32(packet[40:44], 7)
+	binary.NativeEndian.PutUint32(packet[44:48], minor)
+	binary.NativeEndian.PutUint32(packet[48:52], 128*1024)
+	binary.NativeEndian.PutUint32(packet[52:56], uint32(flags))
+	binary.NativeEndian.PutUint32(packet[56:60], uint32(flags>>32))
 	if err := unix.Send(peerDescriptor, packet, 0); err != nil {
 		return fmt.Errorf("failed to send fake init: %w", err)
 	}
@@ -297,7 +306,7 @@ func (f *fakeHolderClient) Mount(request fuseholder.MountRequest) (int, error) {
 		}
 	}
 	if f.peerDescriptor != 0 {
-		if err := sendFakeInit(f.peerDescriptor); err != nil {
+		if err := sendFakeInit(f.peerDescriptor, f.initMinor, f.initFlags); err != nil {
 			return -1, err
 		}
 	}
@@ -854,6 +863,85 @@ func TestReattach_RefusesInvalidFUSEInit(t *testing.T) {
 				t.Errorf("expected 0 active mounts after refused re-attach, got %d", activeCount)
 			}
 		})
+	}
+}
+
+func TestFUSEResend_InitAndReattach(t *testing.T) {
+	ctx := t.Context()
+	driver := setupTestDriver(t)
+	freshMountDescriptor, freshPeerDescriptor := newFakeMountSocketPair(t)
+	targetDirectory := t.TempDir()
+	fakeHolder := &fakeHolderClient{
+		mountDescriptor: freshMountDescriptor,
+		peerDescriptor:  freshPeerDescriptor,
+		initMinor:       40,
+		initFlags:       gofuse.CAP_INIT_EXT | gofuse.CAP_HAS_RESEND,
+		heldMounts:      make(map[string]*fakeHeldMount),
+	}
+	driver.dialHolder = func(string) (fuseHolderClient, error) { return fakeHolder, nil }
+
+	if _, err := driver.NodePublishVolume(ctx, &csi.NodePublishVolumeRequest{
+		VolumeId:      "vol-resend",
+		TargetPath:    targetDirectory,
+		VolumeContext: map[string]string{"mode": "fuse"},
+	}); err != nil {
+		t.Fatalf("NodePublishVolume failed: %v", err)
+	}
+
+	replyBuffer := make([]byte, 128)
+	replyBytes, _, err := unix.Recvfrom(freshPeerDescriptor, replyBuffer, unix.MSG_DONTWAIT)
+	if err != nil || replyBytes < 52 || uint64(binary.NativeEndian.Uint32(replyBuffer[48:52]))<<32&gofuse.CAP_HAS_RESEND == 0 {
+		t.Fatalf("FUSE_INIT reply bytes=%d err=%v, want CAP_HAS_RESEND in Flags2", replyBytes, err)
+	}
+	if _, _, extraErr := unix.Recvfrom(freshPeerDescriptor, replyBuffer, unix.MSG_DONTWAIT); !errors.Is(extraErr, unix.EAGAIN) {
+		t.Fatalf("fresh mount wrote unexpected extra frame: err=%v", extraErr)
+	}
+	if recorded, parseErr := parseFUSEInitAttribute(fakeHolder.heldMounts[targetDirectory].entry.Attributes); parseErr != nil || !objectfuse.ResendNegotiated(recorded) {
+		t.Fatalf("recorded FUSE_INIT = %+v (err=%v), want CAP_HAS_RESEND negotiated", recorded, parseErr)
+	}
+
+	// Re-attach on a negotiated connection: expect exactly one FUSE_NOTIFY_RESEND frame.
+	driver.mu.Lock()
+	oldMount := driver.mounts[targetDirectory]
+	delete(driver.mounts, targetDirectory)
+	driver.mu.Unlock()
+	oldMount.cancelFunc()
+
+	reattachMountDescriptor, reattachPeerDescriptor := newFakeMountSocketPair(t)
+	fakeHolder.heldMounts[targetDirectory].mountDescriptor = reattachMountDescriptor
+	fakeHolder.heldMounts[targetDirectory].peerDescriptor = reattachPeerDescriptor
+	if err := driver.reattachHeldMounts(ctx); err != nil {
+		t.Fatalf("reattachHeldMounts (negotiated) failed: %v", err)
+	}
+	notifyBytes, _, err := unix.Recvfrom(reattachPeerDescriptor, replyBuffer, unix.MSG_DONTWAIT)
+	if err != nil || notifyBytes != 16 ||
+		binary.NativeEndian.Uint32(replyBuffer[0:4]) != 16 ||
+		int32(binary.NativeEndian.Uint32(replyBuffer[4:8])) != -gofuse.NOTIFY_RESEND ||
+		binary.NativeEndian.Uint64(replyBuffer[8:16]) != 0 {
+		t.Fatalf("FUSE_NOTIFY_RESEND bytes=%d err=%v raw=%x", notifyBytes, err, replyBuffer[:max(notifyBytes, 0)])
+	}
+	if _, _, extraErr := unix.Recvfrom(reattachPeerDescriptor, replyBuffer, unix.MSG_DONTWAIT); !errors.Is(extraErr, unix.EAGAIN) {
+		t.Fatalf("re-attach sent more than one notify frame: err=%v", extraErr)
+	}
+
+	// Re-attach without negotiated FUSE_HAS_RESEND: expect no notify and a startup log.
+	legacyTarget := t.TempDir()
+	legacyMountDescriptor, legacyPeerDescriptor := newFakeMountSocketPair(t)
+	legacyHolder := &fakeHolderClient{
+		heldMounts: map[string]*fakeHeldMount{
+			legacyTarget: newFakeHeldMount(legacyTarget, "vol-legacy", "", legacyMountDescriptor, legacyPeerDescriptor),
+		},
+	}
+	driver.dialHolder = func(string) (fuseHolderClient, error) { return legacyHolder, nil }
+	sink := newNodeLoggingTestSink()
+	if err := driver.reattachHeldMounts(scoped.WithLog(ctx, logr.New(sink))); err != nil {
+		t.Fatalf("reattachHeldMounts (legacy) failed: %v", err)
+	}
+	if bytesRead, _, readErr := unix.Recvfrom(legacyPeerDescriptor, replyBuffer, unix.MSG_DONTWAIT); !errors.Is(readErr, unix.EAGAIN) {
+		t.Fatalf("legacy re-attach wrote unexpected notify: bytes=%d err=%v", bytesRead, readErr)
+	}
+	if _, found := sink.FindEntry("FUSE_HAS_RESEND not negotiated; in-flight requests from a previous crash will not be replayed"); !found {
+		t.Fatalf("expected startup log noting in-flight requests will not be replayed")
 	}
 }
 

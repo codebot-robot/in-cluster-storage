@@ -532,14 +532,31 @@ func (d *objectFSDriver) serveFUSE(ctx context.Context, holder fuseHolderClient,
 		return err
 	}
 
+	resendDescriptor := -1
+	if objectfuse.ResendNegotiated(reattach) {
+		resendDescriptor, err = unix.FcntlInt(uintptr(descriptor), unix.F_DUPFD_CLOEXEC, 0)
+		if err != nil {
+			if closeErr := unix.Close(descriptor); closeErr != nil {
+				scoped.Log(ctx).Info("failed to close descriptor", "descriptor", descriptor, "err", closeErr)
+			}
+			return fmt.Errorf("failed to duplicate FUSE descriptor for %s: %w", targetPath, err)
+		}
+		defer func() {
+			if closeErr := unix.Close(resendDescriptor); closeErr != nil {
+				scoped.Log(ctx).Info("failed to close resend descriptor", "descriptor", resendDescriptor, "err", closeErr)
+			}
+		}()
+	}
+
 	mountOptions := &gofuse.MountOptions{
-		AllowOther:   true,
-		FsName:       "objectfs",
-		Name:         "objectfs",
-		Options:      []string{"default_permissions", "allow_other"},
-		MaxWrite:     maxWrite,
-		Debug:        d.debug,
-		ReattachConn: reattach,
+		AllowOther:        true,
+		FsName:            "objectfs",
+		Name:              "objectfs",
+		Options:           []string{"default_permissions", "allow_other"},
+		MaxWrite:          maxWrite,
+		Debug:             d.debug,
+		ReattachConn:      reattach,
+		ExtraCapabilities: objectfuse.MountExtraCapabilities,
 	}
 
 	mountLogger := scoped.Log(context.Background()).WithValues("volume", volumeID, "target", targetPath)
@@ -549,6 +566,15 @@ func (d *objectFSDriver) serveFUSE(ctx context.Context, holder fuseHolderClient,
 	server, err := gofuse.NewServer(rawFS, mountPoint, mountOptions)
 	if err != nil {
 		return fmt.Errorf("failed to create FUSE server for %s at %s: %w", targetPath, mountPoint, err)
+	}
+	if reattach != nil {
+		if resendDescriptor >= 0 {
+			if resendErr := objectfuse.NotifyResend(resendDescriptor); resendErr != nil {
+				scoped.Log(ctx).Error(resendErr, "failed to send FUSE_NOTIFY_RESEND; in-flight requests from a previous crash may not be replayed")
+			}
+		} else {
+			scoped.Log(ctx).Info("FUSE_HAS_RESEND not negotiated; in-flight requests from a previous crash will not be replayed")
+		}
 	}
 	go server.Serve()
 	if err := server.WaitMount(); err != nil {
