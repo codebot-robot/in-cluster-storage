@@ -7248,6 +7248,222 @@ func (x *GarbageCollectVolumeResponse) GetRewrittenPacks() int64 {
 	return 0
 }
 
+type VerifyVolumeRequest struct {
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	VolumeId string                 `protobuf:"bytes,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
+	// When true, also verify chunk references in all named snapshots.
+	IncludeSnapshots bool `protobuf:"varint,2,opt,name=include_snapshots,json=includeSnapshots,proto3" json:"include_snapshots,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *VerifyVolumeRequest) Reset() {
+	*x = VerifyVolumeRequest{}
+	mi := &file_proto_objectfs_proto_msgTypes[100]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *VerifyVolumeRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*VerifyVolumeRequest) ProtoMessage() {}
+
+func (x *VerifyVolumeRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_objectfs_proto_msgTypes[100]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use VerifyVolumeRequest.ProtoReflect.Descriptor instead.
+func (*VerifyVolumeRequest) Descriptor() ([]byte, []int) {
+	return file_proto_objectfs_proto_rawDescGZIP(), []int{100}
+}
+
+func (x *VerifyVolumeRequest) GetVolumeId() string {
+	if x != nil {
+		return x.VolumeId
+	}
+	return ""
+}
+
+func (x *VerifyVolumeRequest) GetIncludeSnapshots() bool {
+	if x != nil {
+		return x.IncludeSnapshots
+	}
+	return false
+}
+
+type VerifyIssue struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Empty for live volume metadata; set to the snapshot name for named snapshots.
+	Snapshot string `protobuf:"bytes,1,opt,name=snapshot,proto3" json:"snapshot,omitempty"`
+	Inode    uint64 `protobuf:"varint,2,opt,name=inode,proto3" json:"inode,omitempty"`
+	Offset   int64  `protobuf:"varint,3,opt,name=offset,proto3" json:"offset,omitempty"`
+	// Raw 32-byte SHA-256 digest when available.
+	Sha256 []byte `protobuf:"bytes,4,opt,name=sha256,proto3" json:"sha256,omitempty"`
+	// Pack object key when a pack failed to load/decrypt or contained a corrupt blob.
+	PackKey       string `protobuf:"bytes,5,opt,name=pack_key,json=packKey,proto3" json:"pack_key,omitempty"`
+	Reason        string `protobuf:"bytes,6,opt,name=reason,proto3" json:"reason,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *VerifyIssue) Reset() {
+	*x = VerifyIssue{}
+	mi := &file_proto_objectfs_proto_msgTypes[101]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *VerifyIssue) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*VerifyIssue) ProtoMessage() {}
+
+func (x *VerifyIssue) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_objectfs_proto_msgTypes[101]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use VerifyIssue.ProtoReflect.Descriptor instead.
+func (*VerifyIssue) Descriptor() ([]byte, []int) {
+	return file_proto_objectfs_proto_rawDescGZIP(), []int{101}
+}
+
+func (x *VerifyIssue) GetSnapshot() string {
+	if x != nil {
+		return x.Snapshot
+	}
+	return ""
+}
+
+func (x *VerifyIssue) GetInode() uint64 {
+	if x != nil {
+		return x.Inode
+	}
+	return 0
+}
+
+func (x *VerifyIssue) GetOffset() int64 {
+	if x != nil {
+		return x.Offset
+	}
+	return 0
+}
+
+func (x *VerifyIssue) GetSha256() []byte {
+	if x != nil {
+		return x.Sha256
+	}
+	return nil
+}
+
+func (x *VerifyIssue) GetPackKey() string {
+	if x != nil {
+		return x.PackKey
+	}
+	return ""
+}
+
+func (x *VerifyIssue) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+type VerifyVolumeResponse struct {
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	FilesChecked     int64                  `protobuf:"varint,1,opt,name=files_checked,json=filesChecked,proto3" json:"files_checked,omitempty"`
+	ChunksChecked    int64                  `protobuf:"varint,2,opt,name=chunks_checked,json=chunksChecked,proto3" json:"chunks_checked,omitempty"`
+	BytesVerified    int64                  `protobuf:"varint,3,opt,name=bytes_verified,json=bytesVerified,proto3" json:"bytes_verified,omitempty"`
+	SnapshotsChecked int64                  `protobuf:"varint,4,opt,name=snapshots_checked,json=snapshotsChecked,proto3" json:"snapshots_checked,omitempty"`
+	Issues           []*VerifyIssue         `protobuf:"bytes,5,rep,name=issues,proto3" json:"issues,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *VerifyVolumeResponse) Reset() {
+	*x = VerifyVolumeResponse{}
+	mi := &file_proto_objectfs_proto_msgTypes[102]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *VerifyVolumeResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*VerifyVolumeResponse) ProtoMessage() {}
+
+func (x *VerifyVolumeResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_objectfs_proto_msgTypes[102]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use VerifyVolumeResponse.ProtoReflect.Descriptor instead.
+func (*VerifyVolumeResponse) Descriptor() ([]byte, []int) {
+	return file_proto_objectfs_proto_rawDescGZIP(), []int{102}
+}
+
+func (x *VerifyVolumeResponse) GetFilesChecked() int64 {
+	if x != nil {
+		return x.FilesChecked
+	}
+	return 0
+}
+
+func (x *VerifyVolumeResponse) GetChunksChecked() int64 {
+	if x != nil {
+		return x.ChunksChecked
+	}
+	return 0
+}
+
+func (x *VerifyVolumeResponse) GetBytesVerified() int64 {
+	if x != nil {
+		return x.BytesVerified
+	}
+	return 0
+}
+
+func (x *VerifyVolumeResponse) GetSnapshotsChecked() int64 {
+	if x != nil {
+		return x.SnapshotsChecked
+	}
+	return 0
+}
+
+func (x *VerifyVolumeResponse) GetIssues() []*VerifyIssue {
+	if x != nil {
+		return x.Issues
+	}
+	return nil
+}
+
 var File_proto_objectfs_proto protoreflect.FileDescriptor
 
 const file_proto_objectfs_proto_rawDesc = "" +
@@ -7807,7 +8023,23 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x11deleted_pack_keys\x18\x06 \x03(\tR\x0fdeletedPackKeys\x12+\n" +
 	"\x11reclaimable_bytes\x18\a \x01(\x03R\x10reclaimableBytes\x12#\n" +
 	"\rdeleted_bytes\x18\b \x01(\x03R\fdeletedBytes\x12'\n" +
-	"\x0frewritten_packs\x18\t \x01(\x03R\x0erewrittenPacks*T\n" +
+	"\x0frewritten_packs\x18\t \x01(\x03R\x0erewrittenPacks\"_\n" +
+	"\x13VerifyVolumeRequest\x12\x1b\n" +
+	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12+\n" +
+	"\x11include_snapshots\x18\x02 \x01(\bR\x10includeSnapshots\"\xa2\x01\n" +
+	"\vVerifyIssue\x12\x1a\n" +
+	"\bsnapshot\x18\x01 \x01(\tR\bsnapshot\x12\x14\n" +
+	"\x05inode\x18\x02 \x01(\x04R\x05inode\x12\x16\n" +
+	"\x06offset\x18\x03 \x01(\x03R\x06offset\x12\x16\n" +
+	"\x06sha256\x18\x04 \x01(\fR\x06sha256\x12\x19\n" +
+	"\bpack_key\x18\x05 \x01(\tR\apackKey\x12\x16\n" +
+	"\x06reason\x18\x06 \x01(\tR\x06reason\"\xee\x01\n" +
+	"\x14VerifyVolumeResponse\x12#\n" +
+	"\rfiles_checked\x18\x01 \x01(\x03R\ffilesChecked\x12%\n" +
+	"\x0echunks_checked\x18\x02 \x01(\x03R\rchunksChecked\x12%\n" +
+	"\x0ebytes_verified\x18\x03 \x01(\x03R\rbytesVerified\x12+\n" +
+	"\x11snapshots_checked\x18\x04 \x01(\x03R\x10snapshotsChecked\x126\n" +
+	"\x06issues\x18\x05 \x03(\v2\x1e.objectfs.v1alpha1.VerifyIssueR\x06issues*T\n" +
 	"\x0fConsistencyMode\x12 \n" +
 	"\x1cCONSISTENCY_MODE_UNSPECIFIED\x10\x00\x12\f\n" +
 	"\bSTANDARD\x10\x01\x12\x11\n" +
@@ -7849,7 +8081,7 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x06WEEKLY\x10\x03\x12\v\n" +
 	"\aMONTHLY\x10\x04\x12\n" +
 	"\n" +
-	"\x06YEARLY\x10\x052\xdb\x1e\n" +
+	"\x06YEARLY\x10\x052\xbc\x1f\n" +
 	"\x12ObjectFSController\x12P\n" +
 	"\aGetAttr\x12!.objectfs.v1alpha1.GetAttrRequest\x1a\".objectfs.v1alpha1.GetAttrResponse\x12P\n" +
 	"\aSetAttr\x12!.objectfs.v1alpha1.SetAttrRequest\x1a\".objectfs.v1alpha1.SetAttrResponse\x12M\n" +
@@ -7895,7 +8127,8 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\fRepairVolume\x12&.objectfs.v1alpha1.RepairVolumeRequest\x1a'.objectfs.v1alpha1.RepairVolumeResponse\x12_\n" +
 	"\fDeleteVolume\x12&.objectfs.v1alpha1.DeleteVolumeRequest\x1a'.objectfs.v1alpha1.DeleteVolumeResponse\x12_\n" +
 	"\fCompactPacks\x12&.objectfs.v1alpha1.CompactPacksRequest\x1a'.objectfs.v1alpha1.CompactPacksResponse\x12w\n" +
-	"\x14GarbageCollectVolume\x12..objectfs.v1alpha1.GarbageCollectVolumeRequest\x1a/.objectfs.v1alpha1.GarbageCollectVolumeResponseBBZ@github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1b\x06proto3"
+	"\x14GarbageCollectVolume\x12..objectfs.v1alpha1.GarbageCollectVolumeRequest\x1a/.objectfs.v1alpha1.GarbageCollectVolumeResponse\x12_\n" +
+	"\fVerifyVolume\x12&.objectfs.v1alpha1.VerifyVolumeRequest\x1a'.objectfs.v1alpha1.VerifyVolumeResponseBBZ@github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1b\x06proto3"
 
 var (
 	file_proto_objectfs_proto_rawDescOnce sync.Once
@@ -7910,7 +8143,7 @@ func file_proto_objectfs_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_objectfs_proto_enumTypes = make([]protoimpl.EnumInfo, 10)
-var file_proto_objectfs_proto_msgTypes = make([]protoimpl.MessageInfo, 100)
+var file_proto_objectfs_proto_msgTypes = make([]protoimpl.MessageInfo, 103)
 var file_proto_objectfs_proto_goTypes = []any{
 	(ConsistencyMode)(0),                 // 0: objectfs.v1alpha1.ConsistencyMode
 	(VolumeMode)(0),                      // 1: objectfs.v1alpha1.VolumeMode
@@ -8022,21 +8255,24 @@ var file_proto_objectfs_proto_goTypes = []any{
 	(*CompactPacksResponse)(nil),         // 107: objectfs.v1alpha1.CompactPacksResponse
 	(*GarbageCollectVolumeRequest)(nil),  // 108: objectfs.v1alpha1.GarbageCollectVolumeRequest
 	(*GarbageCollectVolumeResponse)(nil), // 109: objectfs.v1alpha1.GarbageCollectVolumeResponse
-	(*timestamppb.Timestamp)(nil),        // 110: google.protobuf.Timestamp
-	(*durationpb.Duration)(nil),          // 111: google.protobuf.Duration
+	(*VerifyVolumeRequest)(nil),          // 110: objectfs.v1alpha1.VerifyVolumeRequest
+	(*VerifyIssue)(nil),                  // 111: objectfs.v1alpha1.VerifyIssue
+	(*VerifyVolumeResponse)(nil),         // 112: objectfs.v1alpha1.VerifyVolumeResponse
+	(*timestamppb.Timestamp)(nil),        // 113: google.protobuf.Timestamp
+	(*durationpb.Duration)(nil),          // 114: google.protobuf.Duration
 }
 var file_proto_objectfs_proto_depIdxs = []int32{
 	99,  // 0: objectfs.v1alpha1.EntryAttr.inode:type_name -> objectfs.v1alpha1.Inode
 	10,  // 1: objectfs.v1alpha1.GetAttrResponse.attr:type_name -> objectfs.v1alpha1.EntryAttr
-	110, // 2: objectfs.v1alpha1.SetAttrRequest.atime:type_name -> google.protobuf.Timestamp
-	110, // 3: objectfs.v1alpha1.SetAttrRequest.mtime:type_name -> google.protobuf.Timestamp
-	110, // 4: objectfs.v1alpha1.SetAttrRequest.ctime:type_name -> google.protobuf.Timestamp
+	113, // 2: objectfs.v1alpha1.SetAttrRequest.atime:type_name -> google.protobuf.Timestamp
+	113, // 3: objectfs.v1alpha1.SetAttrRequest.mtime:type_name -> google.protobuf.Timestamp
+	113, // 4: objectfs.v1alpha1.SetAttrRequest.ctime:type_name -> google.protobuf.Timestamp
 	10,  // 5: objectfs.v1alpha1.SetAttrResponse.attr:type_name -> objectfs.v1alpha1.EntryAttr
 	10,  // 6: objectfs.v1alpha1.LookupResponse.attr:type_name -> objectfs.v1alpha1.EntryAttr
 	10,  // 7: objectfs.v1alpha1.ReadDirResponse.entries:type_name -> objectfs.v1alpha1.EntryAttr
 	10,  // 8: objectfs.v1alpha1.MkdirResponse.attr:type_name -> objectfs.v1alpha1.EntryAttr
 	10,  // 9: objectfs.v1alpha1.CreateFileResponse.attr:type_name -> objectfs.v1alpha1.EntryAttr
-	110, // 10: objectfs.v1alpha1.WriteFileResponse.mod_time:type_name -> google.protobuf.Timestamp
+	113, // 10: objectfs.v1alpha1.WriteFileResponse.mod_time:type_name -> google.protobuf.Timestamp
 	10,  // 11: objectfs.v1alpha1.TruncateFileResponse.attr:type_name -> objectfs.v1alpha1.EntryAttr
 	10,  // 12: objectfs.v1alpha1.PunchHoleResponse.attr:type_name -> objectfs.v1alpha1.EntryAttr
 	10,  // 13: objectfs.v1alpha1.RenameResponse.attr:type_name -> objectfs.v1alpha1.EntryAttr
@@ -8050,127 +8286,130 @@ var file_proto_objectfs_proto_depIdxs = []int32{
 	8,   // 21: objectfs.v1alpha1.SetXAttrRequest.flags:type_name -> objectfs.v1alpha1.SetXAttrRequest.Flags
 	102, // 22: objectfs.v1alpha1.ListXAttrResponse.xattrs:type_name -> objectfs.v1alpha1.XAttr
 	9,   // 23: objectfs.v1alpha1.Degraded.code:type_name -> objectfs.v1alpha1.Degraded.Code
-	110, // 24: objectfs.v1alpha1.Degraded.since:type_name -> google.protobuf.Timestamp
-	111, // 25: objectfs.v1alpha1.SnapshotPolicy.interval:type_name -> google.protobuf.Duration
+	113, // 24: objectfs.v1alpha1.Degraded.since:type_name -> google.protobuf.Timestamp
+	114, // 25: objectfs.v1alpha1.SnapshotPolicy.interval:type_name -> google.protobuf.Duration
 	68,  // 26: objectfs.v1alpha1.SnapshotPolicy.tiers:type_name -> objectfs.v1alpha1.SnapshotRetentionTier
 	6,   // 27: objectfs.v1alpha1.SnapshotRetentionTier.period:type_name -> objectfs.v1alpha1.SnapshotRetentionPeriod
 	66,  // 28: objectfs.v1alpha1.VolumeInfo.degraded:type_name -> objectfs.v1alpha1.Degraded
 	0,   // 29: objectfs.v1alpha1.VolumeInfo.consistency_mode:type_name -> objectfs.v1alpha1.ConsistencyMode
 	2,   // 30: objectfs.v1alpha1.VolumeInfo.metadata_durability:type_name -> objectfs.v1alpha1.MetadataDurability
 	3,   // 31: objectfs.v1alpha1.VolumeInfo.wal_durability:type_name -> objectfs.v1alpha1.WalDurability
-	110, // 32: objectfs.v1alpha1.VolumeInfo.deleted_at:type_name -> google.protobuf.Timestamp
+	113, // 32: objectfs.v1alpha1.VolumeInfo.deleted_at:type_name -> google.protobuf.Timestamp
 	4,   // 33: objectfs.v1alpha1.VolumeInfo.blob_durability:type_name -> objectfs.v1alpha1.BlobDurability
-	110, // 34: objectfs.v1alpha1.VolumeInfo.created_at:type_name -> google.protobuf.Timestamp
+	113, // 34: objectfs.v1alpha1.VolumeInfo.created_at:type_name -> google.protobuf.Timestamp
 	67,  // 35: objectfs.v1alpha1.VolumeInfo.snapshot_policy:type_name -> objectfs.v1alpha1.SnapshotPolicy
 	69,  // 36: objectfs.v1alpha1.ListVolumesResponse.volumes:type_name -> objectfs.v1alpha1.VolumeInfo
-	110, // 37: objectfs.v1alpha1.SnapshotInfo.created_at:type_name -> google.protobuf.Timestamp
-	110, // 38: objectfs.v1alpha1.ListSnapshotsRequest.from_time:type_name -> google.protobuf.Timestamp
-	110, // 39: objectfs.v1alpha1.ListSnapshotsRequest.to_time:type_name -> google.protobuf.Timestamp
+	113, // 37: objectfs.v1alpha1.SnapshotInfo.created_at:type_name -> google.protobuf.Timestamp
+	113, // 38: objectfs.v1alpha1.ListSnapshotsRequest.from_time:type_name -> google.protobuf.Timestamp
+	113, // 39: objectfs.v1alpha1.ListSnapshotsRequest.to_time:type_name -> google.protobuf.Timestamp
 	73,  // 40: objectfs.v1alpha1.ListSnapshotsResponse.snapshots:type_name -> objectfs.v1alpha1.SnapshotInfo
 	73,  // 41: objectfs.v1alpha1.CreateSnapshotResponse.snapshot:type_name -> objectfs.v1alpha1.SnapshotInfo
 	73,  // 42: objectfs.v1alpha1.RestoreSnapshotResponse.snapshot:type_name -> objectfs.v1alpha1.SnapshotInfo
 	83,  // 43: objectfs.v1alpha1.GetVolumeStatsResponse.stats:type_name -> objectfs.v1alpha1.VolumeStats
 	66,  // 44: objectfs.v1alpha1.GetVolumeStatsResponse.degraded:type_name -> objectfs.v1alpha1.Degraded
-	110, // 45: objectfs.v1alpha1.ExclusiveHold.acquired_at:type_name -> google.protobuf.Timestamp
-	110, // 46: objectfs.v1alpha1.ExclusiveHold.lease_expiry:type_name -> google.protobuf.Timestamp
+	113, // 45: objectfs.v1alpha1.ExclusiveHold.acquired_at:type_name -> google.protobuf.Timestamp
+	113, // 46: objectfs.v1alpha1.ExclusiveHold.lease_expiry:type_name -> google.protobuf.Timestamp
 	89,  // 47: objectfs.v1alpha1.AcquireExclusiveResponse.hold:type_name -> objectfs.v1alpha1.ExclusiveHold
 	89,  // 48: objectfs.v1alpha1.RenewExclusiveResponse.hold:type_name -> objectfs.v1alpha1.ExclusiveHold
 	89,  // 49: objectfs.v1alpha1.GetExclusiveHoldResponse.hold:type_name -> objectfs.v1alpha1.ExclusiveHold
-	110, // 50: objectfs.v1alpha1.Inode.mtime:type_name -> google.protobuf.Timestamp
-	110, // 51: objectfs.v1alpha1.Inode.atime:type_name -> google.protobuf.Timestamp
-	110, // 52: objectfs.v1alpha1.Inode.ctime:type_name -> google.protobuf.Timestamp
-	110, // 53: objectfs.v1alpha1.EncryptionKey.created_at:type_name -> google.protobuf.Timestamp
-	11,  // 54: objectfs.v1alpha1.ObjectFSController.GetAttr:input_type -> objectfs.v1alpha1.GetAttrRequest
-	13,  // 55: objectfs.v1alpha1.ObjectFSController.SetAttr:input_type -> objectfs.v1alpha1.SetAttrRequest
-	15,  // 56: objectfs.v1alpha1.ObjectFSController.Lookup:input_type -> objectfs.v1alpha1.LookupRequest
-	17,  // 57: objectfs.v1alpha1.ObjectFSController.ReadDir:input_type -> objectfs.v1alpha1.ReadDirRequest
-	19,  // 58: objectfs.v1alpha1.ObjectFSController.Mkdir:input_type -> objectfs.v1alpha1.MkdirRequest
-	21,  // 59: objectfs.v1alpha1.ObjectFSController.CreateFile:input_type -> objectfs.v1alpha1.CreateFileRequest
-	23,  // 60: objectfs.v1alpha1.ObjectFSController.ReadFile:input_type -> objectfs.v1alpha1.ReadFileRequest
-	25,  // 61: objectfs.v1alpha1.ObjectFSController.WriteFile:input_type -> objectfs.v1alpha1.WriteFileRequest
-	27,  // 62: objectfs.v1alpha1.ObjectFSController.TruncateFile:input_type -> objectfs.v1alpha1.TruncateFileRequest
-	29,  // 63: objectfs.v1alpha1.ObjectFSController.PunchHole:input_type -> objectfs.v1alpha1.PunchHoleRequest
-	31,  // 64: objectfs.v1alpha1.ObjectFSController.Unlink:input_type -> objectfs.v1alpha1.UnlinkRequest
-	33,  // 65: objectfs.v1alpha1.ObjectFSController.Rmdir:input_type -> objectfs.v1alpha1.RmdirRequest
-	35,  // 66: objectfs.v1alpha1.ObjectFSController.Rename:input_type -> objectfs.v1alpha1.RenameRequest
-	37,  // 67: objectfs.v1alpha1.ObjectFSController.Fsync:input_type -> objectfs.v1alpha1.FsyncRequest
-	39,  // 68: objectfs.v1alpha1.ObjectFSController.WatchVolume:input_type -> objectfs.v1alpha1.WatchVolumeRequest
-	41,  // 69: objectfs.v1alpha1.ObjectFSController.Symlink:input_type -> objectfs.v1alpha1.SymlinkRequest
-	43,  // 70: objectfs.v1alpha1.ObjectFSController.Readlink:input_type -> objectfs.v1alpha1.ReadlinkRequest
-	45,  // 71: objectfs.v1alpha1.ObjectFSController.Link:input_type -> objectfs.v1alpha1.LinkRequest
-	47,  // 72: objectfs.v1alpha1.ObjectFSController.Open:input_type -> objectfs.v1alpha1.OpenRequest
-	49,  // 73: objectfs.v1alpha1.ObjectFSController.Release:input_type -> objectfs.v1alpha1.ReleaseRequest
-	51,  // 74: objectfs.v1alpha1.ObjectFSController.GetXAttr:input_type -> objectfs.v1alpha1.GetXAttrRequest
-	53,  // 75: objectfs.v1alpha1.ObjectFSController.SetXAttr:input_type -> objectfs.v1alpha1.SetXAttrRequest
-	55,  // 76: objectfs.v1alpha1.ObjectFSController.ListXAttr:input_type -> objectfs.v1alpha1.ListXAttrRequest
-	57,  // 77: objectfs.v1alpha1.ObjectFSController.RemoveXAttr:input_type -> objectfs.v1alpha1.RemoveXAttrRequest
-	59,  // 78: objectfs.v1alpha1.ObjectFSController.ListBlobs:input_type -> objectfs.v1alpha1.ListBlobsRequest
-	61,  // 79: objectfs.v1alpha1.ObjectFSController.GetBlob:input_type -> objectfs.v1alpha1.GetBlobRequest
-	63,  // 80: objectfs.v1alpha1.ObjectFSController.GetManifest:input_type -> objectfs.v1alpha1.GetManifestRequest
-	65,  // 81: objectfs.v1alpha1.ObjectFSController.ListVolumes:input_type -> objectfs.v1alpha1.ListVolumesRequest
-	74,  // 82: objectfs.v1alpha1.ObjectFSController.ListSnapshots:input_type -> objectfs.v1alpha1.ListSnapshotsRequest
-	76,  // 83: objectfs.v1alpha1.ObjectFSController.CreateSnapshot:input_type -> objectfs.v1alpha1.CreateSnapshotRequest
-	78,  // 84: objectfs.v1alpha1.ObjectFSController.RestoreSnapshot:input_type -> objectfs.v1alpha1.RestoreSnapshotRequest
-	80,  // 85: objectfs.v1alpha1.ObjectFSController.DeleteSnapshot:input_type -> objectfs.v1alpha1.DeleteSnapshotRequest
-	82,  // 86: objectfs.v1alpha1.ObjectFSController.GetVolumeStats:input_type -> objectfs.v1alpha1.GetVolumeStatsRequest
-	85,  // 87: objectfs.v1alpha1.ObjectFSController.Checkpoint:input_type -> objectfs.v1alpha1.CheckpointRequest
-	87,  // 88: objectfs.v1alpha1.ObjectFSController.AckCheckpoint:input_type -> objectfs.v1alpha1.AckCheckpointRequest
-	90,  // 89: objectfs.v1alpha1.ObjectFSController.AcquireExclusive:input_type -> objectfs.v1alpha1.AcquireExclusiveRequest
-	92,  // 90: objectfs.v1alpha1.ObjectFSController.RenewExclusive:input_type -> objectfs.v1alpha1.RenewExclusiveRequest
-	94,  // 91: objectfs.v1alpha1.ObjectFSController.ReleaseExclusive:input_type -> objectfs.v1alpha1.ReleaseExclusiveRequest
-	96,  // 92: objectfs.v1alpha1.ObjectFSController.GetExclusiveHold:input_type -> objectfs.v1alpha1.GetExclusiveHoldRequest
-	104, // 93: objectfs.v1alpha1.ObjectFSController.RepairVolume:input_type -> objectfs.v1alpha1.RepairVolumeRequest
-	71,  // 94: objectfs.v1alpha1.ObjectFSController.DeleteVolume:input_type -> objectfs.v1alpha1.DeleteVolumeRequest
-	106, // 95: objectfs.v1alpha1.ObjectFSController.CompactPacks:input_type -> objectfs.v1alpha1.CompactPacksRequest
-	108, // 96: objectfs.v1alpha1.ObjectFSController.GarbageCollectVolume:input_type -> objectfs.v1alpha1.GarbageCollectVolumeRequest
-	12,  // 97: objectfs.v1alpha1.ObjectFSController.GetAttr:output_type -> objectfs.v1alpha1.GetAttrResponse
-	14,  // 98: objectfs.v1alpha1.ObjectFSController.SetAttr:output_type -> objectfs.v1alpha1.SetAttrResponse
-	16,  // 99: objectfs.v1alpha1.ObjectFSController.Lookup:output_type -> objectfs.v1alpha1.LookupResponse
-	18,  // 100: objectfs.v1alpha1.ObjectFSController.ReadDir:output_type -> objectfs.v1alpha1.ReadDirResponse
-	20,  // 101: objectfs.v1alpha1.ObjectFSController.Mkdir:output_type -> objectfs.v1alpha1.MkdirResponse
-	22,  // 102: objectfs.v1alpha1.ObjectFSController.CreateFile:output_type -> objectfs.v1alpha1.CreateFileResponse
-	24,  // 103: objectfs.v1alpha1.ObjectFSController.ReadFile:output_type -> objectfs.v1alpha1.ReadFileResponse
-	26,  // 104: objectfs.v1alpha1.ObjectFSController.WriteFile:output_type -> objectfs.v1alpha1.WriteFileResponse
-	28,  // 105: objectfs.v1alpha1.ObjectFSController.TruncateFile:output_type -> objectfs.v1alpha1.TruncateFileResponse
-	30,  // 106: objectfs.v1alpha1.ObjectFSController.PunchHole:output_type -> objectfs.v1alpha1.PunchHoleResponse
-	32,  // 107: objectfs.v1alpha1.ObjectFSController.Unlink:output_type -> objectfs.v1alpha1.UnlinkResponse
-	34,  // 108: objectfs.v1alpha1.ObjectFSController.Rmdir:output_type -> objectfs.v1alpha1.RmdirResponse
-	36,  // 109: objectfs.v1alpha1.ObjectFSController.Rename:output_type -> objectfs.v1alpha1.RenameResponse
-	38,  // 110: objectfs.v1alpha1.ObjectFSController.Fsync:output_type -> objectfs.v1alpha1.FsyncResponse
-	40,  // 111: objectfs.v1alpha1.ObjectFSController.WatchVolume:output_type -> objectfs.v1alpha1.WatchVolumeResponse
-	42,  // 112: objectfs.v1alpha1.ObjectFSController.Symlink:output_type -> objectfs.v1alpha1.SymlinkResponse
-	44,  // 113: objectfs.v1alpha1.ObjectFSController.Readlink:output_type -> objectfs.v1alpha1.ReadlinkResponse
-	46,  // 114: objectfs.v1alpha1.ObjectFSController.Link:output_type -> objectfs.v1alpha1.LinkResponse
-	48,  // 115: objectfs.v1alpha1.ObjectFSController.Open:output_type -> objectfs.v1alpha1.OpenResponse
-	50,  // 116: objectfs.v1alpha1.ObjectFSController.Release:output_type -> objectfs.v1alpha1.ReleaseResponse
-	52,  // 117: objectfs.v1alpha1.ObjectFSController.GetXAttr:output_type -> objectfs.v1alpha1.GetXAttrResponse
-	54,  // 118: objectfs.v1alpha1.ObjectFSController.SetXAttr:output_type -> objectfs.v1alpha1.SetXAttrResponse
-	56,  // 119: objectfs.v1alpha1.ObjectFSController.ListXAttr:output_type -> objectfs.v1alpha1.ListXAttrResponse
-	58,  // 120: objectfs.v1alpha1.ObjectFSController.RemoveXAttr:output_type -> objectfs.v1alpha1.RemoveXAttrResponse
-	60,  // 121: objectfs.v1alpha1.ObjectFSController.ListBlobs:output_type -> objectfs.v1alpha1.ListBlobsResponse
-	62,  // 122: objectfs.v1alpha1.ObjectFSController.GetBlob:output_type -> objectfs.v1alpha1.GetBlobResponse
-	64,  // 123: objectfs.v1alpha1.ObjectFSController.GetManifest:output_type -> objectfs.v1alpha1.GetManifestResponse
-	70,  // 124: objectfs.v1alpha1.ObjectFSController.ListVolumes:output_type -> objectfs.v1alpha1.ListVolumesResponse
-	75,  // 125: objectfs.v1alpha1.ObjectFSController.ListSnapshots:output_type -> objectfs.v1alpha1.ListSnapshotsResponse
-	77,  // 126: objectfs.v1alpha1.ObjectFSController.CreateSnapshot:output_type -> objectfs.v1alpha1.CreateSnapshotResponse
-	79,  // 127: objectfs.v1alpha1.ObjectFSController.RestoreSnapshot:output_type -> objectfs.v1alpha1.RestoreSnapshotResponse
-	81,  // 128: objectfs.v1alpha1.ObjectFSController.DeleteSnapshot:output_type -> objectfs.v1alpha1.DeleteSnapshotResponse
-	84,  // 129: objectfs.v1alpha1.ObjectFSController.GetVolumeStats:output_type -> objectfs.v1alpha1.GetVolumeStatsResponse
-	86,  // 130: objectfs.v1alpha1.ObjectFSController.Checkpoint:output_type -> objectfs.v1alpha1.CheckpointResponse
-	88,  // 131: objectfs.v1alpha1.ObjectFSController.AckCheckpoint:output_type -> objectfs.v1alpha1.AckCheckpointResponse
-	91,  // 132: objectfs.v1alpha1.ObjectFSController.AcquireExclusive:output_type -> objectfs.v1alpha1.AcquireExclusiveResponse
-	93,  // 133: objectfs.v1alpha1.ObjectFSController.RenewExclusive:output_type -> objectfs.v1alpha1.RenewExclusiveResponse
-	95,  // 134: objectfs.v1alpha1.ObjectFSController.ReleaseExclusive:output_type -> objectfs.v1alpha1.ReleaseExclusiveResponse
-	97,  // 135: objectfs.v1alpha1.ObjectFSController.GetExclusiveHold:output_type -> objectfs.v1alpha1.GetExclusiveHoldResponse
-	105, // 136: objectfs.v1alpha1.ObjectFSController.RepairVolume:output_type -> objectfs.v1alpha1.RepairVolumeResponse
-	72,  // 137: objectfs.v1alpha1.ObjectFSController.DeleteVolume:output_type -> objectfs.v1alpha1.DeleteVolumeResponse
-	107, // 138: objectfs.v1alpha1.ObjectFSController.CompactPacks:output_type -> objectfs.v1alpha1.CompactPacksResponse
-	109, // 139: objectfs.v1alpha1.ObjectFSController.GarbageCollectVolume:output_type -> objectfs.v1alpha1.GarbageCollectVolumeResponse
-	97,  // [97:140] is the sub-list for method output_type
-	54,  // [54:97] is the sub-list for method input_type
-	54,  // [54:54] is the sub-list for extension type_name
-	54,  // [54:54] is the sub-list for extension extendee
-	0,   // [0:54] is the sub-list for field type_name
+	113, // 50: objectfs.v1alpha1.Inode.mtime:type_name -> google.protobuf.Timestamp
+	113, // 51: objectfs.v1alpha1.Inode.atime:type_name -> google.protobuf.Timestamp
+	113, // 52: objectfs.v1alpha1.Inode.ctime:type_name -> google.protobuf.Timestamp
+	113, // 53: objectfs.v1alpha1.EncryptionKey.created_at:type_name -> google.protobuf.Timestamp
+	111, // 54: objectfs.v1alpha1.VerifyVolumeResponse.issues:type_name -> objectfs.v1alpha1.VerifyIssue
+	11,  // 55: objectfs.v1alpha1.ObjectFSController.GetAttr:input_type -> objectfs.v1alpha1.GetAttrRequest
+	13,  // 56: objectfs.v1alpha1.ObjectFSController.SetAttr:input_type -> objectfs.v1alpha1.SetAttrRequest
+	15,  // 57: objectfs.v1alpha1.ObjectFSController.Lookup:input_type -> objectfs.v1alpha1.LookupRequest
+	17,  // 58: objectfs.v1alpha1.ObjectFSController.ReadDir:input_type -> objectfs.v1alpha1.ReadDirRequest
+	19,  // 59: objectfs.v1alpha1.ObjectFSController.Mkdir:input_type -> objectfs.v1alpha1.MkdirRequest
+	21,  // 60: objectfs.v1alpha1.ObjectFSController.CreateFile:input_type -> objectfs.v1alpha1.CreateFileRequest
+	23,  // 61: objectfs.v1alpha1.ObjectFSController.ReadFile:input_type -> objectfs.v1alpha1.ReadFileRequest
+	25,  // 62: objectfs.v1alpha1.ObjectFSController.WriteFile:input_type -> objectfs.v1alpha1.WriteFileRequest
+	27,  // 63: objectfs.v1alpha1.ObjectFSController.TruncateFile:input_type -> objectfs.v1alpha1.TruncateFileRequest
+	29,  // 64: objectfs.v1alpha1.ObjectFSController.PunchHole:input_type -> objectfs.v1alpha1.PunchHoleRequest
+	31,  // 65: objectfs.v1alpha1.ObjectFSController.Unlink:input_type -> objectfs.v1alpha1.UnlinkRequest
+	33,  // 66: objectfs.v1alpha1.ObjectFSController.Rmdir:input_type -> objectfs.v1alpha1.RmdirRequest
+	35,  // 67: objectfs.v1alpha1.ObjectFSController.Rename:input_type -> objectfs.v1alpha1.RenameRequest
+	37,  // 68: objectfs.v1alpha1.ObjectFSController.Fsync:input_type -> objectfs.v1alpha1.FsyncRequest
+	39,  // 69: objectfs.v1alpha1.ObjectFSController.WatchVolume:input_type -> objectfs.v1alpha1.WatchVolumeRequest
+	41,  // 70: objectfs.v1alpha1.ObjectFSController.Symlink:input_type -> objectfs.v1alpha1.SymlinkRequest
+	43,  // 71: objectfs.v1alpha1.ObjectFSController.Readlink:input_type -> objectfs.v1alpha1.ReadlinkRequest
+	45,  // 72: objectfs.v1alpha1.ObjectFSController.Link:input_type -> objectfs.v1alpha1.LinkRequest
+	47,  // 73: objectfs.v1alpha1.ObjectFSController.Open:input_type -> objectfs.v1alpha1.OpenRequest
+	49,  // 74: objectfs.v1alpha1.ObjectFSController.Release:input_type -> objectfs.v1alpha1.ReleaseRequest
+	51,  // 75: objectfs.v1alpha1.ObjectFSController.GetXAttr:input_type -> objectfs.v1alpha1.GetXAttrRequest
+	53,  // 76: objectfs.v1alpha1.ObjectFSController.SetXAttr:input_type -> objectfs.v1alpha1.SetXAttrRequest
+	55,  // 77: objectfs.v1alpha1.ObjectFSController.ListXAttr:input_type -> objectfs.v1alpha1.ListXAttrRequest
+	57,  // 78: objectfs.v1alpha1.ObjectFSController.RemoveXAttr:input_type -> objectfs.v1alpha1.RemoveXAttrRequest
+	59,  // 79: objectfs.v1alpha1.ObjectFSController.ListBlobs:input_type -> objectfs.v1alpha1.ListBlobsRequest
+	61,  // 80: objectfs.v1alpha1.ObjectFSController.GetBlob:input_type -> objectfs.v1alpha1.GetBlobRequest
+	63,  // 81: objectfs.v1alpha1.ObjectFSController.GetManifest:input_type -> objectfs.v1alpha1.GetManifestRequest
+	65,  // 82: objectfs.v1alpha1.ObjectFSController.ListVolumes:input_type -> objectfs.v1alpha1.ListVolumesRequest
+	74,  // 83: objectfs.v1alpha1.ObjectFSController.ListSnapshots:input_type -> objectfs.v1alpha1.ListSnapshotsRequest
+	76,  // 84: objectfs.v1alpha1.ObjectFSController.CreateSnapshot:input_type -> objectfs.v1alpha1.CreateSnapshotRequest
+	78,  // 85: objectfs.v1alpha1.ObjectFSController.RestoreSnapshot:input_type -> objectfs.v1alpha1.RestoreSnapshotRequest
+	80,  // 86: objectfs.v1alpha1.ObjectFSController.DeleteSnapshot:input_type -> objectfs.v1alpha1.DeleteSnapshotRequest
+	82,  // 87: objectfs.v1alpha1.ObjectFSController.GetVolumeStats:input_type -> objectfs.v1alpha1.GetVolumeStatsRequest
+	85,  // 88: objectfs.v1alpha1.ObjectFSController.Checkpoint:input_type -> objectfs.v1alpha1.CheckpointRequest
+	87,  // 89: objectfs.v1alpha1.ObjectFSController.AckCheckpoint:input_type -> objectfs.v1alpha1.AckCheckpointRequest
+	90,  // 90: objectfs.v1alpha1.ObjectFSController.AcquireExclusive:input_type -> objectfs.v1alpha1.AcquireExclusiveRequest
+	92,  // 91: objectfs.v1alpha1.ObjectFSController.RenewExclusive:input_type -> objectfs.v1alpha1.RenewExclusiveRequest
+	94,  // 92: objectfs.v1alpha1.ObjectFSController.ReleaseExclusive:input_type -> objectfs.v1alpha1.ReleaseExclusiveRequest
+	96,  // 93: objectfs.v1alpha1.ObjectFSController.GetExclusiveHold:input_type -> objectfs.v1alpha1.GetExclusiveHoldRequest
+	104, // 94: objectfs.v1alpha1.ObjectFSController.RepairVolume:input_type -> objectfs.v1alpha1.RepairVolumeRequest
+	71,  // 95: objectfs.v1alpha1.ObjectFSController.DeleteVolume:input_type -> objectfs.v1alpha1.DeleteVolumeRequest
+	106, // 96: objectfs.v1alpha1.ObjectFSController.CompactPacks:input_type -> objectfs.v1alpha1.CompactPacksRequest
+	108, // 97: objectfs.v1alpha1.ObjectFSController.GarbageCollectVolume:input_type -> objectfs.v1alpha1.GarbageCollectVolumeRequest
+	110, // 98: objectfs.v1alpha1.ObjectFSController.VerifyVolume:input_type -> objectfs.v1alpha1.VerifyVolumeRequest
+	12,  // 99: objectfs.v1alpha1.ObjectFSController.GetAttr:output_type -> objectfs.v1alpha1.GetAttrResponse
+	14,  // 100: objectfs.v1alpha1.ObjectFSController.SetAttr:output_type -> objectfs.v1alpha1.SetAttrResponse
+	16,  // 101: objectfs.v1alpha1.ObjectFSController.Lookup:output_type -> objectfs.v1alpha1.LookupResponse
+	18,  // 102: objectfs.v1alpha1.ObjectFSController.ReadDir:output_type -> objectfs.v1alpha1.ReadDirResponse
+	20,  // 103: objectfs.v1alpha1.ObjectFSController.Mkdir:output_type -> objectfs.v1alpha1.MkdirResponse
+	22,  // 104: objectfs.v1alpha1.ObjectFSController.CreateFile:output_type -> objectfs.v1alpha1.CreateFileResponse
+	24,  // 105: objectfs.v1alpha1.ObjectFSController.ReadFile:output_type -> objectfs.v1alpha1.ReadFileResponse
+	26,  // 106: objectfs.v1alpha1.ObjectFSController.WriteFile:output_type -> objectfs.v1alpha1.WriteFileResponse
+	28,  // 107: objectfs.v1alpha1.ObjectFSController.TruncateFile:output_type -> objectfs.v1alpha1.TruncateFileResponse
+	30,  // 108: objectfs.v1alpha1.ObjectFSController.PunchHole:output_type -> objectfs.v1alpha1.PunchHoleResponse
+	32,  // 109: objectfs.v1alpha1.ObjectFSController.Unlink:output_type -> objectfs.v1alpha1.UnlinkResponse
+	34,  // 110: objectfs.v1alpha1.ObjectFSController.Rmdir:output_type -> objectfs.v1alpha1.RmdirResponse
+	36,  // 111: objectfs.v1alpha1.ObjectFSController.Rename:output_type -> objectfs.v1alpha1.RenameResponse
+	38,  // 112: objectfs.v1alpha1.ObjectFSController.Fsync:output_type -> objectfs.v1alpha1.FsyncResponse
+	40,  // 113: objectfs.v1alpha1.ObjectFSController.WatchVolume:output_type -> objectfs.v1alpha1.WatchVolumeResponse
+	42,  // 114: objectfs.v1alpha1.ObjectFSController.Symlink:output_type -> objectfs.v1alpha1.SymlinkResponse
+	44,  // 115: objectfs.v1alpha1.ObjectFSController.Readlink:output_type -> objectfs.v1alpha1.ReadlinkResponse
+	46,  // 116: objectfs.v1alpha1.ObjectFSController.Link:output_type -> objectfs.v1alpha1.LinkResponse
+	48,  // 117: objectfs.v1alpha1.ObjectFSController.Open:output_type -> objectfs.v1alpha1.OpenResponse
+	50,  // 118: objectfs.v1alpha1.ObjectFSController.Release:output_type -> objectfs.v1alpha1.ReleaseResponse
+	52,  // 119: objectfs.v1alpha1.ObjectFSController.GetXAttr:output_type -> objectfs.v1alpha1.GetXAttrResponse
+	54,  // 120: objectfs.v1alpha1.ObjectFSController.SetXAttr:output_type -> objectfs.v1alpha1.SetXAttrResponse
+	56,  // 121: objectfs.v1alpha1.ObjectFSController.ListXAttr:output_type -> objectfs.v1alpha1.ListXAttrResponse
+	58,  // 122: objectfs.v1alpha1.ObjectFSController.RemoveXAttr:output_type -> objectfs.v1alpha1.RemoveXAttrResponse
+	60,  // 123: objectfs.v1alpha1.ObjectFSController.ListBlobs:output_type -> objectfs.v1alpha1.ListBlobsResponse
+	62,  // 124: objectfs.v1alpha1.ObjectFSController.GetBlob:output_type -> objectfs.v1alpha1.GetBlobResponse
+	64,  // 125: objectfs.v1alpha1.ObjectFSController.GetManifest:output_type -> objectfs.v1alpha1.GetManifestResponse
+	70,  // 126: objectfs.v1alpha1.ObjectFSController.ListVolumes:output_type -> objectfs.v1alpha1.ListVolumesResponse
+	75,  // 127: objectfs.v1alpha1.ObjectFSController.ListSnapshots:output_type -> objectfs.v1alpha1.ListSnapshotsResponse
+	77,  // 128: objectfs.v1alpha1.ObjectFSController.CreateSnapshot:output_type -> objectfs.v1alpha1.CreateSnapshotResponse
+	79,  // 129: objectfs.v1alpha1.ObjectFSController.RestoreSnapshot:output_type -> objectfs.v1alpha1.RestoreSnapshotResponse
+	81,  // 130: objectfs.v1alpha1.ObjectFSController.DeleteSnapshot:output_type -> objectfs.v1alpha1.DeleteSnapshotResponse
+	84,  // 131: objectfs.v1alpha1.ObjectFSController.GetVolumeStats:output_type -> objectfs.v1alpha1.GetVolumeStatsResponse
+	86,  // 132: objectfs.v1alpha1.ObjectFSController.Checkpoint:output_type -> objectfs.v1alpha1.CheckpointResponse
+	88,  // 133: objectfs.v1alpha1.ObjectFSController.AckCheckpoint:output_type -> objectfs.v1alpha1.AckCheckpointResponse
+	91,  // 134: objectfs.v1alpha1.ObjectFSController.AcquireExclusive:output_type -> objectfs.v1alpha1.AcquireExclusiveResponse
+	93,  // 135: objectfs.v1alpha1.ObjectFSController.RenewExclusive:output_type -> objectfs.v1alpha1.RenewExclusiveResponse
+	95,  // 136: objectfs.v1alpha1.ObjectFSController.ReleaseExclusive:output_type -> objectfs.v1alpha1.ReleaseExclusiveResponse
+	97,  // 137: objectfs.v1alpha1.ObjectFSController.GetExclusiveHold:output_type -> objectfs.v1alpha1.GetExclusiveHoldResponse
+	105, // 138: objectfs.v1alpha1.ObjectFSController.RepairVolume:output_type -> objectfs.v1alpha1.RepairVolumeResponse
+	72,  // 139: objectfs.v1alpha1.ObjectFSController.DeleteVolume:output_type -> objectfs.v1alpha1.DeleteVolumeResponse
+	107, // 140: objectfs.v1alpha1.ObjectFSController.CompactPacks:output_type -> objectfs.v1alpha1.CompactPacksResponse
+	109, // 141: objectfs.v1alpha1.ObjectFSController.GarbageCollectVolume:output_type -> objectfs.v1alpha1.GarbageCollectVolumeResponse
+	112, // 142: objectfs.v1alpha1.ObjectFSController.VerifyVolume:output_type -> objectfs.v1alpha1.VerifyVolumeResponse
+	99,  // [99:143] is the sub-list for method output_type
+	55,  // [55:99] is the sub-list for method input_type
+	55,  // [55:55] is the sub-list for extension type_name
+	55,  // [55:55] is the sub-list for extension extendee
+	0,   // [0:55] is the sub-list for field type_name
 }
 
 func init() { file_proto_objectfs_proto_init() }
@@ -8191,7 +8430,7 @@ func file_proto_objectfs_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_objectfs_proto_rawDesc), len(file_proto_objectfs_proto_rawDesc)),
 			NumEnums:      10,
-			NumMessages:   100,
+			NumMessages:   103,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

@@ -82,6 +82,8 @@ service ObjectFSController {
   rpc CompactPacks(CompactPacksRequest) returns (CompactPacksResponse);
   // GarbageCollectVolume identifies and optionally deletes unreferenced packs under packs/<volume>/.
   rpc GarbageCollectVolume(GarbageCollectVolumeRequest) returns (GarbageCollectVolumeResponse);
+  // VerifyVolume performs a read-only integrity check of a volume's metadata and object-storage blobs.
+  rpc VerifyVolume(VerifyVolumeRequest) returns (VerifyVolumeResponse);
 }
 
 enum ConsistencyMode {
@@ -957,4 +959,29 @@ message GarbageCollectVolumeResponse {
   int64 rewritten_packs = 9;
 }
 
+message VerifyVolumeRequest {
+  string volume_id = 1;
+  // When true, also verify chunk references in all named snapshots.
+  bool include_snapshots = 2;
+}
+
+message VerifyIssue {
+  // Empty for live volume metadata; set to the snapshot name for named snapshots.
+  string snapshot = 1;
+  uint64 inode = 2;
+  int64 offset = 3;
+  // Raw 32-byte SHA-256 digest when available.
+  bytes sha256 = 4;
+  // Pack object key when a pack failed to load/decrypt or contained a corrupt blob.
+  string pack_key = 5;
+  string reason = 6;
+}
+
+message VerifyVolumeResponse {
+  int64 files_checked = 1;
+  int64 chunks_checked = 2;
+  int64 bytes_verified = 3;
+  int64 snapshots_checked = 4;
+  repeated VerifyIssue issues = 5;
+}
 
