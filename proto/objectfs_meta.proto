@@ -63,13 +63,16 @@ message VolumeAssignment {
 }
 
 message CreateVolumeRequest {
+  reserved 7;
+  reserved "retention";
+
   string volume_id = 1;
   string stream_id = 2;
   BlobDurability blob_durability = 3;
   MetadataDurability metadata_durability = 4;
   WalDurability wal_durability = 5;
   ConsistencyMode consistency_mode = 6;
-  optional int32 retention = 7;
+  SnapshotPolicy snapshot_policy = 8;
 }
 
 message CreateVolumeResponse {
