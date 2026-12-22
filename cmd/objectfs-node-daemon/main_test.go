@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -915,5 +916,40 @@ func TestValidateManifestResponse(t *testing.T) {
 		}); err == nil {
 			t.Fatalf("validateManifestResponse accepted sha length %d, want error", len(bad))
 		}
+	}
+}
+
+func TestNodePublishVolume_FuseOnly(t *testing.T) {
+	driver := setupTestDriver(t)
+	driver.fuseOnly = true
+
+	_, err := driver.NodePublishVolume(t.Context(), &csi.NodePublishVolumeRequest{
+		VolumeId:      "vol-exclusive-disabled",
+		TargetPath:    filepath.Join(t.TempDir(), "exclusive-target"),
+		VolumeContext: map[string]string{"mode": "exclusive-local"},
+		VolumeCapability: &csi.VolumeCapability{
+			AccessMode: &csi.VolumeCapability_AccessMode{
+				Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_SINGLE_WRITER,
+			},
+		},
+	})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("expected FailedPrecondition for exclusive-local under --fuse-only, got: %v", err)
+	}
+
+	// Verify FUSE publish does not create targetPath locally on the node-daemon filesystem.
+	unmountedTarget := filepath.Join(t.TempDir(), "nonexistent-parent", "mount")
+	driver.dialHolder = func(socketPath string) (fuseHolderClient, error) {
+		return nil, errors.New("holder dial sentinel")
+	}
+	_, err = driver.NodePublishVolume(t.Context(), &csi.NodePublishVolumeRequest{
+		VolumeId:   "vol-fuse-no-mkdir",
+		TargetPath: unmountedTarget,
+	})
+	if err == nil || !strings.Contains(err.Error(), "holder dial sentinel") {
+		t.Fatalf("expected holder dial sentinel error, got: %v", err)
+	}
+	if _, statErr := os.Stat(unmountedTarget); !os.IsNotExist(statErr) {
+		t.Fatalf("expected target path %s not to be created by node daemon, stat err: %v", unmountedTarget, statErr)
 	}
 }

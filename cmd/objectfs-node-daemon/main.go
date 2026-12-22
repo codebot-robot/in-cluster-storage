@@ -71,6 +71,7 @@ var (
 	controllerSyncTimeout  = flag.Duration("controller-sync-timeout", 10*time.Minute, "Timeout for sync RPCs (fsync, flush, write) to ObjectFS controller")
 	backgroundSyncInterval = flag.Duration("background-sync-interval", 30*time.Second, "Background sync interval for dirty volumes")
 	fuseHolderSocket       = flag.String("fuse-holder-socket", "", "Path to FUSE holder Unix domain socket")
+	fuseOnly               = flag.Bool("fuse-only", false, "Disable exclusive-local OverlayFS mounts so the daemon can run unprivileged without /var/lib/kubelet mounted")
 	debug                  = flag.Bool("debug", false, "Log every FUSE request (for test/CI gates)")
 )
 
@@ -123,15 +124,18 @@ func startup(ctx context.Context) (listener net.Listener, server *grpc.Server, d
 	scoped.Log(startupCtx).Info("startup step complete", "step", "driver.init", "elapsed", time.Since(scoped.ProcessStartTime()))
 
 	driver.debug = *debug
+	driver.fuseOnly = *fuseOnly
 	if err := driver.reattachHeldMounts(startupCtx); err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to re-attach held mounts: %w", err)
 	}
 	scoped.Log(startupCtx).Info("startup step complete", "step", "reattach", "elapsed", time.Since(scoped.ProcessStartTime()))
 
-	if err := driver.readoptExclusiveLocalMounts(startupCtx); err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to re-adopt exclusive-local mounts: %w", err)
+	if !driver.fuseOnly {
+		if err := driver.readoptExclusiveLocalMounts(startupCtx); err != nil {
+			return nil, nil, nil, fmt.Errorf("failed to re-adopt exclusive-local mounts: %w", err)
+		}
+		scoped.Log(startupCtx).Info("startup step complete", "step", "readopt_exclusive_local", "elapsed", time.Since(scoped.ProcessStartTime()))
 	}
-	scoped.Log(startupCtx).Info("startup step complete", "step", "readopt_exclusive_local", "elapsed", time.Since(scoped.ProcessStartTime()))
 
 	if proto == "unix" {
 		addr = filepath.FromSlash(addr)
@@ -267,6 +271,7 @@ type objectFSDriver struct {
 	clientCertDir          string
 	insecure               bool
 	fuseHolderSocket       string
+	fuseOnly               bool
 	debug                  bool
 
 	clientConn *grpc.ClientConn
@@ -726,6 +731,9 @@ func (d *objectFSDriver) NodePublishVolume(ctx context.Context, req *csi.NodePub
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	if mode == pb.VolumeMode_EXCLUSIVE_LOCAL {
+		if d.fuseOnly {
+			return nil, status.Error(codes.FailedPrecondition, "exclusive-local mode is disabled because node daemon is running with --fuse-only")
+		}
 		cap := req.GetVolumeCapability()
 		if cap == nil || cap.GetAccessMode() == nil || cap.GetAccessMode().GetMode() != csi.VolumeCapability_AccessMode_SINGLE_NODE_SINGLE_WRITER {
 			return nil, status.Errorf(codes.InvalidArgument, "exclusive-local mode requires SINGLE_NODE_SINGLE_WRITER access mode (ReadWriteOncePod)")
@@ -755,10 +763,6 @@ func (d *objectFSDriver) NodePublishVolume(ctx context.Context, req *csi.NodePub
 		return &csi.NodePublishVolumeResponse{}, nil
 	}
 	d.mu.Unlock()
-
-	if err := os.MkdirAll(targetPath, 0755); err != nil {
-		return nil, fmt.Errorf("failed to create target path %s: %w", targetPath, err)
-	}
 
 	maxWrite := 128 * 1024
 	holder, err := d.dialHolder(d.fuseHolderSocket)
@@ -833,7 +837,7 @@ func (d *objectFSDriver) NodeUnpublishVolume(ctx context.Context, req *csi.NodeU
 	log := scoped.Log(ctx).WithValues("volume", volumeID)
 
 	volumeDir := filepath.Join(d.cacheDir, volumeID)
-	if (ok && mountInfo != nil && mountInfo.mode == volumemode.String(pb.VolumeMode_EXCLUSIVE_LOCAL)) || isExclusiveLocalDir(scoped.WithLog(ctx, log), volumeDir) {
+	if !d.fuseOnly && ((ok && mountInfo != nil && mountInfo.mode == volumemode.String(pb.VolumeMode_EXCLUSIVE_LOCAL)) || isExclusiveLocalDir(scoped.WithLog(ctx, log), volumeDir)) {
 		d.mu.Lock()
 		delete(d.mounts, targetPath)
 		d.mu.Unlock()
