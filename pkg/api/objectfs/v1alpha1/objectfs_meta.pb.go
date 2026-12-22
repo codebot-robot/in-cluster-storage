@@ -216,9 +216,11 @@ type CreateVolumeRequest struct {
 	MetadataDurability MetadataDurability     `protobuf:"varint,4,opt,name=metadata_durability,json=metadataDurability,proto3,enum=objectfs.v1alpha1.MetadataDurability" json:"metadata_durability,omitempty"`
 	WalDurability      WalDurability          `protobuf:"varint,5,opt,name=wal_durability,json=walDurability,proto3,enum=objectfs.v1alpha1.WalDurability" json:"wal_durability,omitempty"`
 	ConsistencyMode    ConsistencyMode        `protobuf:"varint,6,opt,name=consistency_mode,json=consistencyMode,proto3,enum=objectfs.v1alpha1.ConsistencyMode" json:"consistency_mode,omitempty"`
-	Retention          *int32                 `protobuf:"varint,7,opt,name=retention,proto3,oneof" json:"retention,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// Snapshot retention: N > 0 keeps N newest, 0 keeps none (preserving newest
+	// recovery snapshot), -1 keeps all, unset uses controller default; < -1 invalid.
+	Retention     *int32 `protobuf:"varint,7,opt,name=retention,proto3,oneof" json:"retention,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *CreateVolumeRequest) Reset() {
