@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -87,15 +88,32 @@ spec:
 `, image)
 }
 
+func prependEnvBefore(manifest, anchorName string, entries [][2]string) string {
+	pattern := regexp.MustCompile(`(?m)^([ \t]*)- name: ` + regexp.QuoteMeta(anchorName) + `$`)
+	replaced := false
+	return pattern.ReplaceAllStringFunc(manifest, func(match string) string {
+		if replaced {
+			return match
+		}
+		replaced = true
+		indent := match[:strings.Index(match, "- name:")]
+		var builder strings.Builder
+		for _, pair := range entries {
+			fmt.Fprintf(&builder, "%s- name: %s\n%s  value: %q\n", indent, pair[0], indent, pair[1])
+		}
+		builder.WriteString(match)
+		return builder.String()
+	})
+}
+
 func injectOTelEnvironment(objectfsManifest, walManifest, endpoint string) (string, string) {
-	entry := fmt.Sprintf(`            - name: OTEL_EXPORTER_OTLP_ENDPOINT
-              value: %q
-            - name: OTEL_METRIC_EXPORT_INTERVAL
-              value: %q
-`, endpoint, otelMetricExportIntervalMilliseconds)
-	objectfsManifest = strings.Replace(objectfsManifest, "            - name: OBJECT_STORAGE_BACKEND", entry+"            - name: OBJECT_STORAGE_BACKEND", 1)
-	objectfsManifest = strings.Replace(objectfsManifest, "            - name: NODE_ID", entry+"            - name: NODE_ID", 1)
-	walManifest = strings.Replace(walManifest, "            - name: OBJECT_STORAGE_BACKEND", entry+"            - name: OBJECT_STORAGE_BACKEND", 1)
+	entries := [][2]string{
+		{"OTEL_EXPORTER_OTLP_ENDPOINT", endpoint},
+		{"OTEL_METRIC_EXPORT_INTERVAL", otelMetricExportIntervalMilliseconds},
+	}
+	objectfsManifest = prependEnvBefore(objectfsManifest, "OBJECT_STORAGE_BACKEND", entries)
+	objectfsManifest = prependEnvBefore(objectfsManifest, "NODE_ID", entries)
+	walManifest = prependEnvBefore(walManifest, "OBJECT_STORAGE_BACKEND", entries)
 	return objectfsManifest, walManifest
 }
 
