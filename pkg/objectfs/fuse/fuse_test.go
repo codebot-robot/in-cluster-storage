@@ -8288,3 +8288,88 @@ func TestFUSESetAttrPreservesUtimesAfterDirtyWrite(t *testing.T) {
 		})
 	}
 }
+
+func TestObjectFS_OnConnectConnAndNotifyDispatch(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("skipping /dev/fd reattach test on non-linux OS")
+	}
+
+	rawFS := NewObjectFS(nil, "vol-conn-test", nil)
+	if rawFS.Conn() != nil {
+		t.Fatalf("expected Conn() to be nil before OnConnect, got %v", rawFS.Conn())
+	}
+
+	descriptors, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatalf("unix.Socketpair failed: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := unix.Close(descriptors[1]); closeErr != nil && closeErr != unix.EBADF {
+			t.Errorf("close peer descriptor: %v", closeErr)
+		}
+		if closeErr := unix.Close(descriptors[0]); closeErr != nil && closeErr != unix.EBADF {
+			t.Errorf("close mount descriptor: %v", closeErr)
+		}
+	})
+
+	wantIn := fuse.InitIn{Major: 7, Minor: 31, MaxReadAhead: 131072}
+	wantOut := fuse.InitOut{Major: 7, Minor: 31, MaxWrite: 131072}
+	_, err = fuse.NewServer(rawFS, fmt.Sprintf("/dev/fd/%d", descriptors[0]), &fuse.MountOptions{
+		ReattachConn: &fuse.ReattachConn{In: wantIn, Out: wantOut},
+	})
+	if err != nil {
+		t.Fatalf("fuse.NewServer with ReattachConn failed: %v", err)
+	}
+
+	conn := rawFS.Conn()
+	if conn == nil {
+		t.Fatal("expected Conn() to be non-nil after OnConnect")
+	}
+	if got := conn.In(); got != wantIn {
+		t.Fatalf("Conn().In() = %+v, want %+v", got, wantIn)
+	}
+	if got := conn.Out(); got != wantOut {
+		t.Fatalf("Conn().Out() = %+v, want %+v", got, wantOut)
+	}
+
+	var calls []string
+	notify := conn.Notify()
+	notify.InvalInode = func(node uint64, offset int64, length int64) fuse.Status {
+		calls = append(calls, fmt.Sprintf("inode:%d:%d:%d", node, offset, length))
+		return fuse.OK
+	}
+	notify.InvalEntry = func(parent uint64, name string) fuse.Status {
+		calls = append(calls, fmt.Sprintf("entry:%d:%s", parent, name))
+		return fuse.OK
+	}
+	notify.Delete = func(parent uint64, child uint64, name string) fuse.Status {
+		calls = append(calls, fmt.Sprintf("delete:%d:%d:%s", parent, child, name))
+		return fuse.OK
+	}
+
+	rawFS.notifyInode(t.Context(), 42, 0, -1)
+	rawFS.notifyEntry(t.Context(), 1, "file.txt")
+	rawFS.notifyDelete(t.Context(), 1, 42, "file.txt")
+
+	wantCalls := []string{"inode:42:0:-1", "entry:1:file.txt", "delete:1:42:file.txt"}
+	if strings.Join(calls, ",") != strings.Join(wantCalls, ",") {
+		t.Fatalf("notify calls = %v, want %v", calls, wantCalls)
+	}
+}
+
+func TestObjectFS_RequestContextCancellation(t *testing.T) {
+	rawFS := NewObjectFS(nil, "vol-cancel-test", NewNodeCache(1024*1024))
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	derivedCtx, derivedCancel := rawFS.makeContext(canceledCtx)
+	defer derivedCancel()
+	if derivedCtx.Err() == nil {
+		t.Fatal("expected makeContext to propagate parent cancellation")
+	}
+
+	written, status := rawFS.Write(canceledCtx, &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: 2}}, []byte("data"))
+	if written != 0 || status != fuse.EINTR {
+		t.Fatalf("Write with canceled context = (%d, %v), want (0, EINTR)", written, status)
+	}
+}
