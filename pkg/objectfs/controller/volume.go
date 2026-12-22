@@ -7751,6 +7751,12 @@ func (v *Volume) LookupSnapshot(ctx context.Context, snapshotName string) (*sdsv
 	return v.lookupSnapshotLocked(ctx, snapshotName, true)
 }
 
+func (v *Volume) lookupSnapshotPointer(ctx context.Context, snapshotName string) (*sdsv1.SnapshotPointer, error) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return v.lookupSnapshotLocked(ctx, snapshotName, false)
+}
+
 func (v *Volume) lookupSnapshotLocked(ctx context.Context, snapshotName string, requireObject bool) (*sdsv1.SnapshotPointer, error) {
 	if snapshotName == "" {
 		return nil, fmt.Errorf("%w: %q", ErrSnapshotNotFound, snapshotName)
