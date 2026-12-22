@@ -171,3 +171,13 @@ func (c *Client) Unmount(target string, detach bool) error {
 	discardDescriptor(fd)
 	return nil
 }
+
+// SetAttributes merges opaque key/value attributes onto an existing held mount entry.
+func (c *Client) SetAttributes(target string, attributes map[string]string) error {
+	fd, _, err := c.call(Request{SetAttributes: &SetAttributesRequest{Target: target, Attributes: attributes}})
+	if err != nil {
+		return err
+	}
+	discardDescriptor(fd)
+	return nil
+}
