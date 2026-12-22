@@ -275,6 +275,11 @@ func TestOptionsParseAndValidate(t *testing.T) {
 	} else if trustDomainFlag.DefValue != "cluster.local" {
 		t.Errorf("trust-domain default = %q, want cluster.local", trustDomainFlag.DefValue)
 	}
+	if garbageCollectFlag := flagSet.Lookup("gc-interval"); garbageCollectFlag == nil {
+		t.Fatal("flag --gc-interval not registered")
+	} else if garbageCollectFlag.DefValue != "1h0m0s" {
+		t.Errorf("gc-interval default = %q, want 1h0m0s", garbageCollectFlag.DefValue)
+	}
 
 	arguments := []string{
 		"--backend=memory://",
@@ -319,6 +324,7 @@ func TestOptionsParseAndValidate(t *testing.T) {
 		{"negative local pack cache target bytes", func(o *Options) { o.LocalPackCacheTargetBytes = -1 }, "--local-pack-cache-target-bytes"},
 		{"negative compact interval", func(o *Options) { o.CompactInterval = -time.Second }, "--compact-interval"},
 		{"negative compact delete grace period", func(o *Options) { o.CompactDeleteGracePeriod = -time.Second }, "--compact-delete-grace-period"},
+		{"negative gc interval", func(o *Options) { o.GarbageCollectInterval = -time.Second }, "--gc-interval"},
 		{"empty trust domain", func(o *Options) { o.TrustDomain = "" }, "--trust-domain"},
 		{"uppercase trust domain", func(o *Options) { o.TrustDomain = "CLUSTER.LOCAL" }, "--trust-domain"},
 		{"trust domain with port", func(o *Options) { o.TrustDomain = "cluster.local:8443" }, "--trust-domain"},

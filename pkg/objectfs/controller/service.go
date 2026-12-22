@@ -333,6 +333,8 @@ type Server struct {
 	compactInterval time.Duration
 	// compactDeleteGracePeriod sets the minimum age of a covering pack before compaction deletes covered input packs (0 deletes immediately).
 	compactDeleteGracePeriod time.Duration
+	// garbageCollectInterval sets the interval between background unreferenced-pack garbage collection passes across served volumes (0 disables).
+	garbageCollectInterval time.Duration
 	// volumeIdleTimeout sets how long an idle volume remains loaded before background eviction (0 disables).
 	volumeIdleTimeout time.Duration
 	// acceptUnversioned configures whether unversioned segments, streams, and snapshots are accepted.
@@ -350,7 +352,7 @@ type Server struct {
 	// evictor coordinates background eviction of uploaded packs in the local cache across volumes.
 	evictor packCacheEvictor
 
-	// background owns the server's background Runnables (evictor, indexRefresh, snapshotScheduler, compactPacks, idleVolumeEvictor).
+	// background owns the server's background Runnables (evictor, indexRefresh, snapshotScheduler, compactPacks, garbageCollectPacks, idleVolumeEvictor).
 	background             lifecycle.Group
 	snapshotSchedulerMu    sync.Mutex
 	flushInterval          time.Duration
@@ -586,6 +588,14 @@ func WithServerCompactDeleteGracePeriod(duration time.Duration) ServerOption {
 	}
 }
 
+// WithServerGarbageCollectInterval configures the interval between background
+// unreferenced-pack garbage collection passes across served volumes (0 disables).
+func WithServerGarbageCollectInterval(interval time.Duration) ServerOption {
+	return func(s *Server) {
+		s.garbageCollectInterval = interval
+	}
+}
+
 // WithServerVolumeIdleTimeout configures how long an idle volume remains loaded
 // in Server.volumes before background eviction stops and unloads it (0 disables).
 func WithServerVolumeIdleTimeout(timeout time.Duration) ServerOption {
@@ -685,6 +695,7 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) (*Server, err
 		syncTimeout:              10 * time.Minute,
 		compactInterval:          DefaultCompactInterval,
 		compactDeleteGracePeriod: DefaultCompactDeleteGracePeriod,
+		garbageCollectInterval:   DefaultGarbageCollectInterval,
 		volumeIdleTimeout:        DefaultVolumeIdleTimeout,
 		wal: serverWAL{
 			defaultDurability: walclient.Local,
@@ -715,6 +726,9 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) (*Server, err
 	s.background.Add("snapshotScheduler", lifecycle.RunnableFunc(s.snapshotSchedulerLoop))
 	if s.compactInterval > 0 {
 		s.background.Add("compactPacks", lifecycle.RunnableFunc(s.compactPacksLoop))
+	}
+	if s.garbageCollectInterval > 0 {
+		s.background.Add("garbageCollectPacks", lifecycle.RunnableFunc(s.garbageCollectPacksLoop))
 	}
 	if s.volumeIdleTimeout > 0 {
 		s.background.Add("idleVolumeEvictor", lifecycle.RunnableFunc(s.evictIdleVolumes))
@@ -1160,7 +1174,7 @@ func (s *Server) getOrCreateVolume(ctx context.Context, volumeID string) (*Volum
 
 // Start starts background loops tied to ctx lifecycle. Callers must call Server.Start
 // to enable the local pack cache evictor loop, startup background blob index refresh,
-// and periodic background pack compaction.
+// periodic background pack compaction, and periodic background pack garbage collection.
 // Returns an error if called more than once or after the server is closed.
 // Requires no locks held.
 func (s *Server) Start(ctx context.Context) error {

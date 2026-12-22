@@ -51,7 +51,12 @@ const (
 	// (and soft-deleted volumes) before unreferenced pack reclamation.
 	DefaultGarbageCollectGracePeriod = 15 * time.Minute
 
+	// DefaultGarbageCollectInterval is the default interval between background
+	// unreferenced-pack garbage collection passes across served volumes (0 disables).
+	DefaultGarbageCollectInterval = 1 * time.Hour
+
 	spanGarbageCollectVolume = "controller.GarbageCollectVolume"
+	spanGarbageCollectPacks  = "objectfs.controller.garbage_collect_packs"
 
 	attributeGarbageCollectApply              = "objectfs.gc.apply"
 	attributeGarbageCollectGracePeriodSeconds = "objectfs.gc.grace_period_seconds"
@@ -103,6 +108,76 @@ func (s *Server) GarbageCollectVolume(ctx context.Context, request *pb.GarbageCo
 	}
 	scoped.EndSpan(span, &err)
 	return response, err
+}
+
+func (s *Server) garbageCollectPacksLoop(ctx context.Context) error {
+	ticker := time.NewTicker(s.garbageCollectInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
+		s.runGarbageCollectPacksPass(ctx)
+	}
+}
+
+func (s *Server) runGarbageCollectPacksPass(ctx context.Context) {
+	for _, volumeID := range s.servedVolumeIDs() {
+		if ctx.Err() != nil {
+			return
+		}
+		s.garbageCollectVolumePacks(ctx, volumeID)
+	}
+}
+
+func (s *Server) garbageCollectVolumePacks(ctx context.Context, volumeID string) {
+	if s.isRestoring(volumeID) {
+		return
+	}
+	volume, release, ok := s.borrowLoadedVolume(volumeID, false)
+	if !ok {
+		return
+	}
+	defer release()
+	if volume.BlobDurability() == pb.BlobDurability_BLOB_DURABILITY_NONE || volume.LostLeadership() != nil || s.isRestoring(volumeID) {
+		return
+	}
+
+	gracePeriod := DefaultGarbageCollectGracePeriod
+	ctx, span := scoped.StartSpan(ctx, spanGarbageCollectPacks,
+		scoped.VolumeID(volumeID),
+		attribute.Int64(attributeGarbageCollectGracePeriodSeconds, int64(gracePeriod/time.Second)),
+	)
+	var err error
+	defer scoped.EndSpan(span, &err)
+
+	scanStart := s.now()
+	liveBlobs := make(map[[32]byte]struct{})
+	var result blob.GarbageCollectPacksResult
+	if err = s.collectLoadedVolumeLiveBlobs(ctx, volume, liveBlobs); err == nil {
+		result, err = s.blobStore.GarbageCollectPacks(ctx, blob.GarbageCollectPacksOptions{
+			VolumeID:          volumeID,
+			LiveBlobs:         liveBlobs,
+			GracePeriod:       gracePeriod,
+			Now:               scanStart,
+			RewriteThreshold:  blob.DefaultGarbageCollectRewriteThreshold,
+			DeleteGracePeriod: s.compactDeleteGracePeriod,
+		})
+	}
+	if err != nil {
+		if ctx.Err() == nil {
+			scoped.Log(ctx).Error(err, "background pack garbage collection failed", "volume", volumeID)
+		}
+		return
+	}
+	span.SetAttributes(
+		attribute.Int64(attributeGarbageCollectLiveBlobs, int64(len(liveBlobs))),
+		attribute.Int64(attributeGarbageCollectRewrittenPacks, result.RewrittenPacks),
+		attribute.Int64(attributeGarbageCollectDeletedPacks, int64(len(result.DeletedPackKeys))),
+		attribute.Int64(attributeGarbageCollectDeletedBytes, result.DeletedBytes),
+	)
 }
 
 func (s *Server) garbageCollectVolume(ctx context.Context, volumeID string, apply bool, gracePeriod time.Duration) (*pb.GarbageCollectVolumeResponse, int, error) {
@@ -216,7 +291,15 @@ func (s *Server) collectVolumeLiveBlobs(ctx context.Context, volumeID string, vo
 	if err != nil {
 		return ctx, nil, nil, volInitError(err)
 	}
+	if err := s.collectLoadedVolumeLiveBlobs(ctx, volume, liveBlobs); err != nil {
+		release()
+		return ctx, nil, nil, err
+	}
+	return ctx, liveBlobs, release, nil
+}
 
+func (s *Server) collectLoadedVolumeLiveBlobs(ctx context.Context, volume *Volume, liveBlobs map[[32]byte]struct{}) error {
+	volumeID := volume.VolumeID()
 	liveStreamID := volume.StreamID()
 	snapshots, err := func() (map[string]string, error) {
 		// Serialize live metadata scanning and snapshot listing against snapshot
@@ -230,14 +313,12 @@ func (s *Server) collectVolumeLiveBlobs(ctx context.Context, volumeID string, vo
 		return s.listRetainedSnapshots(ctx, volumeID, liveStreamID)
 	}()
 	if err != nil {
-		release()
-		return ctx, nil, nil, garbageCollectError(volumeID, err)
+		return garbageCollectError(volumeID, err)
 	}
 	if err := s.scanRetainedSnapshots(ctx, liveStreamID, volume.snapshotBackend(), snapshots, liveBlobs, [aead.KeySize]byte{}, nil); err != nil {
-		release()
-		return ctx, nil, nil, garbageCollectError(volumeID, err)
+		return garbageCollectError(volumeID, err)
 	}
-	return ctx, liveBlobs, release, nil
+	return nil
 }
 
 func resolveGarbageCollectGracePeriod(request *pb.GarbageCollectVolumeRequest) (time.Duration, error) {

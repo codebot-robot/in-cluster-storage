@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -29,6 +30,8 @@ import (
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
+	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
+	otelcodes "go.opentelemetry.io/otel/codes"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -408,4 +411,137 @@ func TestGarbageCollectVolume_RewritesCompactedPartiallyDeadPack(t *testing.T) {
 	if err != nil || readResponse.GetError() != 0 || !bytes.Equal(readResponse.GetData(), keepData) {
 		t.Fatalf("ReadFile(/file-a.bin) after rewrite failed: err=%v errno=%d len=%d", err, readResponse.GetError(), len(readResponse.GetData()))
 	}
+}
+
+func TestBackgroundGarbageCollectPacks(t *testing.T) {
+	t.Run("TickerReclaimsAfterGrace", func(t *testing.T) {
+		watcher, ctx, backend := watchSpans(t), t.Context(), NewMemoryBackend()
+		clock := &testClock{now: time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC), step: time.Second}
+		server := NewTestServer(t, backend,
+			WithServerClock(clock), WithServerCompactInterval(0),
+			WithServerGarbageCollectInterval(15*time.Millisecond), WithServerVolumeIdleTimeout(0),
+		)
+
+		const volumeID = "vol-bg-gc"
+		volume, err := server.getOrCreateVolume(ctx, volumeID)
+		if err != nil {
+			t.Fatalf("getOrCreateVolume: %v", err)
+		}
+		_ = writeAndSyncFileForGCTest(t, ctx, server, volume, volumeID, "/dead.bin", bytes.Repeat([]byte("D"), 64*1024))
+		deadPackKey := listVolumePackKeysForTest(t, ctx, backend, volumeID)[0]
+		if response, err := testUnlink(ctx, server, volumeID, "/dead.bin"); err != nil || response.GetError() != 0 {
+			t.Fatalf("Unlink(/dead.bin): err=%v errno=%d", err, response.GetError())
+		}
+		liveData := bytes.Repeat([]byte("L"), 64*1024)
+		liveInode := writeAndSyncFileForGCTest(t, ctx, server, volume, volumeID, "/live.bin", liveData)
+
+		// Within the 15m grace period, a completed background pass must spare deadPackKey.
+		watcher.waitForSpans(t, spanGarbageCollectPacks, len(watcher.spansNamed(spanGarbageCollectPacks))+1)
+		if keys := listVolumePackKeysForTest(t, ctx, backend, volumeID); len(keys) != 2 {
+			t.Fatalf("expected 2 packs within grace period, got %v", keys)
+		}
+
+		clock.Advance(20 * time.Minute)
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			keys := listVolumePackKeysForTest(t, ctx, backend, volumeID)
+			if len(keys) == 1 && !slices.Contains(keys, deadPackKey) {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for background pack GC; packs = %v", keys)
+			}
+		}
+
+		if readResponse, err := server.ReadFile(ctx, &pb.ReadFileRequest{VolumeId: volumeID, Inode: liveInode, Size: int64(len(liveData))}); err != nil || readResponse.GetError() != 0 || !bytes.Equal(readResponse.GetData(), liveData) {
+			t.Fatalf("ReadFile(/live.bin) after background GC: err=%v errno=%d", err, readResponse.GetError())
+		}
+		if err := server.Close(); err != nil {
+			t.Fatalf("server.Close: %v", err)
+		}
+
+		var sawSuccess bool
+		for _, span := range watcher.spansNamed(spanGarbageCollectPacks) {
+			volumeAttribute, ok := findSpanAttribute(span.Attributes(), scoped.VolumeIDKey)
+			if !ok || volumeAttribute.AsString() != volumeID {
+				t.Fatalf("%s span volume = (%v, %v), want %q", spanGarbageCollectPacks, volumeAttribute, ok, volumeID)
+			}
+			if span.Status().Code == otelcodes.Unset {
+				sawSuccess = true
+			} else if !strings.Contains(span.Status().Description, context.Canceled.Error()) {
+				t.Fatalf("%s span unexpected error: %q", spanGarbageCollectPacks, span.Status().Description)
+			}
+		}
+		if !sawSuccess {
+			t.Fatalf("expected at least one successful %s span", spanGarbageCollectPacks)
+		}
+		stackBuffer := make([]byte, 1<<20)
+		if strings.Contains(string(stackBuffer[:runtime.Stack(stackBuffer, true)]), "garbageCollectPacksLoop") {
+			t.Fatalf("garbageCollectPacksLoop still running after Server.Close")
+		}
+	})
+
+	t.Run("EligibilityLastAccessAndRecovery", func(t *testing.T) {
+		watcher, ctx := watchSpans(t), t.Context()
+		backend := &failingPackListBackend{ObjectStorageBackend: NewMemoryBackend()}
+		clock := &testClock{now: time.Date(2026, 12, 21, 11, 0, 0, 0, time.UTC), step: time.Second}
+		lostStream := &lostLeadershipStream{}
+		server := NewTestServer(t, backend,
+			WithServerClock(clock), WithServerCompactInterval(0), WithServerGarbageCollectInterval(0), WithServerVolumeIdleTimeout(0),
+			WithServerStreamFactory(func(volumeID string) (walclient.Stream, error) {
+				if volumeID == "vol-bg-gc-lost" {
+					return lostStream, nil
+				}
+				return &recordingStream{}, nil
+			}),
+		)
+
+		mustOpen := func(volumeID string) *Volume {
+			volume, err := server.getOrCreateVolume(ctx, volumeID)
+			if err != nil {
+				t.Fatalf("getOrCreateVolume(%s): %v", volumeID, err)
+			}
+			return volume
+		}
+		const activeID, noneID, lostID, restoringID = "vol-bg-gc-active", "vol-bg-gc-none", "vol-bg-gc-lost", "vol-bg-gc-restoring"
+		if err := mustOpen(noneID).PersistBlobDurability(ctx, pb.BlobDurability_BLOB_DURABILITY_NONE); err != nil {
+			t.Fatalf("PersistBlobDurability(NONE): %v", err)
+		}
+		mustOpen(lostID)
+		lostStream.lost.Store(true)
+		mustOpen(restoringID)
+		server.restoringMu.Lock()
+		server.restoring[restoringID] = true
+		server.restoringMu.Unlock()
+
+		activeVolume := mustOpen(activeID)
+		_ = writeAndSyncFileForGCTest(t, ctx, server, activeVolume, activeID, "/dead.bin", bytes.Repeat([]byte("X"), 64*1024))
+		if response, err := testUnlink(ctx, server, activeID, "/dead.bin"); err != nil || response.GetError() != 0 {
+			t.Fatalf("Unlink(/dead.bin): err=%v errno=%d", err, response.GetError())
+		}
+
+		lastAccessBefore := activeVolume.lastAccessTime()
+		clock.Advance(20 * time.Minute)
+		server.garbageCollectVolumePacks(ctx, "vol-bg-gc-unloaded")
+		backend.failPackList.Store(true)
+		server.runGarbageCollectPacksPass(ctx)
+		backend.failPackList.Store(false)
+		server.runGarbageCollectPacksPass(ctx)
+
+		if !activeVolume.lastAccessTime().Equal(lastAccessBefore) {
+			t.Fatalf("background GC reset lastAccess from %v to %v", lastAccessBefore, activeVolume.lastAccessTime())
+		}
+		spans := watcher.spansNamed(spanGarbageCollectPacks)
+		if len(spans) != 2 {
+			t.Fatalf("got %d %s spans, want 2", len(spans), spanGarbageCollectPacks)
+		}
+		for index, wantCode := range []otelcodes.Code{otelcodes.Error, otelcodes.Unset} {
+			volumeAttribute, ok := findSpanAttribute(spans[index].Attributes(), scoped.VolumeIDKey)
+			if !ok || volumeAttribute.AsString() != activeID || spans[index].Status().Code != wantCode {
+				t.Fatalf("span[%d] = (volume=%v ok=%v status=%v), want (%s, true, %v)", index, volumeAttribute, ok, spans[index].Status().Code, activeID, wantCode)
+			}
+		}
+		if remaining := listVolumePackKeysForTest(t, ctx, backend, activeID); len(remaining) != 0 {
+			t.Fatalf("packs/%s/ after recovery = %v, want empty", activeID, remaining)
+		}
+	})
 }
