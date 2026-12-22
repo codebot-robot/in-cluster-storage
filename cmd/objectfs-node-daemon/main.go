@@ -340,7 +340,16 @@ func (d *objectFSDriver) Close() error {
 		}
 		d.diskCache = nil
 	}
-	if d.clientConn != nil {
+	// Keep clientConn open while held FUSE servers remain running until process
+	// exit so in-flight FUSE requests never fail with EIO on a closing connection.
+	hasActiveFUSE := false
+	for _, mount := range d.mounts {
+		if mount != nil && mount.server != nil {
+			hasActiveFUSE = true
+			break
+		}
+	}
+	if d.clientConn != nil && !hasActiveFUSE {
 		if err := d.clientConn.Close(); err != nil {
 			closeErrors = append(closeErrors, fmt.Errorf("close controller connection: %w", err))
 		}

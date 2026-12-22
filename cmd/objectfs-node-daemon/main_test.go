@@ -1127,6 +1127,40 @@ func TestDriverShutdown_FlushesDirtyFUSECachesWithoutUnmounting(t *testing.T) {
 	}
 }
 
+func TestDriverClose_KeepsClientConnOpenWhileFUSEServerActive(t *testing.T) {
+	connection, err := grpc.NewClient("passthrough:///127.0.0.1:0", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("grpc.NewClient: %v", err)
+	}
+	driver := &objectFSDriver{
+		clientConn: connection,
+		mounts: map[string]*activeMount{
+			"/mnt/active": {server: &gofuse.Server{}},
+		},
+	}
+	t.Cleanup(func() {
+		if driver.clientConn != nil {
+			if closeErr := connection.Close(); closeErr != nil {
+				t.Errorf("close test connection: %v", closeErr)
+			}
+		}
+	})
+	if err := driver.Close(); err != nil {
+		t.Fatalf("driver.Close with active FUSE mount: %v", err)
+	}
+	if driver.clientConn == nil {
+		t.Fatalf("expected clientConn to remain open while an active FUSE server is serving")
+	}
+
+	delete(driver.mounts, "/mnt/active")
+	if err := driver.Close(); err != nil {
+		t.Fatalf("driver.Close without active FUSE mounts: %v", err)
+	}
+	if driver.clientConn != nil {
+		t.Fatalf("expected clientConn to be closed once no active FUSE mounts remain")
+	}
+}
+
 func TestValidateManifestResponse(t *testing.T) {
 	validDigest := sha256.Sum256([]byte("chunk-0"))
 
