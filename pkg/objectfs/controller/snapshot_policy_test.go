@@ -19,13 +19,19 @@ package controller
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	sdsv1 "github.com/gke-labs/in-cluster-storage/pkg/api/sds/v1"
+	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
+	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
+	otelcodes "go.opentelemetry.io/otel/codes"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -319,4 +325,176 @@ func TestVolumeSnapshotPruning(t *testing.T) {
 		t.Fatalf("got %d snapshots after failed prune delete, want 4 (pointer must not be dropped): %+v",
 			len(listedAfterErr.GetSnapshots()), listedAfterErr.GetSnapshots())
 	}
+}
+
+func TestSnapshotScheduler(t *testing.T) {
+	t.Run("UTCAlignedSchedulePruneIdleAndGuards", func(t *testing.T) {
+		watcher := watchSpans(t)
+		ctx := t.Context()
+		backend := &catalogTestBackend{Backend: NewMemoryBackend()}
+		// Start at 10:59 UTC so 1h UTC boundary alignment fires at 11:00 UTC (not 11:59 UTC).
+		clock := &testClock{now: time.Date(2026, time.December, 22, 10, 59, 0, 0, time.UTC)}
+		lostStream := &lostLeadershipStream{}
+		policy := &pb.SnapshotPolicy{
+			Interval: durationpb.New(time.Hour),
+			KeepLast: 1,
+			Tiers:    []*pb.SnapshotRetentionTier{{Period: pb.SnapshotRetentionPeriod_DAILY, KeepCount: proto.Int32(2)}},
+		}
+		server := NewTestServer(t, backend, WithServerClock(clock), WithServerSnapshotPolicy(policy), WithServerFlushInterval(30*time.Minute),
+			WithServerStreamFactory(func(volumeID string) (walclient.Stream, error) {
+				if volumeID == "vol-lost" {
+					return lostStream, nil
+				}
+				return &recordingStream{}, nil
+			}),
+		)
+
+		const volumeID = "vol-scheduled"
+		mutate := func(volume, name string) {
+			t.Helper()
+			if _, err := testCreateFile(ctx, server, volume, "/"+name, 0644, []byte(name), 0, 0); err != nil {
+				t.Fatalf("testCreateFile(%s, %s): %v", volume, name, err)
+			}
+		}
+		mutate("vol-lost", "lost.txt")
+		lostStream.lost.Store(true)
+		mutate(volumeID, "file-0.txt")
+		volume, _ := server.loadedVolume(volumeID)
+		assertCount := func(step string, want int) {
+			t.Helper()
+			pointers, err := volume.ListSnapshots(ctx)
+			if err != nil || len(pointers) != want {
+				t.Fatalf("%s: snapshots=%d (err=%v), want %d", step, len(pointers), err, want)
+			}
+		}
+		accessBefore := volume.lastAccessTime()
+
+		// 10:59:30 UTC is still in the 10:00 UTC hour: skipped.
+		clock.Advance(30 * time.Second)
+		server.runSnapshotSchedulerPass(ctx)
+		assertCount("before UTC hour boundary", 0)
+
+		// 11:00:00 UTC crosses the UTC hour boundary: publishes without touching lastAccess.
+		clock.Advance(30 * time.Second)
+		server.runSnapshotSchedulerPass(ctx)
+		assertCount("at 11:00 UTC boundary", 1)
+		if !volume.lastAccessTime().Equal(accessBefore) {
+			t.Fatalf("scheduled snapshot reset lastAccess: got %v, want %v", volume.lastAccessTime(), accessBefore)
+		}
+
+		// Idle volume with zero commits since latest snapshot is skipped at 12:00 UTC.
+		clock.Advance(time.Hour)
+		server.runSnapshotSchedulerPass(ctx)
+		assertCount("idle skip at 12:00 UTC", 1)
+
+		// Active restore skips scheduling until cleared; next mutated boundaries prune via DAILY + keep_last=1.
+		mutate(volumeID, "file-1.txt")
+		server.restoringMu.Lock()
+		server.restoring[volumeID] = true
+		server.restoringMu.Unlock()
+		server.runSnapshotSchedulerPass(ctx)
+		assertCount("during restore", 1)
+		server.restoringMu.Lock()
+		delete(server.restoring, volumeID)
+		server.restoringMu.Unlock()
+
+		server.runSnapshotSchedulerPass(ctx) // 12:00 UTC bucket
+		mutate(volumeID, "file-2.txt")
+		clock.Advance(30 * time.Minute) // 12:30 UTC: same 12:00 UTC hour, must not fire (policy 1h overrides 30m flushInterval)
+		server.runSnapshotSchedulerPass(ctx)
+		assertCount("same UTC hour after mutation", 2)
+		clock.Advance(30 * time.Minute) // 13:00 UTC: prunes middle snapshot
+		server.runSnapshotSchedulerPass(ctx)
+		assertCount("tiered pruning at 13:00 UTC", 2)
+
+		// Transient backend error records Error span and waits until the next UTC boundary (14:00 -> 15:00) to retry.
+		mutate(volumeID, "file-3.txt")
+		clock.Advance(time.Hour)
+		backend.setFault(&backend.failPut, "snapshots/", errors.New("injected snapshot put error"), false)
+		server.runSnapshotSchedulerPass(ctx)
+		backend.setFault(&backend.failPut, "", nil, false)
+		clock.Advance(30 * time.Minute) // 14:30 UTC: same bucket, must wait for 15:00 UTC
+		server.runSnapshotSchedulerPass(ctx)
+		clock.Advance(30 * time.Minute) // 15:00 UTC: retries and succeeds
+		server.runSnapshotSchedulerPass(ctx)
+
+		spans := watcher.spansNamed(spanScheduledSnapshot)
+		if len(spans) != 5 {
+			t.Fatalf("got %d %s spans, want 5", len(spans), spanScheduledSnapshot)
+		}
+		for index, span := range spans {
+			volumeAttribute, ok := findSpanAttribute(span.Attributes(), scoped.VolumeIDKey)
+			wantCode := otelcodes.Unset
+			if index == 3 {
+				wantCode = otelcodes.Error
+			}
+			if !ok || volumeAttribute.AsString() != volumeID || span.Status().Code != wantCode {
+				t.Fatalf("span[%d] = (volume=%v ok=%v status=%v), want (%s, true, %v)", index, volumeAttribute, ok, span.Status().Code, volumeID, wantCode)
+			}
+		}
+	})
+
+	t.Run("FlushIntervalFallbackPreservesBlobDurabilityNone", func(t *testing.T) {
+		ctx := t.Context()
+		clock := &testClock{now: time.Date(2026, time.December, 22, 10, 50, 0, 0, time.UTC)}
+		server := NewTestServer(t, NewMemoryBackend(), WithServerClock(clock), WithServerFlushInterval(time.Hour))
+
+		for _, entry := range []struct {
+			id         string
+			durability pb.BlobDurability
+		}{
+			{id: "vol-flush-default", durability: pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE},
+			{id: "vol-flush-none", durability: pb.BlobDurability_BLOB_DURABILITY_NONE},
+		} {
+			if _, err := server.MetaServer().CreateVolume(ctx, &pb.CreateVolumeRequest{
+				VolumeId:       entry.id,
+				BlobDurability: entry.durability,
+			}); err != nil {
+				t.Fatalf("CreateVolume(%s): %v", entry.id, err)
+			}
+			if _, err := testCreateFile(ctx, server, entry.id, "/a.txt", 0644, []byte("data"), 0, 0); err != nil {
+				t.Fatalf("testCreateFile(%s): %v", entry.id, err)
+			}
+		}
+
+		clock.Advance(10 * time.Minute) // 11:00 UTC boundary
+		server.runSnapshotSchedulerPass(ctx)
+
+		defaultVolume, _ := server.loadedVolume("vol-flush-default")
+		noneVolume, _ := server.loadedVolume("vol-flush-none")
+		if pointers, err := defaultVolume.ListSnapshots(ctx); err != nil || len(pointers) != 1 {
+			t.Fatalf("default volume snapshots = %d (err=%v), want 1", len(pointers), err)
+		}
+		if pointers, err := noneVolume.ListSnapshots(ctx); err != nil || len(pointers) != 0 {
+			t.Fatalf("BLOB_DURABILITY_NONE volume snapshots = %d (err=%v), want 0", len(pointers), err)
+		}
+	})
+
+	t.Run("TickerAndClose", func(t *testing.T) {
+		ctx := t.Context()
+		server := NewTestServer(t, NewMemoryBackend(),
+			WithServerSnapshotPolicy(&pb.SnapshotPolicy{Interval: durationpb.New(20 * time.Millisecond), KeepLast: 2}),
+		)
+		const volumeID = "vol-ticker"
+		if _, err := testCreateFile(ctx, server, volumeID, "/a.txt", 0644, []byte("a"), 0, 0); err != nil {
+			t.Fatalf("testCreateFile: %v", err)
+		}
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			if listed, err := server.ListSnapshots(ctx, &pb.ListSnapshotsRequest{VolumeId: volumeID}); err != nil {
+				t.Fatalf("ListSnapshots: %v", err)
+			} else if len(listed.GetSnapshots()) >= 1 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("timed out waiting for scheduled snapshot from background ticker")
+			}
+		}
+		if err := server.Close(); err != nil {
+			t.Fatalf("server.Close: %v", err)
+		}
+		stackBuffer := make([]byte, 1<<20)
+		if strings.Contains(string(stackBuffer[:runtime.Stack(stackBuffer, true)]), "snapshotSchedulerLoop") {
+			t.Fatal("snapshotSchedulerLoop still running after Server.Close")
+		}
+	})
 }

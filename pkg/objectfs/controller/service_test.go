@@ -724,20 +724,31 @@ func TestBackendPeriodicAndIncrementalFlush(t *testing.T) {
 func TestPeriodicFlusherLifecycle(t *testing.T) {
 	ctx := t.Context()
 	backend := NewMemoryBackend()
-	server := NewTestServer(t, backend)
+	server := NewTestServer(t, backend, WithServerFlushInterval(10*time.Millisecond))
 	volumeID := "test-periodic-vol"
-
-	server.StartPeriodicFlush(ctx, 10*time.Millisecond)
 
 	_, err := testCreateFile(ctx, server, volumeID, "/auto-flushed.txt", 0644, []byte("auto flushed data"), 0, 0)
 	if err != nil {
 		t.Fatalf("Failed to create file: %v", err)
 	}
 
-	// Wait for periodic flusher to run
-	time.Sleep(50 * time.Millisecond)
+	// Wait for unified periodic scheduler to publish a checkpoint snapshot.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		listed, err := server.ListSnapshots(ctx, &pb.ListSnapshotsRequest{VolumeId: volumeID})
+		if err != nil {
+			t.Fatalf("ListSnapshots failed: %v", err)
+		}
+		if len(listed.GetSnapshots()) >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for periodic flush snapshot")
+		}
+	}
 
-	server.StopPeriodicFlush()
+	if err := server.Close(); err != nil {
+		t.Fatalf("server.Close failed: %v", err)
+	}
 
 	// Verify recovered server reads the auto-flushed file
 	newServer := NewTestServer(t, backend)
@@ -753,11 +764,8 @@ func TestPeriodicFlusherLifecycle(t *testing.T) {
 func TestConcurrentFlusherAndMutationsRace(t *testing.T) {
 	ctx := t.Context()
 	backend := NewMemoryBackend()
-	server := NewTestServer(t, backend)
+	server := NewTestServer(t, backend, WithServerFlushInterval(5*time.Millisecond))
 	volumeID := "test-flusher-race-vol"
-
-	server.StartPeriodicFlush(ctx, 5*time.Millisecond)
-	defer server.StopPeriodicFlush()
 
 	for i := 0; i < 50; i++ {
 		fileName := fmt.Sprintf("/file_%d.txt", i)
