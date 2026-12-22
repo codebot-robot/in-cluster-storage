@@ -3803,6 +3803,227 @@ echo 0 > /tmp/inflight.status
 	t.Logf("Successfully verified in-flight fsync across wal-buffer kill completed within 15s bound without error!")
 }
 
+func kernelAtLeast(release string, wantMajor, wantMinor int) (bool, error) {
+	var major, minor int
+	if count, err := fmt.Sscanf(strings.TrimSpace(release), "%d.%d", &major, &minor); err != nil || count < 2 {
+		return false, fmt.Errorf("parse kernel release %q: %w", release, err)
+	}
+	return major > wantMajor || (major == wantMajor && minor >= wantMinor), nil
+}
+
+func daemonPodOnNode(nodeName, appName string) (string, int, error) {
+	jsonPath := fmt.Sprintf(`jsonpath={.items[0].metadata.name}{" "}{.items[0].status.containerStatuses[?(@.name==%q)].restartCount}`, appName)
+	output, err := exec.Command("kubectl", "get", "pods", "-n", "default", "-l", "app="+appName,
+		"--field-selector", "spec.nodeName="+nodeName, "-o", jsonPath).CombinedOutput()
+	if err != nil {
+		return "", 0, fmt.Errorf("query %s pod on %s: %w (%s)", appName, nodeName, err, strings.TrimSpace(string(output)))
+	}
+	fields := strings.Fields(string(output))
+	if len(fields) != 2 {
+		return "", 0, fmt.Errorf("unexpected %s pod output on %s: %q", appName, nodeName, strings.TrimSpace(string(output)))
+	}
+	restartCount, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return "", 0, fmt.Errorf("parse restartCount %q for %s: %w", fields[1], fields[0], err)
+	}
+	return fields[0], restartCount, nil
+}
+
+func TestObjectFSNodeDaemonKillAndRestartE2E(t *testing.T) {
+	requireE2EGroup(t, "chaos")
+
+	harness, node1, node2 := setupObjectFSMultiNodeCluster(t)
+	volumeID, writerPod, peerPod := "node-daemon-kill-vol", "daemon-kill-writer-pod", "daemon-kill-peer-pod"
+	t.Cleanup(func() {
+		deletePodBounded(t, harness, writerPod, "default", 2*time.Minute)
+		deletePodBounded(t, harness, peerPod, "default", 2*time.Minute)
+	})
+
+	kernelOutput, err := exec.Command("docker", "exec", node1, "uname", "-r").CombinedOutput()
+	if err != nil {
+		t.Fatalf("Failed to check kernel release on %s: %v (%s)", node1, err, strings.TrimSpace(string(kernelOutput)))
+	}
+	supportsResend, err := kernelAtLeast(string(kernelOutput), 6, 9)
+	if err != nil {
+		t.Fatalf("Failed to parse kernel release %q: %v", strings.TrimSpace(string(kernelOutput)), err)
+	}
+	t.Logf("Node %s kernel %s (FUSE_NOTIFY_RESEND supported: %v)", node1, strings.TrimSpace(string(kernelOutput)), supportsResend)
+
+	pollUntil := func(timeout, interval time.Duration, check func() bool) bool {
+		for deadline := time.Now().Add(timeout); time.Now().Before(deadline); time.Sleep(interval) {
+			if check() {
+				return true
+			}
+		}
+		return false
+	}
+	runChecked := func(podName string, timeout time.Duration, command ...string) string {
+		t.Helper()
+		output, runErr := runInPodWithTimeout(t, harness, podName, "default", timeout, command...)
+		if runErr != nil {
+			t.Fatalf("Command %v in %s failed: %v (%s)", command, podName, runErr, output)
+		}
+		return strings.TrimSpace(output)
+	}
+	applyVolumePod := func(podName, nodeName string) {
+		manifest := fmt.Sprintf("apiVersion: v1\nkind: Pod\nmetadata:\n  name: %s\nspec:\n  nodeSelector:\n    kubernetes.io/hostname: %s\n  containers:\n    - name: app\n      image: alpine\n      command: [\"/bin/sh\", \"-c\", \"sleep 3600\"]\n      volumeMounts:\n        - name: data\n          mountPath: /data\n  volumes:\n    - name: data\n      csi:\n        driver: objectfs.labs.gke.io\n        volumeAttributes:\n          volumeID: %s\n", podName, nodeName, volumeID)
+		harness.KubectlApplyContent(podName, manifest)
+		if waitErr := harness.WaitForPodReady(podName, "default", 1*time.Minute); waitErr != nil {
+			t.Fatalf("Pod %s on %s failed to start: %v", podName, nodeName, waitErr)
+		}
+	}
+	applyVolumePod(writerPod, node1)
+	applyVolumePod(peerPod, node2)
+
+	holderPodBefore, holderRestartsBefore, err := daemonPodOnNode(node1, "objectfs-fuse-holder")
+	if err != nil {
+		t.Fatalf("Failed to inspect objectfs-fuse-holder pod on %s before kill: %v", node1, err)
+	}
+	goldenHash := runChecked(writerPod, 30*time.Second, "/bin/sh", "-c",
+		`set -e; dd if=/dev/urandom of=/tmp/golden.bin bs=4096 count=16 2>/dev/null; dd if=/tmp/golden.bin of=/data/golden.bin bs=4096 conv=fsync 2>/dev/null; : > /data/loop.txt && sync /data/loop.txt; echo initial > /data/cross-watched.txt && sync /data/cross-watched.txt; sha256sum /tmp/golden.bin | awk '{print $1}'`)
+	mountDeviceBefore := runChecked(writerPod, 30*time.Second, "stat", "-c", "%d", "/data")
+	runChecked(writerPod, 30*time.Second, "/bin/sh", "-c", `cat << 'EOF' > /tmp/loop.sh && chmod +x /tmp/loop.sh
+#!/bin/sh
+set -e
+echo $$ > /tmp/loop.pid
+trap 'echo $? > /tmp/loop.status' EXIT
+exec 4>>/data/loop.txt
+i=0; while [ ! -f /tmp/loop.stop ]; do i=$((i + 1)); cat /data/golden.bin >/dev/null; printf 'iter-%d\n' "$i" >&4; sync /data/loop.txt; echo "$i" > /tmp/loop.count.tmp && mv /tmp/loop.count.tmp /tmp/loop.count; done
+EOF`)
+
+	failWithLoopLog := func(format string, arguments ...any) {
+		logOutput, logErr := harness.RunInPod(writerPod, "default", "cat", "/tmp/loop.log")
+		t.Fatalf(format+" (log err=%v): %s", append(arguments, logErr, logOutput)...)
+	}
+	readLoopCount := func() (int, error) {
+		output, readErr := harness.RunInPod(writerPod, "default", "cat", "/tmp/loop.count")
+		if readErr != nil {
+			return 0, readErr
+		}
+		return strconv.Atoi(strings.TrimSpace(output))
+	}
+	startLoop := func() {
+		runChecked(writerPod, 30*time.Second, "/bin/sh", "-c", `rm -f /tmp/loop.stop /tmp/loop.status /tmp/loop.count /tmp/loop.count.tmp /tmp/loop.pid /tmp/loop.log; setsid /tmp/loop.sh </dev/null >/tmp/loop.log 2>&1 &`)
+		if !pollUntil(30*time.Second, 200*time.Millisecond, func() bool { count, countErr := readLoopCount(); return countErr == nil && count >= 3 }) {
+			failWithLoopLog("Read/append loop did not reach 3 iterations within 30s")
+		}
+	}
+
+	verifyAfterRestart := func(phase string) {
+		if holderPodAfter, holderRestartsAfter, holderErr := daemonPodOnNode(node1, "objectfs-fuse-holder"); holderErr != nil || holderPodAfter != holderPodBefore || holderRestartsAfter != holderRestartsBefore {
+			t.Fatalf("objectfs-fuse-holder changed after %s: before=(%s,%d) after=(%s,%d) err=%v", phase, holderPodBefore, holderRestartsBefore, holderPodAfter, holderRestartsAfter, holderErr)
+		}
+		if supportsResend {
+			recoveredCount, countErr := readLoopCount()
+			if countErr != nil {
+				t.Fatalf("Failed to read loop count after %s: %v", phase, countErr)
+			}
+			if !pollUntil(30*time.Second, 250*time.Millisecond, func() bool {
+				if statusOutput, statusErr := harness.RunInPod(writerPod, "default", "cat", "/tmp/loop.status"); statusErr == nil && strings.TrimSpace(statusOutput) != "" {
+					failWithLoopLog("Loop exited prematurely after %s with status %q", phase, strings.TrimSpace(statusOutput))
+				}
+				count, readErr := readLoopCount()
+				return readErr == nil && count >= recoveredCount+2
+			}) {
+				failWithLoopLog("In-flight loop stalled after %s at count %d", phase, recoveredCount)
+			}
+			runChecked(writerPod, 30*time.Second, "touch", "/tmp/loop.stop")
+			var exitStatus string
+			if !pollUntil(30*time.Second, 250*time.Millisecond, func() bool {
+				statusOutput, statusErr := harness.RunInPod(writerPod, "default", "cat", "/tmp/loop.status")
+				exitStatus = strings.TrimSpace(statusOutput)
+				return statusErr == nil && exitStatus != ""
+			}) || exitStatus != "0" {
+				failWithLoopLog("Loop did not exit cleanly after %s (status=%q)", phase, exitStatus)
+			}
+		} else {
+			runChecked(writerPod, 15*time.Second, "/bin/sh", "-c",
+				`processID=$(cat /tmp/loop.pid); kill -9 -"$processID" 2>/dev/null || kill -9 "$processID" 2>/dev/null || true; for i in $(seq 1 40); do kill -0 "$processID" 2>/dev/null || exit 0; sleep 0.25; done; exit 1`)
+		}
+
+		postMarker := "post-" + phase
+		checks := runChecked(writerPod, 30*time.Second, "/bin/sh", "-c",
+			fmt.Sprintf("set -e; stat -c %%d /data; sha256sum /data/golden.bin | awk '{print $1}'; echo %s > /data/%s.txt && sync /data/%s.txt && cat /data/%s.txt", postMarker, postMarker, postMarker, postMarker))
+		if expectedChecks := strings.Join([]string{mountDeviceBefore, goldenHash, postMarker}, "\n"); checks != expectedChecks {
+			t.Fatalf("Post-%s mount/data/IO check mismatch:\ngot:\n%s\nwant:\n%s", phase, checks, expectedChecks)
+		}
+		if peerGoldenHash := runChecked(peerPod, 30*time.Second, "/bin/sh", "-c", "sha256sum /data/golden.bin | awk '{print $1}'"); peerGoldenHash != goldenHash {
+			t.Fatalf("Peer pre-kill fsynced data mismatch after %s: got %q want %q", phase, peerGoldenHash, goldenHash)
+		}
+		if !pollUntil(30*time.Second, 500*time.Millisecond, func() bool {
+			daemonPod, _, podErr := daemonPodOnNode(node1, "objectfs-node-daemon")
+			return podErr == nil && watchVolumeSubscribed(harness.getContainerLogs(daemonPod, "objectfs-node-daemon", "default", false), volumeID, node1)
+		}) {
+			t.Fatalf("Node daemon on %s did not re-establish WatchVolume for %s after %s", node1, volumeID, phase)
+		}
+		runChecked(writerPod, 30*time.Second, "cat", "/data/cross-watched.txt")
+		createdContent, updatedContent, crossFile := "created-"+phase, "updated-"+phase, fmt.Sprintf("/data/cross-%s.txt", phase)
+		runChecked(peerPod, 30*time.Second, "/bin/sh", "-c",
+			fmt.Sprintf("echo %s > %s && echo %s > /data/cross-watched.txt && sync %s /data/cross-watched.txt", createdContent, crossFile, updatedContent, crossFile))
+		if crossCreated, readErr := retryCatInPod(harness, writerPod, crossFile, 5*time.Second); readErr != nil || strings.TrimSpace(crossCreated) != createdContent {
+			t.Fatalf("Cross-node created file %s not visible on re-attached mount after %s: got %q want %q (err=%v)", crossFile, phase, strings.TrimSpace(crossCreated), createdContent, readErr)
+		}
+		var watchedContent string
+		if !pollUntil(5*time.Second, 250*time.Millisecond, func() bool {
+			output, readErr := harness.RunInPod(writerPod, "default", "cat", "/data/cross-watched.txt")
+			watchedContent = strings.TrimSpace(output)
+			return readErr == nil && watchedContent == updatedContent
+		}) {
+			t.Fatalf("Cross-node invalidation failed on re-attached mount after %s: got %q want %q", phase, watchedContent, updatedContent)
+		}
+	}
+
+	// Phase 1: kill -9 the node-daemon container on node1 while the loop runs.
+	startLoop()
+	daemonPod, restartsBefore, err := daemonPodOnNode(node1, "objectfs-node-daemon")
+	if err != nil {
+		t.Fatalf("Failed to inspect node daemon pod on %s before kill: %v", node1, err)
+	}
+	t.Logf("Sending SIGKILL to objectfs-node-daemon on %s (pod=%s, restarts=%d)", node1, daemonPod, restartsBefore)
+	killScript := `killed=0; for process in /proc/[0-9]*; do case "$(tr '\0' ' ' < "$process/cmdline" 2>/dev/null)" in /usr/local/bin/objectfs-node-daemon*) kill -9 "${process#/proc/}" && killed=1 ;; esac; done; [ "$killed" = "1" ]`
+	if killOutput, killErr := exec.Command("docker", "exec", node1, "sh", "-c", killScript).CombinedOutput(); killErr != nil {
+		t.Fatalf("Failed to kill -9 objectfs-node-daemon on %s: %v (%s)", node1, killErr, strings.TrimSpace(string(killOutput)))
+	}
+	if !pollUntil(2*time.Minute, 500*time.Millisecond, func() bool {
+		currentPod, currentRestarts, podErr := daemonPodOnNode(node1, "objectfs-node-daemon")
+		if podErr == nil && (currentPod != daemonPod || currentRestarts > restartsBefore) {
+			daemonPod = currentPod
+			return true
+		}
+		return false
+	}) {
+		t.Fatalf("Node daemon container on %s did not record a restart after kill -9", node1)
+	}
+	if err := harness.WaitForPodReady(daemonPod, "default", 2*time.Minute); err != nil {
+		t.Fatalf("Node daemon pod %s failed to become ready after kill -9: %v", daemonPod, err)
+	}
+	verifyAfterRestart("kill")
+
+	// Phase 2: rolling restart of objectfs-node-daemon DaemonSet with buffered writes flushed on SIGTERM.
+	startLoop()
+	bufferedContent := "buffered-before-rollout"
+	runChecked(writerPod, 30*time.Second, "/bin/sh", "-c",
+		fmt.Sprintf(`sh -c 'echo $$ > /tmp/holder.pid; exec 3>/data/buffered.txt; printf "%%s" %q >&3; echo ready > /tmp/holder.ready; exec sleep 600' </dev/null >/dev/null 2>&1 &`, bufferedContent))
+	if !pollUntil(10*time.Second, 100*time.Millisecond, func() bool {
+		output, readErr := harness.RunInPod(writerPod, "default", "cat", "/tmp/holder.ready")
+		return readErr == nil && strings.Contains(output, "ready")
+	}) {
+		t.Fatalf("Buffered-write holder on %s did not become ready", writerPod)
+	}
+	t.Logf("Rolling restarting daemonset/objectfs-node-daemon")
+	harness.RunCommand("kubectl", "rollout", "restart", "daemonset/objectfs-node-daemon", "-n", "default")
+	harness.RunCommand("kubectl", "rollout", "status", "daemonset/objectfs-node-daemon", "-n", "default", "--timeout=3m")
+	verifyAfterRestart("rollout")
+
+	if bufferedOnPeer, readErr := retryCatInPod(harness, peerPod, "/data/buffered.txt", 15*time.Second); readErr != nil || strings.TrimSpace(bufferedOnPeer) != bufferedContent {
+		t.Fatalf("Buffered write was not flushed on SIGTERM (peer read): got %q want %q (err=%v)", strings.TrimSpace(bufferedOnPeer), bufferedContent, readErr)
+	}
+	if bufferedOnWriter := runChecked(writerPod, 30*time.Second, "cat", "/data/buffered.txt"); bufferedOnWriter != bufferedContent {
+		t.Fatalf("Buffered write mismatch on writer after rollout: got %q want %q", bufferedOnWriter, bufferedContent)
+	}
+	runChecked(writerPod, 15*time.Second, "/bin/sh", "-c", "kill $(cat /tmp/holder.pid)")
+}
+
 // runInPodWithTimeout executes a command in a pod and aborts with a diagnostic dump if it exceeds timeout.
 func runInPodWithTimeout(t *testing.T, h *Harness, podName, namespace string, timeout time.Duration, cmd ...string) (string, error) {
 	t.Helper()
