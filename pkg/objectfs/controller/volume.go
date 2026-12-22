@@ -289,6 +289,9 @@ type Volume struct {
 	// pins the volume against idle eviction until every active caller finishes.
 	activeUses             atomic.Int64
 	snapshotPointers       []*sdsv1.SnapshotPointer
+	openedAt               time.Time
+	latestSnapshotPosition uint64
+	lastSnapshotAttempt    time.Time
 	replayStartPos         uint64
 	replaySnapshotLocation string
 	liveStats              *pb.VolumeStats
@@ -742,7 +745,9 @@ func NewVolume(volumeID string, backend ObjectStorageBackend, broadcaster *Event
 	}
 	v.stagingMu.Unlock()
 
-	v.touchLastAccess()
+	now := v.now()
+	v.openedAt = now
+	v.lastAccessUnixNano.Store(now.UnixNano())
 	return v, nil
 }
 
@@ -7176,6 +7181,7 @@ func (v *Volume) restoreSnapshotLocked(ctx context.Context) (initialized bool, e
 	}
 	v.replayStartPos = snapPos
 	v.replaySnapshotLocation = remoteSnapKey
+	v.latestSnapshotPosition = remoteSnapPos
 	return initialized, nil
 }
 

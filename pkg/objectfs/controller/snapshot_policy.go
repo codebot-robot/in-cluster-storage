@@ -18,6 +18,7 @@ package controller
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"path"
 	"slices"
@@ -27,6 +28,7 @@ import (
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	sdsv1 "github.com/gke-labs/in-cluster-storage/pkg/api/sds/v1"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/meta"
+	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
@@ -222,4 +224,149 @@ func ParseSnapshotPolicy(raw string) (*pb.SnapshotPolicy, error) {
 		return nil, err
 	}
 	return policy, nil
+}
+
+const (
+	defaultSnapshotSchedulerTick = time.Second
+	spanScheduledSnapshot        = "objectfs.controller.scheduled_snapshot"
+)
+
+func (s *Server) snapshotSchedulerTick() time.Duration {
+	tick := defaultSnapshotSchedulerTick
+	for _, interval := range []time.Duration{
+		s.defaultSnapshotPolicy.GetInterval().AsDuration(),
+		s.flushInterval,
+	} {
+		if interval > 0 && interval < tick {
+			tick = interval
+		}
+	}
+	if tick < defaultSnapshotSchedulerTick {
+		return max(tick/2, 5*time.Millisecond)
+	}
+	return tick
+}
+
+func (s *Server) snapshotSchedulerLoop(ctx context.Context) error {
+	ticker := time.NewTicker(s.snapshotSchedulerTick())
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			s.runSnapshotSchedulerPass(ctx)
+		}
+	}
+}
+
+func (s *Server) runSnapshotSchedulerPass(ctx context.Context) {
+	s.snapshotSchedulerMu.Lock()
+	defer s.snapshotSchedulerMu.Unlock()
+	for _, volumeID := range s.servedVolumeIDs() {
+		if ctx.Err() != nil {
+			return
+		}
+		s.scheduleVolumeSnapshot(ctx, volumeID)
+	}
+	if s.flushInterval > 0 && ctx.Err() == nil {
+		currentBucket := s.now().UTC().Truncate(s.flushInterval)
+		if currentBucket.After(s.lastMetaSnapshotBucket) {
+			s.lastMetaSnapshotBucket = currentBucket
+			if err := s.snapshotMetaController(ctx); err != nil && ctx.Err() == nil {
+				scoped.Log(ctx).Error(err, "scheduled meta controller snapshot failed")
+			}
+		}
+	}
+}
+
+func (s *Server) isRestoring(volumeID string) bool {
+	s.restoringMu.Lock()
+	restoring := s.restoring[volumeID]
+	s.restoringMu.Unlock()
+	return restoring
+}
+
+func (s *Server) scheduleVolumeSnapshot(ctx context.Context, volumeID string) {
+	if s.isRestoring(volumeID) {
+		return
+	}
+	volume, release, ok := s.borrowLoadedVolume(volumeID, false)
+	if !ok {
+		return
+	}
+	defer release()
+	if volume.LostLeadership() != nil || s.isRestoring(volumeID) {
+		return
+	}
+	due, explicitPolicy := volume.claimScheduledSnapshot(s.flushInterval, s.now)
+	if !due {
+		return
+	}
+
+	ctx, span := scoped.StartSpan(ctx, spanScheduledSnapshot, scoped.VolumeID(volumeID))
+	var err error
+	defer scoped.EndSpan(span, &err)
+
+	if explicitPolicy {
+		_, err = volume.CreateSnapshot(ctx, "")
+	} else {
+		err = volume.FlushToBackend(ctx)
+	}
+	if err != nil && ctx.Err() == nil {
+		scoped.Log(ctx).Error(err, "scheduled snapshot failed", "volume", volumeID)
+	}
+}
+
+func (v *Volume) effectiveSnapshotIntervalLocked(defaultFlushInterval time.Duration) (time.Duration, bool) {
+	if interval := v.effective.snapshotPolicy.GetInterval().AsDuration(); interval > 0 {
+		return interval, true
+	}
+	return defaultFlushInterval, false
+}
+
+// claimScheduledSnapshot reports whether the volume has metadata commits since its most recent
+// snapshot and has crossed a UTC boundary (Truncate(interval)) since the latest snapshot or
+// scheduled attempt. It also reports whether an explicit SnapshotPolicy.interval drove the run.
+func (v *Volume) claimScheduledSnapshot(defaultFlushInterval time.Duration, now func() time.Time) (bool, bool) {
+	v.mu.RLock()
+	interval, _ := v.effectiveSnapshotIntervalLocked(defaultFlushInterval)
+	v.mu.RUnlock()
+	if interval <= 0 {
+		return false, false
+	}
+
+	currentTime := now().UTC()
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	interval, explicitPolicy := v.effectiveSnapshotIntervalLocked(defaultFlushInterval)
+	if interval <= 0 {
+		return false, false
+	}
+	lastSnapshotSequence := v.latestSnapshotPosition
+	var lastSnapshotTime time.Time
+	for _, pointer := range v.snapshotPointers {
+		if pointer == nil || pointer.GetRestoredFrom() != "" || pointer.GetPosition() < lastSnapshotSequence {
+			continue
+		}
+		lastSnapshotSequence = pointer.GetPosition()
+		if createdAt := pointer.GetCreatedAt(); createdAt != nil && createdAt.AsTime().After(lastSnapshotTime) {
+			lastSnapshotTime = createdAt.AsTime()
+		}
+	}
+	if v.lastCommitSeq.Load() <= lastSnapshotSequence {
+		return false, false
+	}
+	referenceTime := lastSnapshotTime
+	if referenceTime.IsZero() {
+		referenceTime = v.openedAt
+	}
+	if v.lastSnapshotAttempt.After(referenceTime) {
+		referenceTime = v.lastSnapshotAttempt
+	}
+	if !currentTime.Truncate(interval).After(referenceTime.UTC().Truncate(interval)) {
+		return false, false
+	}
+	v.lastSnapshotAttempt = currentTime
+	return true, explicitPolicy
 }

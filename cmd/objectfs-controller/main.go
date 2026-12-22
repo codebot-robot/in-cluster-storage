@@ -493,6 +493,9 @@ func startup(ctx context.Context, options Options) (started *startedController, 
 	if snapshotPolicy != nil {
 		serverOptions = append(serverOptions, controller.WithServerSnapshotPolicy(snapshotPolicy))
 	}
+	if options.FlushInterval > 0 {
+		serverOptions = append(serverOptions, controller.WithServerFlushInterval(options.FlushInterval))
+	}
 	walDurabilityLevel, err := waldurability.ToLevel(options.WALDurability)
 	if err != nil {
 		return nil, fmt.Errorf("invalid WAL durability: %w", err)
@@ -569,10 +572,6 @@ func startup(ctx context.Context, options Options) (started *startedController, 
 		return nil, fmt.Errorf("failed to start server: %w", err)
 	}
 	csiController := controller.NewCSIController(server)
-
-	if options.FlushInterval > 0 {
-		server.StartPeriodicFlush(ctx, options.FlushInterval)
-	}
 
 	pb.RegisterObjectFSControllerServer(grpcServer, server)
 	pb.RegisterObjectFSMetaServer(grpcServer, server.MetaServer())

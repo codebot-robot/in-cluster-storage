@@ -29,6 +29,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -349,12 +350,12 @@ type Server struct {
 	// evictor coordinates background eviction of uploaded packs in the local cache across volumes.
 	evictor packCacheEvictor
 
-	// background owns the server's background Runnables (evictor, indexRefresh, compactPacks, idleVolumeEvictor).
-	background lifecycle.Group
-
-	flushTicker *time.Ticker
-	stopFlush   chan struct{}
-	flushWg     sync.WaitGroup
+	// background owns the server's background Runnables (evictor, indexRefresh, snapshotScheduler, compactPacks, idleVolumeEvictor).
+	background             lifecycle.Group
+	snapshotSchedulerMu    sync.Mutex
+	flushInterval          time.Duration
+	lastMetaSnapshotBucket time.Time
+	skipCloseFlush         atomic.Bool
 
 	checkpointMu      sync.Mutex
 	checkpointWaiters map[string]checkpointWaiter
@@ -627,6 +628,17 @@ func WithServerSnapshotPolicy(policy *pb.SnapshotPolicy) ServerOption {
 	}
 }
 
+// WithServerFlushInterval configures the default UTC-aligned periodic checkpoint interval
+// for volumes without an explicit SnapshotPolicy.interval. Zero disables the default flush interval.
+func WithServerFlushInterval(interval time.Duration) ServerOption {
+	return func(s *Server) {
+		if interval < 0 {
+			interval = 0
+		}
+		s.flushInterval = interval
+	}
+}
+
 // WithServerWithoutFsync configures the server's WAL client streams to skip per-record fsync.
 // This is intended only for tests and benchmarks.
 func WithServerWithoutFsync() ServerOption {
@@ -700,6 +712,7 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) (*Server, err
 	if err := meta.ValidateSnapshotPolicy(s.defaultSnapshotPolicy); err != nil {
 		return nil, fmt.Errorf("invalid snapshot policy: %w", err)
 	}
+	s.background.Add("snapshotScheduler", lifecycle.RunnableFunc(s.snapshotSchedulerLoop))
 	if s.compactInterval > 0 {
 		s.background.Add("compactPacks", lifecycle.RunnableFunc(s.compactPacksLoop))
 	}
@@ -708,6 +721,9 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) (*Server, err
 	}
 	if s.clock != nil {
 		s.blobStore.SetClock(s.clock)
+	}
+	if s.flushInterval > 0 {
+		s.lastMetaSnapshotBucket = s.now().UTC().Truncate(s.flushInterval)
 	}
 	if s.metadata.dir != "" {
 		s.blobStore.SetPackTableCacheDirectory(filepath.Join(s.metadata.dir, "_pack-tables"))
@@ -1250,8 +1266,10 @@ func (s *Server) Close() error {
 		ran = true
 		s.background.Stop()
 
-		if err := s.StopPeriodicFlush(); err != nil {
-			errs = append(errs, err)
+		if s.flushInterval > 0 && !s.skipCloseFlush.Load() {
+			if err := s.FlushAll(context.Background()); err != nil {
+				errs = append(errs, err)
+			}
 		}
 
 		s.mu.Lock()
@@ -1443,7 +1461,7 @@ func (s *Server) BeginShutdown() {
 // discards staged data.
 func (s *Server) Shutdown(ctx context.Context, attemptTimeout, retryInterval time.Duration) error {
 	s.BeginShutdown()
-	s.stopPeriodicFlushLoop()
+	s.skipCloseFlush.Store(true)
 	s.background.Stop()
 
 	pending := s.loadedVolumes()
@@ -1503,65 +1521,6 @@ func (s *Server) FlushAll(ctx context.Context) error {
 		firstErr = err
 	}
 	return firstErr
-}
-
-func (s *Server) StartPeriodicFlush(ctx context.Context, interval time.Duration) {
-	if interval <= 0 {
-		return
-	}
-	s.mu.Lock()
-	if s.flushTicker != nil {
-		s.flushTicker.Stop()
-		close(s.stopFlush)
-	}
-	ticker := time.NewTicker(interval)
-	stopFlush := make(chan struct{})
-	s.flushTicker = ticker
-	s.stopFlush = stopFlush
-	s.flushWg.Add(1)
-	s.mu.Unlock()
-
-	go func() {
-		defer s.flushWg.Done()
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-stopFlush:
-				return
-			case <-ticker.C:
-				if err := s.FlushAll(ctx); err != nil {
-					klog.Warningf("periodic flush failed: %v", err)
-				}
-			}
-		}
-	}()
-}
-
-// stopPeriodicFlushLoop stops the periodic flush ticker and waits for its
-// goroutine to exit without running a final FlushAll. It reports whether
-// periodic flushing was active. Shutdown calls this directly so volumes are
-// drained under its retry loop instead of an unbounded FlushAll.
-func (s *Server) stopPeriodicFlushLoop() bool {
-	s.mu.Lock()
-	hadTicker := (s.flushTicker != nil)
-	if hadTicker {
-		s.flushTicker.Stop()
-		close(s.stopFlush)
-		s.flushTicker = nil
-		s.stopFlush = nil
-	}
-	s.mu.Unlock()
-	s.flushWg.Wait()
-	return hadTicker
-}
-
-func (s *Server) StopPeriodicFlush() error {
-	if s.stopPeriodicFlushLoop() {
-		return s.FlushAll(context.Background())
-	}
-	return nil
 }
 
 // Target returns the configured WAL buffer target, if any.

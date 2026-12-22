@@ -409,7 +409,7 @@ func TestRegression_CorruptLocalIndexRecovery(t *testing.T) {
 func TestRegression_ShutdownFlushFailureSurfacedInClose(t *testing.T) {
 	ctx := t.Context()
 	backend := &faultyPutBackend{Backend: inmemorystorage.New()}
-	server := NewTestServer(t, backend, WithServerSyncTimeout(1*time.Second))
+	server := NewTestServer(t, backend, WithServerSyncTimeout(1*time.Second), WithServerFlushInterval(1*time.Hour))
 
 	volumeID := "test-vol-shutdown-flush"
 	vol, err := server.GetVolume(volumeID)
@@ -422,9 +422,6 @@ func TestRegression_ShutdownFlushFailureSurfacedInClose(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateFile failed: %v", err)
 	}
-
-	// Start periodic flush
-	server.StartPeriodicFlush(ctx, 1*time.Hour)
 
 	// Inject backend failure
 	backend.failPut.Store(true)
