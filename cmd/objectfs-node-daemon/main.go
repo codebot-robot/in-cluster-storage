@@ -447,6 +447,9 @@ func (d *objectFSDriver) newObjectFS(ctx context.Context, volumeID string, consi
 // When reattachConn is non-nil, go-fuse seeds connection state from it instead of reading FUSE_INIT.
 // When onConnect is non-nil, it is called with the negotiated Conn after NewServer succeeds.
 func (d *objectFSDriver) serveFUSE(ctx context.Context, targetPath, volumeID string, descriptor int, maxWrite int, consistencyMode pb.ConsistencyMode, reattachConn *gofuse.ReattachConn, onConnect func(*gofuse.Conn) error) error {
+	if descriptor <= 0 {
+		return fmt.Errorf("invalid FUSE descriptor %d for %s", descriptor, targetPath)
+	}
 	client, nodeCache, rawFS, err := d.newObjectFS(ctx, volumeID, consistencyMode)
 	if err != nil {
 		if closeErr := unix.Close(descriptor); closeErr != nil {
@@ -471,9 +474,9 @@ func (d *objectFSDriver) serveFUSE(ctx context.Context, targetPath, volumeID str
 	mountPoint := fmt.Sprintf("/dev/fd/%d", descriptor)
 	server, err := gofuse.NewServer(rawFS, mountPoint, mountOptions)
 	if err != nil {
-		if closeErr := unix.Close(descriptor); closeErr != nil && !errors.Is(closeErr, unix.EBADF) {
-			scoped.Log(ctx).Info("failed to close descriptor after NewServer error", "descriptor", descriptor, "err", closeErr)
-		}
+		// For /dev/fd/N mountpoints, go-fuse takes ownership of descriptor in mount()
+		// and closes it on NewServer failure; closing it again would risk double-closing
+		// a descriptor reused by another goroutine.
 		return fmt.Errorf("failed to create FUSE server for %s at %s: %w", targetPath, mountPoint, err)
 	}
 	conn := rawFS.Conn()
