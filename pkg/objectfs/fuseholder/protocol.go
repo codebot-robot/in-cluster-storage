@@ -29,7 +29,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
+	"slices"
 
 	"golang.org/x/sys/unix"
 	"k8s.io/klog/v2"
@@ -48,6 +50,12 @@ type Entry struct {
 	MaxRead    int               `json:"max_read,omitempty"`
 	Options    []string          `json:"options,omitempty"`
 	Attributes map[string]string `json:"attributes,omitempty"`
+}
+
+func (e Entry) clone() Entry {
+	e.Options = slices.Clone(e.Options)
+	e.Attributes = maps.Clone(e.Attributes)
+	return e
 }
 
 // MountRequest requests mounting a FUSE filesystem.
@@ -69,12 +77,19 @@ type UnmountRequest struct {
 	Detach bool   `json:"detach,omitempty"`
 }
 
-// Request envelopes the four holder request types.
+// SetAttributesRequest requests merging opaque attributes onto an existing mount.
+type SetAttributesRequest struct {
+	Target     string            `json:"target"`
+	Attributes map[string]string `json:"attributes,omitempty"`
+}
+
+// Request envelopes the holder request types.
 type Request struct {
-	Mount   *MountRequest   `json:"mount,omitempty"`
-	Get     *GetRequest     `json:"get,omitempty"`
-	List    *ListRequest    `json:"list,omitempty"`
-	Unmount *UnmountRequest `json:"unmount,omitempty"`
+	Mount         *MountRequest         `json:"mount,omitempty"`
+	Get           *GetRequest           `json:"get,omitempty"`
+	List          *ListRequest          `json:"list,omitempty"`
+	Unmount       *UnmountRequest       `json:"unmount,omitempty"`
+	SetAttributes *SetAttributesRequest `json:"set_attributes,omitempty"`
 }
 
 // Response represents a reply from the holder.

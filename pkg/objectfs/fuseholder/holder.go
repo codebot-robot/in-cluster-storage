@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -116,7 +117,7 @@ func (h *Holder) Mount(request MountRequest) (int, error) {
 	}
 
 	h.mounts[request.Target] = &heldMount{
-		entry: request.Entry,
+		entry: request.Entry.clone(),
 		fd:    fd,
 	}
 	return fd, nil
@@ -130,7 +131,7 @@ func (h *Holder) Get(target string) (int, Entry, error) {
 	if !ok {
 		return -1, Entry{}, ErrNotFound
 	}
-	return held.fd, held.entry, nil
+	return held.fd, held.entry.clone(), nil
 }
 
 // List returns metadata for all held mounts sorted by target path.
@@ -139,12 +140,31 @@ func (h *Holder) List() []Entry {
 	defer h.mu.Unlock()
 	entries := make([]Entry, 0, len(h.mounts))
 	for _, held := range h.mounts {
-		entries = append(entries, held.entry)
+		entries = append(entries, held.entry.clone())
 	}
 	sort.Slice(entries, func(i, j int) bool {
 		return entries[i].Target < entries[j].Target
 	})
 	return entries
+}
+
+// SetAttributes merges opaque key/value attributes onto an existing mount entry.
+func (h *Holder) SetAttributes(target string, attributes map[string]string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	held, ok := h.mounts[target]
+	if !ok {
+		return ErrNotFound
+	}
+	if len(attributes) == 0 {
+		return nil
+	}
+	if held.entry.Attributes == nil {
+		held.entry.Attributes = maps.Clone(attributes)
+		return nil
+	}
+	maps.Copy(held.entry.Attributes, attributes)
+	return nil
 }
 
 // Unmount unmounts the target, closes the held descriptor, and removes the entry.
@@ -257,6 +277,11 @@ func (h *Holder) dispatch(request Request) (Response, int) {
 		return Response{Entries: h.List()}, -1
 	case request.Unmount != nil:
 		if err := h.Unmount(request.Unmount.Target, request.Unmount.Detach); err != nil {
+			return Response{Error: err.Error()}, -1
+		}
+		return Response{}, -1
+	case request.SetAttributes != nil:
+		if err := h.SetAttributes(request.SetAttributes.Target, request.SetAttributes.Attributes); err != nil {
 			return Response{Error: err.Error()}, -1
 		}
 		return Response{}, -1
