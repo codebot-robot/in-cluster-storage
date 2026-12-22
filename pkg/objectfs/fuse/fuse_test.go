@@ -2233,10 +2233,24 @@ func TestStartWatcherReconnectResync(t *testing.T) {
 }
 
 func TestFsyncSlowSyncSucceedsWithinSyncTimeout(t *testing.T) {
+	const (
+		rpcTimeout  = 100 * time.Millisecond
+		syncTimeout = 10 * time.Second
+		fsyncDelay  = 250 * time.Millisecond
+	)
+
 	lis := bufconn.Listen(1024 * 1024)
+	var observedRemaining atomic.Int64
 	interceptor := func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		if strings.HasSuffix(info.FullMethod, "/Fsync") {
-			time.Sleep(1500 * time.Millisecond)
+			if deadline, ok := ctx.Deadline(); ok {
+				observedRemaining.Store(int64(time.Until(deadline)))
+			}
+			select {
+			case <-time.After(fsyncDelay):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 		}
 		return handler(ctx, req)
 	}
@@ -2261,8 +2275,9 @@ func TestFsyncSlowSyncSucceedsWithinSyncTimeout(t *testing.T) {
 	cache := NewNodeCache(1024 * 1024)
 	volumeID := "vol-slow-sync"
 
-	// rpcTimeout is 1s, but syncTimeout is longer (5s)
-	fs := NewObjectFSWithTimeouts(client, volumeID, cache, 1*time.Second, 5*time.Second)
+	// Start with default timeouts so initial volume and WAL setup during Create
+	// does not hit a tight rpcTimeout under -race.
+	fs := NewObjectFS(client, volumeID, cache)
 
 	// Create a test file
 	var createOut fuse.CreateOut
@@ -2277,16 +2292,23 @@ func TestFsyncSlowSyncSucceedsWithinSyncTimeout(t *testing.T) {
 		t.Fatalf("Write failed: %v", st)
 	}
 
-	// Fsync takes ~250ms, which is slower than rpcTimeout (100ms) but faster than syncTimeout (2s)
+	// Lower rpcTimeout below fsyncDelay while keeping syncTimeout generous.
+	fs.SetRPCTimeout(rpcTimeout)
+	fs.SetSyncTimeout(syncTimeout)
+
+	// Fsync takes at least fsyncDelay, which exceeds rpcTimeout but is well within syncTimeout.
 	start := time.Now()
 	st = fs.Fsync(nil, &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: ino}})
 	elapsed := time.Since(start)
 
 	if st != fuse.OK {
-		t.Fatalf("Expected Fsync to succeed within syncTimeout (2s), got error: %v", st)
+		t.Fatalf("Expected Fsync to succeed within syncTimeout (%v), got error: %v", syncTimeout, st)
 	}
-	if elapsed < 200*time.Millisecond {
-		t.Errorf("Expected Fsync to take at least 200ms due to delay, took %v", elapsed)
+	if elapsed < fsyncDelay {
+		t.Errorf("Expected Fsync to take at least %v due to delay, took %v", fsyncDelay, elapsed)
+	}
+	if remaining := time.Duration(observedRemaining.Load()); remaining <= rpcTimeout {
+		t.Errorf("Expected Fsync RPC deadline (%v) to exceed rpcTimeout (%v)", remaining, rpcTimeout)
 	}
 }
 
