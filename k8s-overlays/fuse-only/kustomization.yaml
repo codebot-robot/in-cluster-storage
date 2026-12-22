@@ -54,9 +54,11 @@ patches:
                   - /bin/sh
                   - -c
                   - |
-                    for dir in /csi /var/cache/objectfs; do
-                      [ "$(stat -c %u:%g "$dir")" = "65532:65532" ] || chown -R 65532:65532 "$dir"
-                    done
+                    if [ "$(stat -c %u:%g /var/cache/objectfs)" != "65532:65532" ]; then
+                      mkdir -p /var/cache/objectfs/tmp
+                      chown -R 65532:65532 /var/cache/objectfs
+                    fi
+                    [ "$(stat -c %u:%g /csi)" = "65532:65532" ] || chown -R 65532:65532 /csi
                 securityContext:
                   privileged: false
                   allowPrivilegeEscalation: false

@@ -17,6 +17,7 @@ limitations under the License.
 package e2e
 
 import (
+	"bytes"
 	"fmt"
 	"math/rand"
 	"os"
@@ -85,6 +86,17 @@ func TestMain(m *testing.M) {
 	}
 
 	os.Exit(code)
+}
+
+func renderKustomizeOverlay(overlayPath string) (string, error) {
+	command := exec.Command("kubectl", "kustomize", overlayPath)
+	var stdout, stderr bytes.Buffer
+	command.Stdout = &stdout
+	command.Stderr = &stderr
+	if err := command.Run(); err != nil {
+		return "", fmt.Errorf("failed to render overlay %s: %w\n%s", overlayPath, err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.String(), nil
 }
 
 func splitYAMLDocuments(manifest string) []string {
@@ -265,12 +277,11 @@ spec:
 
 		// Render and adapt the unprivileged FUSE-only ObjectFS overlay with S3 backend
 		overlayPath := filepath.Join(gitRoot, "k8s-overlays/fuse-only")
-		renderedBytes, err := exec.Command("kubectl", "kustomize", overlayPath).CombinedOutput()
+		objectfsManifest, err := renderKustomizeOverlay(overlayPath)
 		if err != nil {
-			sharedSingleNodeErr = fmt.Errorf("failed to render fuse-only overlay %s: %w\n%s", overlayPath, err, strings.TrimSpace(string(renderedBytes)))
+			sharedSingleNodeErr = err
 			return
 		}
-		objectfsManifest := string(renderedBytes)
 		objectfsManifest = strings.ReplaceAll(objectfsManifest, "namespace: kube-objectfs-system", "namespace: default")
 		objectfsManifest = strings.ReplaceAll(objectfsManifest, `backend: ""`, fmt.Sprintf("backend: %q", s3BackendURL))
 		objectfsManifest = prependEnvBefore(objectfsManifest, "OBJECT_STORAGE_BACKEND", [][2]string{
