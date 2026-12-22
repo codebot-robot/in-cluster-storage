@@ -668,7 +668,7 @@ Upon successful truncate:
 - The stream re-enters the replication loop and re-resolves divergence during the buffer handshake.
 - Blocked sync waiters are unblocked, and new mutating operations proceed normally.
 
-### Controller Restart Behaviour
+### Controller Restart Behavior
 
 If the controller is restarted:
 - **With the underlying fault cleared:** The controller detects stream divergence during volume open, successfully truncates obsolete local segments to the buffer's witness watermark, and resumes healthy operation automatically.
@@ -699,19 +699,19 @@ objectfsctl --server <controller-addr> volumes repair <volume-id> --force
 ## Compatibility
 
 ### Format Versioning Policy
-Every durable artefact written to cloud object storage or local disk contains an explicit magic identifier and format version header:
-- **Readers accept current and previous versions:** Readers for all durable artefacts accept both the current format version ($V_N$) and the previous format version ($V_{N-1}$). Readers reject any artefact with a format version newer than the current supported version with an informative error. Note that change-stream readers validate the stream header when reading from the beginning of a stream (`seq == 1`); replay operations resuming from a post-snapshot position (`seq > 1`) rely on the snapshot metadata for version validation and do not expect a stream header at the resume offset.
+Every durable artifact written to cloud object storage or local disk contains an explicit magic identifier and format version header:
+- **Readers accept current and previous versions:** Readers for all durable artifacts accept both the current format version ($V_N$) and the previous format version ($V_{N-1}$). Readers reject any artifact with a format version newer than the current supported version with an informative error. Note that change-stream readers validate the stream header when reading from the beginning of a stream (`seq == 1`); replay operations resuming from a post-snapshot position (`seq > 1`) rely on the snapshot metadata for version validation and do not expect a stream header at the resume offset.
 - **Writers write current version:** Writers always write the current format version ($V_N$). When resuming an existing stream after a controller restart, writers do not re-emit duplicate stream headers mid-stream.
-- **Upgrade flag (`--accept-unversioned-segments`):** Pre-versioning legacy artefacts (files created prior to the introduction of magic and format version headers) are rejected by default. They are accepted only when the `--accept-unversioned-segments` flag is explicitly passed to controllers, buffer daemons, or CLI tools. When an unversioned artefact is encountered with this flag enabled, a warning is logged and the data is read. For existing unversioned change-log streams created prior to this format version, record 1 remains an unversioned record. Therefore, the `--accept-unversioned-segments` flag is required when replaying legacy streams from sequence 1 until a snapshot advances the base position past sequence 1.
+- **Upgrade flag (`--accept-unversioned-segments`):** Pre-versioning legacy artifacts (files created prior to the introduction of magic and format version headers) are rejected by default. They are accepted only when the `--accept-unversioned-segments` flag is explicitly passed to controllers, buffer daemons, or CLI tools. When an unversioned artifact is encountered with this flag enabled, a warning is logged and the data is read. For existing unversioned change-log streams created prior to this format version, record 1 remains an unversioned record. Therefore, the `--accept-unversioned-segments` flag is required when replaying legacy streams from sequence 1 until a snapshot advances the base position past sequence 1.
 
 ### API Compatibility
 The gRPC APIs (`objectfs.v1alpha1`, `wal.v1alpha1`, and `sds.v1`) are in **Alpha**. During the alpha phase, APIs are strictly additive: new fields, RPC methods, and enum values may be added, but existing field numbers, message semantics, and wire formats remain backward-compatible without breaking existing serialized payloads. The API surface will be stabilized and pinned upon reaching `v1`.
 
-### Artefact Classification: Derived vs. Only Copy
+### Artifact Classification: Derived vs. Only Copy
 
-Artefacts in ObjectFS are categorized as either **Derived** or **Only Copy**:
+Artifacts in ObjectFS are categorized as either **Derived** or **Only Copy**:
 
-| Artefact | Category | Storage Location | Recovery / Resilience Guarantee |
+| Artifact | Category | Storage Location | Recovery / Resilience Guarantee |
 |---|---|---|---|
 | **Data Blobs** (Loose & Packfiles) | **Only Copy** | Cloud Object Storage (`blobs/`, `packs/`) | Authoritative content-addressable file payload data. Cannot be re-derived if deleted. Versioned with `OBJB` magic and format versions `1` and `2`. |
 | **Streams** (Log segments & sealed files) | **Only Copy** | Cloud Object Storage & Local WAL (`streams/`) | Authoritative change-log of metadata mutations and transaction events. Cannot be re-derived if deleted. Versioned with `OFWL` magic, format version `1`, and `StreamHeader` record. |
@@ -724,7 +724,7 @@ Artefacts in ObjectFS are categorized as either **Derived** or **Only Copy**:
 
 ## Client-Side Encryption at Rest
 
-ObjectFS supports optional client-side AEAD encryption of all untrusted object-storage artefacts (`streams/`, `snapshots/`, and `packs/`) and WAL records replicated through `streamserver`. Encryption is enabled on `objectfs-controller` by passing `--encryption-key-file=<path>`. When `--encryption-key-file` is omitted, volumes operate in plaintext mode with no encryption overhead.
+ObjectFS supports optional client-side AEAD encryption of all untrusted object-storage artifacts (`streams/`, `snapshots/`, and `packs/`) and WAL records replicated through `streamserver`. Encryption is enabled on `objectfs-controller` by passing `--encryption-key-file=<path>`. When `--encryption-key-file` is omitted, volumes operate in plaintext mode with no encryption overhead.
 
 ### Key File Format (`--encryption-key-file`)
 
@@ -768,7 +768,7 @@ ObjectFS supports optional client-side AEAD encryption of all untrusted object-s
 
 ### Authoritative State & RPO
 
-Only two artefacts are required to rebuild an ObjectFS deployment from scratch:
+Only two artifacts are required to rebuild an ObjectFS deployment from scratch:
 
 1. **Remote object-storage bucket** containing `meta/encryption-key.json` (when encrypted), `streams/` (WAL segments and SDS snapshots), and `packs/` (file data packfiles).
 2. **`--encryption-key-file` KEK ring** (when encryption is enabled) containing every KEK ID referenced by `meta/encryption-key.json` or any volume's `VolumeInfo`.
