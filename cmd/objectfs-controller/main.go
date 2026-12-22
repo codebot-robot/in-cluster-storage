@@ -107,6 +107,7 @@ type Options struct {
 	VolumeIdleTimeout         time.Duration
 	AcceptUnversionedSegments bool
 	TrimWALHistory            bool
+	RetainSnapshots           int
 	EncryptionKeyFile         string
 }
 
@@ -134,6 +135,7 @@ func NewOptions() *Options {
 		CompactDeleteGracePeriod:  controller.DefaultCompactDeleteGracePeriod,
 		VolumeIdleTimeout:         controller.DefaultVolumeIdleTimeout,
 		TrimWALHistory:            true,
+		RetainSnapshots:           int(controller.DefaultSnapshotRetention),
 	}
 }
 
@@ -198,6 +200,7 @@ func (o *Options) AddFlags(flagSet *flag.FlagSet) {
 	flagSet.DurationVar(&o.VolumeIdleTimeout, "volume-idle-timeout", o.VolumeIdleTimeout, "How long an idle volume remains loaded before background eviction (0 disables)")
 	flagSet.BoolVar(&o.AcceptUnversionedSegments, "accept-unversioned-segments", o.AcceptUnversionedSegments, "Accept unversioned WAL segments, streams and snapshots for one-time upgrade")
 	flagSet.BoolVar(&o.TrimWALHistory, "trim-wal-history", o.TrimWALHistory, "Trim covered sealed WAL stream files from object storage after durable snapshots")
+	flagSet.IntVar(&o.RetainSnapshots, "retain-snapshots", o.RetainSnapshots, "Default snapshots to keep per volume on snapshot creation (-1 keeps all, 0 keeps none beyond recovery floor, N > 0 keeps the N newest)")
 	flagSet.StringVar(&o.EncryptionKeyFile, "encryption-key-file", o.EncryptionKeyFile, "Path to JSON key ring file for client-side AEAD encryption (empty disables)")
 }
 
@@ -232,6 +235,9 @@ func (o *Options) Validate() error {
 	}
 	if o.VolumeIdleTimeout < 0 {
 		return fmt.Errorf("invalid configuration: --volume-idle-timeout must be non-negative, got %v", o.VolumeIdleTimeout)
+	}
+	if o.RetainSnapshots < -1 || o.RetainSnapshots > math.MaxInt32 {
+		return fmt.Errorf("invalid configuration: --retain-snapshots must be >= -1 and <= %d, got %d", math.MaxInt32, o.RetainSnapshots)
 	}
 	if !o.Insecure {
 		if err := spiffe.ValidateTrustDomain(o.TrustDomain); err != nil {
@@ -480,6 +486,7 @@ func startup(ctx context.Context, options Options) (started *startedController, 
 		serverOptions = append(serverOptions, controller.WithServerKeyProvider(keyProvider))
 	}
 	serverOptions = append(serverOptions, controller.WithServerTrimWALHistory(options.TrimWALHistory))
+	serverOptions = append(serverOptions, controller.WithServerRetainSnapshots(int32(options.RetainSnapshots)))
 	serverOptions = append(serverOptions, controller.WithServerMetadataDurability(options.MetadataDurability))
 	walDurabilityLevel, err := waldurability.ToLevel(options.WALDurability)
 	if err != nil {

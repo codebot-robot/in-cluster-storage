@@ -563,6 +563,9 @@ func (c *Controller) CreateVolume(ctx context.Context, request *pb.CreateVolumeR
 	} else if _, err := uuid.Parse(streamID); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid stream_id %q: %v", streamID, err)
 	}
+	if request.Retention != nil && *request.Retention < -1 {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid retention %d: must be >= -1", *request.Retention)
+	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()

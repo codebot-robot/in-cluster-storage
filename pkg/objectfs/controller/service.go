@@ -52,6 +52,7 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"k8s.io/klog/v2"
 )
@@ -287,6 +288,10 @@ const (
 	// volume with no active watchers, leases, restores, or unsynced writes is
 	// stopped and evicted from Server.volumes.
 	DefaultVolumeIdleTimeout = 30 * time.Minute
+
+	// DefaultSnapshotRetention is the default creation-time snapshot retention
+	// policy (-1 keeps all snapshots).
+	DefaultSnapshotRetention int32 = -1
 )
 
 // volumeState tracks a volume's lifecycle in Server.volumes under Server.mu.
@@ -337,6 +342,8 @@ type Server struct {
 	acceptUnversioned bool
 	// defaultBlobDurability configures the default blob durability level for volumes whose catalogue info leaves it unspecified.
 	defaultBlobDurability pb.BlobDurability
+	// retainSnapshots is the default creation-time snapshot retention policy (-1 all, 0 none beyond recovery floor, N > 0 N newest).
+	retainSnapshots int32
 	// keyProvider wraps and unwraps per-volume root keys (K_vol); nil disables encryption.
 	keyProvider aead.KeyProvider
 
@@ -617,6 +624,14 @@ func WithServerBlobDurability(durability pb.BlobDurability) ServerOption {
 	}
 }
 
+// WithServerRetainSnapshots configures the default creation-time snapshot retention policy
+// (-1 keeps all, 0 keeps none beyond recovery floor, N > 0 keeps the N newest).
+func WithServerRetainSnapshots(retention int32) ServerOption {
+	return func(s *Server) {
+		s.retainSnapshots = retention
+	}
+}
+
 // WithServerWithoutFsync configures the server's WAL client streams to skip per-record fsync.
 // This is intended only for tests and benchmarks.
 func WithServerWithoutFsync() ServerOption {
@@ -672,6 +687,7 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) (*Server, err
 			defaultDurability: pb.MetadataDurability_OPERATION,
 		},
 		defaultBlobDurability: pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE,
+		retainSnapshots:       DefaultSnapshotRetention,
 		diskLimits: serverDiskLimits{
 			maxStagingBytes:      DefaultMaxLocalStagingBytes,
 			packCacheTargetBytes: DefaultLocalPackCacheTargetBytes,
@@ -686,6 +702,9 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) (*Server, err
 	s.background.Add("indexRefresh", lifecycle.RunnableFunc(s.refreshBlobIndexes))
 	for _, opt := range opts {
 		opt(s)
+	}
+	if s.retainSnapshots < -1 {
+		return nil, fmt.Errorf("invalid snapshot retention %d: must be >= -1", s.retainSnapshots)
 	}
 	if s.compactInterval > 0 {
 		s.background.Add("compactPacks", lifecycle.RunnableFunc(s.compactPacksLoop))
@@ -831,6 +850,7 @@ func (s *Server) createVolumeInstance(ctx context.Context, volumeID string, volu
 	volumeOptions = append(volumeOptions, WithWalDurability(waldurability.FromLevel(s.wal.defaultDurability)))
 	volumeOptions = append(volumeOptions, WithMetadataDurability(s.metadata.defaultDurability))
 	volumeOptions = append(volumeOptions, WithBlobDurability(s.defaultBlobDurability))
+	volumeOptions = append(volumeOptions, WithSnapshotRetention(s.retainSnapshots))
 	volumeOptions = append(volumeOptions, withConfiguredVolumeInfo(volumeInfo))
 	if s.metadata.index != "" {
 		volumeOptions = append(volumeOptions, WithMetadataIndex(s.metadata.index))
@@ -2406,6 +2426,9 @@ func (s *Server) ListVolumes(ctx context.Context, req *pb.ListVolumesRequest) (r
 	s.mu.RLock()
 	for _, info := range volumeInfos {
 		info.WrappedVolumeKey = nil
+		if info.Retention == nil {
+			info.Retention = proto.Int32(s.retainSnapshots)
+		}
 		if state := s.volumes[info.GetVolumeId()]; state != nil && state.done == nil && state.volume != nil {
 			if degraded := state.volume.Degraded(); degraded != nil {
 				info.Degraded = &pb.Degraded{
@@ -2595,6 +2618,9 @@ func validateVolumeInfo(info *pb.VolumeInfo) error {
 		if err := validateBlobDurability(durability); err != nil {
 			return err
 		}
+	}
+	if info.Retention != nil && *info.Retention < -1 {
+		return fmt.Errorf("invalid retention %d: must be >= -1", *info.Retention)
 	}
 	if (len(info.GetWrappedVolumeKey()) == 0) != (info.GetKekId() == "") {
 		return fmt.Errorf("incomplete encryption metadata: kek_id=%q wrapped_volume_key=%d bytes",

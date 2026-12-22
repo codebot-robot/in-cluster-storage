@@ -2687,6 +2687,79 @@ func TestDeleteSnapshotReplayDependencyRule(t *testing.T) {
 	}
 }
 
+func TestSnapshotRetention(t *testing.T) {
+	ctx := t.Context()
+	if _, err := NewServer(NewMemoryBackend(), WithServerRetainSnapshots(-2)); err == nil {
+		t.Fatal("NewServer(WithServerRetainSnapshots(-2)) succeeded, want error")
+	}
+
+	for _, tc := range []struct {
+		name                string
+		serverRet, wantInfo int32
+		volRet              *int32
+		count, wantKeep     int
+	}{
+		{"keep_all", DefaultSnapshotRetention, -1, nil, 3, 3},
+		{"keep_n", 2, 2, nil, 4, 2},
+		{"keep_zero_floor", 0, 0, nil, 3, 1},
+		{"volume_override", DefaultSnapshotRetention, 1, proto.Int32(1), 3, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := NewTestServer(t, NewMemoryBackend(), WithServerRetainSnapshots(tc.serverRet))
+			volumeID := "vol-" + tc.name
+			if tc.volRet != nil {
+				if _, err := server.MetaServer().CreateVolume(ctx, &pb.CreateVolumeRequest{VolumeId: volumeID, Retention: tc.volRet}); err != nil {
+					t.Fatalf("CreateVolume failed: %v", err)
+				}
+				if _, err := server.MetaServer().CreateVolume(ctx, &pb.CreateVolumeRequest{VolumeId: "bad-" + tc.name, Retention: proto.Int32(-2)}); status.Code(err) != codes.InvalidArgument {
+					t.Fatalf("CreateVolume(-2) = %v, want InvalidArgument", err)
+				}
+			}
+			var created []string
+			for i := range tc.count {
+				created = append(created, createTestSnapshot(t, ctx, server, volumeID, fmt.Sprintf("/f%d.txt", i), fmt.Sprintf("d%d", i)))
+			}
+			if got, want := listedSnapshotNames(t, ctx, server, volumeID), created[len(created)-tc.wantKeep:]; !slices.Equal(got, want) {
+				t.Fatalf("snapshots = %v, want %v", got, want)
+			}
+			list, err := server.ListVolumes(ctx, &pb.ListVolumesRequest{})
+			if err != nil || len(list.GetVolumes()) != 1 || list.GetVolumes()[0].Retention == nil || *list.GetVolumes()[0].Retention != tc.wantInfo {
+				t.Fatalf("ListVolumes = (%+v, %v), want Retention=%d", list, err, tc.wantInfo)
+			}
+		})
+	}
+
+	t.Run("replay_dependency_and_delete_error", func(t *testing.T) {
+		walDir, volumeID := t.TempDir(), "vol-retain-replay-err"
+		backend := &catalogTestBackend{Backend: NewMemoryBackend()}
+		server1 := NewTestServer(t, backend, WithServerWAL(walDir, "", walclient.Local))
+		s1 := createTestSnapshot(t, ctx, server1, volumeID, "/f1.txt", "1")
+		s2 := createTestSnapshot(t, ctx, server1, volumeID, "/f2.txt", "2")
+		if err := server1.Close(); err != nil {
+			t.Fatalf("server1.Close failed: %v", err)
+		}
+		server2 := NewTestServer(t, backend, WithServerWAL(walDir, "", walclient.Local), WithServerRetainSnapshots(1))
+		volume, err := server2.GetVolume(volumeID)
+		if err != nil || volume.LoadFromBackend(ctx) != nil {
+			t.Fatalf("reload failed: %v", err)
+		}
+		backend.setFault(&backend.failDel, s1, errors.New("injected delete error"), true)
+		if _, err := testCreateFile(ctx, server2, volumeID, "/f3.txt", 0644, []byte("3"), 0, 0); err != nil {
+			t.Fatalf("testCreateFile failed: %v", err)
+		}
+		if _, err := server2.CreateSnapshot(ctx, &pb.CreateSnapshotRequest{VolumeId: volumeID}); err == nil {
+			t.Fatal("CreateSnapshot succeeded despite backend delete error")
+		}
+		if got := listedSnapshotNames(t, ctx, server2, volumeID); !slices.Contains(got, s1) {
+			t.Fatalf("expected failed-delete snapshot %q to remain listed, got %v", s1, got)
+		}
+		s4 := createTestSnapshot(t, ctx, server2, volumeID, "/f4.txt", "4")
+		if got := listedSnapshotNames(t, ctx, server2, volumeID); !slices.Equal(got, []string{s2, s4}) {
+			t.Fatalf("snapshots = %v, want [%s %s]", got, s2, s4)
+		}
+	})
+}
+
 func startTestWalBufferServer(t *testing.T, dir string) (*streamserver.Server, string, func()) {
 	return startTestWalBufferServerWithBackend(t, dir, NewMemoryBackend())
 }

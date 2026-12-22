@@ -154,6 +154,9 @@ type volumeSettings struct {
 
 	// blobDurability controls where blobs must be stored before metadata rows reference them.
 	blobDurability pb.BlobDurability
+
+	// snapshotRetention controls how many snapshots to retain on creation (nil = use default, -1 = all, 0 = none beyond recovery floor, N > 0 = N newest).
+	snapshotRetention *int32
 }
 
 // volumeLimits groups construction-time timeouts and byte bounds.
@@ -189,6 +192,9 @@ func resolveEffectiveSettings(configured, defaults volumeSettings) volumeSetting
 	}
 	if effective.blobDurability == pb.BlobDurability_BLOB_DURABILITY_UNSPECIFIED {
 		effective.blobDurability = defaults.blobDurability
+	}
+	if effective.snapshotRetention == nil {
+		effective.snapshotRetention = defaults.snapshotRetention
 	}
 	return effective
 }
@@ -447,6 +453,13 @@ func WithBlobDurability(durability pb.BlobDurability) VolumeOption {
 	}
 }
 
+// WithSnapshotRetention sets the default creation-time snapshot retention policy for the volume.
+func WithSnapshotRetention(retention int32) VolumeOption {
+	return func(v *Volume) {
+		v.defaults.snapshotRetention = proto.Int32(retention)
+	}
+}
+
 func withConfiguredVolumeInfo(info *pb.VolumeInfo) VolumeOption {
 	return func(v *Volume) {
 		v.configured = volumeSettings{
@@ -454,6 +467,9 @@ func withConfiguredVolumeInfo(info *pb.VolumeInfo) VolumeOption {
 			metadataDurability: info.GetMetadataDurability(),
 			walDurability:      info.GetWalDurability(),
 			blobDurability:     info.GetBlobDurability(),
+		}
+		if info.Retention != nil {
+			v.configured.snapshotRetention = proto.Int32(*info.Retention)
 		}
 	}
 }
@@ -663,6 +679,7 @@ func NewVolume(volumeID string, backend ObjectStorageBackend, broadcaster *Event
 			metadataDurability: pb.MetadataDurability_OPERATION,
 			walDurability:      pb.WalDurability_LOCAL,
 			blobDurability:     pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE,
+			snapshotRetention:  proto.Int32(DefaultSnapshotRetention),
 		},
 		limits: volumeLimits{
 			syncTimeout:        10 * time.Minute,
@@ -699,6 +716,9 @@ func NewVolume(volumeID string, backend ObjectStorageBackend, broadcaster *Event
 	v.recomputeEffectiveLocked()
 	if err := validateBlobDurability(v.effective.blobDurability); err != nil {
 		return nil, err
+	}
+	if v.effective.snapshotRetention != nil && *v.effective.snapshotRetention < -1 {
+		return nil, fmt.Errorf("invalid snapshot retention %d: must be >= -1", *v.effective.snapshotRetention)
 	}
 
 	if v.localStorageDir == "" {
@@ -6461,6 +6481,9 @@ func (v *Volume) flushToBackendLocked(ctx context.Context) (uint64, error) {
 			}
 			v.snapshotPointers = append(v.snapshotPointers, ptr)
 			snapshotPosition = actualPos
+			if err := v.pruneSnapshotsLocked(ctx); err != nil {
+				return 0, fmt.Errorf("failed to prune snapshots: %w", err)
+			}
 		}
 	}
 
@@ -7544,6 +7567,9 @@ func (v *Volume) writeSnapshotPointer(ctx context.Context, name string) (string,
 		}
 	}
 	v.snapshotPointers = append(v.snapshotPointers, ptr)
+	if err := v.pruneSnapshotsLocked(ctx); err != nil {
+		return "", 0, 0, fmt.Errorf("failed to prune snapshots: %w", err)
+	}
 
 	return snapshotName, snapshotPosition, sequence, nil
 }
@@ -7809,6 +7835,10 @@ func (v *Volume) DeleteSnapshot(ctx context.Context, name string) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
+	return v.deleteSnapshotLocked(ctx, name)
+}
+
+func (v *Volume) deleteSnapshotLocked(ctx context.Context, name string) error {
 	pointers, missing, catalog, err := v.listSnapshotsWithMissingLocked(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to list snapshots: %w", err)
@@ -7877,6 +7907,29 @@ func (v *Volume) DeleteSnapshot(ctx context.Context, name string) error {
 	}
 	v.snapshotPointers = remainingPointers
 
+	return nil
+}
+
+// pruneSnapshotsLocked applies the volume's creation-time snapshot retention policy.
+// Requires v.snapshotMu and v.mu held.
+func (v *Volume) pruneSnapshotsLocked(ctx context.Context) error {
+	if v.effective.snapshotRetention == nil || *v.effective.snapshotRetention < 0 {
+		return nil
+	}
+	pointers, err := v.listSnapshotsLocked(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to list snapshots for pruning: %w", err)
+	}
+	keep := max(int(*v.effective.snapshotRetention), 1)
+	for _, pointer := range pointers[:max(len(pointers)-keep, 0)] {
+		name := pointer.GetName()
+		if name == "" {
+			name = pointer.GetLocation()
+		}
+		if err := v.deleteSnapshotLocked(ctx, name); err != nil && !errors.Is(err, ErrNewestSnapshot) && !errors.Is(err, ErrSnapshotInUse) {
+			return err
+		}
+	}
 	return nil
 }
 
