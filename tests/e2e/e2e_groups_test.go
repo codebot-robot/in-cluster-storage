@@ -1247,8 +1247,22 @@ func TestProductionOverlayRender(t *testing.T) {
 	if grace, _ := controllerPodSpec["terminationGracePeriodSeconds"].(float64); grace < 60 {
 		t.Errorf("objectfs-controller terminationGracePeriodSeconds = %v; want >= 60", grace)
 	}
-	if templates, _ := controllerSpec["volumeClaimTemplates"].([]any); len(templates) == 0 {
-		t.Error("objectfs-controller missing volumeClaimTemplates")
+	hasDataDirPVC := false
+	claimTemplates, _ := controllerSpec["volumeClaimTemplates"].([]any)
+	for _, item := range claimTemplates {
+		claimTemplate, _ := item.(map[string]any)
+		claimMetadata, _ := claimTemplate["metadata"].(map[string]any)
+		claimSpec, _ := claimTemplate["spec"].(map[string]any)
+		claimResources, _ := claimSpec["resources"].(map[string]any)
+		claimRequests, _ := claimResources["requests"].(map[string]any)
+		if claimMetadata["name"] == "data-dir" &&
+			slices.Contains(stringSlice(claimSpec["accessModes"]), "ReadWriteOnce") &&
+			claimRequests["storage"] == "50Gi" {
+			hasDataDirPVC = true
+		}
+	}
+	if !hasDataDirPVC {
+		t.Errorf("objectfs-controller missing data-dir ReadWriteOnce 50Gi volumeClaimTemplate: %v", claimTemplates)
 	}
 	hasEncryptionSecret, hasEncryptionMount := false, false
 	volumes, _ := controllerPodSpec["volumes"].([]any)

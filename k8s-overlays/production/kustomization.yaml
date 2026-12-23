@@ -86,14 +86,16 @@ patches:
               - name: encryption-key
                 secret:
                   secretName: objectfs-encryption-key
-                  defaultMode: 0400
+                  defaultMode: 256 # 0400
                   items: [{key: keys.json, path: keys.json}]
+        # 50Gi clears the 18 GiB startup floor (16 GiB staging + 1 GiB pack cache + 1 GiB margin)
+        # with headroom for ext4 overhead, local WAL segments, and SQLite metadata.
         volumeClaimTemplates:
           - metadata: {name: data-dir}
             spec:
               accessModes: [ReadWriteOnce]
               resources:
-                requests: {storage: 20Gi}
+                requests: {storage: 50Gi}
   - patch: |-
       apiVersion: apps/v1
       kind: StatefulSet
