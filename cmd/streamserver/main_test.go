@@ -111,24 +111,32 @@ func TestBuildGRPCServerOptionsValidation(t *testing.T) {
 }
 
 func TestOptionsParseAndValidate(t *testing.T) {
-	defaults, err := parseOptions(flag.NewFlagSet("streamserver", flag.ContinueOnError), nil)
+	defaultFlags := flag.NewFlagSet("streamserver", flag.ContinueOnError)
+	defaults, err := parseOptions(defaultFlags, nil)
 	if err != nil {
 		t.Fatalf("parseOptions(defaults): %v", err)
 	}
 	wantDefaults := Options{
-		Port:               50051,
-		DataDir:            "/data",
-		DataDirLockTimeout: 30 * time.Second,
-		FlushInterval:      60 * time.Second,
-		FlushBytes:         64 * 1024 * 1024,
-		BatchMaxDelay:      5 * time.Millisecond,
-		BatchMaxSize:       1024 * 1024,
-		WriterLockGrace:    streamserver.DefaultWriterLockGrace,
-		ServerCertDir:      "/etc/objectfs/certs/server",
-		TrustDomain:        spiffe.DefaultTrustDomain,
+		ServerConfig: streamserver.ServerConfig{
+			DataDir:            "/data",
+			DataDirLockTimeout: 30 * time.Second,
+			FlushInterval:      streamserver.DefaultFlushInterval,
+			FlushBytes:         streamserver.DefaultFlushBytes,
+			BatchMaxDelay:      streamserver.DefaultBatchDelay,
+			BatchMaxSize:       streamserver.DefaultBatchSize,
+			WriterLockGrace:    streamserver.DefaultWriterLockGrace,
+		},
+		Port:          50051,
+		ServerCertDir: "/etc/objectfs/certs/server",
+		TrustDomain:   spiffe.DefaultTrustDomain,
 	}
 	if defaults != wantDefaults {
 		t.Fatalf("defaults = %+v, want %+v", defaults, wantDefaults)
+	}
+	for _, excludedFlag := range []string{"clock", "no-fsync", "stream-seal-interval", "stream-seal-bytes"} {
+		if defaultFlags.Lookup(excludedFlag) != nil {
+			t.Fatalf("unexpected CLI flag registered for runtime/test-only field: --%s", excludedFlag)
+		}
 	}
 	if err := defaults.Validate(); err == nil || !strings.Contains(err.Error(), "--backend") {
 		t.Fatalf("Validate(missing backend) = %v, want --backend error", err)
@@ -137,15 +145,25 @@ func TestOptionsParseAndValidate(t *testing.T) {
 	t.Setenv("STORAGE_BACKEND", "memory://")
 	t.Setenv("STORAGE_PORT", "60000")
 	t.Setenv("STORAGE_FLUSH_INTERVAL", "15s")
+	t.Setenv("STORAGE_ACCEPT_UNVERSIONED_SEGMENTS", "true")
 	t.Setenv("STORAGE_NAMESPACE", "storage-ns")
 	t.Setenv("STORAGE_DATA_DIR", "")
+	t.Setenv("STORAGE_NO_FSYNC", "true")
+	t.Setenv("STORAGE_STREAM_SEAL_INTERVAL", "1s")
+	t.Setenv("STORAGE_STREAM_SEAL_BYTES", "1024")
 	t.Setenv("POD_NAMESPACE", "pod-ns")
 	parsed, err := parseOptions(flag.NewFlagSet("streamserver", flag.ContinueOnError), []string{"--port=50052", "--v=0"})
 	if err != nil {
 		t.Fatalf("parseOptions(env+cli): %v", err)
 	}
-	if parsed.Backend != "memory://" || parsed.Port != 50052 || parsed.FlushInterval != 15*time.Second || parsed.DataDir != "/data" || resolveNamespace(parsed.Namespace) != "storage-ns" {
-		t.Fatalf("parsed = %+v, want backend=memory:// port=50052 flush=15s dataDir=/data ns=storage-ns", parsed)
+	if parsed.Backend != "memory://" || parsed.Port != 50052 || parsed.ServerConfig.FlushInterval != 15*time.Second ||
+		parsed.ServerConfig.DataDir != "/data" || !parsed.ServerConfig.AcceptUnversionedSegments ||
+		resolveNamespace(parsed.Namespace) != "storage-ns" {
+		t.Fatalf("parsed = %+v, want backend=memory:// port=50052 flush=15s dataDir=/data acceptUnversioned=true ns=storage-ns", parsed)
+	}
+	if parsed.ServerConfig.Backend != nil || parsed.ServerConfig.Clock != nil || parsed.ServerConfig.NoFsync ||
+		parsed.ServerConfig.StreamSealInterval != 0 || parsed.ServerConfig.StreamSealBytes != 0 {
+		t.Fatalf("runtime/test-only ServerConfig fields unexpectedly populated: %+v", parsed.ServerConfig)
 	}
 	if err := parsed.Validate(); err != nil {
 		t.Fatalf("Validate(valid) = %v", err)
