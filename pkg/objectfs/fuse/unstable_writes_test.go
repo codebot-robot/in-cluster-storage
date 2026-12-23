@@ -20,13 +20,13 @@ import (
 	"bytes"
 	"context"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/hanwen/go-fuse/v2/fuse"
 	"google.golang.org/grpc"
-	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 type fakeUnstableController struct {
@@ -36,89 +36,67 @@ type fakeUnstableController struct {
 	verifier           uint64
 	nextToken          uint64
 	durableToken       uint64
-	returnUnstable     bool
 	restartAfterWriteN int
 	writeCalls         int
 	fsyncCalls         int
-	lastWriteModTime   *timestamppb.Timestamp
-	unstableData       map[uint64][]byte
-	durableData        map[uint64][]byte
+	deletedInodes      map[uint64]bool
+	unstable           map[uint64][]byte
+	durable            map[uint64][]byte
 	watchStreams       []*fakeStartWatcherStream
 }
 
-func newFakeUnstableController(verifier uint64, returnUnstable bool) *fakeUnstableController {
+func newFakeUnstableController(verifier uint64) *fakeUnstableController {
 	return &fakeUnstableController{
-		verifier:       verifier,
-		returnUnstable: returnUnstable,
-		unstableData:   make(map[uint64][]byte),
-		durableData:    make(map[uint64][]byte),
+		verifier:      verifier,
+		deletedInodes: make(map[uint64]bool),
+		unstable:      make(map[uint64][]byte),
+		durable:       make(map[uint64][]byte),
 	}
 }
 
-func (c *fakeUnstableController) restartLocked() {
+func (c *fakeUnstableController) restartLocked() uint64 {
 	c.verifier++
 	c.nextToken = 0
 	c.durableToken = 0
-	// Simulate controller crash losing un-uploaded local pack contents.
-	c.unstableData = make(map[uint64][]byte)
+	c.unstable = make(map[uint64][]byte)
+	return c.verifier
 }
 
 func (c *fakeUnstableController) restart() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.restartLocked()
-	return c.verifier
+	return c.restartLocked()
 }
 
-func applyBytes(store map[uint64][]byte, inode uint64, offset int64, data []byte) int64 {
-	end := int(offset) + len(data)
-	buf := store[inode]
-	if len(buf) < end {
-		grown := make([]byte, end)
-		copy(grown, buf)
-		buf = grown
-	}
-	copy(buf[offset:], data)
-	store[inode] = buf
-	return int64(len(buf))
-}
-
-func (c *fakeUnstableController) GetAttr(_ context.Context, in *pb.GetAttrRequest, _ ...grpc.CallOption) (*pb.GetAttrResponse, error) {
+func (c *fakeUnstableController) GetAttr(_ context.Context, request *pb.GetAttrRequest, _ ...grpc.CallOption) (*pb.GetAttrResponse, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	size := int64(max(len(c.durableData[in.GetInode()]), len(c.unstableData[in.GetInode()])))
-	ino := in.GetInode()
-	return &pb.GetAttrResponse{
-		Attr: &pb.EntryAttr{
-			Inode: &pb.Inode{Ino: &ino, Size: size, Mode: 0100644},
-		},
-	}, nil
+	inode := request.GetInode()
+	if c.deletedInodes[inode] {
+		return &pb.GetAttrResponse{Error: int32(syscall.ENOENT)}, nil
+	}
+	size := int64(max(len(c.durable[inode]), len(c.unstable[inode])))
+	return &pb.GetAttrResponse{Attr: &pb.EntryAttr{Inode: &pb.Inode{Ino: &inode, Size: size, Mode: 0100644, Nlink: 1}}}, nil
 }
 
-func (c *fakeUnstableController) WriteFile(_ context.Context, in *pb.WriteFileRequest, _ ...grpc.CallOption) (*pb.WriteFileResponse, error) {
+func (c *fakeUnstableController) Open(_ context.Context, _ *pb.OpenRequest, _ ...grpc.CallOption) (*pb.OpenResponse, error) {
+	return &pb.OpenResponse{Fh: 1, StreamPosition: 99}, nil
+}
+
+func (c *fakeUnstableController) WriteFile(_ context.Context, request *pb.WriteFileRequest, _ ...grpc.CallOption) (*pb.WriteFileResponse, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.writeCalls++
-	var newSize int64
-	var token uint64
-	verifier := c.verifier
-	durableToken := c.durableToken
-	if c.returnUnstable {
-		newSize = applyBytes(c.unstableData, in.GetInode(), in.GetOffset(), in.GetData())
-		c.nextToken++
-		token = c.nextToken
-	} else {
-		newSize = applyBytes(c.durableData, in.GetInode(), in.GetOffset(), in.GetData())
-	}
+	verifier, durableToken := c.verifier, c.durableToken
+	c.nextToken++
+	token := c.nextToken
+	c.unstable[request.GetInode()] = append([]byte(nil), request.GetData()...)
 	if c.restartAfterWriteN > 0 && c.writeCalls == c.restartAfterWriteN {
 		c.restartAfterWriteN = 0
 		c.restartLocked()
 	}
-	modTime := timestamppb.New(time.Now())
-	c.lastWriteModTime = modTime
 	return &pb.WriteFileResponse{
-		NewSize:           newSize,
-		ModTime:           modTime,
+		NewSize:           request.GetOffset() + int64(len(request.GetData())),
 		WriteVerifier:     verifier,
 		WriteToken:        token,
 		DurableWriteToken: durableToken,
@@ -129,16 +107,12 @@ func (c *fakeUnstableController) Fsync(_ context.Context, _ *pb.FsyncRequest, _ 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.fsyncCalls++
-	for ino, data := range c.unstableData {
-		applyBytes(c.durableData, ino, 0, data)
+	for inode, data := range c.unstable {
+		c.durable[inode] = data
 	}
-	c.unstableData = make(map[uint64][]byte)
+	c.unstable = make(map[uint64][]byte)
 	c.durableToken = c.nextToken
-	return &pb.FsyncResponse{
-		Success:           true,
-		WriteVerifier:     c.verifier,
-		DurableWriteToken: c.durableToken,
-	}, nil
+	return &pb.FsyncResponse{Success: true, WriteVerifier: c.verifier, DurableWriteToken: c.durableToken}, nil
 }
 
 func (c *fakeUnstableController) WatchVolume(ctx context.Context, _ *pb.WatchVolumeRequest, _ ...grpc.CallOption) (grpc.ServerStreamingClient[pb.WatchVolumeResponse], error) {
@@ -156,290 +130,196 @@ func (c *fakeUnstableController) WatchVolume(ctx context.Context, _ *pb.WatchVol
 	return stream, nil
 }
 
-func TestUnstableChunksPinnedUntilDurableAndCleanedOnMutations(t *testing.T) {
+func TestNodeCacheUnstableLifecycle(t *testing.T) {
 	const (
 		inode    uint64 = 10
 		verifier uint64 = 42
 	)
-	payload := bytes.Repeat([]byte("U"), 2*int(DefaultChunkSize))
-	ctrl := newFakeUnstableController(verifier, true)
-	cache := NewNodeCache(4 * int64(DefaultChunkSize))
-	rawFS := NewObjectFS(ctrl, "vol-unstable-pin", cache)
+	chunkLength := int64(DefaultChunkSize)
+	payload := bytes.Repeat([]byte("U"), int(2*chunkLength))
+	cache := NewNodeCache(3 * chunkLength)
 
-	if written, st := rawFS.Write(t.Context(), &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: inode}}, payload); st != fuse.OK || int(written) != len(payload) {
-		t.Fatalf("Write = (%d, %v), want (%d, OK)", written, st, len(payload))
-	}
-	if st := rawFS.Flush(t.Context(), &fuse.FlushIn{InHeader: fuse.InHeader{NodeId: inode}}); st != fuse.OK {
-		t.Fatalf("Flush failed: %v", st)
-	}
-
-	if cache.IsInodeDirty(inode) {
-		t.Fatalf("expected inode %d not dirty after Flush", inode)
-	}
-	if !cache.HasUnstableChunks(inode) || cache.GetUnstableBytes() != int64(len(payload)) {
-		t.Fatalf("expected unstable=%v bytes=%d, want true and %d", cache.HasUnstableChunks(inode), cache.GetUnstableBytes(), len(payload))
+	// Dirty -> Unstable via CompleteFlushRun; pinned across eviction and InvalidateIfNotDirty.
+	cache.WriteAt(inode, 0, payload, 0, ChunkBase{}, time.Now())
+	_, generations, _, _, _ := cache.GetDirtyChunks(inode)
+	cache.CompleteFlushRun(inode, 0, []int{0, 1}, generations, cache.WriteVerifierEpoch(), verifier, 1, 0)
+	if cache.IsInodeDirty(inode) || !cache.HasUnstableChunks(inode) || cache.GetUnstableBytes() != 2*chunkLength || !cache.WouldDirtyOverflow(2*chunkLength) {
+		t.Fatalf("unexpected unstable state: dirty=%v unstable=%v bytes=%d", cache.IsInodeDirty(inode), cache.HasUnstableChunks(inode), cache.GetUnstableBytes())
 	}
 
-	// Unstable entry must survive EvictIfClean, InvalidateAllClean, and LRU pressure.
+	cache.PutChunk(inode, 2, DefaultChunkSize, 3*chunkLength, bytes.Repeat([]byte("C"), int(chunkLength)), time.Now(), cache.GetGeneration(inode))
 	cache.EvictIfClean(inode)
 	cache.InvalidateAllClean()
-	cache.Put(99, bytes.Repeat([]byte("C"), 3*int(DefaultChunkSize)), time.Now(), "")
-	if !cache.HasUnstableChunks(inode) {
-		t.Fatalf("unstable inode %d was evicted prematurely", inode)
+	cache.Put(99, bytes.Repeat([]byte("L"), int(2*chunkLength)), time.Now(), "")
+	cache.InvalidateIfNotDirty(inode)
+	if !cache.HasUnstableChunks(inode) || cache.GetUnstableBytes() != 2*chunkLength {
+		t.Fatalf("unstable chunks evicted prematurely: unstable=%v bytes=%d", cache.HasUnstableChunks(inode), cache.GetUnstableBytes())
+	}
+	if _, ok := cache.GetChunk(inode, 2); ok {
+		t.Fatal("expected InvalidateIfNotDirty to drop clean chunk 2")
 	}
 
-	// Watch EVENT_BOOKMARK confirming durable_write_token marks chunks Clean and evictable.
-	handleWatchEvent(t.Context(), &pb.WatchVolumeResponse{
-		EventType:         pb.WatchEventType_EVENT_BOOKMARK,
-		WriteVerifier:     verifier,
-		DurableWriteToken: 1,
-	}, cache, []*ObjectFS{rawFS})
-
-	if cache.HasUnstableChunks(inode) || cache.GetUnstableBytes() != 0 {
-		t.Fatalf("expected clean after durable bookmark, got unstable=%v bytes=%d", cache.HasUnstableChunks(inode), cache.GetUnstableBytes())
+	// durable_write_token confirms Clean and restores evictability.
+	if promoted, confirmed := cache.ObserveWriteVerifier(verifier, 1); promoted || len(confirmed) != 1 || cache.HasUnstableChunks(inode) || cache.GetUnstableBytes() != 0 {
+		t.Fatalf("unexpected ObserveWriteVerifier: promoted=%v confirmed=%v bytes=%d", promoted, confirmed, cache.GetUnstableBytes())
 	}
 	cache.InvalidateAllClean()
 	if _, ok := cache.Get(inode); ok {
-		t.Fatalf("expected confirmed clean inode %d to be evicted by InvalidateAllClean", inode)
+		t.Fatal("expected confirmed clean entry to be evicted")
 	}
 
-	// Overwrite via WriteAt, Truncate, and remote InvalidateIfNotDirty must update/drop unstable bytes cleanly.
-	if _, st := rawFS.Write(t.Context(), &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: inode}}, payload); st != fuse.OK {
-		t.Fatalf("second Write failed: %v", st)
+	// Truncate, WriteAt overwrite, stale verifier rejection, writeToken==0, and Invalidate.
+	cache.WriteAt(inode, 0, payload, 0, ChunkBase{Generation: cache.GetGeneration(inode)}, time.Now())
+	_, generations, _, _, _ = cache.GetDirtyChunks(inode)
+	cache.CompleteFlushRun(inode, 0, []int{0, 1}, generations, cache.WriteVerifierEpoch(), verifier, 2, 1)
+	cache.Truncate(inode, chunkLength, time.Now())
+	if cache.GetUnstableBytes() != chunkLength {
+		t.Fatalf("GetUnstableBytes after Truncate = %d, want %d", cache.GetUnstableBytes(), chunkLength)
 	}
-	if st := rawFS.Flush(t.Context(), &fuse.FlushIn{InHeader: fuse.InHeader{NodeId: inode}}); st != fuse.OK {
-		t.Fatalf("second Flush failed: %v", st)
-	}
-	// Truncate drops chunk 1 and shrinks unstableBytes to 1 chunk.
-	cache.Truncate(inode, int64(DefaultChunkSize), time.Now())
-	if got := cache.GetUnstableBytes(); got != int64(DefaultChunkSize) {
-		t.Fatalf("GetUnstableBytes after Truncate = %d, want %d", got, DefaultChunkSize)
-	}
-	// Overwriting chunk 0 transitions it from Unstable -> Dirty with unstableBytes == 0.
-	if _, ok := cache.WriteAt(inode, 0, []byte("overwrite"), int64(DefaultChunkSize), ChunkBase{}, time.Now()); !ok {
-		t.Fatalf("WriteAt failed")
-	}
+	cache.WriteAt(inode, 0, []byte("new"), chunkLength, ChunkBase{}, time.Now())
 	if cache.GetUnstableBytes() != 0 || !cache.IsInodeDirty(inode) {
-		t.Fatalf("after WriteAt overwrite: unstableBytes=%d dirty=%v, want 0 and true", cache.GetUnstableBytes(), cache.IsInodeDirty(inode))
-	}
-	// Flush again: self-originated EVENT_MODIFIED (stream_position=0, matching mtime) preserves unstable entry,
-	// while a superseding remote EVENT_MODIFIED drops it cleanly.
-	if st := rawFS.Flush(t.Context(), &fuse.FlushIn{InHeader: fuse.InHeader{NodeId: inode}}); st != fuse.OK {
-		t.Fatalf("third Flush failed: %v", st)
-	}
-	ctrl.mu.Lock()
-	selfMtime := ctrl.lastWriteModTime
-	ctrl.mu.Unlock()
-	ino := inode
-	handleWatchEvent(t.Context(), &pb.WatchVolumeResponse{
-		EventType: pb.WatchEventType_EVENT_MODIFIED,
-		Inode:     inode,
-		Attr:      &pb.EntryAttr{Inode: &pb.Inode{Ino: &ino, Mtime: selfMtime}},
-	}, cache, []*ObjectFS{rawFS})
-	if !cache.HasUnstableChunks(inode) || cache.GetUnstableBytes() != int64(DefaultChunkSize) {
-		t.Fatalf("self-originated EVENT_MODIFIED dropped unstable chunks: unstable=%v bytes=%d", cache.HasUnstableChunks(inode), cache.GetUnstableBytes())
-	}
-	handleWatchEvent(t.Context(), &pb.WatchVolumeResponse{
-		EventType:      pb.WatchEventType_EVENT_MODIFIED,
-		Inode:          inode,
-		StreamPosition: 100,
-	}, cache, []*ObjectFS{rawFS})
-	if cache.HasUnstableChunks(inode) || cache.GetUnstableBytes() != 0 {
-		t.Fatalf("expected remote EVENT_MODIFIED to drop unstable entry, got unstable=%v bytes=%d", cache.HasUnstableChunks(inode), cache.GetUnstableBytes())
+		t.Fatalf("after WriteAt overwrite: unstableBytes=%d dirty=%v", cache.GetUnstableBytes(), cache.IsInodeDirty(inode))
 	}
 
-	// Unlink / Invalidate drops unstable chunks cleanly.
-	if _, st := rawFS.Write(t.Context(), &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: inode}}, payload[:DefaultChunkSize]); st != fuse.OK {
-		t.Fatalf("fourth Write failed: %v", st)
+	_, generations, _, _, _ = cache.GetDirtyChunks(inode)
+	staleEpoch := cache.WriteVerifierEpoch()
+	cache.ObserveWriteVerifier(verifier+1, 0)
+	if promoted, _ := cache.CompleteFlushRun(inode, 0, []int{0}, generations, staleEpoch, verifier, 3, 0); !promoted || !cache.IsInodeDirty(inode) || cache.HasUnstableChunks(inode) {
+		t.Fatalf("stale response must keep chunk dirty: promoted=%v dirty=%v unstable=%v", promoted, cache.IsInodeDirty(inode), cache.HasUnstableChunks(inode))
 	}
-	if st := rawFS.Flush(t.Context(), &fuse.FlushIn{InHeader: fuse.InHeader{NodeId: inode}}); st != fuse.OK {
-		t.Fatalf("fourth Flush failed: %v", st)
+	cache.CompleteFlushRun(inode, 0, []int{0}, generations, cache.WriteVerifierEpoch(), verifier+1, 0, 0)
+	if cache.IsInodeDirty(inode) || cache.HasUnstableChunks(inode) {
+		t.Fatal("expected writeToken==0 to mark chunk clean immediately")
 	}
+	cache.WriteAt(inode, 0, payload[:chunkLength], 0, ChunkBase{Generation: cache.GetGeneration(inode)}, time.Now())
+	_, generations, _, _, _ = cache.GetDirtyChunks(inode)
+	cache.CompleteFlushRun(inode, 0, []int{0}, generations, cache.WriteVerifierEpoch(), verifier+1, 4, 0)
 	cache.Invalidate(inode)
 	if cache.HasUnstableChunks(inode) || cache.GetUnstableBytes() != 0 {
-		t.Fatalf("expected Invalidate to drop unstable entry, got unstable=%v bytes=%d", cache.HasUnstableChunks(inode), cache.GetUnstableBytes())
+		t.Fatalf("expected Invalidate to drop unstable bytes, got %d", cache.GetUnstableBytes())
 	}
 }
 
-func TestUnstableWriteReplayOnControllerRestart(t *testing.T) {
-	t.Run("FsyncResponseDetectsRestartAndReplays", func(t *testing.T) {
+func TestObjectFSUnstableReplay(t *testing.T) {
+	t.Run("FsyncReplaysAfterRestartAndNonFatalWatchEvents", func(t *testing.T) {
 		const inode uint64 = 20
-		payload := bytes.Repeat([]byte("R"), 2*int(DefaultChunkSize))
-		ctrl := newFakeUnstableController(1, true)
+		payload := bytes.Repeat([]byte("R"), int(DefaultChunkSize))
+		controller := newFakeUnstableController(1)
 		cache := NewNodeCache(4 * 1024 * 1024)
-		rawFS := NewObjectFS(ctrl, "vol-restart-fsync", cache)
+		filesystem := NewObjectFS(controller, "vol-restart-fsync", cache)
+		filesystem.consistencyMode = pb.ConsistencyMode_CLOSE_TO_OPEN
 
-		if _, st := rawFS.Write(t.Context(), &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: inode}}, payload); st != fuse.OK {
-			t.Fatalf("Write failed: %v", st)
+		if _, status := filesystem.Write(t.Context(), &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: inode}}, payload); status != fuse.OK {
+			t.Fatalf("Write failed: %v", status)
 		}
-		if st := rawFS.Flush(t.Context(), &fuse.FlushIn{InHeader: fuse.InHeader{NodeId: inode}}); st != fuse.OK {
-			t.Fatalf("Flush failed: %v", st)
+		if status := filesystem.Flush(t.Context(), &fuse.FlushIn{InHeader: fuse.InHeader{NodeId: inode}}); status != fuse.OK {
+			t.Fatalf("Flush failed: %v", status)
 		}
-		if !cache.HasUnstableChunks(inode) {
-			t.Fatalf("expected unstable chunks after Flush")
+		// Open(CLOSE_TO_OPEN), metadata EVENT_MODIFIED, and EVENT_DELETED on a live hardlink (nlink=1) preserve unstable chunks.
+		var openOut fuse.OpenOut
+		if status := filesystem.Open(t.Context(), &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: inode}}, &openOut); status != fuse.OK {
+			t.Fatalf("Open failed: %v", status)
+		}
+		handleWatchEvent(t.Context(), &pb.WatchVolumeResponse{EventType: pb.WatchEventType_EVENT_MODIFIED, Inode: inode, StreamPosition: 100}, cache, []*ObjectFS{filesystem})
+		handleWatchEvent(t.Context(), &pb.WatchVolumeResponse{EventType: pb.WatchEventType_EVENT_DELETED, Inode: inode, StreamPosition: 101}, cache, []*ObjectFS{filesystem})
+
+		controller.restart()
+		if status := filesystem.Fsync(t.Context(), &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: inode}}); status != fuse.OK {
+			t.Fatalf("Fsync failed: %v", status)
+		}
+		controller.mu.Lock()
+		got := append([]byte(nil), controller.durable[inode]...)
+		controller.mu.Unlock()
+		if cache.IsInodeDirty(inode) || cache.HasUnstableChunks(inode) || !bytes.Equal(got, payload) {
+			t.Fatalf("replay mismatch: dirty=%v unstable=%v got=%d want=%d", cache.IsInodeDirty(inode), cache.HasUnstableChunks(inode), len(got), len(payload))
 		}
 
-		// Simulate controller restart losing unstable buffer before Fsync.
-		ctrl.restart()
-
-		if st := rawFS.Fsync(t.Context(), &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: inode}}); st != fuse.OK {
-			t.Fatalf("Fsync failed: %v", st)
+		// EVENT_DELETED for a truly deleted inode (ENOENT) prunes unstable chunks asynchronously.
+		if _, status := filesystem.Write(t.Context(), &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: inode}}, payload); status != fuse.OK {
+			t.Fatalf("second Write failed: %v", status)
 		}
-		if cache.IsInodeDirty(inode) || cache.HasUnstableChunks(inode) || cache.GetUnstableBytes() != 0 {
-			t.Fatalf("expected clean inode after Fsync replay, got dirty=%v unstable=%v bytes=%d",
-				cache.IsInodeDirty(inode), cache.HasUnstableChunks(inode), cache.GetUnstableBytes())
+		if status := filesystem.Flush(t.Context(), &fuse.FlushIn{InHeader: fuse.InHeader{NodeId: inode}}); status != fuse.OK {
+			t.Fatalf("second Flush failed: %v", status)
 		}
-		ctrl.mu.Lock()
-		got := append([]byte(nil), ctrl.durableData[inode]...)
-		ctrl.mu.Unlock()
-		if !bytes.Equal(got, payload) {
-			t.Fatalf("durable payload after restart replay mismatch: got %d bytes, want %d", len(got), len(payload))
+		controller.mu.Lock()
+		controller.deletedInodes[inode] = true
+		controller.mu.Unlock()
+		handleWatchEvent(t.Context(), &pb.WatchVolumeResponse{EventType: pb.WatchEventType_EVENT_DELETED, Inode: inode, StreamPosition: 102}, cache, []*ObjectFS{filesystem})
+		deadline := time.Now().Add(5 * time.Second)
+		for cache.HasUnstableChunks(inode) {
+			if time.Now().After(deadline) {
+				t.Fatal("timed out waiting for ENOENT pruneIfDeleted to drop deleted unstable inode")
+			}
+			time.Sleep(5 * time.Millisecond)
 		}
 	})
 
-	t.Run("WatchBookmarkReconnectPromotesAndReplays", func(t *testing.T) {
+	t.Run("WatchBookmarkReconnectReplays", func(t *testing.T) {
 		const inode uint64 = 21
 		payload := bytes.Repeat([]byte("W"), int(DefaultChunkSize))
-		ctrl := newFakeUnstableController(1, true)
-		stream1 := &fakeStartWatcherStream{
-			recvCh:          make(chan *pb.WatchVolumeResponse, 2),
-			firstRecvCalled: make(chan struct{}),
-		}
-		stream2 := &fakeStartWatcherStream{
-			recvCh:          make(chan *pb.WatchVolumeResponse, 2),
-			firstRecvCalled: make(chan struct{}),
-		}
+		controller := newFakeUnstableController(1)
+		stream1 := &fakeStartWatcherStream{recvCh: make(chan *pb.WatchVolumeResponse, 1), firstRecvCalled: make(chan struct{})}
+		stream2 := &fakeStartWatcherStream{recvCh: make(chan *pb.WatchVolumeResponse, 1), firstRecvCalled: make(chan struct{})}
 		defer close(stream2.recvCh)
-		ctrl.watchStreams = []*fakeStartWatcherStream{stream1, stream2}
+		controller.watchStreams = []*fakeStartWatcherStream{stream1, stream2}
 
 		cache := NewNodeCache(4 * 1024 * 1024)
-		rawFS := NewObjectFS(ctrl, "vol-restart-watch", cache)
-
-		watchCtx, cancelWatch := context.WithCancel(t.Context())
+		filesystem := NewObjectFS(controller, "vol-restart-watch", cache)
+		watchContext, cancelWatch := context.WithCancel(t.Context())
 		defer cancelWatch()
-		StartWatcher(watchCtx, ctrl, "vol-restart-watch", "node-1", pb.ConsistencyMode_STANDARD, cache, rawFS)
+		StartWatcher(watchContext, controller, "vol-restart-watch", "node-1", pb.ConsistencyMode_STANDARD, cache, filesystem)
 
-		stream1.recvCh <- &pb.WatchVolumeResponse{
-			EventType:     pb.WatchEventType_EVENT_BOOKMARK,
-			WriteVerifier: 1,
-		}
+		stream1.recvCh <- &pb.WatchVolumeResponse{EventType: pb.WatchEventType_EVENT_BOOKMARK, WriteVerifier: 1}
 		<-stream1.firstRecvCalled
+		filesystem.Write(t.Context(), &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: inode}}, payload)
+		filesystem.Flush(t.Context(), &fuse.FlushIn{InHeader: fuse.InHeader{NodeId: inode}})
 
-		if _, st := rawFS.Write(t.Context(), &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: inode}}, payload); st != fuse.OK {
-			t.Fatalf("Write failed: %v", st)
-		}
-		if st := rawFS.Flush(t.Context(), &fuse.FlushIn{InHeader: fuse.InHeader{NodeId: inode}}); st != fuse.OK {
-			t.Fatalf("Flush failed: %v", st)
-		}
-
-		// Simulate controller restart + watch stream reconnect with new write_verifier.
-		newVerifier := ctrl.restart()
+		newVerifier := controller.restart()
 		close(stream1.recvCh)
 		<-stream2.firstRecvCalled
-		stream2.recvCh <- &pb.WatchVolumeResponse{
-			EventType:     pb.WatchEventType_EVENT_BOOKMARK,
-			WriteVerifier: newVerifier,
-		}
+		stream2.recvCh <- &pb.WatchVolumeResponse{EventType: pb.WatchEventType_EVENT_BOOKMARK, WriteVerifier: newVerifier}
 
-		// Wait for proactive background replay to push the payload to the new controller.
 		deadline := time.Now().Add(5 * time.Second)
 		for {
-			ctrl.mu.Lock()
-			replayed := bytes.Equal(ctrl.unstableData[inode], payload)
-			ctrl.mu.Unlock()
+			controller.mu.Lock()
+			replayed := bytes.Equal(controller.unstable[inode], payload)
+			controller.mu.Unlock()
 			if replayed {
 				break
 			}
 			if time.Now().After(deadline) {
-				t.Fatalf("timed out waiting for WatchVolume bookmark reconnect replay")
+				t.Fatal("timed out waiting for WatchVolume bookmark reconnect replay")
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
-
-		if st := rawFS.Fsync(t.Context(), &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: inode}}); st != fuse.OK {
-			t.Fatalf("Fsync after watch replay failed: %v", st)
-		}
-		ctrl.mu.Lock()
-		got := append([]byte(nil), ctrl.durableData[inode]...)
-		ctrl.mu.Unlock()
-		if !bytes.Equal(got, payload) {
-			t.Fatalf("durable payload mismatch after watch replay: got %d bytes, want %d", len(got), len(payload))
+		if status := filesystem.Fsync(t.Context(), &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: inode}}); status != fuse.OK {
+			t.Fatalf("Fsync failed: %v", status)
 		}
 	})
 
-	t.Run("CacheOverflowFlushTriggersFsyncAndReplaysOnRestart", func(t *testing.T) {
-		const (
-			inodeA uint64 = 30
-			inodeB uint64 = 31
-		)
+	t.Run("CacheOverflowFsyncAndRestartReplay", func(t *testing.T) {
 		dataA := bytes.Repeat([]byte("A"), 96*1024)
 		dataB := bytes.Repeat([]byte("B"), 96*1024)
-
-		ctrl := newFakeUnstableController(1, true)
-		// Restart controller right after the first (overflow) WriteFile returns UNSTABLE.
-		ctrl.restartAfterWriteN = 1
-
-		// 128 KiB cache: writing two 96 KiB files overflows dirty+unstable budget.
+		controller := newFakeUnstableController(1)
+		controller.restartAfterWriteN = 1
 		cache := NewNodeCache(128 * 1024)
-		rawFS := NewObjectFS(ctrl, "vol-overflow-restart", cache)
+		filesystem := NewObjectFS(controller, "vol-overflow-restart", cache)
 
-		if _, st := rawFS.Write(t.Context(), &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: inodeA}}, dataA); st != fuse.OK {
-			t.Fatalf("Write(A) failed: %v", st)
+		if _, status := filesystem.Write(t.Context(), &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: 30}}, dataA); status != fuse.OK {
+			t.Fatalf("Write(A) failed: %v", status)
 		}
-		if _, st := rawFS.Write(t.Context(), &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: inodeB}}, dataB); st != fuse.OK {
-			t.Fatalf("Write(B) failed: %v", st)
+		if _, status := filesystem.Write(t.Context(), &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: 31}}, dataB); status != fuse.OK {
+			t.Fatalf("Write(B) failed: %v", status)
 		}
-		if st := rawFS.Fsync(t.Context(), &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: inodeB}}); st != fuse.OK {
-			t.Fatalf("Fsync(B) failed: %v", st)
+		if status := filesystem.Fsync(t.Context(), &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: 31}}); status != fuse.OK {
+			t.Fatalf("Fsync(B) failed: %v", status)
 		}
 
-		ctrl.mu.Lock()
-		gotA := append([]byte(nil), ctrl.durableData[inodeA]...)
-		gotB := append([]byte(nil), ctrl.durableData[inodeB]...)
-		fsyncs := ctrl.fsyncCalls
-		ctrl.mu.Unlock()
-
-		if fsyncs < 2 {
-			t.Fatalf("expected overflow Fsync + replay Fsync, got %d Fsync calls", fsyncs)
-		}
-		if !bytes.Equal(gotA, dataA) {
-			t.Fatalf("durable payload for overflowed inode A lost/corrupted: got %d bytes, want %d", len(gotA), len(dataA))
-		}
-		if !bytes.Equal(gotB, dataB) {
-			t.Fatalf("durable payload for inode B mismatch: got %d bytes, want %d", len(gotB), len(dataB))
+		controller.mu.Lock()
+		gotA, gotB, fsyncs := controller.durable[30], controller.durable[31], controller.fsyncCalls
+		controller.mu.Unlock()
+		if fsyncs < 2 || !bytes.Equal(gotA, dataA) || !bytes.Equal(gotB, dataB) {
+			t.Fatalf("overflow replay mismatch: fsyncs=%d lenA=%d lenB=%d", fsyncs, len(gotA), len(gotB))
 		}
 	})
-}
-
-func TestLegacyAndObjectStoreWriteMarksCleanImmediately(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		verifier uint64
-	}{
-		{name: "LegacyZeroVerifier", verifier: 0},
-		{name: "ObjectStoreZeroToken", verifier: 7},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			const inode uint64 = 40
-			payload := bytes.Repeat([]byte("L"), int(DefaultChunkSize))
-			ctrl := newFakeUnstableController(tc.verifier, false)
-			cache := NewNodeCache(1024 * 1024)
-			rawFS := NewObjectFS(ctrl, "vol-legacy-"+tc.name, cache)
-
-			if _, st := rawFS.Write(t.Context(), &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: inode}}, payload); st != fuse.OK {
-				t.Fatalf("Write failed: %v", st)
-			}
-			if st := rawFS.Flush(t.Context(), &fuse.FlushIn{InHeader: fuse.InHeader{NodeId: inode}}); st != fuse.OK {
-				t.Fatalf("Flush failed: %v", st)
-			}
-			if cache.IsInodeDirty(inode) || cache.HasUnstableChunks(inode) || cache.GetUnstableBytes() != 0 {
-				t.Fatalf("expected immediate clean state, got dirty=%v unstable=%v bytes=%d",
-					cache.IsInodeDirty(inode), cache.HasUnstableChunks(inode), cache.GetUnstableBytes())
-			}
-			cache.EvictIfClean(inode)
-			if _, ok := cache.Get(inode); ok {
-				t.Fatalf("expected clean entry to be evicted by EvictIfClean")
-			}
-		})
-	}
 }

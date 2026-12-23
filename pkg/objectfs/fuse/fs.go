@@ -1149,6 +1149,9 @@ func (fs *ObjectFS) SetAttr(requestContext context.Context, input *fuse.SetAttrI
 				return fuse.Status(resp.GetError())
 			}
 			finalAttr = resp.GetAttr()
+			if fs.cache != nil && finalAttr.GetStreamPosition() > 0 {
+				fs.cache.RecordPosition(input.NodeId, finalAttr.GetStreamPosition())
+			}
 			return fuse.OK
 		}()
 		if status != fuse.OK {
@@ -2565,6 +2568,7 @@ func (fs *ObjectFS) flushInodeToControllerPassLocked(ctx context.Context, inode 
 			Offset:   chunkOffset,
 			Data:     data,
 		}
+		observedEpoch := fs.cache.WriteVerifierEpoch()
 		resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.WriteFileResponse, error) {
 			return fs.client.WriteFile(ctx, writeRequest)
 		})
@@ -2625,7 +2629,7 @@ func (fs *ObjectFS) flushInodeToControllerPassLocked(ctx context.Context, inode 
 			}
 		}
 
-		if fs.completeFlushRun(ctx, inode, resp, run, chunkGens) {
+		if fs.completeFlushRun(ctx, inode, resp, run, chunkGens, observedEpoch) {
 			promoted = true
 		}
 	}
@@ -2636,40 +2640,24 @@ func (fs *ObjectFS) flushInodeToControllerPassLocked(ctx context.Context, inode 
 	return promoted, nil
 }
 
-// completeFlushRun invalidates the cached manifest before updating the flushed
-// chunk run in NodeCache, preventing a concurrent cache eviction from exposing
-// stale pre-flush manifest/diskCache data to Read. Recording the committed
-// stream position before transitioning chunks preserves the invariant that an
-// inode is either dirty or has KnownPosition >= event.StreamPosition.
-func (fs *ObjectFS) completeFlushRun(ctx context.Context, inode uint64, resp *pb.WriteFileResponse, run []int, generations map[int]Generation) bool {
+// completeFlushRun invalidates the cached manifest before atomically updating
+// the flushed chunk run and write verifier state in NodeCache.
+func (fs *ObjectFS) completeFlushRun(ctx context.Context, inode uint64, response *pb.WriteFileResponse, run []int, generations map[int]Generation, observedEpoch uint64) bool {
 	fs.invalidateManifest(inode)
 	if fs.cache == nil {
 		return false
 	}
-	position := resp.GetStreamPosition()
-	if position > 0 && len(run) > 0 {
-		fs.cache.RecordPosition(inode, position)
-	}
-	verifier := resp.GetWriteVerifier()
-	var promoted bool
-	if verifier != 0 {
-		promoted = fs.observeWriteVerifier(ctx, verifier, resp.GetDurableWriteToken())
-	}
-	writeToken := resp.GetWriteToken()
-	if verifier != 0 && writeToken > 0 {
-		var unstableModTime time.Time
-		if position == 0 && resp.GetModTime() != nil {
-			unstableModTime = resp.GetModTime().AsTime()
-		}
-		for _, idx := range run {
-			fs.cache.MarkChunkUnstable(inode, idx, generations[idx], verifier, writeToken, unstableModTime)
-		}
-		return promoted
-	}
-	for _, idx := range run {
-		fs.cache.MarkChunkClean(inode, idx, generations[idx])
-	}
-	return promoted
+	promoted, confirmedInodes := fs.cache.CompleteFlushRun(
+		inode,
+		response.GetStreamPosition(),
+		run,
+		generations,
+		observedEpoch,
+		response.GetWriteVerifier(),
+		response.GetWriteToken(),
+		response.GetDurableWriteToken(),
+	)
+	return fs.applyVerifierResult(ctx, response.GetWriteVerifier(), promoted, confirmedInodes)
 }
 
 func (fs *ObjectFS) observeWriteVerifier(ctx context.Context, verifier, durableToken uint64) bool {
@@ -2677,9 +2665,13 @@ func (fs *ObjectFS) observeWriteVerifier(ctx context.Context, verifier, durableT
 		return false
 	}
 	promoted, confirmedInodes := fs.cache.ObserveWriteVerifier(verifier, durableToken)
+	return fs.applyVerifierResult(ctx, verifier, promoted, confirmedInodes)
+}
+
+func (fs *ObjectFS) applyVerifierResult(ctx context.Context, verifier uint64, promoted bool, confirmedInodes []uint64) bool {
 	if fs.diskCache != nil {
-		for _, inode := range confirmedInodes {
-			fs.cache.EvictIfClean(inode)
+		for _, confirmedInode := range confirmedInodes {
+			fs.cache.EvictIfClean(confirmedInode)
 		}
 	}
 	if promoted {
@@ -2716,20 +2708,20 @@ func (fs *ObjectFS) drainCacheForWrite(ctx context.Context, inode uint64, addedB
 		if beforeUnstable == 0 {
 			return fuse.OK
 		}
-		fResp, fErr := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
+		fsyncResponse, fsyncError := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
 			return fs.client.Fsync(ctx, request)
 		})
-		if fErr != nil {
-			return fs.grpcErrorToStatus(ctx, "Write.Fsync", fErr)
+		if fsyncError != nil {
+			return fs.grpcErrorToStatus(ctx, "Write.Fsync", fsyncError)
 		}
-		if fResp.GetError() == int32(syscall.ENOENT) {
+		if fsyncResponse.GetError() == int32(syscall.ENOENT) {
 			fs.discardDeletedInode(inode)
 			return fuse.ENOENT
 		}
-		if fResp.GetError() != 0 {
-			return fuse.Status(fResp.GetError())
+		if fsyncResponse.GetError() != 0 {
+			return fuse.Status(fsyncResponse.GetError())
 		}
-		promoted := fs.observeWriteVerifier(ctx, fResp.GetWriteVerifier(), fResp.GetDurableWriteToken())
+		promoted := fs.observeWriteVerifier(ctx, fsyncResponse.GetWriteVerifier(), fsyncResponse.GetDurableWriteToken())
 		if !promoted && fs.cache.GetUnstableBytes() >= beforeUnstable {
 			return fuse.OK
 		}
@@ -3018,10 +3010,10 @@ func handleWatchEvent(ctx context.Context, ev *pb.WatchVolumeResponse, cache *No
 	if verifier := ev.GetWriteVerifier(); verifier != 0 && cache != nil {
 		promoted, confirmedInodes := cache.ObserveWriteVerifier(verifier, ev.GetDurableWriteToken())
 		if len(confirmedInodes) > 0 {
-			for _, f := range fs {
-				if f != nil && f.diskCache != nil {
-					for _, ino := range confirmedInodes {
-						cache.EvictIfClean(ino)
+			for _, filesystem := range fs {
+				if filesystem != nil && filesystem.diskCache != nil {
+					for _, confirmedInode := range confirmedInodes {
+						cache.EvictIfClean(confirmedInode)
 					}
 					break
 				}
@@ -3029,9 +3021,9 @@ func handleWatchEvent(ctx context.Context, ev *pb.WatchVolumeResponse, cache *No
 		}
 		if promoted {
 			scoped.Log(ctx).Info("controller write verifier changed on watch; replaying promoted dirty chunks", "verifier", verifier)
-			for _, f := range fs {
-				if f != nil && f.client != nil {
-					go f.replayPromotedDirty(ctx)
+			for _, filesystem := range fs {
+				if filesystem != nil && filesystem.client != nil {
+					go filesystem.replayPromotedDirty(ctx)
 					break
 				}
 			}
@@ -3080,11 +3072,6 @@ func handleWatchEvent(ctx context.Context, ev *pb.WatchVolumeResponse, cache *No
 		}
 		skip = allKnown
 	}
-	if !skip && cache != nil && ev.GetEventType() == pb.WatchEventType_EVENT_MODIFIED && eventPos == 0 && ino != 0 {
-		if mtime := ev.GetAttr().GetInode().GetMtime(); mtime != nil && cache.IsOwnUnstableModTime(ino, mtime.AsTime()) {
-			skip = true
-		}
-	}
 
 	scoped.Log(ctx).V(4).Info("handleWatchEvent",
 		"eventType", ev.GetEventType(),
@@ -3131,6 +3118,18 @@ func handleWatchEvent(ctx context.Context, ev *pb.WatchVolumeResponse, cache *No
 	if ino != 0 {
 		if cache != nil {
 			cache.InvalidateIfNotDirty(ino)
+			if ev.GetEventType() == pb.WatchEventType_EVENT_DELETED && cache.HasUnstableChunks(ino) {
+				for _, filesystem := range fs {
+					if filesystem != nil && filesystem.client != nil {
+						go func(target *ObjectFS) {
+							pruneCtx, cancel := target.makeContext(ctx)
+							defer cancel()
+							target.pruneIfDeleted(pruneCtx, ino)
+						}(filesystem)
+						break
+					}
+				}
+			}
 		}
 		for _, f := range fs {
 			if f != nil {
