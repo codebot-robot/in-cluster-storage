@@ -62,6 +62,7 @@ A log line is an event a person reads. A number that will be summed, averaged or
 
 ## References
 
+- Production collector configuration, dashboards, and alert rules: [`docs/observability.md`](observability.md)
 - OpenTelemetry signals: <https://opentelemetry.io/docs/concepts/signals/>
 - Traces and span attributes: <https://opentelemetry.io/docs/concepts/signals/traces/>
 - Metric instruments: <https://opentelemetry.io/docs/concepts/signals/metrics/>
