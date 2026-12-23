@@ -480,13 +480,12 @@ func TestSealedPackRecovery_FailedObjectStoreUploadNotPreserved(t *testing.T) {
 	}
 }
 
-func TestUnsealedPackRecovery_LocalVolumeRecoversAndUploads(t *testing.T) {
+func TestUnsealedPackRecovery_LocalVolumeDiscardsScratchPacks(t *testing.T) {
 	ctx := t.Context()
-	const volumeID = "vol-local-unsealed-recovery"
+	const volumeID = "vol-local-unsealed-discard"
 
 	baseBackend := NewMemoryBackend()
-	countingBackend := &blockingPackGetBackend{ObjectStorageBackend: baseBackend}
-	backend := &toggleablePackPutBackend{ObjectStorageBackend: countingBackend}
+	backend := &toggleablePackPutBackend{ObjectStorageBackend: baseBackend}
 	metadataDirectory := t.TempDir()
 
 	server1 := NewTestServer(t, backend, WithServerMetadataDir(metadataDirectory))
@@ -495,36 +494,20 @@ func TestUnsealedPackRecovery_LocalVolumeRecoversAndUploads(t *testing.T) {
 		t.Fatalf("server1.Close: %v", err)
 	}
 
-	// Plant a non-empty unsealed pack with a torn tail, an empty pack, a truncated pack, and a stray file.
+	// Plant an unsealed pack with a torn tail, an empty pack, a truncated pack, and a stray file.
 	unsealedPath := filepath.Join(stagingDirectory, "pack-0000000000000001.pack")
 	unsealedPack, err := blob.NewIncrementalPack(ctx, unsealedPath, 8)
 	if err != nil {
 		t.Fatalf("NewIncrementalPack: %v", err)
 	}
 	payload1 := makeIncompressiblePayload(8*1024, 101)
-	payload2 := bytes.Repeat([]byte("local-unsealed-compressible-"), 256)
 	entry1, err := unsealedPack.Append(ctx, payload1)
 	if err != nil {
 		t.Fatalf("Append(1): %v", err)
 	}
-	entry2, err := unsealedPack.Append(ctx, payload2)
-	if err != nil {
-		t.Fatalf("Append(2): %v", err)
-	}
 	if err := unsealedPack.Close(); err != nil {
 		t.Fatalf("unsealedPack.Close: %v", err)
 	}
-	tornFile, err := os.OpenFile(unsealedPath, os.O_WRONLY|os.O_APPEND, 0)
-	if err != nil {
-		t.Fatalf("OpenFile(torn): %v", err)
-	}
-	if _, err := tornFile.Write([]byte("torn-tail-bytes")); err != nil {
-		t.Fatalf("Write(torn): %v", err)
-	}
-	if err := tornFile.Close(); err != nil {
-		t.Fatalf("Close(torn): %v", err)
-	}
-
 	emptyPath := filepath.Join(stagingDirectory, "pack-0000000000000002.pack")
 	emptyPack, err := blob.NewIncrementalPack(ctx, emptyPath, 4)
 	if err != nil {
@@ -541,8 +524,7 @@ func TestUnsealedPackRecovery_LocalVolumeRecoversAndUploads(t *testing.T) {
 		}
 	}
 
-	// Reopen during an object-store outage; recovered blobs must serve locally and remain queued.
-	backend.failPackPut.Store(true)
+	// Reopen: all unsealed scratch/stray files must be discarded on BLOB_DURABILITY_LOCAL.
 	server2 := NewTestServer(t, backend, WithServerMetadataDir(metadataDirectory))
 	defer func() {
 		if closeErr := server2.Close(); closeErr != nil {
@@ -555,47 +537,18 @@ func TestUnsealedPackRecovery_LocalVolumeRecoversAndUploads(t *testing.T) {
 	}
 
 	dirEntries, err := os.ReadDir(stagingDirectory)
-	if err != nil || len(dirEntries) != 1 {
-		t.Fatalf("stagingDir entries = %d (err=%v), want 1 canonical sealed pack", len(dirEntries), err)
+	if err != nil || len(dirEntries) != 0 {
+		t.Fatalf("stagingDir entries = %d (err=%v), want 0 after discarding unsealed scratch files", len(dirEntries), err)
 	}
-	if _, _, _, isCanonical := blob.ParsePackFileName(dirEntries[0].Name()); !isCanonical {
-		t.Fatalf("recovered file %q is not a canonical sealed pack filename", dirEntries[0].Name())
+	if volume2.UnuploadedPackBytes() != 0 {
+		t.Fatalf("UnuploadedPackBytes = %d, want 0", volume2.UnuploadedPackBytes())
 	}
-	if volume2.UnuploadedPackBytes() <= 0 {
-		t.Fatalf("UnuploadedPackBytes = %d, want > 0", volume2.UnuploadedPackBytes())
+	stream := &testGetBlobServer{ctx: ctx}
+	if err := server2.GetBlob(&pb.GetBlobRequest{VolumeId: volumeID, Sha256: entry1.SHA256[:]}, stream); status.Code(err) != codes.NotFound {
+		t.Fatalf("GetBlob(discarded) code = %v, want NotFound (err=%v)", status.Code(err), err)
 	}
-
-	packGetsBefore := countingBackend.packGetCount.Load()
-	for _, item := range []struct {
-		sha  [32]byte
-		want []byte
-	}{{entry1.SHA256, payload1}, {entry2.SHA256, payload2}} {
-		stream := &testGetBlobServer{ctx: ctx}
-		if err := server2.GetBlob(&pb.GetBlobRequest{VolumeId: volumeID, Sha256: item.sha[:]}, stream); err != nil {
-			t.Fatalf("GetBlob(%x): %v", item.sha, err)
-		}
-		if !bytes.Equal(bytes.Join(stream.chunks, nil), item.want) {
-			t.Fatalf("GetBlob(%x) payload mismatch", item.sha)
-		}
-	}
-	if got := countingBackend.packGetCount.Load() - packGetsBefore; got != 0 {
-		t.Fatalf("backend pack GetObject calls = %d, want 0", got)
-	}
-
-	backend.failPackPut.Store(false)
-	volume2.stagingMu.Lock()
-	for _, info := range volume2.packs {
-		if info != nil && info.retryWake != nil {
-			select {
-			case info.retryWake <- struct{}{}:
-			default:
-			}
-		}
-	}
-	volume2.stagingMu.Unlock()
-	waitForLocalUploadsComplete(t, volume2)
-	if packCount := countVolumePacksInBackend(t, ctx, baseBackend, volumeID); packCount != 1 {
-		t.Fatalf("backend pack count = %d, want 1", packCount)
+	if packCount := countVolumePacksInBackend(t, ctx, baseBackend, volumeID); packCount != 0 {
+		t.Fatalf("backend pack count = %d, want 0", packCount)
 	}
 }
 
@@ -653,20 +606,28 @@ func TestOpenLocalPackPromotion_RecordsOpenedToSealedRange(t *testing.T) {
 	if err := volume.persistLocalPack(ctx, packID); err != nil {
 		t.Fatalf("persistLocalPack: %v", err)
 	}
-
+	// Before PutObject succeeds, the pack stays at its scratch path (key == "") so an
+	// unclean restart never mistakes an un-uploaded pack for an already-uploaded cache pack.
 	volume.stagingMu.Lock()
-	sealedKey, remainingOpenKey := volume.packs[packID].key, volume.packs[packID].openKey
+	if preUploadKey := volume.packs[packID].key; preUploadKey != "" {
+		volume.stagingMu.Unlock()
+		t.Fatalf("pre-upload info.key = %q, want empty", preUploadKey)
+	}
 	volume.startPackUploadLocked(packID, pb.BlobDurability_BLOB_DURABILITY_LOCAL)
 	volume.stagingMu.Unlock()
+
+	waitForLocalUploadsComplete(t, volume)
+	volume.stagingMu.Lock()
+	sealedKey, remainingOpenKey := volume.packs[packID].key, volume.packs[packID].openKey
+	volume.stagingMu.Unlock()
 	if remainingOpenKey != "" {
-		t.Fatalf("info.openKey = %q, want empty", remainingOpenKey)
+		t.Fatalf("info.openKey = %q, want empty after upload", remainingOpenKey)
 	}
 	first, last, _, ok := blob.ParsePackFileName(filepath.Base(sealedKey))
 	if !ok || first != openedAt.UnixNano() || last != sealedAt.UnixNano() {
 		t.Fatalf("promoted key %q range = [%d, %d] (ok=%v), want [%d, %d]", sealedKey, first, last, ok, openedAt.UnixNano(), sealedAt.UnixNano())
 	}
 
-	waitForLocalUploadsComplete(t, volume)
 	coldStream, err := blob.NewStore(backend, blob.DefaultLargeBlobThreshold).GetBlobByPackTime(ctx, volumeID, entry.SHA256, writeTime.UnixNano())
 	if err != nil {
 		t.Fatalf("coldStore.GetBlobByPackTime: %v", err)

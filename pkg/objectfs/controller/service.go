@@ -1870,21 +1870,25 @@ func (s *Server) ReadFile(ctx context.Context, req *pb.ReadFileRequest) (*pb.Rea
 func (s *Server) WriteFile(ctx context.Context, req *pb.WriteFileRequest) (*pb.WriteFileResponse, error) {
 	return withVolumeMutation(ctx, s, req.GetVolumeId(), req.GetLeaseId(),
 		func(volume *Volume) (*pb.WriteFileResponse, error) {
-			bytesWritten, newSize, modTime, streamPos, err := volume.writeFileWithPosition(ctx, req.GetInode(), req.GetOffset(), req.GetData())
+			res, err := volume.writeFile(ctx, req.GetInode(), req.GetOffset(), req.GetData())
 			if err != nil {
 				if rpcErr := checkRPCErr(err); rpcErr != nil {
 					return nil, rpcErr
 				}
 				return &pb.WriteFileResponse{Error: volErrToSyscall(err)}, nil
 			}
+			streamPos := res.streamPosition
 			if streamPos == 0 {
 				streamPos = volume.Position()
 			}
 			return &pb.WriteFileResponse{
-				BytesWritten:   bytesWritten,
-				NewSize:        newSize,
-				ModTime:        timestamppb.New(modTime),
-				StreamPosition: streamPos,
+				BytesWritten:      res.bytesWritten,
+				NewSize:           res.newSize,
+				ModTime:           timestamppb.New(res.modTime),
+				StreamPosition:    streamPos,
+				WriteVerifier:     res.writeVerifier,
+				WriteToken:        res.writeToken,
+				DurableWriteToken: res.durableWriteToken,
 			}, nil
 		})
 }
@@ -1977,7 +1981,12 @@ func (s *Server) Fsync(ctx context.Context, req *pb.FsyncRequest) (*pb.FsyncResp
 				}
 				return &pb.FsyncResponse{Success: false, Error: volErrToSyscall(err), StreamPosition: pos}, nil
 			}
-			return &pb.FsyncResponse{Success: true, StreamPosition: pos}, nil
+			return &pb.FsyncResponse{
+				Success:           true,
+				StreamPosition:    pos,
+				WriteVerifier:     volume.WriteVerifier(),
+				DurableWriteToken: volume.DurableWriteToken(),
+			}, nil
 		})
 }
 
@@ -2140,8 +2149,10 @@ func (s *Server) WatchVolume(req *pb.WatchVolumeRequest, stream pb.ObjectFSContr
 	// is both at or below the bookmark and will still be delivered to this subscriber;
 	// the other order leaves a gap.
 	bookmark := &pb.WatchVolumeResponse{
-		EventType:      pb.WatchEventType_EVENT_BOOKMARK,
-		StreamPosition: volume.Position(),
+		EventType:         pb.WatchEventType_EVENT_BOOKMARK,
+		StreamPosition:    volume.Position(),
+		WriteVerifier:     volume.WriteVerifier(),
+		DurableWriteToken: volume.DurableWriteToken(),
 	}
 	releaseVolume()
 	releaseVolume = nil

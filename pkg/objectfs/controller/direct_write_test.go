@@ -232,12 +232,14 @@ func TestDirectWrite_BarrierHandlersAndExplicitFsync(t *testing.T) {
 			if response, err := server.SetAttr(ctx, &pb.SetAttrRequest{VolumeId: volumeID, Inode: inodeID, Mode: proto.Uint32(0600)}); err != nil || response.GetError() != 0 {
 				t.Fatalf("SetAttr failed: err=%v code=%d", err, response.GetError())
 			}
-			if response, err := server.PunchHole(ctx, &pb.PunchHoleRequest{VolumeId: volumeID, Inode: inodeID, Offset: 1024, Length: 4096, KeepSize: true}); err != nil || response.GetError() != 0 {
-				t.Fatalf("PunchHole failed: err=%v code=%d", err, response.GetError())
+			if !isLocal {
+				if response, err := server.PunchHole(ctx, &pb.PunchHoleRequest{VolumeId: volumeID, Inode: inodeID, Offset: 1024, Length: 4096, KeepSize: true}); err != nil || response.GetError() != 0 {
+					t.Fatalf("PunchHole failed: err=%v code=%d", err, response.GetError())
+				}
+				wantAfterPunch := append([]byte(nil), payload...)
+				clear(wantAfterPunch[1024 : 1024+4096])
+				assertReadFileMatches(t, ctx, server, volumeID, inodeID, wantAfterPunch)
 			}
-			wantAfterPunch := append([]byte(nil), payload...)
-			clear(wantAfterPunch[1024 : 1024+4096])
-			assertReadFileMatches(t, ctx, server, volumeID, inodeID, wantAfterPunch)
 
 			if stream.waitCount.Load() != waitsBefore || stream.flushCount.Load() != flushesBefore {
 				t.Fatalf("expected 0 WAL waits/flushes in BARRIER mode, got waits=%d flushes=%d",
@@ -267,6 +269,14 @@ func TestDirectWrite_BarrierHandlersAndExplicitFsync(t *testing.T) {
 			}
 
 			if isLocal {
+				// PunchHole after Fsync commits cleanly and uploads its boundary chunk.
+				if response, err := server.PunchHole(ctx, &pb.PunchHoleRequest{VolumeId: volumeID, Inode: inodeID, Offset: 1024, Length: 4096, KeepSize: true}); err != nil || response.GetError() != 0 {
+					t.Fatalf("PunchHole failed: err=%v code=%d", err, response.GetError())
+				}
+				wantAfterPunch := append([]byte(nil), payload...)
+				clear(wantAfterPunch[1024 : 1024+4096])
+				assertReadFileMatches(t, ctx, server, volumeID, inodeID, wantAfterPunch)
+
 				coldStore := blob.NewStore(localBackend, 0)
 				for i, sha := range chunkSHAs {
 					if chunkPackTimes[i] <= 0 {
@@ -463,7 +473,7 @@ func TestDirectWrite_SealingTriggersAndCrashRecovery(t *testing.T) {
 		assertReadFileMatches(t, ctx, server, volumeID, inodeID, payload)
 	})
 
-	t.Run("CrashRestartRecoversUnsealedOpenPack", func(t *testing.T) {
+	t.Run("CrashRestartDiscardsUnsealedOpenPack", func(t *testing.T) {
 		ctx := t.Context()
 		const volumeID = "vol-direct-unsealed-restart"
 		backend := &toggleablePackPutBackend{ObjectStorageBackend: NewMemoryBackend()}
@@ -471,10 +481,14 @@ func TestDirectWrite_SealingTriggersAndCrashRecovery(t *testing.T) {
 		metadataDirectory := t.TempDir()
 
 		server1 := NewTestServer(t, backend, WithServerMetadataDir(metadataDirectory), WithServerSyncCoalesceWindow(10*time.Minute))
-		createLocalDurabilityVolume(t, ctx, server1, volumeID)
+		volume1 := createLocalDurabilityVolume(t, ctx, server1, volumeID)
 		inodeID := mustCreateFile(t, ctx, server1, volumeID, "unsealed.bin")
 		payload := makeIncompressiblePayload(128*1024, 77)
-		mustWriteFileDirect(t, ctx, server1, volumeID, inodeID, 0, payload)
+		writeResp := mustWriteFileDirect(t, ctx, server1, volumeID, inodeID, 0, payload)
+		if writeResp.GetWriteToken() == 0 {
+			t.Fatal("expected non-zero write_token for unstable LOCAL chunked write")
+		}
+		verifier1 := volume1.WriteVerifier()
 		if err := server1.Close(); err != nil {
 			t.Fatalf("server1.Close failed: %v", err)
 		}
@@ -489,11 +503,16 @@ func TestDirectWrite_SealingTriggersAndCrashRecovery(t *testing.T) {
 		if err != nil {
 			t.Fatalf("getOrCreateVolume failed: %v", err)
 		}
-		assertReadFileMatches(t, ctx, server2, volumeID, inodeID, payload)
-		backend.failPackPut.Store(false)
-		waitForLocalUploadsComplete(t, volume2)
-		if count := countVolumePacksInBackend(t, ctx, backend, volumeID); count != 1 {
-			t.Fatalf("backend pack count after restart recovery = %d, want 1", count)
+		if volume2.WriteVerifier() == verifier1 {
+			t.Fatalf("expected fresh write_verifier after restart, still got %d", verifier1)
+		}
+		if volume2.UnuploadedPackBytes() != 0 {
+			t.Fatalf("UnuploadedPackBytes after restart = %d, want 0", volume2.UnuploadedPackBytes())
+		}
+		// Inode survived in WAL at size 0 with zero dangling chunk references.
+		assertReadFileMatches(t, ctx, server2, volumeID, inodeID, nil)
+		if count := countVolumePacksInBackend(t, ctx, backend, volumeID); count != 0 {
+			t.Fatalf("backend pack count after restart = %d, want 0", count)
 		}
 	})
 }

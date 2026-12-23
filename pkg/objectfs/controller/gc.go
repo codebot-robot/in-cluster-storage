@@ -369,7 +369,11 @@ func (v *Volume) withLiveMetadataScanner(ctx context.Context, visit func(blobRow
 
 func (v *Volume) collectLiveBlobs(ctx context.Context, liveBlobs map[[32]byte]struct{}) error {
 	return v.withLiveMetadataScanner(ctx, func(scanner blobRowScanner, registry *record.Registry) error {
-		return collectBlobsFromScanner(ctx, scanner, registry, liveBlobs)
+		if err := collectBlobsFromScanner(ctx, scanner, registry, liveBlobs); err != nil {
+			return err
+		}
+		v.unstable.collectLiveBlobsLocked(liveBlobs)
+		return nil
 	})
 }
 
