@@ -810,4 +810,51 @@ func TestOutageEndpointErrors(t *testing.T) {
 	expectOutage(t, http.MethodGet, server.URL+"/_fakes3/other", http.StatusNotFound, "")
 }
 
-var _ = context.Background
+func TestLatency(t *testing.T) {
+	ctx := t.Context()
+	const baseLatency = 40 * time.Millisecond
+	client, _ := newTestClient(t, WithBuckets("b"), WithLatency(baseLatency, 10*time.Millisecond))
+
+	start := time.Now()
+	if _, err := client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String("b"), Key: aws.String("k"), Body: strings.NewReader("data"),
+	}); err != nil {
+		t.Fatalf("PutObject: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < baseLatency {
+		t.Fatalf("PutObject elapsed = %v, want >= %v", elapsed, baseLatency)
+	}
+
+	// Control endpoints under /_fakes3/ bypass latency, and canceled S3 requests
+	// abort promptly without storing the object or blocking server shutdown.
+	slowHandler := New(WithBuckets("b"), WithLatency(5*time.Second, 0))
+	slowServer := httptest.NewServer(slowHandler)
+	t.Cleanup(slowServer.Close)
+
+	controlStart := time.Now()
+	expectOutage(t, http.MethodGet, slowServer.URL+"/_fakes3/outage", http.StatusOK, "0s\n")
+	if elapsed := time.Since(controlStart); elapsed > time.Second {
+		t.Fatalf("GET /_fakes3/outage elapsed = %v, want immediate response", elapsed)
+	}
+
+	cancelCtx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+	defer cancel()
+	request, err := http.NewRequestWithContext(cancelCtx, http.MethodPut, slowServer.URL+"/b/canceled", strings.NewReader("nope"))
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	cancelStart := time.Now()
+	if response, err := http.DefaultClient.Do(request); err == nil {
+		if closeErr := response.Body.Close(); closeErr != nil {
+			t.Errorf("close body: %v", closeErr)
+		}
+		t.Fatal("canceled PUT succeeded, want error")
+	}
+	if elapsed := time.Since(cancelStart); elapsed > time.Second {
+		t.Fatalf("canceled PUT elapsed = %v, want prompt abort", elapsed)
+	}
+	slowServer.Close()
+	if len(slowHandler.buckets["b"].objects) != 0 {
+		t.Fatalf("canceled PUT wrote %d objects, want 0", len(slowHandler.buckets["b"].objects))
+	}
+}

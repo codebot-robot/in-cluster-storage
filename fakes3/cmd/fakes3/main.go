@@ -42,18 +42,24 @@ func main() {
 	autoCreate := flag.Bool("auto-create-buckets", true, "Create a bucket implicitly on the first PutObject to it")
 	region := flag.String("region", "us-east-1", "Region reported by GetBucketLocation")
 	quiet := flag.Bool("quiet", false, "Do not log each request")
+	latency := flag.Duration("latency", 0, "Base simulated latency added to each S3 request")
+	latencyJitter := flag.Duration("latency-jitter", 0, "Maximum random jitter added to --latency")
 	flag.Parse()
 
-	if err := run(*listen, strings.Split(*buckets, ","), *autoCreate, *region, *quiet); err != nil {
+	if err := run(*listen, strings.Split(*buckets, ","), *autoCreate, *region, *quiet, *latency, *latencyJitter); err != nil {
 		log.Fatalf("fakes3: %v", err)
 	}
 }
 
-func run(listen string, buckets []string, autoCreate bool, region string, quiet bool) error {
+func run(listen string, buckets []string, autoCreate bool, region string, quiet bool, latency, latencyJitter time.Duration) error {
+	if latency < 0 || latencyJitter < 0 {
+		return fmt.Errorf("latency (%s) and latency-jitter (%s) must be non-negative", latency, latencyJitter)
+	}
 	opts := []fakes3.Option{
 		fakes3.WithBuckets(buckets...),
 		fakes3.WithAutoCreateBuckets(autoCreate),
 		fakes3.WithRegion(region),
+		fakes3.WithLatency(latency, latencyJitter),
 	}
 	if !quiet {
 		opts = append(opts, fakes3.WithLogger(log.Printf))
@@ -68,7 +74,7 @@ func run(listen string, buckets []string, autoCreate bool, region string, quiet 
 	// The address line goes to stdout so that callers using an ephemeral port
 	// (--listen=127.0.0.1:0) can discover it; everything else goes to stderr.
 	fmt.Printf("fakes3 listening on http://%s\n", ln.Addr())
-	log.Printf("fakes3 listening on http://%s (buckets=%q, auto-create=%v)", ln.Addr(), buckets, autoCreate)
+	log.Printf("fakes3 listening on http://%s (buckets=%q, auto-create=%v, latency=%s, latency-jitter=%s)", ln.Addr(), buckets, autoCreate, latency, latencyJitter)
 
 	server := &http.Server{
 		Handler:           handler,

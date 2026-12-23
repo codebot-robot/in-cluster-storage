@@ -44,6 +44,7 @@ import (
 	"hash/crc32"
 	"io"
 	"log"
+	mathrand "math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -71,7 +72,9 @@ type Server struct {
 	// clock supplies the current time; nil falls back to time.Now.
 	clock Clock
 	// outageUntil is when an active outage ends, guarded by mu; zero means none.
-	outageUntil time.Time
+	outageUntil   time.Time
+	latency       time.Duration
+	latencyJitter time.Duration
 }
 
 type bucket struct {
@@ -123,6 +126,16 @@ func WithRegion(region string) Option {
 // WithClock sets the clock used for outage timing.
 func WithClock(clock Clock) Option {
 	return func(s *Server) { s.clock = clock }
+}
+
+// WithLatency adds a simulated delay of base plus a uniform random jitter in
+// [0, jitter) to every S3 request. Negative values are treated as zero.
+// Requests to /_fakes3/ control endpoints are not delayed.
+func WithLatency(base, jitter time.Duration) Option {
+	return func(s *Server) {
+		s.latency = max(0, base)
+		s.latencyJitter = max(0, jitter)
+	}
 }
 
 // New returns a Server with no buckets unless WithBuckets is given.
@@ -212,6 +225,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if s.logf != nil {
 			s.logf("%s %s -> %d", r.Method, r.URL.RequestURI(), rw.status)
+		}
+		return
+	}
+
+	if !s.waitLatency(r) {
+		if s.logf != nil {
+			s.logf("%s %s -> canceled", r.Method, r.URL.RequestURI())
 		}
 		return
 	}
@@ -923,12 +943,65 @@ func (s *Server) deleteObjects(w http.ResponseWriter, r *http.Request, bucketNam
 // Request body handling
 // ---------------------------------------------------------------------------
 
+type preReadBody struct {
+	*bytes.Reader
+	data []byte
+}
+
+func (b *preReadBody) Close() error { return nil }
+
+type failedBody struct {
+	err error
+}
+
+func (b *failedBody) Read([]byte) (int, error) { return 0, b.err }
+func (b *failedBody) Close() error             { return nil }
+
+// waitLatency waits for the configured base latency plus random jitter,
+// returning false if the request context is canceled before the delay elapses.
+func (s *Server) waitLatency(r *http.Request) bool {
+	delay := s.latency
+	if s.latencyJitter > 0 {
+		delay += mathrand.N(s.latencyJitter)
+	}
+	if delay <= 0 {
+		return true
+	}
+	// Drain any request body before sleeping so net/http starts its HTTP/1.1
+	// background read and cancels r.Context() if the client disconnects.
+	if r.Body != nil && r.Body != http.NoBody {
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			if r.Context().Err() != nil {
+				return false
+			}
+			r.Body = &failedBody{err: err}
+		} else {
+			r.Body = &preReadBody{Reader: bytes.NewReader(data), data: data}
+		}
+	}
+	if r.Context().Err() != nil {
+		return false
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-r.Context().Done():
+		return false
+	}
+}
+
 // readBody returns the decoded request body and any trailing headers. Bodies
 // sent with the aws-chunked content encoding (used by the AWS SDKs for
 // streaming uploads with trailing checksums) are de-chunked.
 func readBody(r *http.Request) ([]byte, map[string]string, error) {
 	if isAwsChunked(r) {
 		return decodeAwsChunked(r.Body)
+	}
+	if preRead, ok := r.Body.(*preReadBody); ok {
+		return preRead.data, nil, nil
 	}
 	data, err := io.ReadAll(r.Body)
 	return data, nil, err
