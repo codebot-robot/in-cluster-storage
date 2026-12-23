@@ -90,12 +90,7 @@ spec:
 
 func prependEnvBefore(manifest, anchorName string, entries [][2]string) string {
 	pattern := regexp.MustCompile(`(?m)^([ \t]*)- name: ` + regexp.QuoteMeta(anchorName) + `$`)
-	replaced := false
 	return pattern.ReplaceAllStringFunc(manifest, func(match string) string {
-		if replaced {
-			return match
-		}
-		replaced = true
 		indent := match[:strings.Index(match, "- name:")]
 		var builder strings.Builder
 		for _, pair := range entries {

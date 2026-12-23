@@ -1,0 +1,134 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Production overlay combining the unprivileged FUSE-only daemon and WAL streamserver.
+# Operator prerequisites before applying:
+#   1. Override images below with your release registry and version tag.
+#   2. Set ConfigMap/objectfs-config data.backend to gs://<bucket>/objectfs or s3://<bucket>/objectfs.
+#   3. Create Secret/objectfs-encryption-key out-of-band in kube-objectfs-system with key keys.json:
+#        kubectl -n kube-objectfs-system create secret generic objectfs-encryption-key --from-file=keys.json=keys.json
+# Single-replica controller and streamserver intentionally omit PodDisruptionBudgets
+# (maxUnavailable: 0 on 1 replica blocks voluntary node drains).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Inherits unprivileged FUSE-only objectfs.yaml and k8s/wal.yaml via ../fuse-only -> ../../k8s.
+resources:
+  - ../fuse-only
+
+# Pin all ObjectFS images to an explicit release tag; override newName/newTag before deploying.
+images:
+  - name: objectfs-controller
+    newName: ghcr.io/gke-labs/objectfs-controller
+    newTag: v1.0.0
+  - name: objectfs-node-daemon
+    newName: ghcr.io/gke-labs/objectfs-node-daemon
+    newTag: v1.0.0
+  - name: objectfs-fuse-holder
+    newName: ghcr.io/gke-labs/objectfs-fuse-holder
+    newTag: v1.0.0
+  - name: streamserver
+    newName: ghcr.io/gke-labs/streamserver
+    newTag: v1.0.0
+  - name: certsigner
+    newName: ghcr.io/gke-labs/certsigner
+    newTag: v1.0.0
+
+patches:
+  - target: {group: apps, version: v1, kind: StatefulSet, name: objectfs-controller}
+    patch: |-
+      - {op: test, path: /spec/template/spec/containers/3/name, value: "objectfs-controller"}
+      - {op: test, path: /spec/template/spec/containers/3/args/0, value: "--v=5"}
+      - {op: replace, path: /spec/template/spec/containers/3/args/0, value: "--v=2"}
+      - {op: add, path: /spec/template/spec/containers/3/args/-, value: "--encryption-key-file=/etc/objectfs/encryption/keys.json"}
+      - {op: add, path: /spec/template/spec/containers/3/args/-, value: "--gc-interval=6h"}
+      - {op: add, path: /spec/template/spec/containers/3/args/-, value: "--compact-interval=1h"}
+      - {op: add, path: /spec/template/spec/containers/3/args/-, value: "--trim-wal-history=true"}
+      - {op: add, path: /spec/template/spec/containers/3/args/-, value: '--snapshot-policy={"interval":"3600s","tiers":[{"period":"HOURLY","keep_count":24},{"period":"DAILY","keep_count":7}]}'}
+  - target: {group: apps, version: v1, kind: DaemonSet, name: objectfs-node-daemon}
+    patch: |-
+      - {op: test, path: /spec/template/spec/containers/0/name, value: "objectfs-node-daemon"}
+      - {op: test, path: /spec/template/spec/containers/0/args/0, value: "--v=5"}
+      - {op: replace, path: /spec/template/spec/containers/0/args/0, value: "--v=2"}
+  - target: {group: apps, version: v1, kind: StatefulSet, name: streamserver}
+    patch: |-
+      - {op: test, path: /spec/template/spec/containers/0/name, value: "streamserver"}
+      - {op: test, path: /spec/template/spec/containers/0/args/0, value: "--v=5"}
+      - {op: replace, path: /spec/template/spec/containers/0/args/0, value: "--v=2"}
+  - patch: |-
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata: {name: objectfs-controller, namespace: kube-objectfs-system}
+      spec:
+        template:
+          spec:
+            terminationGracePeriodSeconds: 60
+            containers:
+              - name: objectfs-controller
+                resources:
+                  requests: {cpu: 500m, memory: 1Gi}
+                  limits: {cpu: "2", memory: 4Gi}
+                volumeMounts:
+                  - {name: encryption-key, mountPath: /etc/objectfs/encryption, readOnly: true}
+            volumes:
+              - {name: data-dir, $patch: delete}
+              - name: encryption-key
+                secret:
+                  secretName: objectfs-encryption-key
+                  defaultMode: 0400
+                  items: [{key: keys.json, path: keys.json}]
+        volumeClaimTemplates:
+          - metadata: {name: data-dir}
+            spec:
+              accessModes: [ReadWriteOnce]
+              resources:
+                requests: {storage: 20Gi}
+  - patch: |-
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata: {name: streamserver, namespace: kube-objectfs-system}
+      spec:
+        template:
+          spec:
+            terminationGracePeriodSeconds: 60
+            containers:
+              - name: streamserver
+                resources:
+                  requests: {cpu: 250m, memory: 512Mi}
+                  limits: {cpu: "2", memory: 2Gi}
+  - patch: |-
+      apiVersion: apps/v1
+      kind: DaemonSet
+      metadata: {name: objectfs-node-daemon, namespace: kube-objectfs-system}
+      spec:
+        template:
+          spec:
+            terminationGracePeriodSeconds: 45
+            containers:
+              - name: objectfs-node-daemon
+                resources:
+                  requests: {cpu: 200m, memory: 256Mi}
+                  limits: {cpu: "2", memory: 1Gi}
+  - patch: |-
+      apiVersion: apps/v1
+      kind: DaemonSet
+      metadata: {name: objectfs-fuse-holder, namespace: kube-objectfs-system}
+      spec:
+        template:
+          spec:
+            containers:
+              - name: objectfs-fuse-holder
+                resources:
+                  requests: {cpu: 50m, memory: 64Mi}
+                  limits: {cpu: 500m, memory: 256Mi}

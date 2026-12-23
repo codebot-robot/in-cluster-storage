@@ -23,11 +23,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller"
 	"sigs.k8s.io/yaml"
 )
 
@@ -890,8 +892,8 @@ spec:
 					}
 				}
 			}
-			if overlayOTelCount != 2 {
-				t.Fatalf("fuse-only overlay OTEL_EXPORTER_OTLP_ENDPOINT count = %d; want 2", overlayOTelCount)
+			if overlayOTelCount != 3 {
+				t.Fatalf("fuse-only overlay OTEL_EXPORTER_OTLP_ENDPOINT count = %d; want 3", overlayOTelCount)
 			}
 			if overlayGRPCCount != 1 {
 				t.Fatalf("fuse-only overlay GRPC_GO_LOG_SEVERITY_LEVEL count = %d; want 1", overlayGRPCCount)
@@ -1130,5 +1132,173 @@ func TestE2EImages_LocalClientImage(t *testing.T) {
 				t.Fatalf("checkNoDirectBaseImages(%s) err = %v; wantErr = %v", testCase.name, checkErr, testCase.wantErr)
 			}
 		})
+	}
+}
+
+func TestProductionOverlayRender(t *testing.T) {
+	if _, err := exec.LookPath("kubectl"); err != nil {
+		t.Skip("kubectl not found on PATH")
+	}
+	rendered, err := renderKustomizeOverlay(filepath.Join("..", "..", "k8s-overlays", "production"))
+	if err != nil {
+		t.Fatalf("renderKustomizeOverlay(production): %v", err)
+	}
+	if strings.Contains(strings.ToLower(rendered), "fakes3") {
+		t.Error("production overlay must not reference fakes3")
+	}
+
+	stringSlice := func(value any) []string {
+		raw, _ := value.([]any)
+		result := make([]string, 0, len(raw))
+		for _, item := range raw {
+			if text, ok := item.(string); ok {
+				result = append(result, text)
+			}
+		}
+		return result
+	}
+	documentsByKey := make(map[string]map[string]any)
+	containersByKey := make(map[string]map[string]any)
+	imageCount := 0
+	for _, rawDocument := range splitYAMLDocuments(rendered) {
+		var document map[string]any
+		if err := yaml.Unmarshal([]byte(rawDocument), &document); err != nil {
+			t.Fatalf("unmarshaling rendered document: %v", err)
+		}
+		if len(document) == 0 {
+			continue
+		}
+		kind, _ := document["kind"].(string)
+		metadata, _ := document["metadata"].(map[string]any)
+		name, _ := metadata["name"].(string)
+		documentsByKey[kind+"/"+name] = document
+		if kind == "PodDisruptionBudget" || kind == "Secret" {
+			t.Errorf("production overlay must not emit %s/%s", kind, name)
+		}
+		spec, _ := document["spec"].(map[string]any)
+		template, _ := spec["template"].(map[string]any)
+		podSpec, ok := template["spec"].(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, field := range []string{"containers", "initContainers"} {
+			items, _ := podSpec[field].([]any)
+			for _, item := range items {
+				container, _ := item.(map[string]any)
+				containerName, _ := container["name"].(string)
+				image, _ := container["image"].(string)
+				imageCount++
+				if image == "" || !strings.Contains(image, ":") || strings.HasSuffix(image, ":latest") {
+					t.Errorf("%s/%s %s[%s] has unpinned or :latest image %q", kind, name, field, containerName, image)
+				}
+				if field == "containers" {
+					containersByKey[name+"/"+containerName] = container
+				}
+			}
+		}
+	}
+	if imageCount == 0 {
+		t.Fatal("rendered production overlay contained zero containers")
+	}
+	podSpecOf := func(key string) (map[string]any, map[string]any) {
+		document := documentsByKey[key]
+		if document == nil {
+			t.Fatalf("missing resource %s", key)
+		}
+		spec, _ := document["spec"].(map[string]any)
+		template, _ := spec["template"].(map[string]any)
+		podSpec, _ := template["spec"].(map[string]any)
+		return spec, podSpec
+	}
+
+	for _, target := range []string{
+		"objectfs-controller/objectfs-controller", "streamserver/streamserver",
+		"objectfs-node-daemon/objectfs-node-daemon", "objectfs-fuse-holder/objectfs-fuse-holder",
+	} {
+		container := containersByKey[target]
+		if container == nil {
+			t.Fatalf("missing container %s", target)
+		}
+		resources, _ := container["resources"].(map[string]any)
+		for _, section := range []string{"requests", "limits"} {
+			values, _ := resources[section].(map[string]any)
+			if values["cpu"] == nil || values["memory"] == nil {
+				t.Errorf("%s missing resources.%s cpu/memory: %v", target, section, resources)
+			}
+		}
+	}
+
+	_, nodePodSpec := podSpecOf("DaemonSet/objectfs-node-daemon")
+	if hostPID, ok := nodePodSpec["hostPID"].(bool); !ok || hostPID {
+		t.Errorf("objectfs-node-daemon hostPID = %v; want false", nodePodSpec["hostPID"])
+	}
+	if grace, _ := nodePodSpec["terminationGracePeriodSeconds"].(float64); grace < 45 {
+		t.Errorf("objectfs-node-daemon terminationGracePeriodSeconds = %v; want >= 45", grace)
+	}
+	nodeContainer := containersByKey["objectfs-node-daemon/objectfs-node-daemon"]
+	securityContext, _ := nodeContainer["securityContext"].(map[string]any)
+	capabilities, _ := securityContext["capabilities"].(map[string]any)
+	if securityContext["runAsNonRoot"] != true || securityContext["readOnlyRootFilesystem"] != true ||
+		!slices.Contains(stringSlice(capabilities["drop"]), "ALL") || !slices.Contains(stringSlice(nodeContainer["args"]), "--v=2") {
+		t.Errorf("objectfs-node-daemon securityContext/args mismatch: %v %v", securityContext, nodeContainer["args"])
+	}
+
+	controllerSpec, controllerPodSpec := podSpecOf("StatefulSet/objectfs-controller")
+	if grace, _ := controllerPodSpec["terminationGracePeriodSeconds"].(float64); grace < 60 {
+		t.Errorf("objectfs-controller terminationGracePeriodSeconds = %v; want >= 60", grace)
+	}
+	if templates, _ := controllerSpec["volumeClaimTemplates"].([]any); len(templates) == 0 {
+		t.Error("objectfs-controller missing volumeClaimTemplates")
+	}
+	hasEncryptionSecret, hasEncryptionMount := false, false
+	volumes, _ := controllerPodSpec["volumes"].([]any)
+	for _, item := range volumes {
+		volume, _ := item.(map[string]any)
+		if volume["hostPath"] != nil {
+			t.Errorf("objectfs-controller must not use hostPath volume: %v", volume)
+		}
+		if secret, _ := volume["secret"].(map[string]any); secret["secretName"] == "objectfs-encryption-key" {
+			if mode, _ := secret["defaultMode"].(float64); mode != 0o400 {
+				t.Errorf("objectfs-encryption-key defaultMode = %v; want %d", mode, 0o400)
+			}
+			hasEncryptionSecret = true
+		}
+	}
+	controllerContainer := containersByKey["objectfs-controller/objectfs-controller"]
+	volumeMounts, _ := controllerContainer["volumeMounts"].([]any)
+	for _, item := range volumeMounts {
+		mount, _ := item.(map[string]any)
+		if mount["mountPath"] == "/etc/objectfs/encryption" && mount["readOnly"] == true {
+			hasEncryptionMount = true
+		}
+	}
+	if !hasEncryptionSecret || !hasEncryptionMount {
+		t.Errorf("objectfs-controller encryption secret=%v mount=%v; want both true", hasEncryptionSecret, hasEncryptionMount)
+	}
+	controllerArguments := stringSlice(controllerContainer["args"])
+	for _, required := range []string{"--v=2", "--encryption-key-file=/etc/objectfs/encryption/keys.json", "--gc-interval=6h", "--compact-interval=1h", "--trim-wal-history=true"} {
+		if !slices.Contains(controllerArguments, required) {
+			t.Errorf("objectfs-controller missing argument %q in %v", required, controllerArguments)
+		}
+	}
+	parsedPolicy := false
+	for _, argument := range controllerArguments {
+		if value, found := strings.CutPrefix(argument, "--snapshot-policy="); found {
+			if _, parseErr := controller.ParseSnapshotPolicy(value); parseErr != nil {
+				t.Errorf("invalid --snapshot-policy %q: %v", value, parseErr)
+			}
+			parsedPolicy = true
+		}
+	}
+	if !parsedPolicy {
+		t.Error("objectfs-controller missing --snapshot-policy")
+	}
+
+	_, streamserverPodSpec := podSpecOf("StatefulSet/streamserver")
+	if grace, _ := streamserverPodSpec["terminationGracePeriodSeconds"].(float64); grace < 60 {
+		t.Errorf("streamserver terminationGracePeriodSeconds = %v; want >= 60", grace)
+	}
+	if !slices.Contains(stringSlice(containersByKey["streamserver/streamserver"]["args"]), "--v=2") {
+		t.Error("streamserver missing --v=2")
 	}
 }

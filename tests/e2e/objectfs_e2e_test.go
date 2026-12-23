@@ -278,7 +278,7 @@ spec:
 
 		s3BackendURL := "s3://objectfs-bucket?endpoint=http://fakes3:9000&region=us-east-1&s3ForcePathStyle=true"
 
-		// Render and adapt the unprivileged FUSE-only ObjectFS overlay with S3 backend
+		// Render and adapt the unprivileged FUSE-only ObjectFS overlay (includes WAL streamserver) with S3 backend
 		overlayPath := filepath.Join(gitRoot, "k8s-overlays/fuse-only")
 		objectfsManifest, err := renderKustomizeOverlay(overlayPath)
 		if err != nil {
@@ -293,27 +293,7 @@ spec:
 			{"AWS_REGION", "us-east-1"},
 		})
 
-		// Read and adapt WAL buffer manifest
-		walManifestPath := filepath.Join(gitRoot, "k8s/wal.yaml")
-		b, err := os.ReadFile(walManifestPath)
-		if err != nil {
-			sharedSingleNodeErr = fmt.Errorf("failed to read wal manifest: %w", err)
-			return
-		}
-		walManifest := string(b)
-		walManifest = strings.ReplaceAll(walManifest, "namespace: kube-objectfs-system", "namespace: default")
-
-		awsEnvWAL := `env:
-            - name: AWS_ACCESS_KEY_ID
-              value: "fakes3"
-            - name: AWS_SECRET_ACCESS_KEY
-              value: "fakes3"
-            - name: AWS_REGION
-              value: "us-east-1"
-            - name: OBJECT_STORAGE_BACKEND`
-		walManifest = strings.ReplaceAll(walManifest, "env:\n            - name: OBJECT_STORAGE_BACKEND", awsEnvWAL)
-
-		objectfsManifest, walManifest, sharedSingleNodeOTelDeployed = enableClusterOTel(t.Logf, sharedSingleNodeClusterName, objectfsManifest, walManifest)
+		objectfsManifest, _, sharedSingleNodeOTelDeployed = enableClusterOTel(t.Logf, sharedSingleNodeClusterName, objectfsManifest, "")
 		objectfsManifest, err = injectNodeDaemonGRPCLogging(objectfsManifest)
 		if err != nil {
 			sharedSingleNodeErr = fmt.Errorf("failed to inject node daemon gRPC logging: %w", err)
@@ -321,9 +301,8 @@ spec:
 		}
 
 		initH.ApDeploy(t, map[string]string{
-			"fakes3":       fakes3Manifest,
-			"objectfs":     objectfsManifest,
-			"streamserver": walManifest,
+			"fakes3":   fakes3Manifest,
+			"objectfs": objectfsManifest,
 		})
 
 		if err := initH.WaitForDeployment("fakes3", "default", 2*time.Minute); err != nil {
