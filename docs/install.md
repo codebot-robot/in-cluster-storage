@@ -141,7 +141,23 @@ Credentials can be passed via AWS IAM Roles for Service Accounts (IRSA) or envir
 
 ## 2. Deploying ObjectFS
 
-### Step 1: Configure the Object Storage Backend
+### Installing from a Release
+
+Published releases attach digest-pinned manifests (`install.yaml` and `install-fuse-only.yaml`) and `objectfsctl` binaries to [GitHub Releases](https://github.com/gke-labs/in-cluster-storage/releases), and maintain a digest-pinned `release-X.Y` branch for Kustomize overlays:
+
+```bash
+# Apply the latest release directly (creates the kube-objectfs-system namespace):
+kubectl apply -f https://github.com/gke-labs/in-cluster-storage/releases/latest/download/install.yaml
+
+# Or apply via Kustomize from a release branch (also usable as a base in your own overlay):
+kubectl apply -k "github.com/gke-labs/in-cluster-storage/k8s?ref=release-X.Y"
+```
+
+After applying, set `STORAGE_BACKEND` in the `objectfs-config` ConfigMap (for example with `kubectl -n kube-objectfs-system patch configmap objectfs-config --type merge -p '{"data":{"STORAGE_BACKEND":"gs://your-objectfs-bucket/data"}}'`) and restart `streamserver` and `objectfs-controller`, or compose a Kustomize overlay referencing `github.com/gke-labs/in-cluster-storage/k8s?ref=release-X.Y`.
+
+### Deploying from a Local Checkout
+
+#### Step 1: Configure the Object Storage Backend
 Update the `objectfs-config` ConfigMap in `k8s/objectfs.yaml` (loaded via `envFrom` into `objectfs-controller`, `streamserver`, and `objectfs-node-daemon`):
 ```yaml
 apiVersion: v1
@@ -153,17 +169,14 @@ data:
   STORAGE_BACKEND: "gs://your-objectfs-bucket/data"
 ```
 
-### Step 2: Deploy WAL Buffer and ObjectFS Driver
-`k8s/kustomization.yaml` includes both `k8s/wal.yaml` and `k8s/objectfs.yaml`:
+#### Step 2: Deploy WAL Buffer and ObjectFS Driver
+`k8s/kustomization.yaml` includes `k8s/namespace.yaml`, `k8s/wal.yaml`, and `k8s/objectfs.yaml`:
 ```bash
-# Create namespace
-kubectl create namespace kube-objectfs-system
-
-# Deploy WAL streamserver, ObjectFS controller, CSI driver, and node daemon
+# Deploy namespace, WAL streamserver, ObjectFS controller, CSI driver, and node daemon
 kubectl apply -k k8s
 ```
 
-### Step 3: Verify Deployment
+#### Step 3: Verify Deployment
 Check that all pods are running and the CSI driver is registered:
 ```bash
 kubectl get pods -n kube-objectfs-system

@@ -1,0 +1,277 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-images:
+    name: Build and push images
+    if: github.repository == 'gke-labs/in-cluster-storage'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # push release container images to GHCR
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: objectfs-controller
+            dockerfile: images/objectfs-controller/Dockerfile
+          - name: objectfs-node-daemon
+            dockerfile: images/objectfs-node-daemon/Dockerfile
+          - name: objectfs-fuse-holder
+            dockerfile: images/objectfs-fuse-holder/Dockerfile
+          - name: streamserver
+            dockerfile: images/streamserver/Dockerfile
+          - name: certsigner
+            dockerfile: certsigner/images/certsigner/Dockerfile
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # ratchet:docker/setup-qemu-action@v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # ratchet:docker/setup-buildx-action@v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # ratchet:docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image tags
+        id: meta
+        env:
+          IMAGE_NAME: ${{ matrix.name }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/gke-labs/in-cluster-storage/${IMAGE_NAME}"
+          {
+            echo "tags<<EOF"
+            echo "${image}:${TAG}"
+            if [[ "${TAG}" =~ ^(v[0-9]+\.[0-9]+)\.[0-9]+$ ]]; then
+              minor="${BASH_REMATCH[1]}"
+              echo "${image}:${minor}"
+              echo "${image}:latest"
+            fi
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Build and push image
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # ratchet:docker/build-push-action@v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/gke-labs/in-cluster-storage
+
+      - name: Record image digest
+        env:
+          IMAGE_NAME: ${{ matrix.name }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${IMAGE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::invalid digest for ${IMAGE_NAME}: ${IMAGE_DIGEST}"
+            exit 1
+          fi
+          mkdir -p dist/digests
+          echo "${IMAGE_DIGEST}" > "dist/digests/${IMAGE_NAME}.digest"
+
+      - name: Upload image digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # ratchet:actions/upload-artifact@v7.0.2
+        with:
+          name: image-digest-${{ matrix.name }}
+          path: dist/digests/${{ matrix.name }}.digest
+          if-no-files-found: error
+          retention-days: 1
+
+  build-cli:
+    name: Build objectfsctl CLI
+    if: github.repository == 'gke-labs/in-cluster-storage'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # ratchet:actions/setup-go@v7.1.0
+        with:
+          go-version-file: 'go.mod'
+          cache: false
+
+      - name: Build objectfsctl binaries
+        run: |
+          set -euo pipefail
+          mkdir -p dist/cli
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build -trimpath -o "dist/cli/objectfsctl-${os}-${arch}" ./cmd/objectfsctl
+          done
+          (cd dist/cli && sha256sum objectfsctl-* > SHA256SUMS)
+
+      - name: Upload CLI binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # ratchet:actions/upload-artifact@v7.0.2
+        with:
+          name: cli-binaries
+          path: dist/cli
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-release:
+    name: Publish GitHub Release and release branch
+    if: github.repository == 'gke-labs/in-cluster-storage'
+    needs: [build-images, build-cli]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create GitHub Release and push release-X.Y branch
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # ratchet:actions/setup-go@v7.1.0
+        with:
+          go-version-file: 'go.mod'
+          cache: false
+
+      - name: Download image digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # ratchet:actions/download-artifact@v8.0.2
+        with:
+          pattern: image-digest-*
+          path: dist/digests
+          merge-multiple: true
+
+      - name: Download CLI binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # ratchet:actions/download-artifact@v8.0.2
+        with:
+          name: cli-binaries
+          path: dist/cli
+
+      - name: Stamp and render release manifests
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          go install github.com/gke-labs/gke-labs-infra/ap@latest
+          export PATH="$(go env GOPATH)/bin:${PATH}"
+          images=(objectfs-controller objectfs-node-daemon objectfs-fuse-holder streamserver certsigner)
+          set_args=()
+          for name in "${images[@]}"; do
+            digest="$(tr -d '[:space:]' < "dist/digests/${name}.digest")"
+            if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::invalid digest for ${name}: ${digest}"
+              exit 1
+            fi
+            set_args+=("${name}=ghcr.io/gke-labs/in-cluster-storage/${name}:${TAG}@${digest}")
+          done
+
+          for dir in k8s k8s-overlays/fuse-only; do
+            (cd "${dir}" && ap tool kustomize edit set image "${set_args[@]}")
+          done
+
+          ap tool kustomize build k8s > install.yaml
+          ap tool kustomize build k8s-overlays/fuse-only > install-fuse-only.yaml
+
+          for manifest in install.yaml install-fuse-only.yaml; do
+            for name in "${images[@]}"; do
+              digest="$(tr -d '[:space:]' < "dist/digests/${name}.digest")"
+              if grep -Eq "image:[[:space:]]*([^[:space:]]*/)?${name}:latest([[:space:]]|$)" "${manifest}"; then
+                echo "::error::${manifest} still contains :latest reference for ${name}"
+                exit 1
+              fi
+              if ! grep -Fq "ghcr.io/gke-labs/in-cluster-storage/${name}:${TAG}@${digest}" "${manifest}"; then
+                echo "::error::${manifest} is missing digest-pinned image for ${name}"
+                exit 1
+              fi
+            done
+          done
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          assets=(install.yaml install-fuse-only.yaml dist/cli/objectfsctl-* dist/cli/SHA256SUMS)
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" --clobber "${assets[@]}"
+          else
+            release_args=(--title "${TAG}" --generate-notes)
+            if [[ "${TAG}" == *-* ]]; then
+              release_args+=(--prerelease)
+            fi
+            gh release create "${TAG}" "${release_args[@]}" "${assets[@]}"
+          fi
+
+      - name: Update release branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${TAG}" =~ ^v([0-9]+\.[0-9]+)\.[0-9]+$ ]]; then
+            echo "Skipping release branch update for prerelease tag ${TAG}"
+            exit 0
+          fi
+          release_branch="release-${BASH_REMATCH[1]}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add k8s/kustomization.yaml k8s-overlays/fuse-only/kustomization.yaml install.yaml install-fuse-only.yaml
+          tree="$(git write-tree)"
+
+          parent_args=(-p HEAD)
+          if git ls-remote --exit-code --heads origin "${release_branch}" >/dev/null 2>&1; then
+            git fetch --depth=1 origin "refs/heads/${release_branch}"
+            if [[ "$(git rev-parse 'FETCH_HEAD^{tree}')" == "${tree}" ]]; then
+              echo "${release_branch} is already up to date for ${TAG}"
+              exit 0
+            fi
+            parent_args=(-p FETCH_HEAD -p HEAD)
+          fi
+
+          commit="$(git commit-tree "${tree}" "${parent_args[@]}" -m "release: stamp ${TAG} manifests")"
+          auth="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w 0)"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" push origin "${commit}:refs/heads/${release_branch}"
