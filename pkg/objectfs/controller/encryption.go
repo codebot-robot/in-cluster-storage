@@ -464,13 +464,15 @@ type pinnedPackDEKContextKey struct{}
 
 type pinnedPackDEK struct {
 	volumeID string
+	volume   *Volume
 	keyID    string
 	dek      [aead.KeySize]byte
 }
 
-func withPinnedPackDEK(ctx context.Context, volumeID, keyID string, dek [aead.KeySize]byte) (context.Context, func()) {
+func withPinnedPackDEK(ctx context.Context, volume *Volume, keyID string, dek [aead.KeySize]byte) (context.Context, func()) {
 	pinned := &pinnedPackDEK{
-		volumeID: volumeID,
+		volumeID: volume.volumeID,
+		volume:   volume,
 		keyID:    keyID,
 		dek:      dek,
 	}
@@ -479,12 +481,12 @@ func withPinnedPackDEK(ctx context.Context, volumeID, keyID string, dek [aead.Ke
 	}
 }
 
-func pinnedPackDEKFromContext(ctx context.Context, volumeID string) (string, [aead.KeySize]byte, bool) {
+func pinnedPackDEKFromContext(ctx context.Context, volumeID string) (*pinnedPackDEK, bool) {
 	pinned, ok := ctx.Value(pinnedPackDEKContextKey{}).(*pinnedPackDEK)
 	if !ok || pinned == nil || pinned.volumeID != volumeID {
-		return "", [aead.KeySize]byte{}, false
+		return nil, false
 	}
-	return pinned.keyID, pinned.dek, true
+	return pinned, true
 }
 
 type pinnedReadDEKsContextKey struct{}
@@ -518,22 +520,21 @@ func pinnedReadDEKFromContext(ctx context.Context, volumeID, keyID string) ([aea
 	return dek, found
 }
 
-// preparePackDEK resolves the volume's active DEK outside v.mu and pins it on ctx
-// so pack uploads performed while holding v.mu (CreateFile, TruncateFile, PunchHole)
-// or during startup recovery never re-enter v.mu.
+// preparePackDEK resolves the volume's active DEK outside v.mu and pins it
+// (together with v for byte accounting, or an empty keyID when unencrypted) on
+// ctx so pack uploads performed while holding v.mu (CreateFile, TruncateFile,
+// PunchHole) or during startup recovery never re-enter v.mu or acquire Server.mu.
 func (v *Volume) preparePackDEK(ctx context.Context) (context.Context, func(), error) {
 	if v.keyRing == nil {
-		return ctx, func() {}, nil
+		pinnedCtx, release := withPinnedPackDEK(ctx, v, "", [aead.KeySize]byte{})
+		return pinnedCtx, release, nil
 	}
 	keyID, dek, err := v.ActiveDEK(ctx)
 	if err != nil {
 		return ctx, func() {}, err
 	}
 	defer clear(dek[:])
-	if keyID == "" {
-		return ctx, func() {}, nil
-	}
-	pinnedCtx, release := withPinnedPackDEK(ctx, v.volumeID, keyID, dek)
+	pinnedCtx, release := withPinnedPackDEK(ctx, v, keyID, dek)
 	return pinnedCtx, release, nil
 }
 
@@ -541,7 +542,8 @@ func (v *Volume) preparePackDEK(ctx context.Context) (context.Context, func(), e
 // before InitFromSnapshot copies blobs into the clone's pack prefix. Requires v.mu held.
 func (v *Volume) seedInitialDEKLocked(ctx context.Context, restoredIndex sds.LocalIndex) (context.Context, func(), error) {
 	if v.keyRing == nil {
-		return ctx, func() {}, nil
+		pinnedCtx, release := withPinnedPackDEK(ctx, v, "", [aead.KeySize]byte{})
+		return pinnedCtx, release, nil
 	}
 	volumeKey, err := v.keyRing.copyVolumeKey()
 	if err != nil {
@@ -591,7 +593,7 @@ func (v *Volume) seedInitialDEKLocked(ctx context.Context, restoredIndex sds.Loc
 	v.keyRing.deks[keyID] = dek
 	v.keyRing.mu.Unlock()
 
-	pinnedCtx, release := withPinnedPackDEK(ctx, v.volumeID, keyID, dek)
+	pinnedCtx, release := withPinnedPackDEK(ctx, v, keyID, dek)
 	return pinnedCtx, release, nil
 }
 
@@ -600,8 +602,8 @@ type serverPackKeyResolver struct {
 }
 
 func (r serverPackKeyResolver) ActiveDEK(ctx context.Context, volumeID string) (string, [aead.KeySize]byte, error) {
-	if keyID, dek, ok := pinnedPackDEKFromContext(ctx, volumeID); ok {
-		return keyID, dek, nil
+	if pinned, ok := pinnedPackDEKFromContext(ctx, volumeID); ok {
+		return pinned.keyID, pinned.dek, nil
 	}
 	volume, release, loaded := r.server.borrowLoadedVolume(volumeID, false)
 	if !loaded {
@@ -623,7 +625,13 @@ func (r serverPackKeyResolver) ResolveDEK(ctx context.Context, volumeID, keyID s
 	return volume.ResolveDEK(ctx, keyID)
 }
 
-func (r serverPackKeyResolver) RecordDEKBytes(volumeID string, written int64) {
+func (r serverPackKeyResolver) RecordDEKBytes(ctx context.Context, volumeID string, written int64) {
+	if pinned, ok := pinnedPackDEKFromContext(ctx, volumeID); ok {
+		if pinned.volume != nil {
+			pinned.volume.RecordDEKBytes(written)
+		}
+		return
+	}
 	volume, release, loaded := r.server.borrowLoadedVolume(volumeID, false)
 	if !loaded {
 		return

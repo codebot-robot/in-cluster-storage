@@ -21,16 +21,19 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	walpb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/crypto/aead"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/meta"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
@@ -815,4 +818,184 @@ func createAndWriteFile(t *testing.T, ctx context.Context, server *Server, volum
 		t.Fatalf("WriteFile(%s): err=%v code=%d", name, err, writeResponse.GetError())
 	}
 	return inode
+}
+
+type hookPutBackend struct {
+	ObjectStorageBackend
+	onPut atomic.Pointer[func(context.Context, string) error]
+}
+
+func (b *hookPutBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (blob.ObjectVersion, error) {
+	if hook := b.onPut.Load(); hook != nil && *hook != nil {
+		if err := (*hook)(ctx, key); err != nil {
+			return blob.ObjectVersion{}, err
+		}
+	}
+	return b.ObjectStorageBackend.PutObject(ctx, volumeID, key, stream)
+}
+
+func TestEncryptedPackUploadNoServerVolumeLockInversion(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	backend := &hookPutBackend{ObjectStorageBackend: NewMemoryBackend()}
+	provider, err := aead.NewFileKeyProvider("kek-lock", map[string][aead.KeySize]byte{"kek-lock": makeTestEncryptionKEK(0x5a)})
+	if err != nil {
+		t.Fatalf("NewFileKeyProvider: %v", err)
+	}
+	server := NewTestServer(t, backend, WithServerKeyProvider(provider))
+	t.Cleanup(func() {
+		if closeErr := server.Close(); closeErr != nil {
+			t.Errorf("server.Close: %v", closeErr)
+		}
+	})
+
+	const volumeA = "vol-a"
+	loadedVolumeA, err := server.getOrCreateVolume(ctx, volumeA)
+	if err != nil {
+		t.Fatalf("getOrCreateVolume(%s): %v", volumeA, err)
+	}
+	inode := createAndWriteFile(t, ctx, server, volumeA, "target.bin", bytes.Repeat([]byte("A"), 2*lockTestChunkSize))
+
+	loadedVolumeA.keyRing.mu.Lock()
+	bytesBefore := loadedVolumeA.keyRing.activeBytes
+	loadedVolumeA.keyRing.mu.Unlock()
+
+	putEntered, releasePut := make(chan struct{}), make(chan struct{})
+	var enterOnce sync.Once
+	putHook := func(putCtx context.Context, key string) error {
+		if !strings.HasPrefix(key, "packs/"+volumeA+"/") {
+			return nil
+		}
+		blocked := false
+		enterOnce.Do(func() { blocked = true; close(putEntered) })
+		if blocked {
+			select {
+			case <-releasePut:
+			case <-putCtx.Done():
+				return putCtx.Err()
+			}
+		}
+		return nil
+	}
+	backend.onPut.Store(&putHook)
+
+	punchDone := make(chan error, 1)
+	go func() {
+		response, callErr := server.PunchHole(ctx, &pb.PunchHoleRequest{VolumeId: volumeA, Inode: inode, Offset: 1024, Length: 4096})
+		punchDone <- checkRPCError("PunchHole", response.GetError(), callErr)
+	}()
+	select {
+	case <-putEntered:
+	case err := <-punchDone:
+		t.Fatalf("PunchHole returned before pack PutObject: %v", err)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for PunchHole encrypted pack upload")
+	}
+
+	// Goroutine 2 borrows vol-a (Server.mu.RLock -> LostLeadership -> Volume.mu.RLock).
+	borrowDone := make(chan error, 1)
+	go func() {
+		borrowed, release, borrowErr := server.borrowVolume(ctx, volumeA)
+		if borrowErr == nil {
+			if borrowed != loadedVolumeA {
+				borrowErr = fmt.Errorf("borrowed unexpected volume instance")
+			}
+			release()
+		}
+		borrowDone <- borrowErr
+	}()
+
+	// Goroutine 3 acquires Server.mu.Lock via an unloaded volume while vol-a holds Volume.mu.Lock.
+	if _, err := server.GetVolumeStats(ctx, &pb.GetVolumeStatsRequest{VolumeId: "vol-b"}); err != nil {
+		t.Fatalf("GetVolumeStats(vol-b) failed while vol-a held Volume.mu: %v", err)
+	}
+
+	// Hold Server.mu.Lock while PunchHole completes PutObject + RecordDEKBytes.
+	server.mu.Lock()
+	close(releasePut)
+	select {
+	case err := <-punchDone:
+		server.mu.Unlock()
+		if err != nil {
+			t.Fatalf("PunchHole failed: %v", err)
+		}
+	case <-ctx.Done():
+		server.mu.Unlock()
+		t.Fatal("PunchHole deadlocked waiting for Server.mu during encrypted pack upload")
+	}
+	backend.onPut.Store(nil)
+
+	select {
+	case err := <-borrowDone:
+		if err != nil {
+			t.Fatalf("borrowVolume(%s) failed: %v", volumeA, err)
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for concurrent borrowVolume(vol-a)")
+	}
+
+	loadedVolumeA.keyRing.mu.Lock()
+	bytesAfter := loadedVolumeA.keyRing.activeBytes
+	loadedVolumeA.keyRing.mu.Unlock()
+	if bytesAfter <= bytesBefore {
+		t.Fatalf("expected RecordDEKBytes to advance activeBytes: before=%d after=%d", bytesBefore, bytesAfter)
+	}
+
+	// Concurrent race coverage across CreateFile, TruncateFile, borrowVolume, ListVolumes, and unloaded opens.
+	var wg sync.WaitGroup
+	errorsChannel := make(chan error, 3)
+	payload := bytes.Repeat([]byte("B"), lockTestChunkSize+4096)
+	runWorker := func(body func() error) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if workerErr := body(); workerErr != nil {
+				errorsChannel <- workerErr
+			}
+		}()
+	}
+	runWorker(func() error {
+		for i := range 6 {
+			created, createErr := server.CreateFile(ctx, &pb.CreateFileRequest{
+				VolumeId: volumeA, ParentInode: 1, Name: fmt.Sprintf("stress-%d.bin", i), Mode: 0644, InitialContent: payload,
+			})
+			if err := checkRPCError("CreateFile", created.GetError(), createErr); err != nil {
+				return err
+			}
+			truncated, truncateErr := server.TruncateFile(ctx, &pb.TruncateFileRequest{
+				VolumeId: volumeA, Inode: created.GetAttr().GetInode().GetIno(), Size: lockTestChunkSize + 1024,
+			})
+			if err := checkRPCError("TruncateFile", truncated.GetError(), truncateErr); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	runWorker(func() error {
+		for range 20 {
+			_, release, borrowErr := server.borrowVolume(ctx, volumeA)
+			if borrowErr != nil {
+				return borrowErr
+			}
+			release()
+			if _, listErr := server.ListVolumes(ctx, &pb.ListVolumesRequest{}); listErr != nil {
+				return listErr
+			}
+		}
+		return nil
+	})
+	runWorker(func() error {
+		for i := range 6 {
+			if _, statsErr := server.GetVolumeStats(ctx, &pb.GetVolumeStatsRequest{VolumeId: fmt.Sprintf("vol-concurrent-%d", i)}); statsErr != nil {
+				return statsErr
+			}
+		}
+		return nil
+	})
+	wg.Wait()
+	close(errorsChannel)
+	for err := range errorsChannel {
+		t.Fatalf("concurrent encrypted pack upload / borrowVolume failed: %v", err)
+	}
 }
