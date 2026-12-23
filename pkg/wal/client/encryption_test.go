@@ -30,6 +30,7 @@ import (
 	"testing"
 	"time"
 
+	pb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/crypto/aead"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
@@ -156,7 +157,11 @@ func TestEncryptionEndToEndCiphertextAndRecovery(t *testing.T) {
 
 	backend := inmemorystorage.New()
 	serverDirectory, clientDirectory := t.TempDir(), t.TempDir()
-	server, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend), streamservertest.WithDataDir(serverDirectory))
+	server, _ := streamservertest.Start(ctx, t,
+		streamservertest.WithBackend(backend),
+		streamservertest.WithDataDir(serverDirectory),
+		streamservertest.WithFlushInterval(time.Hour),
+	)
 
 	keyV1 := [aead.KeySize]byte{0x11}
 	resolver := testKeyResolver(map[uint16][aead.KeySize]byte{1: keyV1})
@@ -166,7 +171,9 @@ func TestEncryptionEndToEndCiphertextAndRecovery(t *testing.T) {
 	stream := openEncryptedStream(t, ctx, clientDirectory, streamID, server, config)
 	plaintexts := [][]byte{[]byte("super-secret-wal-1"), {}, []byte("super-secret-wal-3"), []byte("super-secret-wal-4")}
 	appendAndWitness(t, ctx, stream, plaintexts[:3]...)
-	requireNoError(t, stream.Flush(ctx))
+	_, err := server.Server.Flush(ctx, &pb.FlushRequest{})
+	requireNoError(t, err)
+	requireNoError(t, stream.Wait(ctx, 3, Permanent, false))
 	appendAndWitness(t, ctx, stream, plaintexts[3])
 
 	// Verify plaintext never appears on client disk, streamserver disk, or backend object storage.
