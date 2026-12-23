@@ -15,6 +15,7 @@
 package e2e
 
 import (
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -23,8 +24,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -499,6 +502,115 @@ goroutine 42 [sleep]:
 			}
 		})
 	}
+}
+
+type testProcess struct {
+	processID int
+	done      chan struct{}
+	waitErr   error
+}
+
+func startTestSleep(t *testing.T, sleepPath string) *testProcess {
+	t.Helper()
+	command := exec.Command(sleepPath, "30")
+	command.Dir = t.TempDir()
+	if err := command.Start(); err != nil {
+		t.Fatalf("start %s: %v", sleepPath, err)
+	}
+	process := &testProcess{processID: command.Process.Pid, done: make(chan struct{})}
+	go func() {
+		process.waitErr = command.Wait()
+		close(process.done)
+	}()
+	t.Cleanup(func() {
+		select {
+		case <-process.done:
+			return
+		default:
+		}
+		if killErr := command.Process.Kill(); killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
+			t.Logf("cleanup kill %s: %v", sleepPath, killErr)
+		}
+		<-process.done
+	})
+	return process
+}
+
+func writeFakeProcEntry(t *testing.T, procDirectory, name, cmdline, cgroup string) {
+	t.Helper()
+	entryDirectory := filepath.Join(procDirectory, name)
+	if err := os.MkdirAll(entryDirectory, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", entryDirectory, err)
+	}
+	for fileName, content := range map[string]string{"cmdline": cmdline, "cgroup": cgroup} {
+		if err := os.WriteFile(filepath.Join(entryDirectory, fileName), []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s for %s: %v", fileName, name, err)
+		}
+	}
+}
+
+func TestSigquitDaemonScript(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("sigquitDaemonScript targets Linux /proc")
+	}
+	sleepPath, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Fatalf("locate sleep binary: %v", err)
+	}
+
+	const (
+		targetBinary = "/usr/local/bin/objectfs-node-daemon"
+		targetCgroup = "0::/kubelet.slice/pod-a/cri-containerd-target.scope\n"
+		otherCgroup  = "0::/kubelet.slice/pod-b/cri-containerd-other.scope\n"
+	)
+
+	t.Run("signals target daemon in same cgroup and skips prefix collision, other cgroup, and PID 1", func(t *testing.T) {
+		targetProcess := startTestSleep(t, sleepPath)
+		prefixCollisionProcess := startTestSleep(t, sleepPath)
+		otherContainerProcess := startTestSleep(t, sleepPath)
+
+		procDirectory := t.TempDir()
+		writeFakeProcEntry(t, procDirectory, "self", "/bin/sh\x00", targetCgroup)
+		writeFakeProcEntry(t, procDirectory, "1", "/sbin/init\x00", "0::/init.scope\n")
+		writeFakeProcEntry(t, procDirectory, strconv.Itoa(prefixCollisionProcess.processID), targetBinary+"-extra\x00--v=2\x00", targetCgroup)
+		writeFakeProcEntry(t, procDirectory, strconv.Itoa(otherContainerProcess.processID), targetBinary+"\x00--v=2\x00", otherCgroup)
+		writeFakeProcEntry(t, procDirectory, strconv.Itoa(targetProcess.processID), targetBinary+"\x00--v=2\x00", targetCgroup)
+
+		if output, runErr := exec.Command("/bin/sh", "-c", sigquitDaemonScript, "_", targetBinary, procDirectory).CombinedOutput(); runErr != nil {
+			t.Fatalf("sigquitDaemonScript failed: %v (output: %s)", runErr, strings.TrimSpace(string(output)))
+		}
+		select {
+		case <-targetProcess.done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for process %d to exit on SIGQUIT", targetProcess.processID)
+		}
+		var exitError *exec.ExitError
+		if !errors.As(targetProcess.waitErr, &exitError) {
+			t.Fatalf("expected SIGQUIT exit, got err=%v", targetProcess.waitErr)
+		}
+		if waitStatus, ok := exitError.Sys().(syscall.WaitStatus); !ok || waitStatus.Signal() != syscall.SIGQUIT {
+			t.Fatalf("expected SIGQUIT termination, got status=%v", waitStatus)
+		}
+		for name, survivor := range map[string]*testProcess{
+			"prefix-colliding binary": prefixCollisionProcess,
+			"other container cgroup":  otherContainerProcess,
+		} {
+			if aliveErr := syscall.Kill(survivor.processID, 0); aliveErr != nil {
+				t.Fatalf("%s process should still be alive: %v", name, aliveErr)
+			}
+		}
+	})
+
+	t.Run("errors without signaling when target binary is absent", func(t *testing.T) {
+		procDirectory := t.TempDir()
+		writeFakeProcEntry(t, procDirectory, "self", "/bin/sh\x00", targetCgroup)
+		writeFakeProcEntry(t, procDirectory, "1", "/sbin/init\x00", "0::/init.scope\n")
+
+		output, runErr := exec.Command("/bin/sh", "-c", sigquitDaemonScript, "_", targetBinary, procDirectory).CombinedOutput()
+		if runErr == nil || !strings.Contains(string(output), "no matching process found") {
+			t.Fatalf("expected missing process error, got err=%v output=%q", runErr, string(output))
+		}
+	})
 }
 
 func TestOutageTracker_RecordResult(t *testing.T) {

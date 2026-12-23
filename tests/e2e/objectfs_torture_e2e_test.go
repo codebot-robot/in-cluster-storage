@@ -530,9 +530,10 @@ func captureGoroutineDumpsOnHang(t *testing.T, h *Harness) {
 		defer cancel()
 
 		type podTarget struct {
-			pod       string
-			container string
-			role      string
+			pod        string
+			container  string
+			binaryPath string
+			role       string
 		}
 
 		var targets []podTarget
@@ -543,9 +544,10 @@ func captureGoroutineDumpsOnHang(t *testing.T, h *Harness) {
 		}
 		for _, pod := range controllerPods {
 			targets = append(targets, podTarget{
-				pod:       pod,
-				container: "objectfs-controller",
-				role:      "Controller",
+				pod:        pod,
+				container:  "objectfs-controller",
+				binaryPath: "/usr/local/bin/objectfs-controller",
+				role:       "Controller",
 			})
 		}
 
@@ -555,9 +557,10 @@ func captureGoroutineDumpsOnHang(t *testing.T, h *Harness) {
 		}
 		for _, pod := range daemonPods {
 			targets = append(targets, podTarget{
-				pod:       pod,
-				container: "objectfs-node-daemon",
-				role:      "Node Daemon",
+				pod:        pod,
+				container:  "objectfs-node-daemon",
+				binaryPath: "/usr/local/bin/objectfs-node-daemon",
+				role:       "Node Daemon",
 			})
 		}
 
@@ -577,7 +580,7 @@ func captureGoroutineDumpsOnHang(t *testing.T, h *Harness) {
 			waitGroup.Add(1)
 			go func(targetIndex int, targetPod podTarget) {
 				defer waitGroup.Done()
-				dump, err := capturePodGoroutineDump(ctx, t, targetPod.pod, targetPod.container)
+				dump, err := capturePodGoroutineDump(ctx, t, targetPod.pod, targetPod.container, targetPod.binaryPath)
 				results[targetIndex] = captureResult{target: targetPod, dump: dump, err: err}
 			}(index, target)
 		}
@@ -596,16 +599,42 @@ func captureGoroutineDumpsOnHang(t *testing.T, h *Harness) {
 	})
 }
 
-// capturePodGoroutineDump delivers SIGQUIT to PID 1 inside the target container and polls
-// container logs for the resulting Go goroutine dump.
-func capturePodGoroutineDump(ctx context.Context, t *testing.T, pod, container string) (string, error) {
+// sigquitDaemonScript locates the target daemon binary under /proc (or an optional
+// procRoot passed as $2 for testing) within the current container's cgroup and delivers
+// SIGQUIT to it. It relies only on POSIX /bin/sh builtins and coreutils (cat, tr)
+// installed in debian:bookworm-slim, avoiding PID 1 because objectfs-node-daemon runs
+// with hostPID: true where PID 1 is the node's init process.
+const sigquitDaemonScript = `target="$1"
+proc_root="${2:-/proc}"
+self_cgroup="$(cat "$proc_root/self/cgroup" 2>/dev/null || true)"
+for process in "$proc_root"/[0-9]*; do
+	[ -d "$process" ] || continue
+	process_id="${process##*/}"
+	[ "$process_id" = "$$" ] && continue
+	if [ -n "$self_cgroup" ]; then
+		cgroup="$(cat "$process/cgroup" 2>/dev/null || true)"
+		[ "$cgroup" = "$self_cgroup" ] || continue
+	fi
+	cmdline="$(tr '\0' ' ' 2>/dev/null < "$process/cmdline" || true)"
+	case "$cmdline" in
+		"$target"|"$target "*)
+			kill -QUIT "$process_id" && exit 0
+			;;
+	esac
+done
+echo "no matching process found for $target" >&2
+exit 1`
+
+// capturePodGoroutineDump delivers SIGQUIT to the target daemon process inside the container
+// and polls container logs for the resulting Go goroutine dump.
+func capturePodGoroutineDump(ctx context.Context, t *testing.T, pod, container, binaryPath string) (string, error) {
 	signalCtx, signalCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer signalCancel()
 
-	command := exec.CommandContext(signalCtx, "kubectl", "exec", pod, "-n", "default", "-c", container, "--", "/bin/sh", "-c", "kill -QUIT 1")
-	if executeError := command.Run(); executeError != nil {
+	command := exec.CommandContext(signalCtx, "kubectl", "exec", pod, "-n", "default", "-c", container, "--", "/bin/sh", "-c", sigquitDaemonScript, "_", binaryPath)
+	if output, executeError := command.CombinedOutput(); executeError != nil {
 		// The container process exits immediately on SIGQUIT, so kubectl exec returning an error is expected.
-		t.Logf("Note: kubectl exec kill -QUIT 1 on %s/%s returned: %v (expected on process termination)", pod, container, executeError)
+		t.Logf("Note: kubectl exec SIGQUIT %s on %s/%s returned: %v (output: %s)", binaryPath, pod, container, executeError, strings.TrimSpace(string(output)))
 	}
 
 	pollDeadline := time.Now().Add(5 * time.Second)
