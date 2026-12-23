@@ -247,7 +247,7 @@ spec:
             - "--v=5"
             - "--endpoint=unix:///csi/csi.sock"
             - "--health-address=:8081"
-            - "--nodeid=$(NODE_ID)"
+            - "--node-id=$(NODE_ID)"
             - "--controller-address=objectfs-controller:50051"
             - "--fuse-holder-socket=/run/objectfs/fuse-holder.sock"
             - "--cache-dir=/var/cache/objectfs"

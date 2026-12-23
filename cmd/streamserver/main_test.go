@@ -17,11 +17,14 @@ limitations under the License.
 package main
 
 import (
+	"flag"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gke-labs/in-cluster-storage/pkg/spiffe"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -104,5 +107,56 @@ func TestBuildGRPCServerOptionsValidation(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "--insecure") {
 		t.Fatalf("expected missing cert dir error mentioning --insecure, got: %v", err)
+	}
+}
+
+func TestOptionsParseAndValidate(t *testing.T) {
+	defaults, err := parseOptions(flag.NewFlagSet("streamserver", flag.ContinueOnError), nil)
+	if err != nil {
+		t.Fatalf("parseOptions(defaults): %v", err)
+	}
+	wantDefaults := Options{
+		Port:               50051,
+		DataDir:            "/data",
+		DataDirLockTimeout: 30 * time.Second,
+		FlushInterval:      60 * time.Second,
+		FlushBytes:         64 * 1024 * 1024,
+		BatchMaxDelay:      5 * time.Millisecond,
+		BatchMaxSize:       1024 * 1024,
+		WriterLockGrace:    streamserver.DefaultWriterLockGrace,
+		ServerCertDir:      "/etc/objectfs/certs/server",
+		TrustDomain:        spiffe.DefaultTrustDomain,
+	}
+	if defaults != wantDefaults {
+		t.Fatalf("defaults = %+v, want %+v", defaults, wantDefaults)
+	}
+	if err := defaults.Validate(); err == nil || !strings.Contains(err.Error(), "--backend") {
+		t.Fatalf("Validate(missing backend) = %v, want --backend error", err)
+	}
+
+	t.Setenv("STORAGE_BACKEND", "memory://")
+	t.Setenv("STORAGE_PORT", "60000")
+	t.Setenv("STORAGE_FLUSH_INTERVAL", "15s")
+	t.Setenv("STORAGE_NAMESPACE", "storage-ns")
+	t.Setenv("STORAGE_DATA_DIR", "")
+	t.Setenv("POD_NAMESPACE", "pod-ns")
+	parsed, err := parseOptions(flag.NewFlagSet("streamserver", flag.ContinueOnError), []string{"--port=50052", "--v=0"})
+	if err != nil {
+		t.Fatalf("parseOptions(env+cli): %v", err)
+	}
+	if parsed.Backend != "memory://" || parsed.Port != 50052 || parsed.FlushInterval != 15*time.Second || parsed.DataDir != "/data" || resolveNamespace(parsed.Namespace) != "storage-ns" {
+		t.Fatalf("parsed = %+v, want backend=memory:// port=50052 flush=15s dataDir=/data ns=storage-ns", parsed)
+	}
+	if err := parsed.Validate(); err != nil {
+		t.Fatalf("Validate(valid) = %v", err)
+	}
+
+	parsed.TrustDomain = "INVALID DOMAIN!"
+	if err := parsed.Validate(); err == nil || !strings.Contains(err.Error(), "--trust-domain") {
+		t.Fatalf("Validate(bad trust domain) = %v, want --trust-domain error", err)
+	}
+	parsed.Insecure = true
+	if err := parsed.Validate(); err != nil {
+		t.Fatalf("Validate(insecure skips trust domain) = %v", err)
 	}
 }

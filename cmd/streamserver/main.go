@@ -32,6 +32,7 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/lifecycle"
 	"github.com/gke-labs/in-cluster-storage/pkg/lifecycle/grpcrunnable"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
+	"github.com/gke-labs/in-cluster-storage/pkg/options"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped/otlp"
 	"github.com/gke-labs/in-cluster-storage/pkg/spiffe"
@@ -45,23 +46,60 @@ import (
 
 const defaultNamespace = "kube-objectfs-system"
 
-var (
-	port                      = flag.Int("port", 50051, "gRPC server port")
-	healthAddress             = flag.String("health-address", "", "HTTP address for /healthz and /readyz probes (e.g. :8081; empty disables)")
-	dataDir                   = flag.String("data-dir", "/data", "Local directory for caching WAL segments")
-	dataDirLockTimeout        = flag.Duration("data-dir-lock-timeout", 30*time.Second, "How long to wait for data directory lock before failing (0 fails immediately)")
-	backendType               = flag.String("backend", "", "Object storage backend URL (e.g. gs://bucket/prefix, s3://bucket/prefix, memory://)")
-	flushInterval             = flag.Duration("flush-interval", 60*time.Second, "Periodic flush interval to backend object storage")
-	flushBytes                = flag.Int64("flush-bytes", 64*1024*1024, "Unflushed bytes threshold to trigger S3 flush")
-	batchMaxDelay             = flag.Duration("batch-max-delay", 5*time.Millisecond, "Maximum delay for group commit batching")
-	batchMaxSize              = flag.Int64("batch-max-size", 1024*1024, "Maximum byte size for group commit batching")
-	acceptUnversionedSegments = flag.Bool("accept-unversioned-segments", false, "Accept unversioned WAL segments and streams for one-time upgrade")
-	writerLockGrace           = flag.Duration("writer-lock-grace", streamserver.DefaultWriterLockGrace, "Grace period for stream writer lock reservation after holder disconnects")
-	serverCertDir             = flag.String("server-cert-dir", "/etc/objectfs/certs/server", "Directory containing tls.key, tls.crt, and trust/*.crt for mTLS")
-	insecureMode              = flag.Bool("insecure", false, "Disable TLS and client certificate authentication (dev only)")
-	namespaceFlag             = flag.String("namespace", "", "Kubernetes namespace for caller authorization (default from POD_NAMESPACE)")
-	trustDomain               = flag.String("trust-domain", spiffe.DefaultTrustDomain, "SPIFFE trust domain for caller authorization")
-)
+// Options holds configuration for the WAL streamserver.
+type Options struct {
+	Port                      int           `desc:"gRPC server port"`
+	HealthAddress             string        `desc:"HTTP address for /healthz and /readyz probes (e.g. :8081; empty disables)"`
+	DataDir                   string        `desc:"Local directory for caching WAL segments"`
+	DataDirLockTimeout        time.Duration `desc:"How long to wait for data directory lock before failing (0 fails immediately)"`
+	Backend                   string        `desc:"Object storage backend URL (e.g. gs://bucket/prefix, s3://bucket/prefix, memory://)"`
+	FlushInterval             time.Duration `desc:"Periodic flush interval to backend object storage"`
+	FlushBytes                int64         `desc:"Unflushed bytes threshold to trigger S3 flush"`
+	BatchMaxDelay             time.Duration `desc:"Maximum delay for group commit batching"`
+	BatchMaxSize              int64         `desc:"Maximum byte size for group commit batching"`
+	AcceptUnversionedSegments bool          `desc:"Accept unversioned WAL segments and streams for one-time upgrade"`
+	WriterLockGrace           time.Duration `desc:"Grace period for stream writer lock reservation after holder disconnects"`
+	ServerCertDir             string        `desc:"Directory containing tls.key, tls.crt, and trust/*.crt for mTLS"`
+	Insecure                  bool          `desc:"Disable TLS and client certificate authentication (dev only)"`
+	Namespace                 string        `desc:"Kubernetes namespace for caller authorization (default from POD_NAMESPACE)"`
+	TrustDomain               string        `desc:"SPIFFE trust domain for caller authorization"`
+}
+
+// InitDefaults sets default values for Options.
+func (o *Options) InitDefaults() {
+	o.Port = 50051
+	o.DataDir = "/data"
+	o.DataDirLockTimeout = 30 * time.Second
+	o.FlushInterval = 60 * time.Second
+	o.FlushBytes = 64 * 1024 * 1024
+	o.BatchMaxDelay = 5 * time.Millisecond
+	o.BatchMaxSize = 1024 * 1024
+	o.WriterLockGrace = streamserver.DefaultWriterLockGrace
+	o.ServerCertDir = "/etc/objectfs/certs/server"
+	o.TrustDomain = spiffe.DefaultTrustDomain
+}
+
+// Validate checks that the configured options are valid.
+func (o *Options) Validate() error {
+	if o.Backend == "" {
+		return fmt.Errorf("missing required flag: --backend (e.g. gs://bucket/prefix, s3://bucket/prefix, memory://)")
+	}
+	if !o.Insecure {
+		if err := spiffe.ValidateTrustDomain(o.TrustDomain); err != nil {
+			return fmt.Errorf("invalid configuration: --trust-domain: %w", err)
+		}
+	}
+	return nil
+}
+
+func parseOptions(flagSet *flag.FlagSet, arguments []string) (Options, error) {
+	klog.InitFlags(flagSet)
+	var parsed Options
+	if err := options.Parse(flagSet, arguments, &parsed); err != nil {
+		return Options{}, err
+	}
+	return parsed, nil
+}
 
 const spanStartup = "wal.streamserver.startup"
 
@@ -131,32 +169,29 @@ func main() {
 	ctx := scoped.WithLog(context.Background(), klog.Background())
 	scoped.Log(ctx).Info("process starting", "binary", "streamserver", "startTime", scoped.ProcessStartTime().UTC().Format(time.RFC3339Nano))
 
-	klog.InitFlags(nil)
-	flag.Parse()
-
-	if *backendType == "" {
-		klog.Fatalf("missing required flag: --backend (e.g. gs://bucket/prefix, s3://bucket/prefix, memory://)")
+	parsed, err := parseOptions(flag.NewFlagSet(os.Args[0], flag.ExitOnError), os.Args[1:])
+	if err == nil {
+		err = parsed.Validate()
 	}
-	if !*insecureMode {
-		if err := spiffe.ValidateTrustDomain(*trustDomain); err != nil {
-			klog.Fatalf("invalid configuration: --trust-domain: %v", err)
-		}
+	if err == nil {
+		err = run(ctx, parsed)
 	}
-
-	if err := run(ctx); err != nil {
-		klog.Fatalf("%v", err)
+	if err != nil {
+		scoped.Log(ctx).Error(err, "streamserver failed")
+		klog.Flush()
+		os.Exit(1)
 	}
 }
 
-func startup(ctx context.Context) (_ net.Listener, _ *grpc.Server, _ *streamserver.Server, _ credentials.TransportCredentials, err error) {
+func startup(ctx context.Context, options Options) (_ net.Listener, _ *grpc.Server, _ *streamserver.Server, _ credentials.TransportCredentials, err error) {
 	startupCtx, span := scoped.StartStartupSpan(ctx, spanStartup)
 	defer scoped.EndSpan(span, &err)
 
 	serverOptions, tlsCredentials, err := buildGRPCServerOptions(startupCtx, serverAuthConfig{
-		serverCertDir: *serverCertDir,
-		insecure:      *insecureMode,
-		namespace:     *namespaceFlag,
-		trustDomain:   *trustDomain,
+		serverCertDir: options.ServerCertDir,
+		insecure:      options.Insecure,
+		namespace:     options.Namespace,
+		trustDomain:   options.TrustDomain,
 	})
 	if err != nil {
 		return nil, nil, nil, nil, err
@@ -169,22 +204,22 @@ func startup(ctx context.Context) (_ net.Listener, _ *grpc.Server, _ *streamserv
 		}
 	}()
 
-	backend, err := objectstore.Open(startupCtx, *backendType)
+	backend, err := objectstore.Open(startupCtx, options.Backend)
 	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("failed to initialize backend %q: %w", *backendType, err)
+		return nil, nil, nil, nil, fmt.Errorf("failed to initialize backend %q: %w", options.Backend, err)
 	}
 	scoped.Log(startupCtx).Info("startup step complete", "step", "objectstore.open", "elapsed", time.Since(scoped.ProcessStartTime()))
 
 	cfg := streamserver.ServerConfig{
 		Backend:            backend,
-		DataDir:            *dataDir,
-		DataDirLockTimeout: *dataDirLockTimeout,
-		FlushInterval:      *flushInterval,
-		FlushBytes:         *flushBytes,
-		BatchMaxDelay:      *batchMaxDelay,
-		BatchMaxSize:       *batchMaxSize,
-		AcceptUnversioned:  *acceptUnversionedSegments,
-		WriterLockGrace:    *writerLockGrace,
+		DataDir:            options.DataDir,
+		DataDirLockTimeout: options.DataDirLockTimeout,
+		FlushInterval:      options.FlushInterval,
+		FlushBytes:         options.FlushBytes,
+		BatchMaxDelay:      options.BatchMaxDelay,
+		BatchMaxSize:       options.BatchMaxSize,
+		AcceptUnversioned:  options.AcceptUnversionedSegments,
+		WriterLockGrace:    options.WriterLockGrace,
 	}
 
 	srv, err := streamserver.NewServerWithRetry(startupCtx, cfg)
@@ -193,9 +228,9 @@ func startup(ctx context.Context) (_ net.Listener, _ *grpc.Server, _ *streamserv
 	}
 	scoped.Log(startupCtx).Info("startup step complete", "step", "wal.recover", "elapsed", time.Since(scoped.ProcessStartTime()))
 
-	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", *port))
+	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", options.Port))
 	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("failed to listen on port %d: %w", *port, err)
+		return nil, nil, nil, nil, fmt.Errorf("failed to listen on port %d: %w", options.Port, err)
 	}
 
 	grpcServer := grpc.NewServer(serverOptions...)
@@ -204,8 +239,8 @@ func startup(ctx context.Context) (_ net.Listener, _ *grpc.Server, _ *streamserv
 	return listener, grpcServer, srv, tlsCredentials, nil
 }
 
-func run(ctx context.Context) error {
-	healthServer, err := healthz.Start(ctx, *healthAddress)
+func run(ctx context.Context, options Options) error {
+	healthServer, err := healthz.Start(ctx, options.HealthAddress)
 	if err != nil {
 		return fmt.Errorf("failed to start health server: %w", err)
 	}
@@ -225,7 +260,7 @@ func run(ctx context.Context) error {
 		}
 	}()
 
-	listener, grpcServer, srv, tlsCredentials, err := startup(ctx)
+	listener, grpcServer, srv, tlsCredentials, err := startup(ctx, options)
 	if err != nil {
 		return err
 	}
@@ -254,6 +289,6 @@ func run(ctx context.Context) error {
 		return nil
 	}))
 
-	scoped.Log(ctx).Info("StreamServer listening", "port", *port, "lastPosition", srv.LastPosition(), "backend", *backendType, "dataDir", *dataDir, "elapsed", time.Since(scoped.ProcessStartTime()))
+	scoped.Log(ctx).Info("StreamServer listening", "port", options.Port, "lastPosition", srv.LastPosition(), "backend", options.Backend, "dataDir", options.DataDir, "elapsed", time.Since(scoped.ProcessStartTime()))
 	return group.Run(signalCtx)
 }

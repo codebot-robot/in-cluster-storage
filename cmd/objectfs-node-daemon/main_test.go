@@ -21,6 +21,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"flag"
 	"fmt"
 	"maps"
 	"net"
@@ -1219,5 +1220,50 @@ func TestNodePublishVolume_FuseOnly(t *testing.T) {
 	}
 	if _, statErr := os.Stat(unmountedTarget); !os.IsNotExist(statErr) {
 		t.Fatalf("expected target path %s not to be created by node daemon, stat err: %v", unmountedTarget, statErr)
+	}
+}
+
+func TestOptionsParseAndValidate(t *testing.T) {
+	defaults, err := parseOptions(flag.NewFlagSet("objectfs-node-daemon", flag.ContinueOnError), nil)
+	if err != nil {
+		t.Fatalf("parseOptions(defaults): %v", err)
+	}
+	wantDefaults := Options{
+		Endpoint:               "unix:///tmp/csi.sock",
+		ControllerAddress:      "objectfs-controller:50051",
+		ClientCertDir:          "/etc/objectfs/certs/client",
+		CacheSizeMB:            128,
+		DiskCacheSizeMB:        10240,
+		CacheDir:               "/var/cache/objectfs",
+		ControllerRPCTimeout:   30 * time.Second,
+		ControllerSyncTimeout:  10 * time.Minute,
+		BackgroundSyncInterval: 30 * time.Second,
+	}
+	if defaults != wantDefaults {
+		t.Fatalf("defaults = %+v, want %+v", defaults, wantDefaults)
+	}
+	if err := defaults.Validate(); err == nil || !strings.Contains(err.Error(), "--node-id") {
+		t.Fatalf("Validate(missing node-id) = %v, want --node-id error", err)
+	}
+
+	t.Setenv("STORAGE_NODE_ID", "env-node")
+	t.Setenv("STORAGE_FUSE_HOLDER_SOCKET", "/run/objectfs/holder.sock")
+	t.Setenv("STORAGE_CACHE_SIZE_MB", "256")
+	t.Setenv("STORAGE_FUSE_ONLY", "true")
+	t.Setenv("STORAGE_CACHE_DIR", "")
+	parsed, err := parseOptions(flag.NewFlagSet("objectfs-node-daemon", flag.ContinueOnError), []string{"--node-id=cli-node", "--v=0"})
+	if err != nil {
+		t.Fatalf("parseOptions(env+cli): %v", err)
+	}
+	if parsed.NodeID != "cli-node" || parsed.FuseHolderSocket != "/run/objectfs/holder.sock" || parsed.CacheSizeMB != 256 || !parsed.FuseOnly || parsed.CacheDir != "/var/cache/objectfs" {
+		t.Fatalf("parsed = %+v, want node=cli-node socket=/run/objectfs/holder.sock cache=256 fuseOnly=true cacheDir=/var/cache/objectfs", parsed)
+	}
+	if err := parsed.Validate(); err != nil {
+		t.Fatalf("Validate(valid) = %v", err)
+	}
+
+	parsed.FuseHolderSocket = ""
+	if err := parsed.Validate(); err == nil || !strings.Contains(err.Error(), "--fuse-holder-socket") {
+		t.Fatalf("Validate(missing socket) = %v, want --fuse-holder-socket error", err)
 	}
 }
