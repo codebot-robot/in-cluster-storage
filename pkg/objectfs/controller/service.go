@@ -1870,25 +1870,25 @@ func (s *Server) ReadFile(ctx context.Context, req *pb.ReadFileRequest) (*pb.Rea
 func (s *Server) WriteFile(ctx context.Context, req *pb.WriteFileRequest) (*pb.WriteFileResponse, error) {
 	return withVolumeMutation(ctx, s, req.GetVolumeId(), req.GetLeaseId(),
 		func(volume *Volume) (*pb.WriteFileResponse, error) {
-			res, err := volume.writeFile(ctx, req.GetInode(), req.GetOffset(), req.GetData())
+			result, err := volume.writeFile(ctx, req.GetInode(), req.GetOffset(), req.GetData())
 			if err != nil {
 				if rpcErr := checkRPCErr(err); rpcErr != nil {
 					return nil, rpcErr
 				}
 				return &pb.WriteFileResponse{Error: volErrToSyscall(err)}, nil
 			}
-			streamPos := res.streamPosition
+			streamPos := result.streamPosition
 			if streamPos == 0 {
 				streamPos = volume.Position()
 			}
 			return &pb.WriteFileResponse{
-				BytesWritten:      res.bytesWritten,
-				NewSize:           res.newSize,
-				ModTime:           timestamppb.New(res.modTime),
+				BytesWritten:      result.bytesWritten,
+				NewSize:           result.newSize,
+				ModTime:           timestamppb.New(result.modTime),
 				StreamPosition:    streamPos,
-				WriteVerifier:     res.writeVerifier,
-				WriteToken:        res.writeToken,
-				DurableWriteToken: res.durableWriteToken,
+				WriteVerifier:     result.writeVerifier,
+				WriteToken:        result.writeToken,
+				DurableWriteToken: result.durableWriteToken,
 			}, nil
 		})
 }

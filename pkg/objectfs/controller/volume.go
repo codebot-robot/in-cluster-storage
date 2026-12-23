@@ -251,11 +251,13 @@ type Volume struct {
 	cancelUpload    context.CancelFunc
 
 	// Lock order: mu must be acquired before stagingMu. Nothing may acquire mu (for reading or writing) while holding stagingMu.
-	stagingMu           sync.Mutex
-	unuploadedPackBytes int64
-	openPackSealTimer   *time.Timer
-	uploadedPackIDs     map[uint64]struct{}
-	inFlightLocalWrites int
+	stagingMu             sync.Mutex
+	unuploadedPackBytes   int64
+	openPackSealTimer     *time.Timer
+	uploadedPackIDs       map[uint64]struct{}
+	inFlightLocalWrites   int
+	unstableCommitRunning bool
+	unstableCommitPending bool
 	// uploadTriggerHook is an optional callback invoked when a local pack upload is triggered under disk ceiling backpressure (testing only).
 	uploadTriggerHook func()
 	// localUploadInitialBackoff overrides localUploadInitialBackoff for BLOB_DURABILITY_LOCAL
@@ -958,7 +960,7 @@ func (v *Volume) putBlobs(ctx context.Context, blobs map[[32]byte]blob.ByteStrea
 	packTime := v.now()
 	blobDurability := v.effective.blobDurability
 	if blobDurability == pb.BlobDurability_BLOB_DURABILITY_NONE {
-		if err := v.putBlobsLocalLocked(ctx, packTime, blobs, blobDurability); err != nil {
+		if err := v.putBlobsLocalLocked(ctx, packTime, blobs); err != nil {
 			return 0, err
 		}
 		return packTime.UnixNano(), nil
@@ -1084,7 +1086,7 @@ func openAndHashPackFile(packPath string) (*os.File, string, error) {
 	return file, hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
-func (v *Volume) putBlobsLocalLocked(ctx context.Context, packTime time.Time, blobs map[[32]byte]blob.ByteStream, blobDurability pb.BlobDurability) error {
+func (v *Volume) putBlobsLocalLocked(ctx context.Context, packTime time.Time, blobs map[[32]byte]blob.ByteStream) error {
 	if packTime.UnixNano() < 0 {
 		return fmt.Errorf("pack time %v must not precede the Unix epoch", packTime)
 	}
@@ -1097,8 +1099,7 @@ func (v *Volume) putBlobsLocalLocked(ctx context.Context, packTime time.Time, bl
 	packID := v.nextPackID
 	v.stagingMu.Unlock()
 
-	isLocalDurability := blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL
-	pack, packKey, sealedPath, err := v.buildSealedLocalPackFile(ctx, packID, packTime, blobs, isLocalDurability)
+	pack, packKey, sealedPath, err := v.buildSealedLocalPackFile(ctx, packID, packTime, blobs, false)
 	if err != nil {
 		return err
 	}
@@ -1112,24 +1113,13 @@ func (v *Volume) putBlobsLocalLocked(ctx context.Context, packTime time.Time, bl
 		}
 		return ErrVolumeStopping
 	}
-	state := packLocalOnly
-	if isLocalDurability {
-		state = packNotStarted
+	v.packs[packID] = &packInfo{
+		pack:     pack,
+		state:    packLocalOnly,
+		key:      packKey,
+		sealedAt: packTime,
 	}
-	info := &packInfo{
-		pack:            pack,
-		state:           state,
-		key:             packKey,
-		sealedAt:        packTime,
-		directorySynced: isLocalDurability,
-		localDurable:    isLocalDurability,
-	}
-	v.packs[packID] = info
 	v.blobStore.RegisterLocalPack(packKey, pack.Entries(), pack)
-	if isLocalDurability {
-		v.reconcilePackUnuploadedBytesLocked(info)
-		v.startPackUploadLocked(packID, blobDurability)
-	}
 	v.stagingMu.Unlock()
 	return nil
 }
@@ -2167,9 +2157,9 @@ func (v *Volume) closeStagingLocked() {
 
 // Close closes the volume, local storage, and any underlying WAL streams.
 //
-// Close cancels background local pack uploads, removes non-durable local pack
+// Close cancels background local pack uploads, removes un-uploaded local pack
 // files (and deletes the staging directory for BLOB_DURABILITY_NONE volumes),
-// and preserves durable local pack files on disk for recovery on next open.
+// and preserves already-uploaded canonical pack files on disk as warm read cache.
 // A caller who wants pending LOCAL uploads and WAL records drained before close
 // must call Stop(ctx) first and check its error. Close does not call Stop itself
 // so it can still complete when the object store or stream server is unreachable,
@@ -5155,8 +5145,8 @@ func (v *Volume) reconcilePackUnuploadedBytesLocked(info *packInfo) {
 }
 
 func (v *Volume) WriteFile(ctx context.Context, inodeID uint64, offset int64, data []byte) (int64, int64, time.Time, error) {
-	res, err := v.writeFile(ctx, inodeID, offset, data)
-	return res.bytesWritten, res.newSize, res.modTime, err
+	result, err := v.writeFile(ctx, inodeID, offset, data)
+	return result.bytesWritten, result.newSize, result.modTime, err
 }
 
 func (v *Volume) writeFile(ctx context.Context, inodeID uint64, offset int64, data []byte) (writeFileResult, error) {

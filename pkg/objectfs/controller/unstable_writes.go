@@ -29,6 +29,7 @@ import (
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
+	"github.com/gke-labs/in-cluster-storage/pkg/sds"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -80,14 +81,12 @@ type unstableWriteState struct {
 }
 
 func newWriteVerifier() uint64 {
-	var buf [8]byte
+	var buffer [8]byte
 	for {
-		if _, err := rand.Read(buf[:]); err == nil {
-			if verifier := binary.LittleEndian.Uint64(buf[:]); verifier != 0 {
-				return verifier
-			}
+		if _, err := rand.Read(buffer[:]); err != nil {
+			panic(fmt.Sprintf("objectfs: failed reading random write verifier: %v", err))
 		}
-		if verifier := uint64(time.Now().UnixNano()); verifier != 0 {
+		if verifier := binary.LittleEndian.Uint64(buffer[:]); verifier != 0 {
 			return verifier
 		}
 	}
@@ -101,6 +100,50 @@ func (v *Volume) WriteVerifier() uint64 {
 // DurableWriteToken returns the highest write_token durable in object storage and WAL.
 func (v *Volume) DurableWriteToken() uint64 {
 	return v.durableWriteToken.Load()
+}
+
+func (overlay *unstableInodeOverlay) fold(entry *pendingUnstableWrite) {
+	if entry.size > overlay.size {
+		overlay.size = entry.size
+	}
+	if entry.chunkSize > 0 {
+		overlay.chunkSize = entry.chunkSize
+	}
+	if entry.applyMtime {
+		overlay.mtime = entry.mtime
+		overlay.hasMtime = true
+	}
+	if entry.ctime.After(overlay.ctime) {
+		overlay.ctime = entry.ctime
+	}
+	overlay.pendingCount++
+	if overlay.chunks == nil {
+		overlay.chunks = make(map[uint32]CachedChunk, len(entry.chunks))
+	}
+	for _, writtenChunk := range entry.chunks {
+		overlay.chunks[uint32(writtenChunk.index)] = CachedChunk{
+			Sha256:           writtenChunk.sha256,
+			PackTimeUnixNano: writtenChunk.packTimeUnixNano,
+		}
+	}
+}
+
+func (overlay *unstableInodeOverlay) applyToInode(row *pb.Inode) *pb.Inode {
+	updated := proto.CloneOf(row)
+	if overlay.size > updated.GetSize() {
+		updated.Size = overlay.size
+	}
+	if overlay.chunkSize > 0 {
+		updated.ChunkSize = overlay.chunkSize
+	}
+	if overlay.hasMtime {
+		updated.Mtime = timestamppb.New(overlay.mtime)
+	}
+	if updated.GetCtime() == nil || overlay.ctime.After(updated.GetCtime().AsTime()) {
+		updated.Ctime = timestamppb.New(overlay.ctime)
+	}
+	updated.ContentSha256 = nil
+	return updated
 }
 
 func (u *unstableWriteState) hasPendingLocked() bool {
@@ -121,44 +164,30 @@ func (u *unstableWriteState) overlayInodeRowLocked(row *pb.Inode) *pb.Inode {
 	if row == nil || u.inodes == nil {
 		return row
 	}
-	ov := u.inodes[row.GetIno()]
-	if ov == nil {
+	overlay := u.inodes[row.GetIno()]
+	if overlay == nil {
 		return row
 	}
-	cloned := proto.CloneOf(row)
-	if ov.size > cloned.GetSize() {
-		cloned.Size = ov.size
-	}
-	if ov.chunkSize > 0 {
-		cloned.ChunkSize = ov.chunkSize
-	}
-	if ov.hasMtime {
-		cloned.Mtime = timestamppb.New(ov.mtime)
-	}
-	if cloned.GetCtime() == nil || ov.ctime.After(cloned.GetCtime().AsTime()) {
-		cloned.Ctime = timestamppb.New(ov.ctime)
-	}
-	cloned.ContentSha256 = nil
-	return cloned
+	return overlay.applyToInode(row)
 }
 
 func (u *unstableWriteState) overlayFileChunkLocked(inodeID uint64, chunkIndex uint32) (*pb.FileChunk, bool) {
 	if u.inodes == nil {
 		return nil, false
 	}
-	ov := u.inodes[inodeID]
-	if ov == nil {
+	overlay := u.inodes[inodeID]
+	if overlay == nil {
 		return nil, false
 	}
-	cc, ok := ov.chunks[chunkIndex]
+	cachedChunk, ok := overlay.chunks[chunkIndex]
 	if !ok {
 		return nil, false
 	}
 	return &pb.FileChunk{
 		Ino:              proto.Uint64(inodeID),
 		Index:            proto.Uint32(chunkIndex),
-		Sha256:           sha256Bytes(cc.Sha256),
-		PackTimeUnixNano: cc.PackTimeUnixNano,
+		Sha256:           sha256Bytes(cachedChunk.Sha256),
+		PackTimeUnixNano: cachedChunk.PackTimeUnixNano,
 	}, true
 }
 
@@ -166,44 +195,37 @@ func (u *unstableWriteState) applyChunksToNodeLocked(node *CachedInode) {
 	if node == nil || node.Row == nil || u.inodes == nil {
 		return
 	}
-	ov := u.inodes[node.Row.GetIno()]
-	if ov == nil {
+	overlay := u.inodes[node.Row.GetIno()]
+	if overlay == nil {
 		return
 	}
 	node.InlineData = nil
 	if node.Chunks == nil {
-		node.Chunks = make(map[uint32]CachedChunk, len(ov.chunks))
+		node.Chunks = make(map[uint32]CachedChunk, len(overlay.chunks))
 	}
-	for idx, cc := range ov.chunks {
-		node.Chunks[idx] = cc
+	for index, cachedChunk := range overlay.chunks {
+		node.Chunks[index] = cachedChunk
 	}
 }
 
-func (u *unstableWriteState) applyStatsLocked(st *pb.VolumeStats) {
-	if st == nil || len(u.inodes) == 0 {
+func (u *unstableWriteState) applyStatsLocked(stats *pb.VolumeStats) {
+	if stats == nil || len(u.inodes) == 0 {
 		return
 	}
-	for _, ov := range u.inodes {
-		if delta := ov.size - ov.committedSize; delta > 0 {
-			st.LogicalBytes += delta
+	for _, overlay := range u.inodes {
+		if delta := overlay.size - overlay.committedSize; delta > 0 {
+			stats.LogicalBytes += delta
 		}
 	}
 }
 
 func (u *unstableWriteState) collectLiveBlobsLocked(liveBlobs map[[32]byte]struct{}) {
-	for _, ov := range u.inodes {
-		for _, cc := range ov.chunks {
-			if cc.hasSha256() {
-				liveBlobs[cc.Sha256] = struct{}{}
-			}
-		}
-	}
 	for _, entry := range u.pending {
 		if entry.dropped {
 			continue
 		}
-		for _, ch := range entry.chunks {
-			liveBlobs[ch.sha256] = struct{}{}
+		for _, chunk := range entry.chunks {
+			liveBlobs[chunk.sha256] = struct{}{}
 		}
 	}
 }
@@ -212,11 +234,11 @@ func (u *unstableWriteState) overrideInodeMtimeLocked(inodeID uint64) {
 	if u.inodes == nil {
 		return
 	}
-	ov := u.inodes[inodeID]
-	if ov == nil {
+	overlay := u.inodes[inodeID]
+	if overlay == nil {
 		return
 	}
-	ov.hasMtime = false
+	overlay.hasMtime = false
 	for _, entry := range u.pending {
 		if entry.inodeID == inodeID && !entry.dropped {
 			entry.applyMtime = false
@@ -228,17 +250,17 @@ func (u *unstableWriteState) blockingInfoForInodeLocked(inodeID uint64) (uint64,
 	if u.inodes == nil || u.inodes[inodeID] == nil {
 		return 0, nil
 	}
-	lastIdx := -1
-	for i := len(u.pending) - 1; i >= 0; i-- {
-		if u.pending[i].inodeID == inodeID && !u.pending[i].dropped {
-			lastIdx = i
+	lastIndex := -1
+	for index := len(u.pending) - 1; index >= 0; index-- {
+		if u.pending[index].inodeID == inodeID && !u.pending[index].dropped {
+			lastIndex = index
 			break
 		}
 	}
-	if lastIdx < 0 {
+	if lastIndex < 0 {
 		return 0, nil
 	}
-	return u.pending[lastIdx].token, collectPendingPackIDs(u.pending[:lastIdx+1])
+	return u.pending[lastIndex].token, collectPendingPackIDs(u.pending[:lastIndex+1])
 }
 
 func collectPendingPackIDs(entries []*pendingUnstableWrite) []uint64 {
@@ -248,61 +270,39 @@ func collectPendingPackIDs(entries []*pendingUnstableWrite) []uint64 {
 		if entry.dropped {
 			continue
 		}
-		for _, pid := range entry.packIDs {
+		for _, packID := range entry.packIDs {
 			if seen == nil {
 				seen = make(map[uint64]struct{}, len(entries))
 			}
-			if _, ok := seen[pid]; ok {
+			if _, ok := seen[packID]; ok {
 				continue
 			}
-			seen[pid] = struct{}{}
-			packIDs = append(packIDs, pid)
+			seen[packID] = struct{}{}
+			packIDs = append(packIDs, packID)
 		}
 	}
 	return packIDs
 }
 
 func (u *unstableWriteState) rebuildInodeOverlayLocked(inodeID uint64, committedSize int64) {
-	var ov *unstableInodeOverlay
+	var overlay *unstableInodeOverlay
 	for _, entry := range u.pending {
 		if entry.dropped || entry.inodeID != inodeID {
 			continue
 		}
-		if ov == nil {
-			ov = &unstableInodeOverlay{
-				committedSize: committedSize,
-				chunks:        make(map[uint32]CachedChunk, len(entry.chunks)),
-			}
+		if overlay == nil {
+			overlay = &unstableInodeOverlay{committedSize: committedSize}
 		}
-		if entry.size > ov.size {
-			ov.size = entry.size
-		}
-		if entry.chunkSize > 0 {
-			ov.chunkSize = entry.chunkSize
-		}
-		if entry.applyMtime {
-			ov.mtime = entry.mtime
-			ov.hasMtime = true
-		}
-		if entry.ctime.After(ov.ctime) {
-			ov.ctime = entry.ctime
-		}
-		ov.pendingCount++
-		for _, ch := range entry.chunks {
-			ov.chunks[uint32(ch.index)] = CachedChunk{
-				Sha256:           ch.sha256,
-				PackTimeUnixNano: ch.packTimeUnixNano,
-			}
-		}
+		overlay.fold(entry)
 	}
-	if ov == nil {
+	if overlay == nil {
 		delete(u.inodes, inodeID)
 		return
 	}
 	if u.inodes == nil {
 		u.inodes = make(map[uint64]*unstableInodeOverlay)
 	}
-	u.inodes[inodeID] = ov
+	u.inodes[inodeID] = overlay
 }
 
 // dropUnstableForInodeLocked drops all pending unstable writes for a deleted inode.
@@ -327,113 +327,61 @@ func (v *Volume) dropUnstableForInodeLocked(inodeID uint64) {
 	}
 }
 
-// triggerBackgroundUnstableCommitLocked schedules a background commit pass under
-// v.uploadWaitGroup when ready unstable writes exist. Requires v.stagingMu held.
+// triggerBackgroundUnstableCommitLocked coalesces background unstable commit
+// runs into a single worker under v.uploadWaitGroup. Requires v.stagingMu held.
 func (v *Volume) triggerBackgroundUnstableCommitLocked() {
 	if v.stagingClosed || v.uploadContext == nil {
 		return
 	}
-	uploadCtx := v.uploadContext
+	if v.unstableCommitRunning {
+		v.unstableCommitPending = true
+		return
+	}
+	v.unstableCommitRunning = true
+	uploadContext := v.uploadContext
 	v.uploadWaitGroup.Add(1)
 	go func() {
 		defer v.uploadWaitGroup.Done()
-		v.commitReadyUnstableWritesWithRetry(uploadCtx)
+		for {
+			v.commitReadyUnstableWritesWithRetry(uploadContext)
+			v.stagingMu.Lock()
+			if !v.unstableCommitPending || v.stagingClosed {
+				v.unstableCommitRunning = false
+				v.unstableCommitPending = false
+				v.stagingMu.Unlock()
+				return
+			}
+			v.unstableCommitPending = false
+			v.stagingMu.Unlock()
+		}
 	}()
 }
 
+func (v *Volume) releaseInFlightLocalWrite() {
+	v.stagingMu.Lock()
+	if v.inFlightLocalWrites > 0 {
+		v.inFlightLocalWrites--
+	}
+	v.stagingMu.Unlock()
+}
+
 // recordUnstableChunkedWrite records a BLOB_DURABILITY_LOCAL chunked WriteFile
-// in the uncommitted overlay without appending to v.stream yet.
-func (v *Volume) recordUnstableChunkedWrite(ctx context.Context, inodeID uint64, plan *directChunkWritePlan, writtenChunks []directWrittenChunk, dataLen int64, releaseInFlight func()) (writeFileResult, error) {
+// in the uncommitted overlay without appending to v.stream yet. It returns
+// inFlightReleased == true once inFlightTracked has been decremented under
+// v.stagingMu so the caller only falls back to releaseInFlightLocalWrite on error.
+func (v *Volume) recordUnstableChunkedWrite(ctx context.Context, inodeID uint64, plan *directChunkWritePlan, writtenChunks []directWrittenChunk, dataLength int64, inFlightTracked bool) (writeFileResult, bool, error) {
 	v.mu.Lock()
-	if err := v.rejectMutation(); err != nil {
-		v.mu.Unlock()
-		return writeFileResult{}, err
-	}
-	if v.inodeContentGenerationLocked(inodeID) != plan.contentGen {
-		v.mu.Unlock()
-		return writeFileResult{}, errDirectWriteConflict
-	}
-	committedMsg, exists, err := v.getSQLiteRowLocked(ctx, nil, InodeTypeName, pb.InodeKey(inodeID))
+	entry, attr, err := v.appendUnstableEntryLocked(ctx, inodeID, plan, writtenChunks)
 	if err != nil {
 		v.mu.Unlock()
-		return writeFileResult{}, err
+		return writeFileResult{}, false, err
 	}
-	if !exists {
-		v.mu.Unlock()
-		return writeFileResult{}, syscall.ENOENT
-	}
-	committedRow := committedMsg.(*pb.Inode)
-	if committedRow.GetIsDir() {
-		v.mu.Unlock()
-		return writeFileResult{}, fmt.Errorf("cannot write to directory: %w", syscall.EISDIR)
-	}
-
-	now := time.Now()
-	ctime := now
-	if existingCtime := committedRow.GetCtime(); existingCtime != nil && existingCtime.AsTime().After(ctime) {
-		ctime = existingCtime.AsTime()
-	}
-	if existingOv := v.unstable.inodes[inodeID]; existingOv != nil && existingOv.ctime.After(ctime) {
-		ctime = existingOv.ctime
-	}
-	var packIDs []uint64
-	for _, wc := range writtenChunks {
-		if wc.packID != 0 && !slices.Contains(packIDs, wc.packID) {
-			packIDs = append(packIDs, wc.packID)
-		}
-	}
-
-	v.unstable.nextToken++
-	token := v.unstable.nextToken
-	entry := &pendingUnstableWrite{
-		token:      token,
-		inodeID:    inodeID,
-		packIDs:    packIDs,
-		chunks:     writtenChunks,
-		size:       plan.calculatedSize,
-		chunkSize:  uint32(plan.chunkSize),
-		mtime:      now,
-		ctime:      ctime,
-		applyMtime: true,
-	}
-	v.unstable.pending = append(v.unstable.pending, entry)
-	v.unstable.pendingCount.Store(int64(len(v.unstable.pending)))
-
-	if v.unstable.inodes == nil {
-		v.unstable.inodes = make(map[uint64]*unstableInodeOverlay)
-	}
-	ov := v.unstable.inodes[inodeID]
-	if ov == nil {
-		ov = &unstableInodeOverlay{
-			committedSize: committedRow.GetSize(),
-			chunks:        make(map[uint32]CachedChunk, len(writtenChunks)),
-		}
-		v.unstable.inodes[inodeID] = ov
-	}
-	if plan.calculatedSize > ov.size {
-		ov.size = plan.calculatedSize
-	}
-	ov.chunkSize = uint32(plan.chunkSize)
-	ov.mtime = now
-	ov.ctime = ctime
-	ov.hasMtime = true
-	ov.pendingCount++
-	for _, wc := range writtenChunks {
-		ov.chunks[uint32(wc.index)] = CachedChunk{
-			Sha256:           wc.sha256,
-			PackTimeUnixNano: wc.packTimeUnixNano,
-		}
-	}
-	v.bumpInodeContentGenerationLocked(inodeID)
-
-	attr := v.toEntryAttr(committedRow, "", "")
 	durableToken := v.durableWriteToken.Load()
-
 	v.stagingMu.Lock()
-	if releaseInFlight != nil {
-		releaseInFlight()
+	if inFlightTracked && v.inFlightLocalWrites > 0 {
+		v.inFlightLocalWrites--
 	}
-	if v.arePackIDsUploadedLocked(packIDs) {
+	if v.arePackIDsUploadedLocked(entry.packIDs) {
 		v.triggerBackgroundUnstableCommitLocked()
 	}
 	v.stagingMu.Unlock()
@@ -447,20 +395,86 @@ func (v *Volume) recordUnstableChunkedWrite(ctx context.Context, inodeID uint64,
 		})
 	}
 	return writeFileResult{
-		bytesWritten:      dataLen,
+		bytesWritten:      dataLength,
 		newSize:           plan.calculatedSize,
-		modTime:           now,
+		modTime:           entry.mtime,
 		writeVerifier:     v.writeVerifier,
-		writeToken:        token,
+		writeToken:        entry.token,
 		durableWriteToken: durableToken,
-	}, nil
+	}, true, nil
+}
+
+func uniqueWrittenPackIDs(writtenChunks []directWrittenChunk) []uint64 {
+	var packIDs []uint64
+	for _, writtenChunk := range writtenChunks {
+		if writtenChunk.packID != 0 && !slices.Contains(packIDs, writtenChunk.packID) {
+			packIDs = append(packIDs, writtenChunk.packID)
+		}
+	}
+	return packIDs
+}
+
+func (v *Volume) appendUnstableEntryLocked(ctx context.Context, inodeID uint64, plan *directChunkWritePlan, writtenChunks []directWrittenChunk) (*pendingUnstableWrite, *pb.EntryAttr, error) {
+	if err := v.rejectMutation(); err != nil {
+		return nil, nil, err
+	}
+	if v.inodeContentGenerationLocked(inodeID) != plan.contentGen {
+		return nil, nil, errDirectWriteConflict
+	}
+	committedMessage, exists, err := v.getSQLiteRowLocked(ctx, nil, InodeTypeName, pb.InodeKey(inodeID))
+	if err != nil {
+		return nil, nil, err
+	}
+	if !exists {
+		return nil, nil, syscall.ENOENT
+	}
+	committedRow := committedMessage.(*pb.Inode)
+	if committedRow.GetIsDir() {
+		return nil, nil, fmt.Errorf("cannot write to directory: %w", syscall.EISDIR)
+	}
+
+	now := time.Now()
+	ctime := now
+	if existingCtime := committedRow.GetCtime(); existingCtime != nil && existingCtime.AsTime().After(ctime) {
+		ctime = existingCtime.AsTime()
+	}
+	if existingOverlay := v.unstable.inodes[inodeID]; existingOverlay != nil && existingOverlay.ctime.After(ctime) {
+		ctime = existingOverlay.ctime
+	}
+
+	v.unstable.nextToken++
+	entry := &pendingUnstableWrite{
+		token:      v.unstable.nextToken,
+		inodeID:    inodeID,
+		packIDs:    uniqueWrittenPackIDs(writtenChunks),
+		chunks:     writtenChunks,
+		size:       plan.calculatedSize,
+		chunkSize:  uint32(plan.chunkSize),
+		mtime:      now,
+		ctime:      ctime,
+		applyMtime: true,
+	}
+	v.unstable.pending = append(v.unstable.pending, entry)
+	v.unstable.pendingCount.Store(int64(len(v.unstable.pending)))
+
+	if v.unstable.inodes == nil {
+		v.unstable.inodes = make(map[uint64]*unstableInodeOverlay)
+	}
+	overlay := v.unstable.inodes[inodeID]
+	if overlay == nil {
+		overlay = &unstableInodeOverlay{committedSize: committedRow.GetSize()}
+		v.unstable.inodes[inodeID] = overlay
+	}
+	overlay.fold(entry)
+	v.bumpInodeContentGenerationLocked(inodeID)
+	return entry, v.toEntryAttr(committedRow, "", ""), nil
 }
 
 // arePackIDsUploadedLocked reports whether all packIDs have finished uploading.
 // Requires v.stagingMu held.
 func (v *Volume) arePackIDsUploadedLocked(packIDs []uint64) bool {
-	for _, pid := range packIDs {
-		if _, ok := v.uploadedPackIDs[pid]; !ok {
+	for _, packID := range packIDs {
+		if _, ok := v.uploadedPackIDs[packID]; !ok {
 			return false
 		}
 	}
@@ -515,8 +529,6 @@ func (v *Volume) commitReadyUnstableWrites(ctx context.Context) error {
 	defer v.unstableCommitMu.Unlock()
 
 	for {
-		// Finish confirming any previously committed batch whose WAL durability
-		// wait was interrupted by an earlier caller's context cancellation.
 		if v.unstableCommittedToken > v.durableWriteToken.Load() {
 			if err := v.waitForSequence(ctx, v.unstableCommittedSeq); err != nil {
 				return err
@@ -544,15 +556,39 @@ func (v *Volume) commitReadyUnstableWrites(ctx context.Context) error {
 	}
 }
 
-type coalescedInodeWrite struct {
-	inodeID    uint64
-	chunks     map[uint32]directWrittenChunk
-	size       int64
-	chunkSize  uint32
-	mtime      time.Time
-	ctime      time.Time
-	applyMtime bool
-	count      int
+func (v *Volume) readyUnstableCountLocked() (int, error) {
+	v.stagingMu.Lock()
+	defer v.stagingMu.Unlock()
+	if v.stagingClosed {
+		return 0, ErrVolumeStopping
+	}
+	readyCount := 0
+	for _, entry := range v.unstable.pending {
+		if !entry.dropped && !v.arePackIDsUploadedLocked(entry.packIDs) {
+			break
+		}
+		readyCount++
+	}
+	return readyCount, nil
+}
+
+func coalesceUnstableBatch(batch []*pendingUnstableWrite) ([]uint64, map[uint64]*unstableInodeOverlay) {
+	byInode := make(map[uint64]*unstableInodeOverlay)
+	var inodeIDs []uint64
+	for _, entry := range batch {
+		if entry.dropped {
+			continue
+		}
+		coalesced := byInode[entry.inodeID]
+		if coalesced == nil {
+			coalesced = &unstableInodeOverlay{}
+			byInode[entry.inodeID] = coalesced
+			inodeIDs = append(inodeIDs, entry.inodeID)
+		}
+		coalesced.fold(entry)
+	}
+	slices.Sort(inodeIDs)
+	return inodeIDs, byInode
 }
 
 func (v *Volume) commitReadyUnstableBatch(ctx context.Context) (uint64, uint64, bool, error) {
@@ -565,146 +601,36 @@ func (v *Volume) commitReadyUnstableBatch(ctx context.Context) (uint64, uint64, 
 	if len(v.unstable.pending) == 0 {
 		return 0, 0, false, nil
 	}
-
-	v.stagingMu.Lock()
-	if v.stagingClosed {
-		v.stagingMu.Unlock()
-		return 0, 0, false, ErrVolumeStopping
-	}
-	readyCount := 0
-	for _, entry := range v.unstable.pending {
-		if !entry.dropped && !v.arePackIDsUploadedLocked(entry.packIDs) {
-			break
-		}
-		readyCount++
-	}
-	v.stagingMu.Unlock()
-	if readyCount == 0 {
-		return 0, 0, false, nil
+	readyCount, err := v.readyUnstableCountLocked()
+	if err != nil || readyCount == 0 {
+		return 0, 0, false, err
 	}
 
 	batch := v.unstable.pending[:readyCount]
 	maxToken := batch[readyCount-1].token
-
-	byInode := make(map[uint64]*coalescedInodeWrite)
-	var inodeIDs []uint64
-	for _, entry := range batch {
-		if entry.dropped {
-			continue
-		}
-		cw := byInode[entry.inodeID]
-		if cw == nil {
-			cw = &coalescedInodeWrite{
-				inodeID: entry.inodeID,
-				chunks:  make(map[uint32]directWrittenChunk, len(entry.chunks)),
-			}
-			byInode[entry.inodeID] = cw
-			inodeIDs = append(inodeIDs, entry.inodeID)
-		}
-		if entry.size > cw.size {
-			cw.size = entry.size
-		}
-		if entry.chunkSize > 0 {
-			cw.chunkSize = entry.chunkSize
-		}
-		if entry.applyMtime {
-			cw.mtime = entry.mtime
-			cw.applyMtime = true
-		}
-		if entry.ctime.After(cw.ctime) {
-			cw.ctime = entry.ctime
-		}
-		cw.count++
-		for _, ch := range entry.chunks {
-			cw.chunks[uint32(ch.index)] = ch
-		}
-	}
-
+	inodeIDs, byInode := coalesceUnstableBatch(batch)
 	if len(inodeIDs) == 0 {
 		v.popCommittedUnstableLocked(readyCount, nil)
 		return 0, maxToken, true, nil
 	}
-
-	slices.Sort(inodeIDs)
 	if err := v.checkBackpressureLocked(ctx); err != nil {
 		return 0, 0, false, err
 	}
 
 	tx := v.beginTxLocked("WriteFileBatch")
-
-	// Reads phase: read all target inodes and written chunk keys before any writes.
-	committedRows := make(map[uint64]*pb.Inode, len(inodeIDs))
-	chunkIndicesByInode := make(map[uint64][]uint32, len(inodeIDs))
-	for _, ino := range inodeIDs {
-		row, err := v.getInodeRowLocked(ctx, tx, ino)
-		if errors.Is(err, syscall.ENOENT) {
-			continue
-		}
-		if err != nil {
-			return 0, 0, false, err
-		}
-		if row.GetIsDir() {
-			continue
-		}
-		committedRows[ino] = row
-		cw := byInode[ino]
-		indices := make([]uint32, 0, len(cw.chunks))
-		for idx := range cw.chunks {
-			indices = append(indices, idx)
-		}
-		slices.Sort(indices)
-		chunkIndicesByInode[ino] = indices
-		for _, idx := range indices {
-			if _, _, err := v.getFileChunkLocked(ctx, tx, ino, idx); err != nil {
-				return 0, 0, false, err
-			}
-		}
+	committedRows, chunkIndicesByInode, err := v.readUnstableBatchTargetsLocked(ctx, tx, inodeIDs, byInode)
+	if err != nil {
+		return 0, 0, false, err
 	}
-
 	if len(committedRows) == 0 {
 		v.popCommittedUnstableLocked(readyCount, nil)
 		return 0, maxToken, true, nil
 	}
 
-	// Writes phase: apply coalesced FileChunk inserts and Inode updates.
-	committedSizes := make(map[uint64]int64, len(committedRows))
-	for _, ino := range inodeIDs {
-		row := committedRows[ino]
-		if row == nil {
-			continue
-		}
-		cw := byInode[ino]
-		for _, idx := range chunkIndicesByInode[ino] {
-			wc := cw.chunks[idx]
-			if _, err := tx.Insert(ctx, &pb.FileChunk{
-				Ino:              proto.Uint64(ino),
-				Index:            proto.Uint32(idx),
-				Sha256:           sha256Bytes(wc.sha256),
-				PackTimeUnixNano: wc.packTimeUnixNano,
-			}); err != nil {
-				return 0, 0, false, fmt.Errorf("failed to log FileChunk: %w", err)
-			}
-		}
-		updated := proto.CloneOf(row)
-		if cw.chunkSize > 0 {
-			updated.ChunkSize = cw.chunkSize
-		}
-		if cw.size > updated.GetSize() {
-			updated.Size = cw.size
-		}
-		if cw.applyMtime {
-			updated.Mtime = timestamppb.New(cw.mtime)
-		}
-		if updated.GetCtime() == nil || cw.ctime.After(updated.GetCtime().AsTime()) {
-			updated.Ctime = timestamppb.New(cw.ctime)
-		}
-		updated.ContentSha256 = nil
-		if _, err := tx.Update(ctx, updated); err != nil {
-			return 0, 0, false, fmt.Errorf("failed to log Inode update: %w", err)
-		}
-		committedSizes[ino] = updated.GetSize()
+	committedSizes, err := v.writeUnstableBatchTxLocked(ctx, tx, inodeIDs, byInode, committedRows, chunkIndicesByInode)
+	if err != nil {
+		return 0, 0, false, err
 	}
-
 	commitSeq, err := v.commitTxLocked(ctx, tx)
 	if err != nil {
 		return 0, 0, false, fmt.Errorf("failed to commit unstable write batch: %w", err)
@@ -713,10 +639,68 @@ func (v *Volume) commitReadyUnstableBatch(ctx context.Context) (uint64, uint64, 
 	return commitSeq, maxToken, true, nil
 }
 
+func (v *Volume) readUnstableBatchTargetsLocked(ctx context.Context, tx *sds.Tx, inodeIDs []uint64, byInode map[uint64]*unstableInodeOverlay) (map[uint64]*pb.Inode, map[uint64][]uint32, error) {
+	committedRows := make(map[uint64]*pb.Inode, len(inodeIDs))
+	chunkIndicesByInode := make(map[uint64][]uint32, len(inodeIDs))
+	for _, inodeID := range inodeIDs {
+		row, err := v.getInodeRowLocked(ctx, tx, inodeID)
+		if errors.Is(err, syscall.ENOENT) {
+			continue
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if row.GetIsDir() {
+			continue
+		}
+		committedRows[inodeID] = row
+		coalesced := byInode[inodeID]
+		indices := make([]uint32, 0, len(coalesced.chunks))
+		for index := range coalesced.chunks {
+			indices = append(indices, index)
+		}
+		slices.Sort(indices)
+		chunkIndicesByInode[inodeID] = indices
+		for _, index := range indices {
+			if _, _, err := v.getFileChunkLocked(ctx, tx, inodeID, index); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	return committedRows, chunkIndicesByInode, nil
+}
+
+func (v *Volume) writeUnstableBatchTxLocked(ctx context.Context, tx *sds.Tx, inodeIDs []uint64, byInode map[uint64]*unstableInodeOverlay, committedRows map[uint64]*pb.Inode, chunkIndicesByInode map[uint64][]uint32) (map[uint64]int64, error) {
+	committedSizes := make(map[uint64]int64, len(committedRows))
+	for _, inodeID := range inodeIDs {
+		row := committedRows[inodeID]
+		if row == nil {
+			continue
+		}
+		coalesced := byInode[inodeID]
+		for _, index := range chunkIndicesByInode[inodeID] {
+			cachedChunk := coalesced.chunks[index]
+			if _, err := tx.Insert(ctx, &pb.FileChunk{
+				Ino:              proto.Uint64(inodeID),
+				Index:            proto.Uint32(index),
+				Sha256:           sha256Bytes(cachedChunk.Sha256),
+				PackTimeUnixNano: cachedChunk.PackTimeUnixNano,
+			}); err != nil {
+				return nil, fmt.Errorf("failed to log FileChunk: %w", err)
+			}
+		}
+		updated := coalesced.applyToInode(row)
+		if _, err := tx.Update(ctx, updated); err != nil {
+			return nil, fmt.Errorf("failed to log Inode update: %w", err)
+		}
+		committedSizes[inodeID] = updated.GetSize()
+	}
+	return committedSizes, nil
+}
+
 func (v *Volume) popCommittedUnstableLocked(count int, committedSizes map[uint64]int64) {
-	popped := v.unstable.pending[:count]
 	affected := make(map[uint64]int)
-	for _, entry := range popped {
+	for _, entry := range v.unstable.pending[:count] {
 		if !entry.dropped {
 			affected[entry.inodeID]++
 		}
@@ -726,21 +710,21 @@ func (v *Volume) popCommittedUnstableLocked(count int, committedSizes map[uint64
 	v.unstable.pending = v.unstable.pending[:remaining]
 	v.unstable.pendingCount.Store(int64(len(v.unstable.pending)))
 
-	for ino, poppedCount := range affected {
-		ov := v.unstable.inodes[ino]
-		if ov == nil {
+	for inodeID, poppedCount := range affected {
+		overlay := v.unstable.inodes[inodeID]
+		if overlay == nil {
 			continue
 		}
-		ov.pendingCount -= poppedCount
-		if ov.pendingCount <= 0 {
-			delete(v.unstable.inodes, ino)
+		overlay.pendingCount -= poppedCount
+		if overlay.pendingCount <= 0 {
+			delete(v.unstable.inodes, inodeID)
 			continue
 		}
-		committedSize := ov.committedSize
-		if sz, ok := committedSizes[ino]; ok {
-			committedSize = sz
+		committedSize := overlay.committedSize
+		if size, ok := committedSizes[inodeID]; ok {
+			committedSize = size
 		}
-		v.unstable.rebuildInodeOverlayLocked(ino, committedSize)
+		v.unstable.rebuildInodeOverlayLocked(inodeID, committedSize)
 	}
 
 	if len(v.unstable.pending) == 0 {
@@ -780,18 +764,18 @@ func (v *Volume) flushUnstablePacksAndCommit(ctx context.Context, packIDs []uint
 		}
 	}
 	var waitPackIDs []uint64
-	for _, pid := range packIDs {
-		if _, uploaded := v.uploadedPackIDs[pid]; uploaded {
+	for _, packID := range packIDs {
+		if _, uploaded := v.uploadedPackIDs[packID]; uploaded {
 			continue
 		}
-		info, ok := v.packs[pid]
+		info, ok := v.packs[packID]
 		if !ok || info == nil || info.state == packUploaded {
 			continue
 		}
 		if info.state == packNotStarted {
-			v.startPackUploadLocked(pid, pb.BlobDurability_BLOB_DURABILITY_LOCAL)
+			v.startPackUploadLocked(packID, pb.BlobDurability_BLOB_DURABILITY_LOCAL)
 		}
-		waitPackIDs = append(waitPackIDs, pid)
+		waitPackIDs = append(waitPackIDs, packID)
 	}
 	v.wakeLocalUploadsLocked()
 	v.stagingMu.Unlock()

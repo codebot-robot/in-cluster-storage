@@ -318,32 +318,32 @@ func (v *Volume) ensureOpenLocalPackLocked(ctx context.Context, isLocalDurabilit
 // appendChunksToOpenLocalPack appends chunk payloads to the volume's readable open
 // local IncrementalPack, registers entries in blobStore, accounts unuploaded bytes
 // on LOCAL volumes, arms the seal timer, and triggers eager sealing at slot/byte cap.
-// For LOCAL volumes it also increments v.inFlightLocalWrites under v.stagingMu;
-// the caller must invoke the returned releaseInFlightLocked closure under v.stagingMu
-// (or call releaseInFlight) once the write is recorded or abandoned.
+// For LOCAL volumes it increments v.inFlightLocalWrites under v.stagingMu and
+// returns inFlightTracked == true; the caller must ensure it is decremented once
+// the write is recorded or abandoned.
 // Requires no locks held; acquires v.stagingMu.
-func (v *Volume) appendChunksToOpenLocalPack(ctx context.Context, payloads []directChunkPayload, writeDataBytes int64, blobDurability pb.BlobDurability) ([]directWrittenChunk, func(), error) {
+func (v *Volume) appendChunksToOpenLocalPack(ctx context.Context, payloads []directChunkPayload, writeDataBytes int64, blobDurability pb.BlobDurability) ([]directWrittenChunk, bool, error) {
 	v.stagingMu.Lock()
 	defer v.stagingMu.Unlock()
 
 	if err := v.rejectMutationLocked(); err != nil {
-		return nil, nil, err
+		return nil, false, err
 	}
 	isLocalDurability := blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL
 	if isLocalDurability && v.limits.maxStagingBytes > 0 && v.unuploadedPackBytes+writeDataBytes > v.limits.maxStagingBytes {
-		return nil, nil, syscall.ENOSPC
+		return nil, false, syscall.ENOSPC
 	}
 
 	written := make([]directWrittenChunk, 0, len(payloads))
 	for _, payload := range payloads {
 		info, err := v.ensureOpenLocalPackLocked(ctx, isLocalDurability)
 		if err != nil {
-			return nil, nil, err
+			return nil, false, err
 		}
 		packID := v.activePackID
 		entry, err := v.activePack.Append(ctx, payload.data)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed appending chunk %d to open local pack: %w", payload.index, err)
+			return nil, false, fmt.Errorf("failed appending chunk %d to open local pack: %w", payload.index, err)
 		}
 
 		appendTime := v.now()
@@ -370,21 +370,10 @@ func (v *Volume) appendChunksToOpenLocalPack(ctx context.Context, payloads []dir
 		})
 		v.sealActivePackIfFullLocked(isLocalDurability)
 	}
-	var releaseInFlightLocked func()
 	if isLocalDurability {
 		v.inFlightLocalWrites++
-		released := false
-		releaseInFlightLocked = func() {
-			if released {
-				return
-			}
-			released = true
-			if v.inFlightLocalWrites > 0 {
-				v.inFlightLocalWrites--
-			}
-		}
 	}
-	return written, releaseInFlightLocked, nil
+	return written, isLocalDurability, nil
 }
 
 func (v *Volume) sealActivePackIfFullLocked(isLocalDurability bool) {
@@ -634,27 +623,24 @@ func (v *Volume) executeDirectChunkedWrite(ctx context.Context, inodeID uint64, 
 	}
 	payloads := buildDirectChunkPayloads(offset, data, plan)
 	var (
-		writtenChunks         []directWrittenChunk
-		releaseInFlightLocked func()
-		err                   error
+		writtenChunks   []directWrittenChunk
+		inFlightTracked bool
+		err             error
 	)
 	if blobDurability == pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE {
 		writtenChunks, err = v.putChunksToObjectStore(ctx, payloads)
 	} else {
-		writtenChunks, releaseInFlightLocked, err = v.appendChunksToOpenLocalPack(ctx, payloads, int64(len(data)), blobDurability)
+		writtenChunks, inFlightTracked, err = v.appendChunksToOpenLocalPack(ctx, payloads, int64(len(data)), blobDurability)
 	}
 	if err != nil {
 		return writeFileResult{}, err
 	}
 	if blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL {
-		if releaseInFlightLocked != nil {
-			defer func() {
-				v.stagingMu.Lock()
-				releaseInFlightLocked()
-				v.stagingMu.Unlock()
-			}()
+		result, inFlightReleased, recordErr := v.recordUnstableChunkedWrite(ctx, inodeID, plan, writtenChunks, int64(len(data)), inFlightTracked)
+		if inFlightTracked && !inFlightReleased {
+			v.releaseInFlightLocalWrite()
 		}
-		return v.recordUnstableChunkedWrite(ctx, inodeID, plan, writtenChunks, int64(len(data)), releaseInFlightLocked)
+		return result, recordErr
 	}
 	newSize, modTime, commitSeq, err := v.commitDirectChunkedWrite(ctx, inodeID, plan, writtenChunks)
 	if err != nil {
