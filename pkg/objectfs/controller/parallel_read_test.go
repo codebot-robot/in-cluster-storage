@@ -125,6 +125,7 @@ func TestParallelReadFile_SleepingBackend(t *testing.T) {
 		VolumeId: volumeID,
 		Inode:    ino,
 		Blocking: true,
+		Trigger:  pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST,
 	})
 	if err != nil || fResp.GetError() != 0 {
 		t.Fatalf("Fsync failed: %v", err)
@@ -208,7 +209,7 @@ func TestParallelReadFile_DropVolumeLockDuringBlobIO(t *testing.T) {
 		t.Fatalf("WriteFile B failed: %v", err)
 	}
 
-	if _, err := server.Fsync(ctx, &pb.FsyncRequest{VolumeId: volumeID, Inode: inoA, Blocking: true}); err != nil {
+	if _, err := server.Fsync(ctx, &pb.FsyncRequest{VolumeId: volumeID, Inode: inoA, Blocking: true, Trigger: pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST}); err != nil {
 		t.Fatalf("Fsync failed: %v", err)
 	}
 	vol.evictAllUploadedPacksForTest()
@@ -299,7 +300,7 @@ func TestWriteFileWithEpoch_DoesNotHoldStagingMuDuringBaseChunkGet(t *testing.T)
 	}); err != nil {
 		t.Fatalf("WriteFile A failed: %v", err)
 	}
-	if _, err := server.Fsync(ctx, &pb.FsyncRequest{VolumeId: volumeID, Inode: inoA, Blocking: true}); err != nil {
+	if _, err := server.Fsync(ctx, &pb.FsyncRequest{VolumeId: volumeID, Inode: inoA, Blocking: true, Trigger: pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST}); err != nil {
 		t.Fatalf("Fsync failed: %v", err)
 	}
 	vol.evictAllUploadedPacksForTest()

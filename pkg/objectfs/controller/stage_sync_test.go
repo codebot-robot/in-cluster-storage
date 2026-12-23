@@ -382,6 +382,12 @@ func TestStageAndSync_CoalesceWindowBurst(t *testing.T) {
 
 	wg.Wait()
 
+	// Wait for the 200ms coalesce window to seal and upload the burst.
+	deadline := time.Now().Add(5 * time.Second)
+	for backend.getChunkCount() < numFiles && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+
 	// All chunks for the burst must have been uploaded; since seal-and-upload,
 	// window expiration seals the open pack, so writes arriving across the window
 	// fire boundary produce at least one pack rather than strictly one pack.
@@ -743,7 +749,7 @@ func TestLocalPackRead_NoBackendRoundTripOnCommittedRead(t *testing.T) {
 	if resp, err := server.WriteFile(ctx, &pb.WriteFileRequest{VolumeId: volumeID, Inode: ino, Data: payload}); err != nil || resp.GetError() != 0 {
 		t.Fatalf("WriteFile failed: %v", err)
 	}
-	if resp, err := server.Fsync(ctx, &pb.FsyncRequest{VolumeId: volumeID, Inode: ino, Blocking: true}); err != nil || !resp.GetSuccess() {
+	if resp, err := server.Fsync(ctx, &pb.FsyncRequest{VolumeId: volumeID, Inode: ino, Blocking: true, Trigger: pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST}); err != nil || !resp.GetSuccess() {
 		t.Fatalf("Fsync failed: %v", err)
 	}
 
@@ -926,7 +932,10 @@ func TestCloseToOpen_MultiChunkBarrierRepro(t *testing.T) {
 	ctx := t.Context()
 	rawBackend := NewMemoryBackend()
 	backend := newRecordingBackend(rawBackend)
-	server := NewTestServer(t, backend, WithServerMaxStagingBytes(64*1024*1024))
+	server := NewTestServer(t, backend,
+		WithServerMaxStagingBytes(64*1024*1024),
+		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE),
+	)
 	volumeID := "test-c2o-repro-vol"
 	t.Cleanup(func() {
 		if closeError := server.Close(); closeError != nil {

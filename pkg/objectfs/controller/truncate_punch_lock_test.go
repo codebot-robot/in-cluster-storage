@@ -96,7 +96,12 @@ func writeTestFile(ctx context.Context, server *Server, volumeID string, inode u
 }
 
 func fsyncTestFile(ctx context.Context, server *Server, volumeID string, inode uint64) error {
-	response, err := server.Fsync(ctx, &pb.FsyncRequest{VolumeId: volumeID, Inode: inode, Blocking: true})
+	response, err := server.Fsync(ctx, &pb.FsyncRequest{
+		VolumeId: volumeID,
+		Inode:    inode,
+		Blocking: true,
+		Trigger:  pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST,
+	})
 	return checkRPCError("Fsync", response.GetError(), err)
 }
 
@@ -357,7 +362,7 @@ func TestTruncateAndPunchHoleAttempts_NoMutationWhenBlobsMissing(t *testing.T) {
 			ctx := t.Context()
 			volumeID := "no-mutation-" + testCase.name
 			server, volume, _, targetInode, _ := setupEvictedLockTestFile(t, volumeID, testCase.initialSize)
-			if err := writeTestFile(ctx, server, volumeID, targetInode, testCase.stageOffset, []byte("STAGED"), false); err != nil {
+			if err := writeTestFile(ctx, server, volumeID, targetInode, testCase.stageOffset, []byte("STAGED"), true); err != nil {
 				t.Fatal(err)
 			}
 

@@ -322,4 +322,61 @@ func TestObjectFSUnstableReplay(t *testing.T) {
 			t.Fatalf("overflow replay mismatch: fsyncs=%d lenA=%d lenB=%d", fsyncs, len(gotA), len(gotB))
 		}
 	})
+
+	t.Run("RestoredEventDiscardsUnstable", func(t *testing.T) {
+		const (
+			unstableOnlyInode uint64 = 40
+			mixedInode        uint64 = 41
+		)
+		payload := bytes.Repeat([]byte("R"), int(DefaultChunkSize))
+		dirtyPayload := bytes.Repeat([]byte("D"), int(DefaultChunkSize))
+		controller := newFakeUnstableController(1)
+		cache := NewNodeCache(4 * 1024 * 1024)
+		filesystem := NewObjectFS(controller, "vol-restore-discard", cache)
+
+		filesystem.Write(t.Context(), &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: unstableOnlyInode}}, payload)
+		filesystem.Flush(t.Context(), &fuse.FlushIn{InHeader: fuse.InHeader{NodeId: unstableOnlyInode}})
+		if !cache.HasUnstableChunks(unstableOnlyInode) {
+			t.Fatal("expected unstable chunks retained after Flush")
+		}
+
+		// mixedInode has chunk 0 flushed (unstable) and chunk 1 unflushed (dirty).
+		filesystem.Write(t.Context(), &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: mixedInode}, Offset: 0}, payload)
+		filesystem.Flush(t.Context(), &fuse.FlushIn{InHeader: fuse.InHeader{NodeId: mixedInode}})
+		filesystem.Write(t.Context(), &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: mixedInode}, Offset: uint64(DefaultChunkSize)}, dirtyPayload)
+		if !cache.HasUnstableChunks(mixedInode) || !cache.IsInodeDirty(mixedInode) {
+			t.Fatal("expected mixedInode to have both unstable and dirty chunks before EVENT_RESTORED")
+		}
+
+		handleWatchEvent(t.Context(), &pb.WatchVolumeResponse{
+			EventType:      pb.WatchEventType_EVENT_RESTORED,
+			StreamPosition: 50,
+		}, cache, []*ObjectFS{filesystem})
+
+		if cache.HasUnstableChunks(unstableOnlyInode) || cache.HasUnstableChunks(mixedInode) {
+			t.Fatal("expected unstable chunks discarded after EVENT_RESTORED")
+		}
+		if _, ok := cache.Get(unstableOnlyInode); ok {
+			t.Fatal("expected restored unstable-only inode to be evicted from NodeCache after EVENT_RESTORED")
+		}
+		mixedEntry, ok := cache.Get(mixedInode)
+		if !ok {
+			t.Fatal("expected mixedInode with dirty chunk to remain in NodeCache after EVENT_RESTORED")
+		}
+		if _, hasStaleUnstable := mixedEntry.Chunks[0]; hasStaleUnstable {
+			t.Fatal("expected pre-restore unstable chunk 0 to be removed from mixedInode.Chunks")
+		}
+		if gotDirty, hasDirty := mixedEntry.Chunks[1]; !hasDirty || !bytes.Equal(gotDirty, dirtyPayload) {
+			t.Fatalf("expected dirty chunk 1 to remain intact on mixedInode, hasDirty=%v", hasDirty)
+		}
+		cache.mu.RLock()
+		gotCurBytes, gotUnstableBytes := cache.curBytes, cache.unstableBytes
+		cache.mu.RUnlock()
+		if gotUnstableBytes != 0 {
+			t.Fatalf("unstableBytes after EVENT_RESTORED = %d, want 0", gotUnstableBytes)
+		}
+		if gotCurBytes != int64(len(dirtyPayload)) {
+			t.Fatalf("curBytes after EVENT_RESTORED = %d, want %d", gotCurBytes, len(dirtyPayload))
+		}
+	})
 }
