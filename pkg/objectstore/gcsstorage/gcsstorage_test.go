@@ -28,6 +28,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -230,6 +231,7 @@ func TestNewHTTP1TransportDoesNotNegotiateHTTP2(t *testing.T) {
 	defer server.Close()
 
 	transport := newHTTP1Transport()
+	defer transport.CloseIdleConnections()
 	certificatePool := x509.NewCertPool()
 	certificatePool.AddCert(server.Certificate())
 	if transport.TLSClientConfig == nil {
@@ -244,15 +246,21 @@ func TestNewHTTP1TransportDoesNotNegotiateHTTP2(t *testing.T) {
 	}
 	defer errutil.CloseAndLog(response.Body, "test response body")
 
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("response.StatusCode = %d, want %d", response.StatusCode, http.StatusOK)
+	}
 	if response.ProtoMajor != 1 {
 		t.Fatalf("response.ProtoMajor = %d, want 1", response.ProtoMajor)
 	}
 }
 
 func TestGetObjectRangedPastEOFReturnsEmpty(t *testing.T) {
+	var mu sync.Mutex
 	var seenRange string
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		mu.Lock()
 		seenRange = request.Header.Get("Range")
+		mu.Unlock()
 		writer.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
 	}))
 	defer server.Close()
@@ -273,8 +281,11 @@ func TestGetObjectRangedPastEOFReturnsEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetObject past EOF returned error: %v", err)
 	}
-	if seenRange != "bytes=100-109" {
-		t.Fatalf("Range header = %q, want %q", seenRange, "bytes=100-109")
+	mu.Lock()
+	gotRange := seenRange
+	mu.Unlock()
+	if gotRange != "bytes=100-109" {
+		t.Fatalf("Range header = %q, want %q", gotRange, "bytes=100-109")
 	}
 	if buffer.Len() != 0 {
 		t.Fatalf("GetObject past EOF wrote %d bytes, want 0", buffer.Len())
