@@ -32,9 +32,28 @@ import (
 
 	"github.com/cockroachdb/pebble/v2"
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	storageoptions "github.com/gke-labs/in-cluster-storage/pkg/options"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds/projection/table"
+	"k8s.io/klog/v2"
 )
+
+func defaultTestOptions() *Options {
+	var defaults Options
+	defaults.InitDefaults()
+	return &defaults
+}
+
+func bindTestOptions(t *testing.T) (*Options, *flag.FlagSet) {
+	t.Helper()
+	var parsed Options
+	flagSet := flag.NewFlagSet("test", flag.ContinueOnError)
+	flagSet.SetOutput(io.Discard)
+	if err := storageoptions.Parse(flagSet, nil, &parsed); err != nil {
+		t.Fatalf("options.Parse failed: %v", err)
+	}
+	return &parsed, flagSet
+}
 
 func TestParseEndpoint(t *testing.T) {
 	tests := []struct {
@@ -64,10 +83,7 @@ func TestParseEndpoint(t *testing.T) {
 }
 
 func TestMetadataIndexFlag(t *testing.T) {
-	options := NewOptions()
-	flagSet := flag.NewFlagSet("test", flag.ContinueOnError)
-	flagSet.SetOutput(io.Discard)
-	options.AddFlags(flagSet)
+	options, flagSet := bindTestOptions(t)
 	flagOption := flagSet.Lookup("metadata-index")
 	if flagOption == nil {
 		t.Fatal("flag --metadata-index not registered")
@@ -76,7 +92,7 @@ func TestMetadataIndexFlag(t *testing.T) {
 		t.Errorf("default value = %q, want sqlite", flagOption.DefValue)
 	}
 	for _, accepted := range []string{"table", "sqlite"} {
-		if err := flagOption.Value.Set(accepted); err != nil || options.MetadataIndex != accepted {
+		if err := flagOption.Value.Set(accepted); err != nil || string(options.MetadataIndex) != accepted {
 			t.Fatalf("Set(%q) error = %v, got %q", accepted, err, options.MetadataIndex)
 		}
 	}
@@ -90,9 +106,7 @@ func TestMetadataIndexFlag(t *testing.T) {
 }
 
 func TestMetadataIndexCacheMBFlag(t *testing.T) {
-	options := NewOptions()
-	flagSet := flag.NewFlagSet("test", flag.ContinueOnError)
-	options.AddFlags(flagSet)
+	_, flagSet := bindTestOptions(t)
 	f := flagSet.Lookup("metadata-index-cache-mb")
 	if f == nil {
 		t.Fatal("flag --metadata-index-cache-mb not registered")
@@ -105,9 +119,7 @@ func TestMetadataIndexCacheMBFlag(t *testing.T) {
 // TestMaxLocalStagingBytesFlag verifies that --max-local-staging-bytes is registered with a 16 GiB default.
 // Requires no locks held.
 func TestMaxLocalStagingBytesFlag(t *testing.T) {
-	options := NewOptions()
-	flagSet := flag.NewFlagSet("test", flag.ContinueOnError)
-	options.AddFlags(flagSet)
+	_, flagSet := bindTestOptions(t)
 	flagOption := flagSet.Lookup("max-local-staging-bytes")
 	if flagOption == nil {
 		t.Fatal("flag --max-local-staging-bytes not registered")
@@ -119,9 +131,7 @@ func TestMaxLocalStagingBytesFlag(t *testing.T) {
 
 // TestLocalPackCacheTargetBytesFlag verifies that --local-pack-cache-target-bytes is registered with a 1 GiB default.
 func TestLocalPackCacheTargetBytesFlag(t *testing.T) {
-	options := NewOptions()
-	flagSet := flag.NewFlagSet("test", flag.ContinueOnError)
-	options.AddFlags(flagSet)
+	_, flagSet := bindTestOptions(t)
 	flagOption := flagSet.Lookup("local-pack-cache-target-bytes")
 	if flagOption == nil {
 		t.Fatal("flag --local-pack-cache-target-bytes not registered")
@@ -135,26 +145,24 @@ func TestLocalPackCacheTargetBytesFlag(t *testing.T) {
 }
 
 func TestWalDurabilityFlag(t *testing.T) {
-	options := NewOptions()
-	flagSet := flag.NewFlagSet("test", flag.ContinueOnError)
-	options.AddFlags(flagSet)
+	options, flagSet := bindTestOptions(t)
 	f := flagSet.Lookup("wal-durability")
 	if f == nil {
 		t.Fatal("flag --wal-durability not registered")
 	}
-	if f.DefValue != "local" {
-		t.Errorf("default value = %q, want local", f.DefValue)
+	if f.DefValue != "witness" {
+		t.Errorf("default value = %q, want witness", f.DefValue)
 	}
-	if err := f.Value.Set("witness"); err != nil {
-		t.Fatalf("Set witness failed: %v", err)
+	if err := f.Value.Set("local"); err != nil {
+		t.Fatalf("Set local failed: %v", err)
 	}
-	if options.WALDurability != pb.WalDurability_WITNESS {
-		t.Errorf("options.WALDurability = %v, want %v", options.WALDurability, pb.WalDurability_WITNESS)
+	if pb.WalDurability(options.WALDurability) != pb.WalDurability_LOCAL {
+		t.Errorf("options.WALDurability = %v, want %v", options.WALDurability, pb.WalDurability_LOCAL)
 	}
 	if err := f.Value.Set("permanent"); err != nil {
 		t.Fatalf("Set permanent failed: %v", err)
 	}
-	if options.WALDurability != pb.WalDurability_PERMANENT {
+	if pb.WalDurability(options.WALDurability) != pb.WalDurability_PERMANENT {
 		t.Errorf("options.WALDurability = %v, want %v", options.WALDurability, pb.WalDurability_PERMANENT)
 	}
 	err := f.Value.Set("invalid")
@@ -169,10 +177,7 @@ func TestWalDurabilityFlag(t *testing.T) {
 // TestMetadataDurabilityFlag verifies that the --metadata-durability flag registers with default
 // operation and accepts valid modes while rejecting unknown values with accepted ones listed.
 func TestMetadataDurabilityFlag(t *testing.T) {
-	options := NewOptions()
-	flagSet := flag.NewFlagSet("test", flag.ContinueOnError)
-	flagSet.SetOutput(io.Discard)
-	options.AddFlags(flagSet)
+	options, flagSet := bindTestOptions(t)
 	flagOption := flagSet.Lookup("metadata-durability")
 	if flagOption == nil {
 		t.Fatal("flag --metadata-durability not registered")
@@ -183,13 +188,13 @@ func TestMetadataDurabilityFlag(t *testing.T) {
 	if err := flagOption.Value.Set("barrier"); err != nil {
 		t.Fatalf("Set barrier failed: %v", err)
 	}
-	if options.MetadataDurability != pb.MetadataDurability_BARRIER {
+	if pb.MetadataDurability(options.MetadataDurability) != pb.MetadataDurability_BARRIER {
 		t.Errorf("options.MetadataDurability = %v, want %v", options.MetadataDurability, pb.MetadataDurability_BARRIER)
 	}
 	if err := flagOption.Value.Set("operation"); err != nil {
 		t.Fatalf("Set operation failed: %v", err)
 	}
-	if options.MetadataDurability != pb.MetadataDurability_OPERATION {
+	if pb.MetadataDurability(options.MetadataDurability) != pb.MetadataDurability_OPERATION {
 		t.Errorf("options.MetadataDurability = %v, want %v", options.MetadataDurability, pb.MetadataDurability_OPERATION)
 	}
 	err := flagOption.Value.Set("invalid")
@@ -202,9 +207,7 @@ func TestMetadataDurabilityFlag(t *testing.T) {
 }
 
 func TestShutdownTimeoutFlag(t *testing.T) {
-	options := NewOptions()
-	flagSet := flag.NewFlagSet("test", flag.ContinueOnError)
-	options.AddFlags(flagSet)
+	options, flagSet := bindTestOptions(t)
 	shutdownFlag := flagSet.Lookup("shutdown-timeout")
 	if shutdownFlag == nil {
 		t.Fatal("flag --shutdown-timeout not registered")
@@ -221,9 +224,7 @@ func TestShutdownTimeoutFlag(t *testing.T) {
 }
 
 func TestCompactDeleteGracePeriodFlag(t *testing.T) {
-	options := NewOptions()
-	flagSet := flag.NewFlagSet("test", flag.ContinueOnError)
-	options.AddFlags(flagSet)
+	options, flagSet := bindTestOptions(t)
 	graceFlag := flagSet.Lookup("compact-delete-grace-period")
 	if graceFlag == nil {
 		t.Fatal("flag --compact-delete-grace-period not registered")
@@ -237,9 +238,7 @@ func TestCompactDeleteGracePeriodFlag(t *testing.T) {
 }
 
 func TestVolumeIdleTimeoutFlag(t *testing.T) {
-	options := NewOptions()
-	flagSet := flag.NewFlagSet("test", flag.ContinueOnError)
-	options.AddFlags(flagSet)
+	options, flagSet := bindTestOptions(t)
 	idleFlag := flagSet.Lookup("volume-idle-timeout")
 	if idleFlag == nil {
 		t.Fatal("flag --volume-idle-timeout not registered")
@@ -266,22 +265,13 @@ func TestVolumeIdleTimeoutFlag(t *testing.T) {
 }
 
 func TestOptionsParseAndValidate(t *testing.T) {
-	options := NewOptions()
+	var options Options
 	flagSet := flag.NewFlagSet("test", flag.ContinueOnError)
-	options.AddFlags(flagSet)
-
-	if trustDomainFlag := flagSet.Lookup("trust-domain"); trustDomainFlag == nil {
-		t.Fatal("flag --trust-domain not registered")
-	} else if trustDomainFlag.DefValue != "cluster.local" {
-		t.Errorf("trust-domain default = %q, want cluster.local", trustDomainFlag.DefValue)
-	}
-	if garbageCollectFlag := flagSet.Lookup("gc-interval"); garbageCollectFlag == nil {
-		t.Fatal("flag --gc-interval not registered")
-	} else if garbageCollectFlag.DefValue != "1h0m0s" {
-		t.Errorf("gc-interval default = %q, want 1h0m0s", garbageCollectFlag.DefValue)
-	}
+	flagSet.SetOutput(io.Discard)
+	klog.InitFlags(flagSet)
 
 	arguments := []string{
+		"--v=2",
 		"--backend=memory://",
 		"--metadata-dir=/tmp/metadata",
 		"--wal-dir=/tmp/wal",
@@ -292,15 +282,26 @@ func TestOptionsParseAndValidate(t *testing.T) {
 		"--metadata-durability=barrier",
 		"--csi-endpoint=unix:///tmp/csi.sock",
 	}
-	if err := flagSet.Parse(arguments); err != nil {
-		t.Fatalf("flagSet.Parse failed: %v", err)
+	if err := storageoptions.Parse(flagSet, arguments, &options); err != nil {
+		t.Fatalf("options.Parse failed: %v", err)
+	}
+
+	if trustDomainFlag := flagSet.Lookup("trust-domain"); trustDomainFlag == nil {
+		t.Fatal("flag --trust-domain not registered")
+	} else if trustDomainFlag.DefValue != "cluster.local" {
+		t.Errorf("trust-domain default = %q, want cluster.local", trustDomainFlag.DefValue)
+	}
+	if garbageCollectFlag := flagSet.Lookup("garbage-collect-interval"); garbageCollectFlag == nil {
+		t.Fatal("flag --garbage-collect-interval not registered")
+	} else if garbageCollectFlag.DefValue != "1h0m0s" {
+		t.Errorf("garbage-collect-interval default = %q, want 1h0m0s", garbageCollectFlag.DefValue)
 	}
 
 	if options.Backend != "memory://" || options.MetadataDir != "/tmp/metadata" ||
 		options.WALDir != "/tmp/wal" || options.WALTarget != "127.0.0.1:50051" ||
 		options.Port != 8080 || options.TrustDomain != "example.local" ||
-		options.WALDurability != pb.WalDurability_PERMANENT ||
-		options.MetadataDurability != pb.MetadataDurability_BARRIER ||
+		pb.WalDurability(options.WALDurability) != pb.WalDurability_PERMANENT ||
+		pb.MetadataDurability(options.MetadataDurability) != pb.MetadataDurability_BARRIER ||
 		options.CSIEndpoint != "unix:///tmp/csi.sock" {
 		t.Fatalf("parsed options mismatch: %+v", options)
 	}
@@ -324,7 +325,7 @@ func TestOptionsParseAndValidate(t *testing.T) {
 		{"negative local pack cache target bytes", func(o *Options) { o.LocalPackCacheTargetBytes = -1 }, "--local-pack-cache-target-bytes"},
 		{"negative compact interval", func(o *Options) { o.CompactInterval = -time.Second }, "--compact-interval"},
 		{"negative compact delete grace period", func(o *Options) { o.CompactDeleteGracePeriod = -time.Second }, "--compact-delete-grace-period"},
-		{"negative gc interval", func(o *Options) { o.GarbageCollectInterval = -time.Second }, "--gc-interval"},
+		{"negative garbage collect interval", func(o *Options) { o.GarbageCollectInterval = -time.Second }, "--garbage-collect-interval"},
 		{"empty trust domain", func(o *Options) { o.TrustDomain = "" }, "--trust-domain"},
 		{"uppercase trust domain", func(o *Options) { o.TrustDomain = "CLUSTER.LOCAL" }, "--trust-domain"},
 		{"trust domain with port", func(o *Options) { o.TrustDomain = "cluster.local:8443" }, "--trust-domain"},
@@ -332,7 +333,7 @@ func TestOptionsParseAndValidate(t *testing.T) {
 
 	for _, testCase := range tests {
 		t.Run(testCase.name, func(t *testing.T) {
-			validOptions := *options
+			validOptions := options
 			testCase.mutate(&validOptions)
 			err := validOptions.Validate()
 			if err == nil || !strings.Contains(err.Error(), testCase.wantErr) {
@@ -341,11 +342,95 @@ func TestOptionsParseAndValidate(t *testing.T) {
 		})
 	}
 
-	insecureOptions := *options
+	insecureOptions := options
 	insecureOptions.Insecure = true
 	insecureOptions.TrustDomain = ""
 	if err := insecureOptions.Validate(); err != nil {
 		t.Errorf("Validate() with Insecure=true and empty TrustDomain failed: %v", err)
+	}
+}
+
+func TestOptionsEnvAndPrecedence(t *testing.T) {
+	defaults := *defaultTestOptions()
+	tests := []struct {
+		name           string
+		env            map[string]string
+		arguments      []string
+		resolveOptions []storageoptions.ResolveOption
+		mutateWant     func(*Options)
+		wantErr        bool
+	}{
+		{
+			name: "STORAGE env vars bind options",
+			env: map[string]string{
+				"STORAGE_WAL_DURABILITY":           "permanent",
+				"STORAGE_METADATA_DURABILITY":      "barrier",
+				"STORAGE_METADATA_INDEX":           "table",
+				"STORAGE_BACKEND":                  "memory://",
+				"STORAGE_COMPACT_INTERVAL":         "2m",
+				"STORAGE_GARBAGE_COLLECT_INTERVAL": "30m",
+			},
+			mutateWant: func(o *Options) {
+				o.WALDurability = walDurabilityOption(pb.WalDurability_PERMANENT)
+				o.MetadataDurability = metadataDurabilityOption(pb.MetadataDurability_BARRIER)
+				o.MetadataIndex = "table"
+				o.Backend = "memory://"
+				o.CompactInterval = 2 * time.Minute
+				o.GarbageCollectInterval = 30 * time.Minute
+			},
+		},
+		{
+			name: "empty env vars preserve defaults",
+			env:  map[string]string{"STORAGE_WAL_DURABILITY": "", "STORAGE_METADATA_INDEX": "", "STORAGE_COMPACT_INTERVAL": ""},
+		},
+		{
+			name:      "explicit CLI flags override STORAGE env vars",
+			env:       map[string]string{"STORAGE_WAL_DURABILITY": "permanent", "STORAGE_BACKEND": "s3://env", "STORAGE_COMPACT_INTERVAL": "2m"},
+			arguments: []string{"--wal-durability=local", "--backend=memory://", "--compact-interval=0s"},
+			mutateWant: func(o *Options) {
+				o.WALDurability = walDurabilityOption(pb.WalDurability_LOCAL)
+				o.Backend = "memory://"
+				o.CompactInterval = 0
+			},
+		},
+		{
+			name:           "map binds custom option types",
+			resolveOptions: []storageoptions.ResolveOption{storageoptions.WithMap(map[string]string{"walDurability": "local", "metadataDurability": "barrier", "metadataIndex": "table"})},
+			mutateWant: func(o *Options) {
+				o.WALDurability = walDurabilityOption(pb.WalDurability_LOCAL)
+				o.MetadataDurability = metadataDurabilityOption(pb.MetadataDurability_BARRIER)
+				o.MetadataIndex = "table"
+			},
+		},
+		{
+			name:    "invalid STORAGE env var fails",
+			env:     map[string]string{"STORAGE_WAL_DURABILITY": "invalid"},
+			wantErr: true,
+		},
+	}
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			for key, value := range testCase.env {
+				t.Setenv(key, value)
+			}
+			var parsed Options
+			flagSet := flag.NewFlagSet("test", flag.ContinueOnError)
+			flagSet.SetOutput(io.Discard)
+			err := storageoptions.Parse(flagSet, testCase.arguments, &parsed, testCase.resolveOptions...)
+			if (err != nil) != testCase.wantErr {
+				t.Fatalf("Parse() error = %v, wantErr %v", err, testCase.wantErr)
+			}
+			if testCase.wantErr {
+				return
+			}
+			want := defaults
+			if testCase.mutateWant != nil {
+				testCase.mutateWant(&want)
+			}
+			if parsed != want {
+				t.Fatalf("Parse() = %+v, want %+v", parsed, want)
+			}
+		})
 	}
 }
 
@@ -477,7 +562,7 @@ func TestCheckStagingDiskSpace(t *testing.T) {
 	})
 
 	t.Run("startup refuses when caps exceed free space", func(t *testing.T) {
-		options := NewOptions()
+		options := defaultTestOptions()
 		options.MetadataDir = tempDirectory
 		options.MaxLocalStagingBytes = int64(1) << 60
 		options.LocalPackCacheTargetBytes = int64(1) << 60
@@ -490,7 +575,7 @@ func TestStartupEncryptionKeyFile(t *testing.T) {
 	tempDirectory := t.TempDir()
 
 	baseOptions := func(keyFile string) Options {
-		options := *NewOptions()
+		options := *defaultTestOptions()
 		options.Insecure = true
 		options.Port = 0
 		options.Backend = "memory://"
@@ -544,9 +629,7 @@ func TestStartupEncryptionKeyFile(t *testing.T) {
 }
 
 func TestSnapshotPolicyFlag(t *testing.T) {
-	options := NewOptions()
-	flagSet := flag.NewFlagSet("test", flag.ContinueOnError)
-	options.AddFlags(flagSet)
+	_, flagSet := bindTestOptions(t)
 	policyFlag := flagSet.Lookup("snapshot-policy")
 	if policyFlag == nil {
 		t.Fatal("flag --snapshot-policy not registered")
@@ -556,7 +639,7 @@ func TestSnapshotPolicyFlag(t *testing.T) {
 	}
 
 	validOptions := func(policy string) *Options {
-		opts := NewOptions()
+		opts := defaultTestOptions()
 		opts.Backend = "memory://"
 		opts.MetadataDir = t.TempDir()
 		opts.WALDir = t.TempDir()
