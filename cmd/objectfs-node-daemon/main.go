@@ -43,6 +43,7 @@ import (
 	objectfuse "github.com/gke-labs/in-cluster-storage/pkg/objectfs/fuse"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/fuseholder"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/volumemode"
+	"github.com/gke-labs/in-cluster-storage/pkg/options"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped/otlp"
 	gofuse "github.com/hanwen/go-fuse/v2/fuse"
@@ -58,23 +59,57 @@ import (
 	"k8s.io/klog/v2"
 )
 
-var (
-	endpoint               = flag.String("endpoint", "unix:///tmp/csi.sock", "CSI endpoint")
-	healthAddress          = flag.String("health-address", "", "HTTP address for /healthz and /readyz probes (e.g. :8081; empty disables)")
-	nodeID                 = flag.String("nodeid", "", "node id")
-	controllerAddress      = flag.String("controller-address", "objectfs-controller:50051", "ObjectFS Controller address")
-	clientCertDir          = flag.String("client-cert-dir", "/etc/objectfs/certs/client", "Directory containing tls.key, tls.crt, and trust/*.crt for mTLS")
-	insecureFlag           = flag.Bool("insecure", false, "Connect to ObjectFS controller using plaintext gRPC without TLS (dev only)")
-	cacheSizeMB            = flag.Int64("cache-size-mb", 128, "Local node in-memory cache size in MB (for dirty write buffers)")
-	diskCacheSizeMB        = flag.Int64("disk-cache-size-mb", 10240, "Local node on-disk blob cache size in MB (default 10 GiB)")
-	cacheDir               = flag.String("cache-dir", "/var/cache/objectfs", "Path to node-local on-disk blob cache directory")
-	controllerRPCTimeout   = flag.Duration("controller-rpc-timeout", 30*time.Second, "Timeout for RPCs to ObjectFS controller")
-	controllerSyncTimeout  = flag.Duration("controller-sync-timeout", 10*time.Minute, "Timeout for sync RPCs (fsync, flush, write) to ObjectFS controller")
-	backgroundSyncInterval = flag.Duration("background-sync-interval", 30*time.Second, "Background sync interval for dirty volumes")
-	fuseHolderSocket       = flag.String("fuse-holder-socket", "", "Path to FUSE holder Unix domain socket")
-	fuseOnly               = flag.Bool("fuse-only", false, "Disable exclusive-local OverlayFS mounts so the daemon can run unprivileged without /var/lib/kubelet mounted")
-	debug                  = flag.Bool("debug", false, "Log every FUSE request (for test/CI gates)")
-)
+// Options holds configuration for the ObjectFS CSI node daemon.
+type Options struct {
+	Endpoint               string        `desc:"CSI endpoint"`
+	HealthAddress          string        `desc:"HTTP address for /healthz and /readyz probes (e.g. :8081; empty disables)"`
+	NodeID                 string        `desc:"Node identifier"`
+	ControllerAddress      string        `desc:"ObjectFS Controller address"`
+	ClientCertDir          string        `desc:"Directory containing tls.key, tls.crt, and trust/*.crt for mTLS"`
+	Insecure               bool          `desc:"Connect to ObjectFS controller using plaintext gRPC without TLS (dev only)"`
+	CacheSizeMB            int64         `desc:"Local node in-memory cache size in MB (for dirty write buffers)"`
+	DiskCacheSizeMB        int64         `desc:"Local node on-disk blob cache size in MB (default 10 GiB)"`
+	CacheDir               string        `desc:"Path to node-local on-disk blob cache directory"`
+	ControllerRPCTimeout   time.Duration `desc:"Timeout for RPCs to ObjectFS controller"`
+	ControllerSyncTimeout  time.Duration `desc:"Timeout for sync RPCs (fsync, flush, write) to ObjectFS controller"`
+	BackgroundSyncInterval time.Duration `desc:"Background sync interval for dirty volumes"`
+	FuseHolderSocket       string        `desc:"Path to FUSE holder Unix domain socket"`
+	FuseOnly               bool          `desc:"Disable exclusive-local OverlayFS mounts so the daemon can run unprivileged without /var/lib/kubelet mounted"`
+	Debug                  bool          `desc:"Log every FUSE request (for test/CI gates)"`
+}
+
+// InitDefaults sets default values for Options.
+func (o *Options) InitDefaults() {
+	o.Endpoint = "unix:///tmp/csi.sock"
+	o.ControllerAddress = "objectfs-controller:50051"
+	o.ClientCertDir = "/etc/objectfs/certs/client"
+	o.CacheSizeMB = 128
+	o.DiskCacheSizeMB = 10240
+	o.CacheDir = "/var/cache/objectfs"
+	o.ControllerRPCTimeout = 30 * time.Second
+	o.ControllerSyncTimeout = 10 * time.Minute
+	o.BackgroundSyncInterval = 30 * time.Second
+}
+
+// Validate checks that the configured options are valid.
+func (o *Options) Validate() error {
+	if o.NodeID == "" {
+		return errors.New("--node-id must be provided")
+	}
+	if o.FuseHolderSocket == "" {
+		return errors.New("--fuse-holder-socket must be provided")
+	}
+	return nil
+}
+
+func parseOptions(flagSet *flag.FlagSet, arguments []string) (Options, error) {
+	klog.InitFlags(flagSet)
+	var parsed Options
+	if err := options.Parse(flagSet, arguments, &parsed); err != nil {
+		return Options{}, err
+	}
+	return parsed, nil
+}
 
 const (
 	spanStartup               = "objectfs.node_daemon.startup"
@@ -89,26 +124,25 @@ func main() {
 	ctx := scoped.WithLog(context.Background(), klog.Background())
 	scoped.Log(ctx).Info("process starting", "binary", "objectfs-node-daemon", "startTime", scoped.ProcessStartTime().UTC().Format(time.RFC3339Nano))
 
-	klog.InitFlags(nil)
-	flag.Parse()
-
-	if *nodeID == "" {
-		klog.Fatal("nodeid must be provided")
+	parsed, err := parseOptions(flag.NewFlagSet(os.Args[0], flag.ExitOnError), os.Args[1:])
+	if err == nil {
+		err = parsed.Validate()
 	}
-	if *fuseHolderSocket == "" {
-		klog.Fatal("--fuse-holder-socket must be provided")
+	if err == nil {
+		err = run(ctx, parsed)
 	}
-
-	if err := run(ctx); err != nil {
-		klog.Fatalf("%v", err)
+	if err != nil {
+		scoped.Log(ctx).Error(err, "objectfs-node-daemon failed")
+		klog.Flush()
+		os.Exit(1)
 	}
 }
 
-func startup(ctx context.Context) (listener net.Listener, server *grpc.Server, driver *objectFSDriver, err error) {
+func startup(ctx context.Context, options Options) (listener net.Listener, server *grpc.Server, driver *objectFSDriver, err error) {
 	startupCtx, span := scoped.StartStartupSpan(ctx, spanStartup)
 	defer scoped.EndSpan(span, &err)
 
-	proto, addr, err := parseEndpoint(*endpoint)
+	proto, addr, err := parseEndpoint(options.Endpoint)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -118,14 +152,14 @@ func startup(ctx context.Context) (listener net.Listener, server *grpc.Server, d
 		grpc.StreamInterceptor(grpcutil.StreamServerInterceptor()),
 	)
 
-	driver, err = newDriver(startupCtx, *nodeID, *controllerAddress, *cacheDir, *cacheSizeMB*1024*1024, *diskCacheSizeMB*1024*1024, *controllerRPCTimeout, *controllerSyncTimeout, *backgroundSyncInterval, *clientCertDir, *insecureFlag, *fuseHolderSocket)
+	driver, err = newDriver(startupCtx, options.NodeID, options.ControllerAddress, options.CacheDir, options.CacheSizeMB*1024*1024, options.DiskCacheSizeMB*1024*1024, options.ControllerRPCTimeout, options.ControllerSyncTimeout, options.BackgroundSyncInterval, options.ClientCertDir, options.Insecure, options.FuseHolderSocket)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to initialize driver: %w", err)
 	}
 	scoped.Log(startupCtx).Info("startup step complete", "step", "driver.init", "elapsed", time.Since(scoped.ProcessStartTime()))
 
-	driver.debug = *debug
-	driver.fuseOnly = *fuseOnly
+	driver.debug = options.Debug
+	driver.fuseOnly = options.FuseOnly
 	if err := driver.reattachHeldMounts(startupCtx); err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to re-attach held mounts: %w", err)
 	}
@@ -156,11 +190,11 @@ func startup(ctx context.Context) (listener net.Listener, server *grpc.Server, d
 	return listener, server, driver, nil
 }
 
-func run(ctx context.Context) error {
+func run(ctx context.Context, options Options) error {
 	ctx, stopSignals := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
 	defer stopSignals()
 
-	healthServer, err := healthz.Start(ctx, *healthAddress)
+	healthServer, err := healthz.Start(ctx, options.HealthAddress)
 	if err != nil {
 		return fmt.Errorf("failed to start health server: %w", err)
 	}
@@ -180,7 +214,7 @@ func run(ctx context.Context) error {
 		}
 	}()
 
-	listener, server, driver, err := startup(ctx)
+	listener, server, driver, err := startup(ctx, options)
 	if err != nil {
 		return err
 	}
@@ -197,7 +231,7 @@ func run(ctx context.Context) error {
 	}
 
 	healthServer.SetReady(true)
-	scoped.Log(ctx).Info("ObjectFS CSI driver listening", "endpoint", *endpoint, "elapsed", time.Since(scoped.ProcessStartTime()))
+	scoped.Log(ctx).Info("ObjectFS CSI driver listening", "endpoint", options.Endpoint, "elapsed", time.Since(scoped.ProcessStartTime()))
 
 	select {
 	case <-ctx.Done():

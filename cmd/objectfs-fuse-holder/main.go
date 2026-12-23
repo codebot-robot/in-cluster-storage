@@ -26,28 +26,58 @@ import (
 	"syscall"
 
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/fuseholder"
+	"github.com/gke-labs/in-cluster-storage/pkg/options"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"k8s.io/klog/v2"
 )
 
-var (
-	socketPath    = flag.String("socket-path", "/run/objectfs/fuse-holder.sock", "Path to Unix domain socket")
-	socketGroupID = flag.Int("socket-gid", -1, "Optional group ID for the Unix socket; when >= 0 sets group ownership and mode 0660")
-)
+// Options holds configuration for the FUSE holder daemon.
+type Options struct {
+	SocketPath string `desc:"Path to Unix domain socket"`
+	SocketGID  int    `desc:"Optional group ID for the Unix socket; when >= 0 sets group ownership and mode 0660"`
+}
+
+// InitDefaults sets default values for Options.
+func (o *Options) InitDefaults() {
+	o.SocketPath = "/run/objectfs/fuse-holder.sock"
+	o.SocketGID = -1
+}
+
+// Validate checks that the configured options are valid.
+func (o *Options) Validate() error {
+	if o.SocketPath == "" {
+		return errors.New("--socket-path is required")
+	}
+	return nil
+}
+
+func parseOptions(flagSet *flag.FlagSet, arguments []string) (Options, error) {
+	klog.InitFlags(flagSet)
+	var parsed Options
+	if err := options.Parse(flagSet, arguments, &parsed); err != nil {
+		return Options{}, err
+	}
+	return parsed, nil
+}
 
 func main() {
-	klog.InitFlags(nil)
-	flag.Parse()
-
 	ctx := scoped.WithLog(context.Background(), klog.Background())
 
-	if *socketPath == "" {
-		klog.Fatal("--socket-path is required")
+	parsed, err := parseOptions(flag.NewFlagSet(os.Args[0], flag.ExitOnError), os.Args[1:])
+	if err == nil {
+		err = parsed.Validate()
+	}
+	if err != nil {
+		scoped.Log(ctx).Error(err, "invalid options")
+		klog.Flush()
+		os.Exit(1)
 	}
 
-	listener, err := fuseholder.Listen(*socketPath, *socketGroupID)
+	listener, err := fuseholder.Listen(parsed.SocketPath, parsed.SocketGID)
 	if err != nil {
-		klog.Fatalf("failed to listen on socket %s: %v", *socketPath, err)
+		scoped.Log(ctx).Error(err, "failed to listen on socket", "path", parsed.SocketPath)
+		klog.Flush()
+		os.Exit(1)
 	}
 	defer func() {
 		if closeErr := listener.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
@@ -74,8 +104,10 @@ func main() {
 		}
 	}()
 
-	scoped.Log(ctx).Info("FUSE holder listening", "path", *socketPath)
+	scoped.Log(ctx).Info("FUSE holder listening", "path", parsed.SocketPath)
 	if err := holder.Serve(listener); err != nil && !errors.Is(err, net.ErrClosed) {
-		klog.Fatalf("holder serve error: %v", err)
+		scoped.Log(ctx).Error(err, "holder serve error")
+		klog.Flush()
+		os.Exit(1)
 	}
 }
