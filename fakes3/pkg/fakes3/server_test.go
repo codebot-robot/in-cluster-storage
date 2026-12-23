@@ -810,4 +810,76 @@ func TestOutageEndpointErrors(t *testing.T) {
 	expectOutage(t, http.MethodGet, server.URL+"/_fakes3/other", http.StatusNotFound, "")
 }
 
-var _ = context.Background
+func TestLatency(t *testing.T) {
+	ctx := t.Context()
+	const base = 30 * time.Millisecond
+	client, _ := newTestClient(t, WithBuckets("b"), WithLatency(base, 15*time.Millisecond))
+
+	start := time.Now()
+	if _, err := client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String("b"), Key: aws.String("k"), Body: strings.NewReader("data"),
+	}); err != nil {
+		t.Fatalf("PutObject: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < base {
+		t.Errorf("PutObject elapsed %v, want >= %v", elapsed, base)
+	}
+	start = time.Now()
+	got, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String("b"), Key: aws.String("k")})
+	if err != nil {
+		t.Fatalf("GetObject: %v", err)
+	}
+	if closeErr := got.Body.Close(); closeErr != nil {
+		t.Errorf("close body: %v", closeErr)
+	}
+	if elapsed := time.Since(start); elapsed < base {
+		t.Errorf("GetObject elapsed %v, want >= %v", elapsed, base)
+	}
+
+	// Control endpoint bypasses latency; cancelled GET/PUT abort promptly without blocking server.Close.
+	handler := New(WithBuckets("b"), WithLatency(5*time.Second, 0))
+	server := httptest.NewServer(handler)
+	start = time.Now()
+	expectOutage(t, http.MethodGet, server.URL+"/_fakes3/outage", http.StatusOK, "0s\n")
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Errorf("/_fakes3/outage elapsed %v, want < 1s", elapsed)
+	}
+	for _, method := range []string{http.MethodGet, http.MethodPut} {
+		requestCtx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+		var body io.Reader
+		if method == http.MethodPut {
+			body = strings.NewReader("aborted")
+		}
+		request, err := http.NewRequestWithContext(requestCtx, method, server.URL+"/b/cancelled", body)
+		if err != nil {
+			cancel()
+			t.Fatalf("NewRequest(%s): %v", method, err)
+		}
+		start = time.Now()
+		response, err := http.DefaultClient.Do(request)
+		cancel()
+		if err == nil {
+			if closeErr := response.Body.Close(); closeErr != nil {
+				t.Errorf("close body: %v", closeErr)
+			}
+			t.Fatalf("%s with short timeout succeeded, want DeadlineExceeded", method)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("%s error = %v, want context.DeadlineExceeded", method, err)
+		}
+		if elapsed := time.Since(start); elapsed >= time.Second {
+			t.Errorf("%s cancellation elapsed %v, want < 1s", method, elapsed)
+		}
+	}
+	closeStart := time.Now()
+	server.Close()
+	if elapsed := time.Since(closeStart); elapsed >= time.Second {
+		t.Errorf("server.Close blocked for %v after cancelled requests, want < 1s", elapsed)
+	}
+	handler.mu.RLock()
+	_, stored := handler.buckets["b"].objects["cancelled"]
+	handler.mu.RUnlock()
+	if stored {
+		t.Errorf("cancelled PUT stored object in bucket")
+	}
+}

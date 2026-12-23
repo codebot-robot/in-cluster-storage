@@ -19,6 +19,7 @@ limitations under the License.
 package fakegcs
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -26,6 +27,7 @@ import (
 	"hash/crc32"
 	"io"
 	"log"
+	"math/rand/v2"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -45,6 +47,8 @@ type Server struct {
 	buckets        map[string]map[string]*storedObject
 	nextGeneration int64
 	maxPageSize    int
+	latency        time.Duration
+	latencyJitter  time.Duration
 }
 
 type storedObject struct {
@@ -90,6 +94,15 @@ func WithMaxPageSize(limit int) Option {
 	}
 }
 
+// WithLatency configures a simulated delay of base plus uniform random jitter
+// in [0, jitter) on each GCS request. Non-positive values are treated as zero.
+func WithLatency(base, jitter time.Duration) Option {
+	return func(s *Server) {
+		s.latency = max(0, base)
+		s.latencyJitter = max(0, jitter)
+	}
+}
+
 // New returns an in-memory fake GCS server configured with the provided options.
 func New(options ...Option) *Server {
 	server := &Server{
@@ -102,6 +115,29 @@ func New(options ...Option) *Server {
 	return server
 }
 
+// waitLatency sleeps for the configured base latency plus optional jitter,
+// returning false if ctx is cancelled before the delay completes.
+func (s *Server) waitLatency(ctx context.Context) bool {
+	delay := s.latency
+	if s.latencyJitter > 0 {
+		delay += rand.N(s.latencyJitter)
+	}
+	if delay <= 0 {
+		return true
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
 // ServeHTTP dispatches GCS upload, JSON API, and XML media requests.
 func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	escapedPath := request.URL.EscapedPath()
@@ -109,10 +145,17 @@ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	if rest, found := strings.CutPrefix(escapedPath, "/upload/storage/v1/b/"); found {
 		bucket, suffix, ok := splitBucketPath(rest, "/o")
 		if !ok || (suffix != "" && suffix != "/") || request.Method != http.MethodPost {
+			if !s.waitLatency(request.Context()) {
+				return
+			}
 			writeJSONError(writer, http.StatusNotFound, "not found")
 			return
 		}
 		s.handleUpload(writer, request, bucket)
+		return
+	}
+
+	if !s.waitLatency(request.Context()) {
 		return
 	}
 
@@ -201,6 +244,11 @@ func (s *Server) handleUpload(writer http.ResponseWriter, request *http.Request,
 	}
 	if contentType == "" {
 		contentType = "application/octet-stream"
+	}
+
+	// Wait after reading the body so net/http enables background client-disconnect detection.
+	if !s.waitLatency(request.Context()) {
+		return
 	}
 
 	s.mu.Lock()

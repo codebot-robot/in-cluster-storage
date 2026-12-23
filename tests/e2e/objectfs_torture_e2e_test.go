@@ -791,7 +791,7 @@ spec:
       containers:
         - name: fakes3
           image: fakes3
-          args: ["--listen=0.0.0.0:9000", "--buckets=objectfs-bucket", "--quiet"]
+          args: ["--listen=0.0.0.0:9000", "--buckets=objectfs-bucket", "--quiet", "--latency=25ms", "--latency-jitter=15ms"]
           ports:
             - containerPort: 9000
 `

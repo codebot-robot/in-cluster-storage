@@ -31,6 +31,7 @@ package fakes3
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/md5"
 	"crypto/rand"
 	"crypto/sha1"
@@ -44,6 +45,7 @@ import (
 	"hash/crc32"
 	"io"
 	"log"
+	mathrand "math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -71,7 +73,9 @@ type Server struct {
 	// clock supplies the current time; nil falls back to time.Now.
 	clock Clock
 	// outageUntil is when an active outage ends, guarded by mu; zero means none.
-	outageUntil time.Time
+	outageUntil   time.Time
+	latency       time.Duration
+	latencyJitter time.Duration
 }
 
 type bucket struct {
@@ -123,6 +127,16 @@ func WithRegion(region string) Option {
 // WithClock sets the clock used for outage timing.
 func WithClock(clock Clock) Option {
 	return func(s *Server) { s.clock = clock }
+}
+
+// WithLatency configures a simulated delay of base plus uniform random jitter
+// in [0, jitter) on each S3 request (excluding /_fakes3/ control endpoints).
+// Non-positive values are treated as zero.
+func WithLatency(base, jitter time.Duration) Option {
+	return func(s *Server) {
+		s.latency = max(0, base)
+		s.latencyJitter = max(0, jitter)
+	}
 }
 
 // New returns a Server with no buckets unless WithBuckets is given.
@@ -196,6 +210,29 @@ func (s *Server) handleOutage(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// waitLatency sleeps for the configured base latency plus optional jitter,
+// returning false if ctx is cancelled before the delay completes.
+func (s *Server) waitLatency(ctx context.Context) bool {
+	delay := s.latency
+	if s.latencyJitter > 0 {
+		delay += mathrand.N(s.latencyJitter)
+	}
+	if delay <= 0 {
+		return true
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
 // ServeHTTP dispatches an S3 REST request.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	requestID := newRequestID()
@@ -217,6 +254,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if s.remainingOutage() > 0 {
+		if !s.waitLatency(r.Context()) {
+			return
+		}
 		writeError(rw, r, http.StatusServiceUnavailable, "ServiceUnavailable", "Service is unavailable. Please retry.", strings.TrimPrefix(r.URL.Path, "/"))
 		if s.logf != nil {
 			s.logf("%s %s -> %d", r.Method, r.URL.RequestURI(), rw.status)
@@ -226,6 +266,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	bucketName, key, err := s.resolve(r)
 	if err != nil {
+		if !s.waitLatency(r.Context()) {
+			return
+		}
 		writeError(rw, r, http.StatusBadRequest, "InvalidArgument", "Invalid Host header: "+err.Error(), "")
 		if s.logf != nil {
 			s.logf("%s %s host=%q -> %d", r.Method, r.URL.RequestURI(), r.Host, rw.status)
@@ -235,7 +278,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	s.route(rw, r, bucketName, key)
 
-	if s.logf != nil {
+	if s.logf != nil && r.Context().Err() == nil {
 		s.logf("%s %s bucket=%q key=%q -> %d", r.Method, r.URL.RequestURI(), bucketName, key, rw.status)
 	}
 }
@@ -286,6 +329,21 @@ func (s *Server) resolve(r *http.Request) (string, string, error) {
 func (s *Server) route(w http.ResponseWriter, r *http.Request, bucketName, key string) {
 	q := r.URL.Query()
 
+	// PutObject and DeleteObjects wait after reading the request body so
+	// net/http enables background client-disconnect detection before sleeping.
+	if bucketName != "" && key == "" && r.Method == http.MethodPost && q.Has("delete") {
+		s.deleteObjects(w, r, bucketName)
+		return
+	}
+	if bucketName != "" && key != "" && !q.Has("uploads") && !q.Has("uploadId") && r.Method == http.MethodPut && r.Header.Get("x-amz-copy-source") == "" {
+		s.putObject(w, r, bucketName, key)
+		return
+	}
+
+	if !s.waitLatency(r.Context()) {
+		return
+	}
+
 	if bucketName == "" {
 		if r.Method == http.MethodGet || r.Method == http.MethodHead {
 			s.listBuckets(w, r)
@@ -316,10 +374,6 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, bucketName, key s
 				s.listObjects(w, r, bucketName)
 			}
 		case http.MethodPost:
-			if q.Has("delete") {
-				s.deleteObjects(w, r, bucketName)
-				return
-			}
 			writeError(w, r, http.StatusNotImplemented, "NotImplemented", "POST is only supported for ?delete.", bucketName)
 		default:
 			writeError(w, r, http.StatusMethodNotAllowed, "MethodNotAllowed", "The specified method is not allowed against this resource.", bucketName)
@@ -334,11 +388,7 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, bucketName, key s
 
 	switch r.Method {
 	case http.MethodPut:
-		if r.Header.Get("x-amz-copy-source") != "" {
-			s.copyObject(w, r, bucketName, key)
-			return
-		}
-		s.putObject(w, r, bucketName, key)
+		s.copyObject(w, r, bucketName, key)
 	case http.MethodGet:
 		s.getObject(w, r, bucketName, key, true)
 	case http.MethodHead:
@@ -672,6 +722,10 @@ func (s *Server) putObject(w http.ResponseWriter, r *http.Request, bucketName, k
 		}
 	}
 
+	if !s.waitLatency(r.Context()) {
+		return
+	}
+
 	obj := &object{
 		data:        body,
 		etag:        hexMD5(body),
@@ -896,6 +950,10 @@ func (s *Server) deleteObjects(w http.ResponseWriter, r *http.Request, bucketNam
 	var req deleteRequest
 	if err := xml.Unmarshal(body, &req); err != nil {
 		writeError(w, r, http.StatusBadRequest, "MalformedXML", "The XML you provided was not well-formed or did not validate against our published schema.", bucketName)
+		return
+	}
+
+	if !s.waitLatency(r.Context()) {
 		return
 	}
 
