@@ -1,6 +1,6 @@
 # Developer & Agent Guidelines
 
-This document describes how to set up your environment and run the full end-to-end (E2E) test suite (`dev/ci/presubmits/ap-e2e`) locally or within autonomous agent containers before submitting code changes (sections 1–3), how to handle errors (section 4), how to write commit messages and PR descriptions (section 5), the Go API rules we hold code to (section 6), PR scope (section 7), naming (section 8), logging (section 9), testing (section 10), and telemetry (section 11).
+This document describes how to set up your environment and run the full end-to-end (E2E) test suite (`dev/ci/presubmits/ap-e2e`) locally or within autonomous agent containers before submitting code changes (sections 1–3), how to handle errors (section 4), how to write commit messages and PR descriptions (section 5), the Go API rules we hold code to (section 6), PR scope (section 7), naming (section 8), logging (section 9), testing (section 10), telemetry (section 11), and core storage invariants (section 12).
 
 ---
 
@@ -244,3 +244,23 @@ New and touched code logs through `scoped.Log(ctx)` with key/value pairs (`log.I
 - **Well-known attributes** live in `pkg/scoped/attributes.go`, with one key and helper per value class (for example `scoped.VolumeID(volumeID)`), so a trace query can find every span that touches the same volume across packages. A value of a well-known class is recorded only through its helper; a new class gets a helper in the same change.
 - **Names** follow OpenTelemetry's naming rules: lowercase, dotted from the component inward, declared as constants.
 - **A number that will be summed or graphed is not a log line.**
+
+---
+
+## 12. Core Storage Invariants
+
+**Check every storage design change and PR against these invariants side by side.** They are non-negotiable and must not drift across multi-PR refactors.
+
+1. **Blob-before-metadata ordering:** No metadata record committed to durable WAL (`streamserver`) or snapshot in object storage may ever reference a blob that has not already been durably uploaded to object storage. Controller-local pack buffering is allowed only when dependent stream writes are held on the controller until those packs finish uploading to object storage.
+
+2. **No synchronous object-store round-trip on non-`fsync` writes or closes (default path):** In the default durability mode, `write()` and `close()` do not block on S3/GCS PUTs; file data coalesces into packs and uploads asynchronously or on `fsync()`, snapshots, and graceful shutdown (`blob-durability: object-store` remains an explicit opt-in for sync-on-close).
+
+3. **`fsync` means durable in object storage and WAL:** Returning success from explicit `fsync()` guarantees both file data (in object storage) and metadata (in durable WAL) survive controller pod and local-PVC loss. Un-fsynced writes may roll back atomically on client crash, but must never leave dangling blob references (`EIO`) or silent corruption.
+
+4. **A controller crash is not a client crash (active-window replay):** A surviving FUSE client must never lose un-fsynced writes across a controller restart or allow a subsequent `fsync()` to succeed with missing data. Namespace operations (`Create`, `Mkdir`, `Rename`, `Unlink`, `SetAttr`, etc.) commit directly to the durable WAL so inodes never vanish across a controller restart, and the FUSE client retains an active window of un-confirmed `WriteFile` data until confirmed durable (by `fsync()` or background pack upload and WAL commit), replaying it to a restarted controller before any `fsync()` succeeds.
+
+5. **Single-writer leadership fencing:** Each volume stream has at most one active writer epoch enforced by `streamserver`; a controller that loses leadership stops serving mutations and drops/reloads the volume rather than continuing to append or drain stale state.
+
+6. **Client-side encryption when enabled:** When volume encryption is configured, all object-store packs, SDS snapshots, and WAL payloads are encrypted client-side before leaving the controller (`K_vol`, per-volume DEKs, `K_stream`), never relying on bucket-side encryption.
+
+7. **Strict lock hierarchy:** Maintain a single lock order (`Server.mu` -> `Volume.mu` -> `stagingMu`) with no cycles, and never hold volume or staging locks across blocking network/stream I/O (`stream.Append`, `Wait`, object-store `PutObject`).
