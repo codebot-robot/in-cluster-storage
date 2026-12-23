@@ -2,11 +2,11 @@
 
 > **Project:** objectfs
 
-ObjectFS follows the telemetry architecture in [`docs/telemetry.md`](telemetry.md): *"Emit the source data on the span; choose the metrics later."* No custom metric instruments are emitted directly by the binaries; instead, `objectfs-controller`, `objectfs-node-daemon`, and `streamserver` export OpenTelemetry spans over OTLP/HTTP, and an OpenTelemetry Collector derives call-count, latency, error, and numeric-attribute metrics from those spans.
+ObjectFS follows the telemetry architecture in [`docs/telemetry.md`](../telemetry.md): *"Emit the source data on the span; choose the metrics later."* No custom metric instruments are emitted directly by the binaries; instead, `objectfs-controller`, `objectfs-node-daemon`, and `streamserver` export OpenTelemetry spans over OTLP/HTTP, and an OpenTelemetry Collector derives call-count, latency, error, and numeric-attribute metrics from those spans.
 
 ## Wiring OTLP Export
 
-All three daemons call `otlp.Setup` ([`pkg/scoped/otlp`](../pkg/scoped/otlp/otlp.go)) at startup with their respective `service.name` (`objectfs-controller`, `objectfs-node-daemon`, `streamserver`). Exporting is disabled until `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`) is set, and can be explicitly disabled with `OTEL_SDK_DISABLED=true`.
+All three daemons call `otlp.Setup` ([`pkg/scoped/otlp`](../../pkg/scoped/otlp/otlp.go)) at startup with their respective `service.name` (`objectfs-controller`, `objectfs-node-daemon`, `streamserver`). Exporting is disabled until `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`) is set, and can be explicitly disabled with `OTEL_SDK_DISABLED=true`.
 
 Add the OTLP/HTTP endpoint environment variable (port `4318`) to the `objectfs-controller`, `objectfs-node-daemon`, and `streamserver` container specs in `k8s/objectfs.yaml` and `k8s/wal.yaml`:
 

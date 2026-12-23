@@ -16,7 +16,7 @@ ObjectFS is built around the fundamental architectural principle of **splitting 
 
 Mounting on Kubernetes worker nodes is currently handled via a user-space **FUSE** driver (`go-fuse`) that communicates with a cluster controller service. ObjectFS provides near-instant volume readiness, intelligent local node caching, push-based invalidations, and high-throughput data access without requiring cloud storage credentials to be distributed to worker nodes.
 
-For deployment and installation instructions with real object storage (GCS/S3) and persistent WAL/metadata storage, see the [Installation Guide](install.md). For production OpenTelemetry collection, dashboards, and alert rules, see the [Observability Guide](observability.md).
+For deployment and installation instructions with real object storage (GCS/S3) and persistent WAL/metadata storage, see the [Installation Guide](install.md). For rolling upgrades, disaster recovery, key rotation, and production OpenTelemetry observability, see [Operations & Runbooks](#operations--runbooks).
 
 ---
 
@@ -764,70 +764,12 @@ ObjectFS supports optional client-side AEAD encryption of all untrusted object-s
 
 ---
 
-## Upgrading ObjectFS
+## Operations & Runbooks
 
-### Pre-Upgrade Checklist
-
-1. **Verify cluster health:** Confirm all pods in `kube-objectfs-system` are `Ready` (`kubectl get pods -n kube-objectfs-system`) and check for degraded volumes (`objectfsctl --server <controller-addr> volumes list`).
-2. **Verify critical volumes:** Run a read-only integrity check including retained snapshots before starting the rollout:
-   ```bash
-   objectfsctl --server <controller-addr> volumes verify <volume-id> --include-snapshots
-   ```
-3. **Confirm KEK backup:** If `--encryption-key-file` is enabled on `objectfs-controller`, confirm an up-to-date backup of the KEK ring `Secret` exists (see [Disaster Recovery & Key Rotation Runbook](#disaster-recovery--key-rotation-runbook)).
-
-### Rolling Upgrade Order & Behavior
-
-Upgrade workloads in `kube-objectfs-system` in the following order, waiting for each rollout to become ready before advancing:
-
-1. **`streamserver` (`StatefulSet`):**
-   - Expect a brief write pause while `objectfs-controller` reconnects its WAL streams and reconciles stream epochs.
-   - If upgrading from pre-versioned WAL segments, pass `--accept-unversioned-segments` per [Compatibility](#compatibility).
-2. **`objectfs-controller` (`StatefulSet`):**
-   - On `SIGTERM`, the controller drains every volume in a loop—sealing open local packs, completing pending `blob-durability: local` uploads, and flushing metadata WAL durability—bounded per attempt by `--shutdown-timeout` (default `20s`) before closing and exiting.
-   - If upgrading across a format transition with legacy unversioned artifacts, pass `--accept-unversioned-segments` per [Compatibility](#compatibility). For KEK rotation during maintenance, follow [Disaster Recovery & Key Rotation Runbook](#disaster-recovery--key-rotation-runbook).
-3. **`objectfs-node-daemon` (`DaemonSet`):**
-   - Supports live rolling restarts while keeping FUSE mounts serving via `objectfs-fuse-holder`.
-   - On `SIGTERM`, the daemon flushes dirty `NodeCache` buffers (bounded by its 20 s shutdown flush timeout) without unmounting. On startup, the new daemon re-attaches held `/dev/fuse` descriptors from `objectfs-fuse-holder`, re-seeds negotiated `FUSE_INIT` state, and sends `FUSE_NOTIFY_RESEND` on Linux >= 6.9 to replay in-flight kernel requests.
-4. **`objectfs-fuse-holder` (`DaemonSet`):**
-   - **Requires node drain:** Restarting `objectfs-fuse-holder` closes every held `/dev/fuse` descriptor and tears down active FUSE mounts on that node. Upgrade one node at a time by cordoning and draining workloads (`kubectl drain <node>`), restarting the holder pod on that node, and uncordoning once ready.
-
-### Post-Upgrade Verification
-
-```bash
-kubectl rollout status statefulset/streamserver -n kube-objectfs-system
-kubectl rollout status statefulset/objectfs-controller -n kube-objectfs-system
-kubectl rollout status daemonset/objectfs-node-daemon -n kube-objectfs-system
-```
-
-Confirm `streamserver`, `objectfs-controller`, and `objectfs-node-daemon` pass `/readyz` on port `8081` and all pods in `kube-objectfs-system` are `Ready` (`kubectl get pods -n kube-objectfs-system`), then re-run `objectfsctl --server <controller-addr> volumes verify <volume-id> --include-snapshots` on critical volumes and inspect [Observability Guide](observability.md) dashboards for elevated errors.
-
----
-
-## Disaster Recovery & Key Rotation Runbook
-
-### Authoritative State & RPO
-
-Only two artifacts are required to rebuild an ObjectFS deployment from scratch:
-
-1. **Remote object-storage bucket** containing `meta/encryption-key.json` (when encrypted), `streams/` (WAL segments and SDS snapshots), and `packs/` (file data packfiles).
-2. **`--encryption-key-file` KEK ring** (when encryption is enabled) containing every KEK ID referenced by `meta/encryption-key.json` or any volume's `VolumeInfo`.
-
-Local PVs (`streamserver` `--data-dir`, `objectfs-controller` `--wal-dir` and `--metadata-dir`) are derived caches and do not require backups. Recovery includes every write durable in object storage at the time of loss (packs uploaded under `OBJECT_STORE` durability, snapshots, and WAL segments flushed via `--wal-durability=permanent`, periodic `--flush-interval`, or explicit `Flush`).
-
-### Cold-Bucket Cluster Rebuild
-
-1. **Fence the old deployment:** Confirm the previous `streamserver` and `objectfs-controller` instances are terminated and can no longer write to the bucket.
-2. **Configure bucket and keys in the new cluster:** Point `ConfigMap/objectfs-config` (`backend`) at the existing bucket. If the bucket is encrypted, recreate the Kubernetes `Secret` holding the backed-up KEK ring (`0600`) and pass `--encryption-key-file=<path>` to `objectfs-controller`.
-3. **Start `streamserver` with an empty `--data-dir`:** Deploy `k8s/wal.yaml` and wait for `/readyz`. On startup, `streamserver` scans `streams/` in the bucket and recovers all stream positions and uncovered segments into its fresh PV.
-4. **Start `objectfs-controller` with empty `--wal-dir` and `--metadata-dir`:** Deploy `k8s/objectfs.yaml` and wait for `/readyz`. On first request, the controller unwraps `K_meta` from `meta/encryption-key.json`, replays the meta stream, and rebuilds per-volume indexes on demand from each volume's latest snapshot and WAL stream.
-5. **Verify recovery:** Run `objectfsctl volumes list` and `objectfsctl snapshots list <volume>`, confirm expected files and snapshots read back intact, and confirm new writes succeed before resuming production traffic.
-
-### KEK Rotation (`--encryption-key-file`)
-
-1. **Append the new KEK:** Generate a 32-byte key (`openssl rand -base64 32`) and add it under a new ID in `"keys"` while **retaining all previous KEK IDs** still referenced by `meta/encryption-key.json` or existing volumes.
-2. **Promote `primary_key_id`:** Update `"primary_key_id"` in the key file to the new key ID and update the Kubernetes `Secret` mounted into `objectfs-controller`.
-3. **Restart `objectfs-controller`:** Run `kubectl rollout restart statefulset/objectfs-controller -n kube-objectfs-system` and wait for `/readyz`. The controller validates the ring at startup, wraps newly created volumes with the new primary KEK, and continues unwrapping existing `K_meta` and volumes with the retained older KEKs.
-4. **Retire old KEKs only when unreferenced:** Do not remove an older KEK ID from `"keys"` while `meta/encryption-key.json` or any retained `VolumeInfo` in the bucket still references it.
+- [Installation Guide](install.md) — Kubernetes deployment with GCS or S3, Workload Identity / IRSA, and controller restart persistence verification.
+- [Upgrading ObjectFS](runbooks/upgrading.md) — pre-upgrade checks, rolling upgrade order (`streamserver`, `objectfs-controller`, `objectfs-node-daemon`, and node-drained `objectfs-fuse-holder`), and post-upgrade verification.
+- [Disaster Recovery & Key Rotation Runbook](runbooks/disaster-recovery.md) — authoritative bucket state and RPO, cold-bucket cluster rebuild, and KEK rotation (`--encryption-key-file`).
+- [Observability Guide](runbooks/observability.md) — OTLP export wiring, OpenTelemetry Collector `spanmetrics` and `signaltometrics` configuration, dashboard panels, and Prometheus alert rules.
 
 ---
 

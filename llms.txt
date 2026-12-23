@@ -1,0 +1,38 @@
+# ObjectFS
+
+> ObjectFS is a Kubernetes CSI distributed filesystem (`objectfs.labs.gke.io`) backed by cloud object storage (GCS or S3) and a WAL `streamserver`. This index is for users and operators deploying, configuring, and operating ObjectFS; for repository development and CI rules, see `AGENTS.md`.
+
+ObjectFS splits metadata (an append-only WAL/Structured Data Stream with periodic snapshots) from content-addressed data blobs (loose blobs and packfiles in GCS or S3):
+
+- **Volume modes:** `standard` (`objectfs-standard`, shared RWX/RWO FUSE), `close-to-open` (`objectfs-close-to-open`, synchronous flush on `close(2)` with reader cache invalidation on `open(2)`), and `exclusive-local` (`objectfs-exclusive-local`, `ReadWriteOncePod` OverlayFS at local disk speed with unmount, periodic, and explicit checkpoints).
+- **Security & durability:** Mutual TLS with SPIFFE identities, optional client-side AEAD encryption at rest (`--encryption-key-file`), configurable `blob-durability` (`object-store`, `local`, `none`) and `wal-durability` (`witness`, `permanent`, `local`), Kubernetes `VolumeSnapshot` snapshots and copy-on-write clones, and live `objectfs-node-daemon` restarts with persistent FUSE mounts via `objectfs-fuse-holder`.
+
+## Deployment & Installation
+
+- [Installation Guide](docs/install.md): Kubernetes deployment with GCS Workload Identity or S3/IRSA, WAL durability levels, and controller restart verification.
+- [ObjectFS Manifest](k8s/objectfs.yaml): `objectfs-controller` StatefulSet, `objectfs-node-daemon` and `objectfs-fuse-holder` DaemonSets, `objectfs-certsigner` Job, mTLS NetworkPolicy, StorageClasses (`objectfs-standard`, `objectfs-close-to-open`, `objectfs-exclusive-local`), and `VolumeSnapshotClass`.
+- [WAL Streamserver Manifest](k8s/wal.yaml): Central `streamserver` StatefulSet and PVC template for witness WAL durability.
+- [Unprivileged FUSE-Only Overlay](k8s-overlays/fuse-only/kustomization.yaml): Kustomize overlay running `objectfs-node-daemon` unprivileged (`runAsNonRoot`, read-only root filesystem) when `exclusive-local` mode is not used.
+
+## Operational Runbooks
+
+- [Upgrading ObjectFS](docs/runbooks/upgrading.md): Pre-upgrade checks, rolling upgrade order (`streamserver`, `objectfs-controller`, `objectfs-node-daemon`, and node-drained `objectfs-fuse-holder`), and post-upgrade verification.
+- [Disaster Recovery & Key Rotation](docs/runbooks/disaster-recovery.md): Authoritative bucket artifacts and RPO, cold-bucket cluster rebuild, and KEK rotation (`--encryption-key-file`).
+- [Observability Guide](docs/runbooks/observability.md): OTLP export wiring, OpenTelemetry Collector `spanmetrics` and `signaltometrics` configuration, dashboard panels, and Prometheus alert rules.
+
+## Architecture & Reference
+
+- [ObjectFS Architecture & Design](docs/objectfs.md): Storage layout, mount modes, durability and consistency behavior, client-side encryption, snapshots, and degraded volume recovery.
+- [Glossary](docs/glossary.md): Canonical terminology across streams, Structured Data Streams, durability tiers, leadership, and ObjectFS.
+- [Telemetry](docs/telemetry.md): Span-first OpenTelemetry model and attribute naming conventions.
+- [Streams & WAL](docs/streams.md): Streamserver log, stream client/server protocol, durability levels, and wire format.
+
+## Quick Operator CLI Reference (`objectfsctl`)
+
+Run from an admin pod mounting `objectfs-admin-client` at `/etc/objectfs/certs/client` (or set `--client-cert-dir` / `OBJECTFS_CLIENT_CERT_DIR`) with `--server <controller-addr>`:
+
+- `objectfsctl volumes list` — list volumes and show any degraded status and reason.
+- `objectfsctl volumes describe <volume-id>` — show volume stats, active `exclusive-local` lease/hold, and degraded details.
+- `objectfsctl volumes gc <volume-id> [--apply] [--grace-period 15m]` — dry-run (default) or apply garbage collection of unreferenced packs.
+- `objectfsctl volumes verify <volume-id> --include-snapshots` — read-only integrity check of live volume metadata, object-storage blobs, and retained snapshots.
+- `objectfsctl volumes repair <volume-id> [--force]` — move degraded local WAL segments aside and reopen the stream from the witness watermark.

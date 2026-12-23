@@ -33,8 +33,12 @@ A POSIX-like file system and Kubernetes CSI driver built as an **application** o
 
 - [`docs/objectfs.md`](docs/objectfs.md) — architecture, mount modes, durability, and protocol
 - [`docs/install.md`](docs/install.md) — Kubernetes deployment with GCS or S3
+- [`docs/runbooks/upgrading.md`](docs/runbooks/upgrading.md) — rolling upgrade order and verification
+- [`docs/runbooks/disaster-recovery.md`](docs/runbooks/disaster-recovery.md) — cold-bucket recovery and KEK rotation
+- [`docs/runbooks/observability.md`](docs/runbooks/observability.md) — OTLP collector config, dashboards, and alerts
 - [`docs/design/close-to-open.md`](docs/design/close-to-open.md) — close-to-open consistency design note
 - [`docs/torture-test.md`](docs/torture-test.md) — multi-node chaos and concurrency test
+- [`llms.txt`](llms.txt) — concise index for users and operators deploying and running ObjectFS
 
 ### 3. agentfs
 
