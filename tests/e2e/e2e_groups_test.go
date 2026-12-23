@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -1011,5 +1012,123 @@ func TestFsxErrorBlock(t *testing.T) {
 
 	if got := fsxErrorBlock(""); got != "" {
 		t.Fatalf("fsxErrorBlock(\"\") = %q; want empty", got)
+	}
+}
+
+var directBaseImagePattern = regexp.MustCompile(`(?i)\bimage:\s*['"]?(?:[^\s'",}]*/)?(?:alpine|debian)(?:[:@\s'",}]|$)`)
+
+func checkNoDirectBaseImages(filename string, source []byte) error {
+	fileSet := token.NewFileSet()
+	file, err := parser.ParseFile(fileSet, filename, source, 0)
+	if err != nil {
+		return fmt.Errorf("parse %s: %w", filename, err)
+	}
+	var violations []string
+	ast.Inspect(file, func(node ast.Node) bool {
+		literal, ok := node.(*ast.BasicLit)
+		if !ok || literal.Kind != token.STRING {
+			return true
+		}
+		value, unquoteErr := strconv.Unquote(literal.Value)
+		if unquoteErr != nil {
+			violations = append(violations, fmt.Sprintf("%s:%d: unquote: %v", filename, fileSet.Position(literal.Pos()).Line, unquoteErr))
+			return true
+		}
+		if match := directBaseImagePattern.FindString(value); match != "" {
+			violations = append(violations, fmt.Sprintf("%s:%d: %q", filename, fileSet.Position(literal.Pos()).Line, strings.TrimSpace(match)))
+		}
+		return true
+	})
+	if len(violations) > 0 {
+		return fmt.Errorf("direct alpine/debian image pull(s) found (use e2eTestClientImage): %s", strings.Join(violations, "; "))
+	}
+	return nil
+}
+
+func checkDockerfileMirroredAndPinned(path string) error {
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", path, err)
+	}
+	fromCount := 0
+	for _, rawLine := range strings.Split(string(content), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 || !strings.EqualFold(fields[0], "FROM") {
+			continue
+		}
+		baseImage := ""
+		for _, field := range fields[1:] {
+			if strings.HasPrefix(field, "--") {
+				continue
+			}
+			baseImage = field
+			break
+		}
+		fromCount++
+		tagIndex := strings.LastIndex(baseImage, ":")
+		tag := ""
+		if tagIndex >= 0 && tagIndex > strings.LastIndex(baseImage, "/") {
+			tag = baseImage[tagIndex+1:]
+		}
+		if !strings.HasPrefix(baseImage, "mirror.gcr.io/") || tag == "" || tag == "latest" {
+			return fmt.Errorf("%s: FROM %q must use mirror.gcr.io/ with an explicit non-latest tag", path, baseImage)
+		}
+	}
+	if fromCount == 0 {
+		return fmt.Errorf("%s: no FROM instruction found", path)
+	}
+	return nil
+}
+
+func TestE2EImages_LocalClientImage(t *testing.T) {
+	const wantClientImage = "images.local/e2e-test-client:e2e"
+	if e2eTestClientImage != wantClientImage {
+		t.Errorf("e2eTestClientImage = %q; want %q", e2eTestClientImage, wantClientImage)
+	}
+	if err := checkDockerfileMirroredAndPinned(filepath.Join("images", "e2e-test-client", "Dockerfile")); err != nil {
+		t.Error(err)
+	}
+
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("read tests/e2e directory: %v", err)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || name == "e2e_groups_test.go" {
+			continue
+		}
+		source, readErr := os.ReadFile(name)
+		if readErr != nil {
+			t.Fatalf("read %s: %v", name, readErr)
+		}
+		if checkErr := checkNoDirectBaseImages(name, source); checkErr != nil {
+			t.Error(checkErr)
+		}
+	}
+	cases := []struct {
+		name, source string
+		wantErr      bool
+	}{
+		{name: "unpinned alpine", source: "package p\nvar y = `image: alpine`", wantErr: true},
+		{name: "alpine tag", source: "package p\nvar y = `image: alpine:3.21`", wantErr: true},
+		{name: "docker.io alpine", source: "package p\nvar y = \"image: docker.io/library/alpine:3.21\\n\"", wantErr: true},
+		{name: "mirror.gcr.io alpine", source: "package p\nvar y = `image: mirror.gcr.io/library/alpine:3.21`", wantErr: true},
+		{name: "debian tag", source: "package p\nvar y = `image: debian:bookworm-slim`", wantErr: true},
+		{name: "mirror.gcr.io debian", source: "package p\nvar y = `image: mirror.gcr.io/library/debian:bookworm-slim`", wantErr: true},
+		{name: "local client image", source: "package p\nvar y = `image: images.local/e2e-test-client:e2e`", wantErr: false},
+		{name: "comment only", source: "package p\n// image: alpine\nvar y = `image: fakes3`", wantErr: false},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			checkErr := checkNoDirectBaseImages("fixture.go", []byte(testCase.source))
+			if (checkErr != nil) != testCase.wantErr {
+				t.Fatalf("checkNoDirectBaseImages(%s) err = %v; wantErr = %v", testCase.name, checkErr, testCase.wantErr)
+			}
+		})
 	}
 }

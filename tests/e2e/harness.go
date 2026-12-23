@@ -493,13 +493,29 @@ func (h *Harness) ApDeploy(t *testing.T, manifests map[string]string) {
 		h.ensureVolumeSnapshotSupport(t)
 	}
 
-	commandName, initialArguments := resolveApCommand()
-	arguments := append([]string{}, initialArguments...)
-
 	namespace := h.Namespace
 	if namespace == "" {
 		namespace = "default"
 	}
+
+	// Reference e2e-test-client via a ConfigMap so ap deploy builds
+	// tests/e2e/images/e2e-test-client/Dockerfile with retries and kind-loads
+	// images.local/e2e-test-client:e2e into every node without adding pods.
+	e2eImagesManifest := fmt.Sprintf(`apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: objectfs-e2e-images
+  namespace: %s
+data:
+  client: "${IMAGE_PREFIX}/e2e-test-client:${IMAGE_TAG}"
+`, namespace)
+	e2eImagesPath := filepath.Join(k8sDirectory, "objectfs-e2e-images.yaml")
+	if err := os.WriteFile(e2eImagesPath, []byte(e2eImagesManifest), 0644); err != nil {
+		t.Fatalf("failed to write manifest %s: %v", e2eImagesPath, err)
+	}
+
+	commandName, initialArguments := resolveApCommand()
+	arguments := append([]string{}, initialArguments...)
 
 	arguments = append(arguments, "deploy", "--skip-push", "--cluster", fmt.Sprintf("kind://%s", h.ClusterName), "--namespace", namespace, k8sDirectory)
 
