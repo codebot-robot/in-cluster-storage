@@ -23,6 +23,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,6 +36,7 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/fakegcs"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/filesystemstorage"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/gcsstorage"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/inmemorystorage"
@@ -103,7 +105,15 @@ func TestS3BackendConformance(t *testing.T) {
 func TestGCSBackendConformance(t *testing.T) {
 	bucket := os.Getenv("GCS_TEST_BUCKET")
 	if bucket == "" {
-		t.Skip("Skipping GCS conformance test; GCS_TEST_BUCKET not set")
+		bucket = "test-bucket"
+		if os.Getenv("STORAGE_EMULATOR_HOST") == "" {
+			server := httptest.NewServer(fakegcs.New(
+				fakegcs.WithBuckets(bucket),
+				fakegcs.WithMaxPageSize(2),
+			))
+			defer server.Close()
+			t.Setenv("STORAGE_EMULATOR_HOST", server.URL)
+		}
 	}
 
 	ctx := t.Context()

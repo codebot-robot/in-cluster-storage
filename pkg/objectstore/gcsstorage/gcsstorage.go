@@ -26,6 +26,7 @@ import (
 	"io"
 	"iter"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -97,12 +98,17 @@ func New(ctx context.Context, cfg Config) (*Backend, error) {
 	if cfg.Bucket == "" {
 		return nil, errors.New("gcs bucket must be specified")
 	}
-	httpClient, err := httptransport.NewClient(&httptransport.Options{
+	transportOptions := &httptransport.Options{
 		BaseRoundTripper: newHTTP1Transport(),
-		DetectOpts: &credentials.DetectOptions{
+	}
+	if os.Getenv("STORAGE_EMULATOR_HOST") != "" {
+		transportOptions.DisableAuthentication = true
+	} else {
+		transportOptions.DetectOpts = &credentials.DetectOptions{
 			Scopes: []string{storage.ScopeFullControl},
-		},
-	})
+		}
+	}
+	httpClient, err := httptransport.NewClient(transportOptions)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create GCS HTTP client: %w", err)
 	}
