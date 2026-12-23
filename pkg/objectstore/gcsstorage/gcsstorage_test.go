@@ -17,20 +17,27 @@ limitations under the License.
 package gcsstorage
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
 	"cloud.google.com/go/storage"
+	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/internal/storeerrors"
 	"google.golang.org/api/googleapi"
+	"google.golang.org/api/option"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -212,5 +219,78 @@ func TestClassifyError(t *testing.T) {
 				t.Fatalf("original error lost from chain: classified=%v original=%v", classified, testCase.err)
 			}
 		})
+	}
+}
+
+func TestNewHTTP1TransportDoesNotNegotiateHTTP2(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.WriteHeader(http.StatusOK)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+
+	transport := newHTTP1Transport()
+	defer transport.CloseIdleConnections()
+	certificatePool := x509.NewCertPool()
+	certificatePool.AddCert(server.Certificate())
+	if transport.TLSClientConfig == nil {
+		transport.TLSClientConfig = &tls.Config{}
+	}
+	transport.TLSClientConfig.RootCAs = certificatePool
+
+	client := &http.Client{Transport: transport}
+	response, err := client.Get(server.URL)
+	if err != nil {
+		t.Fatalf("HTTP/1.1 request to HTTP/2-capable TLS server failed: %v", err)
+	}
+	defer errutil.CloseAndLog(response.Body, "test response body")
+
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("response.StatusCode = %d, want %d", response.StatusCode, http.StatusOK)
+	}
+	if response.ProtoMajor != 1 {
+		t.Fatalf("response.ProtoMajor = %d, want 1", response.ProtoMajor)
+	}
+}
+
+func TestGetObjectRangedPastEOFReturnsEmpty(t *testing.T) {
+	var mu sync.Mutex
+	var seenRange string
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		mu.Lock()
+		seenRange = request.Header.Get("Range")
+		mu.Unlock()
+		writer.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+	}))
+	defer server.Close()
+
+	client, err := storage.NewClient(t.Context(), option.WithEndpoint(server.URL), option.WithHTTPClient(server.Client()))
+	if err != nil {
+		t.Fatalf("create storage client: %v", err)
+	}
+	defer errutil.CloseAndLog(client, "test storage client")
+
+	backend := &Backend{
+		client: client,
+		bucket: "test-bucket",
+	}
+
+	var buffer bytes.Buffer
+	version, err := backend.GetObject(t.Context(), "", "conformance/range.txt", 100, 10, &buffer)
+	if err != nil {
+		t.Fatalf("GetObject past EOF returned error: %v", err)
+	}
+	mu.Lock()
+	gotRange := seenRange
+	mu.Unlock()
+	if gotRange != "bytes=100-109" {
+		t.Fatalf("Range header = %q, want %q", gotRange, "bytes=100-109")
+	}
+	if buffer.Len() != 0 {
+		t.Fatalf("GetObject past EOF wrote %d bytes, want 0", buffer.Len())
+	}
+	if version.SHA256 != "" || version.ChangeTag != "" {
+		t.Fatalf("GetObject past EOF version = %+v, want zero ObjectVersion", version)
 	}
 }

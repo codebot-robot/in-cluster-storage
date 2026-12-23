@@ -19,6 +19,7 @@ package gcsstorage
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -81,6 +82,10 @@ func newHTTP1Transport() *http.Transport {
 	protocols.SetHTTP1(true)
 	transport.Protocols = &protocols
 	transport.ForceAttemptHTTP2 = false
+	if transport.TLSClientConfig != nil {
+		transport.TLSClientConfig.NextProtos = nil
+	}
+	transport.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
 	transport.MaxIdleConns = maxIdleConnectionsPerHost
 	transport.MaxIdleConnsPerHost = maxIdleConnectionsPerHost
 	transport.MaxConnsPerHost = maxConnectionsPerHost
@@ -182,6 +187,12 @@ func (b *Backend) GetObject(ctx context.Context, volumeID, key string, offset, l
 	if err != nil {
 		if errors.Is(err, storage.ErrObjectNotExist) {
 			return blob.ObjectVersion{}, fmt.Errorf("object %s not found in volume %s: %w: %w", key, volumeID, storeerrors.ErrNotFound, err)
+		}
+		if ranged {
+			var apiError *googleapi.Error
+			if errors.As(err, &apiError) && apiError.Code == http.StatusRequestedRangeNotSatisfiable {
+				return blob.ObjectVersion{}, nil
+			}
 		}
 		return blob.ObjectVersion{}, fmt.Errorf("failed to get gcs object %s: %w", gcsKey, classifyError(ctx, err))
 	}
