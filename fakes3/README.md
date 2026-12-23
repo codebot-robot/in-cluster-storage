@@ -28,7 +28,9 @@ module's S3 conformance test drives it.
 
 Flags: `--listen`, `--buckets` (comma-separated, created at startup),
 `--auto-create-buckets` (default true: a PutObject to an unknown bucket
-creates it), `--region`, `--quiet`.
+creates it), `--region`, `--quiet`, `--latency` (default `0`: base simulated
+request latency for S3 requests, excluding `/_fakes3/`), `--latency-jitter`
+(default `0`: random jitter added on top of `--latency`).
 
 ## Container image
 
