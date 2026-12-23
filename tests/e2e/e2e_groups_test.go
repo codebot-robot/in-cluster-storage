@@ -1132,3 +1132,29 @@ func TestE2EImages_LocalClientImage(t *testing.T) {
 		})
 	}
 }
+
+func TestDeriveBackendRunURL(t *testing.T) {
+	cases := []struct {
+		rawURL, subPrefix, wantURL, wantScheme string
+		wantError                              bool
+	}{
+		{"gs://my-bucket", "torture-123", "gs://my-bucket/torture-123", "gs", false},
+		{"gs://my-bucket/soak/", "dr-plaintext-456", "gs://my-bucket/soak/dr-plaintext-456", "gs", false},
+		{"s3://my-bucket/soak?region=us-west-2&endpoint=https://s3.example.com&use_path_style=true", "torture-789", "s3://my-bucket/soak/torture-789?region=us-west-2&endpoint=https://s3.example.com&use_path_style=true", "s3", false},
+		{"s3://my-bucket?region=eu-west-1", "dr-encrypted-001", "s3://my-bucket/dr-encrypted-001?region=eu-west-1", "s3", false},
+		{"file:///tmp/bucket", "run-1", "", "", true},
+		{"gs:///only-prefix", "run-1", "", "", true},
+	}
+	for _, testCase := range cases {
+		gotURL, gotScheme, err := deriveBackendRunURL(testCase.rawURL, testCase.subPrefix)
+		if testCase.wantError {
+			if err == nil {
+				t.Errorf("deriveBackendRunURL(%q, %q) = (%q, %q, nil), want error", testCase.rawURL, testCase.subPrefix, gotURL, gotScheme)
+			}
+			continue
+		}
+		if err != nil || gotURL != testCase.wantURL || gotScheme != testCase.wantScheme {
+			t.Errorf("deriveBackendRunURL(%q, %q) = (%q, %q, %v), want (%q, %q, nil)", testCase.rawURL, testCase.subPrefix, gotURL, gotScheme, err, testCase.wantURL, testCase.wantScheme)
+		}
+	}
+}

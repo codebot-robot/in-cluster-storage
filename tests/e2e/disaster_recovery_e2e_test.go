@@ -178,8 +178,13 @@ func TestObjectFSColdBucketDisasterRecoveryE2E(t *testing.T) {
 				return response.GetAttr().GetInode()
 			}
 
-			bucket := "dr-" + scenario.name
-			backendURL := fmt.Sprintf("s3://%s?endpoint=%s&region=us-east-1&s3ForcePathStyle=true", bucket, startFakeS3(t, bucket))
+			var backendURL string
+			if externalURL, _, enabled := prepareExternalBackend(t, "dr-"+scenario.name); enabled {
+				backendURL = externalURL
+			} else {
+				bucket := "dr-" + scenario.name
+				backendURL = fmt.Sprintf("s3://%s?endpoint=%s&region=us-east-1&s3ForcePathStyle=true", bucket, startFakeS3(t, bucket))
+			}
 			var initialKeyFile, rotatedKeyFile string
 			if scenario.encrypted {
 				initialKeyFile = writeKeyRingFile(t, "kek-v1", map[string]byte{"kek-v1": 0x11})
@@ -206,8 +211,9 @@ func TestObjectFSColdBucketDisasterRecoveryE2E(t *testing.T) {
 				t.Fatalf("streamserver Flush: %v", err)
 			}
 
-			// Destroy both processes and discard all local state; rebuild solely from the S3 bucket (+ rotated key ring).
+			// Destroy both processes and discard all local state; rebuild solely from object storage (+ rotated key ring).
 			destroy()
+			recoveryStart := time.Now()
 			recovered, _, destroyRecovered := startColdBucketCluster(t, ctx, streamBinary, controllerBinary, backendURL, rotatedKeyFile)
 			defer destroyRecovered()
 
@@ -215,6 +221,7 @@ func TestObjectFSColdBucketDisasterRecoveryE2E(t *testing.T) {
 				t.Fatalf("ListVolumes = (%v, %v), want [%s]", volumes.GetVolumes(), err, volumeID)
 			}
 			recoveredDirectory := lookup(recovered, volumeID, 1, "docs")
+			t.Logf("cold-bucket recovery (%s) elapsed: %v", scenario.name, time.Since(recoveryStart).Round(time.Millisecond))
 			if recoveredDirectory.GetMode()&0777 != 0750 {
 				t.Fatalf("docs mode = %o, want 0750", recoveredDirectory.GetMode()&0777)
 			}
@@ -234,6 +241,10 @@ func TestObjectFSColdBucketDisasterRecoveryE2E(t *testing.T) {
 			}
 			if snapshots, err := recovered.ListSnapshots(ctx, &objectfspb.ListSnapshotsRequest{VolumeId: volumeID}); err != nil || len(snapshots.GetSnapshots()) == 0 || snapshots.GetSnapshots()[0].GetName() != snapshotName {
 				t.Fatalf("ListSnapshots = (%v, %v), want %s", snapshots.GetSnapshots(), err, snapshotName)
+			}
+			verifyResponse, err := recovered.VerifyVolume(ctx, &objectfspb.VerifyVolumeRequest{VolumeId: volumeID, IncludeSnapshots: true})
+			if err != nil || !verifyResponse.GetHealthy() || verifyResponse.GetSnapshotsChecked() < 1 || verifyResponse.GetBlobsVerified() < 1 {
+				t.Fatalf("VerifyVolume(%s) = (%v, %v), want healthy with snapshots and blobs verified", volumeID, verifyResponse, err)
 			}
 			if _, err := recovered.RestoreSnapshot(ctx, &objectfspb.RestoreSnapshotRequest{VolumeId: volumeID, SnapshotName: snapshotName}); err != nil {
 				t.Fatalf("RestoreSnapshot(%s): %v", snapshotName, err)

@@ -697,8 +697,9 @@ func copyFsxToPod(t *testing.T, h *Harness, podName string) {
 	}
 }
 
-func setupObjectFSTortureCluster(t *testing.T, clusterName string) (*Harness, string, string) {
+func setupObjectFSTortureCluster(t *testing.T, clusterName string) (*Harness, string, string, string) {
 	t.Helper()
+	externalBackendURL, externalScheme, useExternalBackend := prepareExternalBackend(t, "torture")
 	h := NewHarness(t, clusterName)
 	h.SetupMultiNode(2)
 	t.Cleanup(func() {
@@ -766,9 +767,12 @@ spec:
             - containerPort: 9000
 `
 
-	s3BackendURL := "s3://objectfs-bucket?endpoint=http://fakes3:9000&region=us-east-1&s3ForcePathStyle=true"
+	backendURL := "s3://objectfs-bucket?endpoint=http://fakes3:9000&region=us-east-1&s3ForcePathStyle=true"
+	if useExternalBackend {
+		backendURL = externalBackendURL
+	}
 
-	// ObjectFS manifest with S3 backend, --debug-mutation-check on controller and --debug on node-daemon
+	// ObjectFS manifest with object-storage backend, --debug-mutation-check on controller and --debug on node-daemon
 	objectfsManifestPath := filepath.Join(experimentRoot, "k8s/objectfs.yaml")
 	b, err := os.ReadFile(objectfsManifestPath)
 	if err != nil {
@@ -776,18 +780,22 @@ spec:
 	}
 	objectfsManifest := string(b)
 	objectfsManifest = strings.ReplaceAll(objectfsManifest, "namespace: kube-objectfs-system", "namespace: default")
-	objectfsManifest = strings.ReplaceAll(objectfsManifest, `STORAGE_BACKEND: ""`, fmt.Sprintf("STORAGE_BACKEND: %q", s3BackendURL))
+	objectfsManifest = strings.ReplaceAll(objectfsManifest, `STORAGE_BACKEND: ""`, fmt.Sprintf("STORAGE_BACKEND: %q", backendURL))
 
 	// Enable mutation checking and a short compaction delete grace period on controller
-	// (shorter than packCompactionInterval so later passes delete covered inputs during the run),
-	// plus AWS credentials for fakes3.
-	objectfsManifest = prependEnvBefore(objectfsManifest, "POD_NAMESPACE", [][2]string{
-		{"AWS_ACCESS_KEY_ID", "fakes3"},
-		{"AWS_SECRET_ACCESS_KEY", "fakes3"},
-		{"AWS_REGION", "us-east-1"},
+	// (shorter than packCompactionInterval so later passes delete covered inputs during the run).
+	controllerEnvironment := [][2]string{
 		{"STORAGE_DEBUG_MUTATION_CHECK", "true"},
 		{"STORAGE_COMPACT_DELETE_GRACE_PERIOD", "60s"},
-	})
+	}
+	if !useExternalBackend {
+		controllerEnvironment = append([][2]string{
+			{"AWS_ACCESS_KEY_ID", "fakes3"},
+			{"AWS_SECRET_ACCESS_KEY", "fakes3"},
+			{"AWS_REGION", "us-east-1"},
+		}, controllerEnvironment...)
+	}
+	objectfsManifest = prependEnvBefore(objectfsManifest, "POD_NAMESPACE", controllerEnvironment)
 
 	// Enable debug logging on node daemon.
 	objectfsManifest = prependEnvBefore(objectfsManifest, "NODE_ID", [][2]string{
@@ -810,11 +818,13 @@ spec:
 	walManifest = strings.ReplaceAll(walManifest, "terminationGracePeriodSeconds: 45", "terminationGracePeriodSeconds: 5")
 	walNodeSelectorNode1 := fmt.Sprintf("nodeSelector:\n        kubernetes.io/hostname: %s\n      tolerations:\n        - key: \"node-role.kubernetes.io/control-plane\"\n          operator: \"Exists\"\n          effect: \"NoSchedule\"\n      serviceAccountName: streamserver", node1)
 	walManifest = strings.ReplaceAll(walManifest, "serviceAccountName: streamserver", walNodeSelectorNode1)
-	walManifest = prependEnvBefore(walManifest, "POD_NAMESPACE", [][2]string{
-		{"AWS_ACCESS_KEY_ID", "fakes3"},
-		{"AWS_SECRET_ACCESS_KEY", "fakes3"},
-		{"AWS_REGION", "us-east-1"},
-	})
+	if !useExternalBackend {
+		walManifest = prependEnvBefore(walManifest, "POD_NAMESPACE", [][2]string{
+			{"AWS_ACCESS_KEY_ID", "fakes3"},
+			{"AWS_SECRET_ACCESS_KEY", "fakes3"},
+			{"AWS_REGION", "us-east-1"},
+		})
+	}
 	var otelDeployed bool
 	objectfsManifest, walManifest, otelDeployed = enableClusterOTel(t.Logf, clusterName, objectfsManifest, walManifest)
 	if otelDeployed {
@@ -822,20 +832,29 @@ spec:
 			saveOTelArtifacts(t.Logf, clusterName)
 		})
 	}
+	if useExternalBackend {
+		objectfsManifest, walManifest = configureTortureExternalCredentials(t, externalScheme, objectfsManifest, walManifest)
+	}
+	objectfsManifest = configureTortureEncryption(t, objectfsManifest)
 	objectfsManifest, err = injectNodeDaemonGRPCLogging(objectfsManifest)
 	if err != nil {
 		t.Fatalf("Failed to inject node daemon gRPC logging: %v", err)
 	}
 
 	t.Logf("Deploying ObjectFS (on %s) and StreamServer with --debug-mutation-check and mounts --debug", node1)
-	h.ApDeploy(t, map[string]string{
-		"fakes3":       fakes3Manifest,
+	manifests := map[string]string{
 		"objectfs":     objectfsManifest,
 		"streamserver": walManifest,
-	})
+	}
+	if !useExternalBackend {
+		manifests["fakes3"] = fakes3Manifest
+	}
+	h.ApDeploy(t, manifests)
 
-	if err := h.WaitForDeployment("fakes3", "default", 2*time.Minute); err != nil {
-		t.Fatalf("FakeS3 deployment failed to start: %v", err)
+	if !useExternalBackend {
+		if err := h.WaitForDeployment("fakes3", "default", 2*time.Minute); err != nil {
+			t.Fatalf("FakeS3 deployment failed to start: %v", err)
+		}
 	}
 
 	h.RunCommand("kubectl", "wait", "--for=condition=complete", "job/objectfs-certsigner", "-n", "default", "--timeout=60s")
@@ -888,7 +907,7 @@ spec:
 		t.Fatalf("objectfs-admin-pod failed to start: %v", err)
 	}
 
-	return h, node1, node2
+	return h, node1, node2, externalBackendURL
 }
 
 func listVolumePacks(ctx context.Context, h *Harness, podName, volumeID string) (map[string]struct{}, error) {
@@ -1007,7 +1026,7 @@ func TestObjectFSTortureE2E(t *testing.T) {
 	t.Logf("Deferred disruptions: node daemon restart pending #132 (FUSE fd handoff)")
 	t.Logf("================================================================================")
 
-	h, node1, node2 := setupObjectFSTortureCluster(t, "objectfs-torture-e2e")
+	h, node1, node2, externalBackendURL := setupObjectFSTortureCluster(t, "objectfs-torture-e2e")
 
 	volumeID := "torture-shared-vol"
 	pod1Name := "torture-worker-node1"
@@ -1678,7 +1697,7 @@ disruptionLoop:
 			// Counts as an outage window for the hang detector because in-flight
 			// Fsync and read/punch RPCs pause until the object store and stream
 			// server recover.
-			if now.After(nextObjectStoreOutage) && time.Until(runDeadline) > objectStoreOutageDuration+30*time.Second {
+			if externalBackendURL == "" && now.After(nextObjectStoreOutage) && time.Until(runDeadline) > objectStoreOutageDuration+30*time.Second {
 				t.Logf("[%s] DISRUPTION: Starting %v object store outage via fakes3 (starting outage window)", time.Now().Format("15:04:05"), objectStoreOutageDuration)
 				tracker.StartOutage()
 				outageURL := fmt.Sprintf("http://fakes3.default.svc:9000/_fakes3/outage?duration=%s", objectStoreOutageDuration)
@@ -2098,7 +2117,13 @@ spec:
 			})
 		}
 
-		packsInStore, err := listVolumePacks(testCtx, h, pod1Name, volumeID)
+		var packsInStore map[string]struct{}
+		var err error
+		if externalBackendURL != "" {
+			packsInStore, err = listVolumePacksFromStore(testCtx, externalBackendURL, volumeID)
+		} else {
+			packsInStore, err = listVolumePacks(testCtx, h, pod1Name, volumeID)
+		}
 		if err != nil {
 			dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
 			t.Fatalf("Failed to list packs under packs/%s/: %v", volumeID, err)
@@ -2119,7 +2144,7 @@ spec:
 		for inputKey := range maturedInputs {
 			if _, stillPresent := packsInStore[inputKey]; stillPresent {
 				dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-				t.Fatalf("Expected matured compacted input pack %s to be deleted from fakes3, but it is still present (%d packs remaining)", inputKey, len(packsInStore))
+				t.Fatalf("Expected matured compacted input pack %s to be deleted from object store, but it is still present (%d packs remaining)", inputKey, len(packsInStore))
 			}
 		}
 		for _, pass := range mergedPasses {
@@ -2128,10 +2153,10 @@ spec:
 			}
 			if _, present := packsInStore[pass.outputPack]; !present {
 				dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-				t.Fatalf("Expected compacted output pack %s to be present in fakes3, but it is missing (%d packs remaining)", pass.outputPack, len(packsInStore))
+				t.Fatalf("Expected compacted output pack %s to be present in object store, but it is missing (%d packs remaining)", pass.outputPack, len(packsInStore))
 			}
 		}
-		t.Logf("Pack compaction verified against fakes3: %d matured input packs deleted, %d merged pass(es) checked, %d packs remaining under packs/%s/",
+		t.Logf("Pack compaction verified against object store: %d matured input packs deleted, %d merged pass(es) checked, %d packs remaining under packs/%s/",
 			len(maturedInputs), len(mergedPasses), len(packsInStore), volumeID)
 	}
 
