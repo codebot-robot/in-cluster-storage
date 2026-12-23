@@ -223,15 +223,15 @@ func Start(ctx context.Context, t testing.TB, opts ...Option) (*BufferTest, func
 	}
 
 	srv, err := streamserver.NewServer(ctx, streamserver.ServerConfig{
-		Backend:            cfg.backend,
-		DataDir:            cfg.dataDir,
-		FlushInterval:      cfg.flushInterval,
-		BatchMaxDelay:      cfg.batchMaxDelay,
-		StreamSealInterval: cfg.streamSealInterval,
-		NoFsync:            cfg.noFsync,
-		AcceptUnversioned:  cfg.acceptUnversioned,
-		WriterLockGrace:    cfg.writerLockGrace,
-		Clock:              cfg.clock,
+		Backend:                   cfg.backend,
+		DataDir:                   cfg.dataDir,
+		FlushInterval:             cfg.flushInterval,
+		BatchMaxDelay:             cfg.batchMaxDelay,
+		StreamSealInterval:        cfg.streamSealInterval,
+		NoFsync:                   cfg.noFsync,
+		AcceptUnversionedSegments: cfg.acceptUnversioned,
+		WriterLockGrace:           cfg.writerLockGrace,
+		Clock:                     cfg.clock,
 	})
 	if err != nil {
 		if t != nil {

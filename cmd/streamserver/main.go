@@ -48,33 +48,20 @@ const defaultNamespace = "kube-objectfs-system"
 
 // Options holds configuration for the WAL streamserver.
 type Options struct {
-	Port                      int           `desc:"gRPC server port"`
-	HealthAddress             string        `desc:"HTTP address for /healthz and /readyz probes (e.g. :8081; empty disables)"`
-	DataDir                   string        `desc:"Local directory for caching WAL segments"`
-	DataDirLockTimeout        time.Duration `desc:"How long to wait for data directory lock before failing (0 fails immediately)"`
-	Backend                   string        `desc:"Object storage backend URL (e.g. gs://bucket/prefix, s3://bucket/prefix, memory://)"`
-	FlushInterval             time.Duration `desc:"Periodic flush interval to backend object storage"`
-	FlushBytes                int64         `desc:"Unflushed bytes threshold to trigger S3 flush"`
-	BatchMaxDelay             time.Duration `desc:"Maximum delay for group commit batching"`
-	BatchMaxSize              int64         `desc:"Maximum byte size for group commit batching"`
-	AcceptUnversionedSegments bool          `desc:"Accept unversioned WAL segments and streams for one-time upgrade"`
-	WriterLockGrace           time.Duration `desc:"Grace period for stream writer lock reservation after holder disconnects"`
-	ServerCertDir             string        `desc:"Directory containing tls.key, tls.crt, and trust/*.crt for mTLS"`
-	Insecure                  bool          `desc:"Disable TLS and client certificate authentication (dev only)"`
-	Namespace                 string        `desc:"Kubernetes namespace for caller authorization (default from POD_NAMESPACE)"`
-	TrustDomain               string        `desc:"SPIFFE trust domain for caller authorization"`
+	streamserver.ServerConfig
+
+	Port          int    `desc:"gRPC server port"`
+	HealthAddress string `desc:"HTTP address for /healthz and /readyz probes (e.g. :8081; empty disables)"`
+	Backend       string `desc:"Object storage backend URL (e.g. gs://bucket/prefix, s3://bucket/prefix, memory://)"`
+	ServerCertDir string `desc:"Directory containing tls.key, tls.crt, and trust/*.crt for mTLS"`
+	Insecure      bool   `desc:"Disable TLS and client certificate authentication (dev only)"`
+	Namespace     string `desc:"Kubernetes namespace for caller authorization (default from POD_NAMESPACE)"`
+	TrustDomain   string `desc:"SPIFFE trust domain for caller authorization"`
 }
 
 // InitDefaults sets default values for Options.
 func (o *Options) InitDefaults() {
 	o.Port = 50051
-	o.DataDir = "/data"
-	o.DataDirLockTimeout = 30 * time.Second
-	o.FlushInterval = 60 * time.Second
-	o.FlushBytes = 64 * 1024 * 1024
-	o.BatchMaxDelay = 5 * time.Millisecond
-	o.BatchMaxSize = 1024 * 1024
-	o.WriterLockGrace = streamserver.DefaultWriterLockGrace
 	o.ServerCertDir = "/etc/objectfs/certs/server"
 	o.TrustDomain = spiffe.DefaultTrustDomain
 }
@@ -210,19 +197,10 @@ func startup(ctx context.Context, options Options) (_ net.Listener, _ *grpc.Serv
 	}
 	scoped.Log(startupCtx).Info("startup step complete", "step", "objectstore.open", "elapsed", time.Since(scoped.ProcessStartTime()))
 
-	cfg := streamserver.ServerConfig{
-		Backend:            backend,
-		DataDir:            options.DataDir,
-		DataDirLockTimeout: options.DataDirLockTimeout,
-		FlushInterval:      options.FlushInterval,
-		FlushBytes:         options.FlushBytes,
-		BatchMaxDelay:      options.BatchMaxDelay,
-		BatchMaxSize:       options.BatchMaxSize,
-		AcceptUnversioned:  options.AcceptUnversionedSegments,
-		WriterLockGrace:    options.WriterLockGrace,
-	}
+	serverConfig := options.ServerConfig
+	serverConfig.Backend = backend
 
-	srv, err := streamserver.NewServerWithRetry(startupCtx, cfg)
+	srv, err := streamserver.NewServerWithRetry(startupCtx, serverConfig)
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("failed to initialize streamserver: %w", err)
 	}

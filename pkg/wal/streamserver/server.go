@@ -106,19 +106,30 @@ func (realClock) Now() time.Time {
 
 // ServerConfig configures the WAL Buffer service.
 type ServerConfig struct {
-	Backend            objectstore.Backend
-	DataDir            string
-	DataDirLockTimeout time.Duration
-	FlushInterval      time.Duration
-	FlushBytes         int64
-	BatchMaxDelay      time.Duration
-	BatchMaxSize       int64
-	StreamSealInterval time.Duration
-	StreamSealBytes    int64
-	AcceptUnversioned  bool
-	NoFsync            bool
-	WriterLockGrace    time.Duration
-	Clock              Clock
+	Backend                   objectstore.Backend `options:"-"`
+	DataDir                   string              `desc:"Local directory for caching WAL segments"`
+	DataDirLockTimeout        time.Duration       `desc:"How long to wait for data directory lock before failing (0 fails immediately)"`
+	FlushInterval             time.Duration       `desc:"Periodic flush interval to backend object storage"`
+	FlushBytes                int64               `desc:"Unflushed bytes threshold to trigger S3 flush"`
+	BatchMaxDelay             time.Duration       `desc:"Maximum delay for group commit batching"`
+	BatchMaxSize              int64               `desc:"Maximum byte size for group commit batching"`
+	StreamSealInterval        time.Duration       `options:"-"`
+	StreamSealBytes           int64               `options:"-"`
+	AcceptUnversionedSegments bool                `desc:"Accept unversioned WAL segments and streams for one-time upgrade"`
+	NoFsync                   bool                `options:"-"`
+	WriterLockGrace           time.Duration       `desc:"Grace period for stream writer lock reservation after holder disconnects"`
+	Clock                     Clock               `options:"-"`
+}
+
+// InitDefaults sets default values for ServerConfig.
+func (c *ServerConfig) InitDefaults() {
+	c.DataDir = "/data"
+	c.DataDirLockTimeout = 30 * time.Second
+	c.FlushInterval = DefaultFlushInterval
+	c.FlushBytes = DefaultFlushBytes
+	c.BatchMaxDelay = DefaultBatchDelay
+	c.BatchMaxSize = DefaultBatchSize
+	c.WriterLockGrace = DefaultWriterLockGrace
 }
 
 type incomingItem struct {
@@ -460,7 +471,7 @@ func NewServer(ctx context.Context, cfg ServerConfig) (server *Server, err error
 	}
 
 	streamStore := NewStreamStore(dataDirectory, cfg.Backend, cfg.StreamSealInterval, cfg.StreamSealBytes)
-	if cfg.AcceptUnversioned {
+	if cfg.AcceptUnversionedSegments {
 		streamStore.SetAcceptUnversioned(true)
 	}
 
@@ -490,7 +501,7 @@ func NewServer(ctx context.Context, cfg ServerConfig) (server *Server, err error
 
 	// 3. Scan local segments once, re-downloading any same-size corrupt copy of an uncovered listed segment once.
 	var scanOptions []wal.ScanOption
-	if cfg.AcceptUnversioned {
+	if cfg.AcceptUnversionedSegments {
 		scanOptions = append(scanOptions, wal.WithAcceptUnversioned(true))
 	}
 	if cfg.NoFsync {
@@ -2012,7 +2023,7 @@ func (s *Server) doFlush(ctx context.Context, seg wal.SegmentMeta, trigger flush
 	}
 	flushedBytes = int64(len(data))
 
-	records, err := decodeSegmentBytes(data, seg.Path, s.cfg.AcceptUnversioned)
+	records, err := decodeSegmentBytes(data, seg.Path, s.cfg.AcceptUnversionedSegments)
 	if err != nil {
 		return fmt.Errorf("failed to decode closed segment %s: %w", seg.Path, err)
 	}
@@ -2386,14 +2397,14 @@ func (s *Server) tailPerStream(ctx context.Context, streamID uuid.UUID, req *pb.
 			}
 			var records []*wal.LogRecord
 			if sm.Path != "" {
-				if recs, _, err := ReadRecordsFromOffset(sm.Path, 0, wal.WithAcceptUnversioned(s.cfg.AcceptUnversioned)); err == nil && len(recs) > 0 {
+				if recs, _, err := ReadRecordsFromOffset(sm.Path, 0, wal.WithAcceptUnversioned(s.cfg.AcceptUnversionedSegments)); err == nil && len(recs) > 0 {
 					records = recs
 				} else if err != nil {
 					klog.Warningf("failed to read local sealed file %s: %v, falling back to backend", sm.Path, err)
 				}
 			}
 			if records == nil && sm.Key != "" && s.backend != nil {
-				recs, err := ReadSegmentFromBackend(ctx, s.backend, sm.Key, wal.WithAcceptUnversioned(s.cfg.AcceptUnversioned))
+				recs, err := ReadSegmentFromBackend(ctx, s.backend, sm.Key, wal.WithAcceptUnversioned(s.cfg.AcceptUnversionedSegments))
 				if err != nil {
 					return fmt.Errorf("failed to read sealed segment %s from backend: %w", sm.Key, err)
 				}
@@ -2419,7 +2430,7 @@ func (s *Server) tailPerStream(ctx context.Context, streamID uuid.UUID, req *pb.
 
 		if curOpenFrom > 0 {
 			openPath := filepath.Join(openDir, wal.FormatStreamFileName(curOpenFrom, 0, false))
-			recs, nextOffset, err := ReadRecordsFromOffset(openPath, openOffset, wal.WithAcceptUnversioned(s.cfg.AcceptUnversioned))
+			recs, nextOffset, err := ReadRecordsFromOffset(openPath, openOffset, wal.WithAcceptUnversioned(s.cfg.AcceptUnversionedSegments))
 			if err != nil {
 				return fmt.Errorf("failed to read open stream file %s: %w", openPath, err)
 			}
