@@ -487,12 +487,12 @@ Durability is configured along three orthogonal axes defined in [`proto/objectfs
 
 ##### WAL Durability (`parameters: wal-durability`)
 
-`WalDurability` controls the WAL stream replication level waited on at WAL durability barriers. It is configured per StorageClass via CSI `parameters: wal-durability` and persisted in `VolumeInfo` (conflicting re-creates fail with `AlreadyExists`). When unset, `VolumeInfo` stores `WAL_DURABILITY_UNSPECIFIED` and the controller flag `--wal-durability` applies (both `--wal-dir` and `--wal-target` are required; controller CLI default is `local`, and `k8s/objectfs.yaml` sets `--wal-durability=witness`):
+`WalDurability` controls the WAL stream replication level waited on at WAL durability barriers. It is configured per StorageClass via CSI `parameters: wal-durability` and persisted in `VolumeInfo` (conflicting re-creates fail with `AlreadyExists`). When unset, `VolumeInfo` stores `WAL_DURABILITY_UNSPECIFIED` and the controller flag `--wal-durability` applies (both `--wal-dir` and `--wal-target` are required; controller default is `witness`):
 
 | Mode (`wal-durability`) | Proto Enum | Wait Behavior | Failure Boundary |
 | :--- | :--- | :--- | :--- |
-| **`local`** *(CLI default)* | `LOCAL` | Blocks until WAL records are appended and fsynced to node-local WAL segment files on host disk. | Survives controller restarts on the same node with the local WAL directory intact. If the node is lost, metadata since the last snapshot is lost. |
-| **`witness`** *(default in `k8s/objectfs.yaml`)* | `WITNESS` | Blocks until WAL records are replicated and fsynced to the `streamserver` witness disk. | Survives controller pod restarts and node failovers; restarted controllers replay the stream tail from `streamserver`. |
+| **`local`** | `LOCAL` | Blocks until WAL records are appended and fsynced to node-local WAL segment files on host disk. | Survives controller restarts on the same node with the local WAL directory intact. If the node is lost, metadata since the last snapshot is lost. |
+| **`witness`** *(default)* | `WITNESS` | Blocks until WAL records are replicated and fsynced to the `streamserver` witness disk. | Survives controller pod restarts and node failovers; restarted controllers replay the stream tail from `streamserver`. |
 | **`permanent`** | `PERMANENT` | Blocks until WAL records are sealed and committed to cloud object storage (GCS/S3). | Survives total cluster loss; metadata is persisted in object storage alongside chunk packs (under `blob-durability: local` or `object-store`). |
 
 **WAL Buffer Deployment Requirement for Witness Durability:**

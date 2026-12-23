@@ -215,6 +215,65 @@ func injectNodeDaemonGRPCLogging(objectfsManifest string) (string, error) {
 	return strings.Join(marshaledDocuments, "---\n"), nil
 }
 
+func useControllerHostPathDataDir(objectfsManifest string) (string, error) {
+	var (
+		marshaledDocuments []string
+		foundStatefulSet   bool
+	)
+
+	for _, rawDocument := range splitYAMLDocuments(objectfsManifest) {
+		var document map[string]any
+		if err := yaml.Unmarshal([]byte(rawDocument), &document); err != nil {
+			return "", fmt.Errorf("unmarshaling objectfs manifest document: %w", err)
+		}
+		if len(document) == 0 {
+			continue
+		}
+
+		kind, _ := document["kind"].(string)
+		metadata, _ := document["metadata"].(map[string]any)
+		name, _ := metadata["name"].(string)
+
+		if kind == "StatefulSet" && name == "objectfs-controller" {
+			foundStatefulSet = true
+			spec, ok := document["spec"].(map[string]any)
+			if !ok {
+				return "", fmt.Errorf("StatefulSet %q: missing spec", name)
+			}
+			delete(spec, "volumeClaimTemplates")
+			template, ok := spec["template"].(map[string]any)
+			if !ok {
+				return "", fmt.Errorf("StatefulSet %q: missing spec.template", name)
+			}
+			podSpec, ok := template["spec"].(map[string]any)
+			if !ok {
+				return "", fmt.Errorf("StatefulSet %q: missing spec.template.spec", name)
+			}
+			volumes, _ := podSpec["volumes"].([]any)
+			volumes = append(volumes, map[string]any{
+				"name": "data-dir",
+				"hostPath": map[string]any{
+					"path": "/var/lib/objectfs/controller",
+					"type": "DirectoryOrCreate",
+				},
+			})
+			podSpec["volumes"] = volumes
+		}
+
+		marshaled, err := yaml.Marshal(document)
+		if err != nil {
+			return "", fmt.Errorf("marshaling objectfs manifest document: %w", err)
+		}
+		marshaledDocuments = append(marshaledDocuments, string(marshaled))
+	}
+
+	if !foundStatefulSet {
+		return "", fmt.Errorf("StatefulSet %q not found in manifest", "objectfs-controller")
+	}
+
+	return strings.Join(marshaledDocuments, "---\n"), nil
+}
+
 func setupSharedObjectFSCluster(t *testing.T) (*Harness, string) {
 	t.Helper()
 
@@ -278,7 +337,7 @@ spec:
 
 		s3BackendURL := "s3://objectfs-bucket?endpoint=http://fakes3:9000&region=us-east-1&s3ForcePathStyle=true"
 
-		// Render and adapt the unprivileged FUSE-only ObjectFS overlay with S3 backend
+		// Render and adapt the unprivileged FUSE-only ObjectFS overlay (includes WAL streamserver)
 		overlayPath := filepath.Join(gitRoot, "k8s-overlays/fuse-only")
 		objectfsManifest, err := renderKustomizeOverlay(overlayPath)
 		if err != nil {
@@ -286,34 +345,14 @@ spec:
 			return
 		}
 		objectfsManifest = strings.ReplaceAll(objectfsManifest, "namespace: kube-objectfs-system", "namespace: default")
-		objectfsManifest = strings.ReplaceAll(objectfsManifest, `backend: ""`, fmt.Sprintf("backend: %q", s3BackendURL))
-		objectfsManifest = prependEnvBefore(objectfsManifest, "OBJECT_STORAGE_BACKEND", [][2]string{
+		objectfsManifest = strings.ReplaceAll(objectfsManifest, `STORAGE_BACKEND: ""`, fmt.Sprintf("STORAGE_BACKEND: %q", s3BackendURL))
+		objectfsManifest = prependEnvBefore(objectfsManifest, "POD_NAMESPACE", [][2]string{
 			{"AWS_ACCESS_KEY_ID", "fakes3"},
 			{"AWS_SECRET_ACCESS_KEY", "fakes3"},
 			{"AWS_REGION", "us-east-1"},
 		})
 
-		// Read and adapt WAL buffer manifest
-		walManifestPath := filepath.Join(gitRoot, "k8s/wal.yaml")
-		b, err := os.ReadFile(walManifestPath)
-		if err != nil {
-			sharedSingleNodeErr = fmt.Errorf("failed to read wal manifest: %w", err)
-			return
-		}
-		walManifest := string(b)
-		walManifest = strings.ReplaceAll(walManifest, "namespace: kube-objectfs-system", "namespace: default")
-
-		awsEnvWAL := `env:
-            - name: AWS_ACCESS_KEY_ID
-              value: "fakes3"
-            - name: AWS_SECRET_ACCESS_KEY
-              value: "fakes3"
-            - name: AWS_REGION
-              value: "us-east-1"
-            - name: OBJECT_STORAGE_BACKEND`
-		walManifest = strings.ReplaceAll(walManifest, "env:\n            - name: OBJECT_STORAGE_BACKEND", awsEnvWAL)
-
-		objectfsManifest, walManifest, sharedSingleNodeOTelDeployed = enableClusterOTel(t.Logf, sharedSingleNodeClusterName, objectfsManifest, walManifest)
+		objectfsManifest, _, sharedSingleNodeOTelDeployed = enableClusterOTel(t.Logf, sharedSingleNodeClusterName, objectfsManifest, "")
 		objectfsManifest, err = injectNodeDaemonGRPCLogging(objectfsManifest)
 		if err != nil {
 			sharedSingleNodeErr = fmt.Errorf("failed to inject node daemon gRPC logging: %w", err)
@@ -321,9 +360,8 @@ spec:
 		}
 
 		initH.ApDeploy(t, map[string]string{
-			"fakes3":       fakes3Manifest,
-			"objectfs":     objectfsManifest,
-			"streamserver": walManifest,
+			"fakes3":   fakes3Manifest,
+			"objectfs": objectfsManifest,
 		})
 
 		if err := initH.WaitForDeployment("fakes3", "default", 2*time.Minute); err != nil {
@@ -1917,17 +1955,13 @@ spec:
 		}
 		objectfsManifest := string(b)
 		objectfsManifest = strings.ReplaceAll(objectfsManifest, "namespace: kube-objectfs-system", "namespace: default")
-		objectfsManifest = strings.ReplaceAll(objectfsManifest, `backend: ""`, fmt.Sprintf("backend: %q", s3BackendURL))
-
-		awsEnvController := `env:
-            - name: AWS_ACCESS_KEY_ID
-              value: "fakes3"
-            - name: AWS_SECRET_ACCESS_KEY
-              value: "fakes3"
-            - name: AWS_REGION
-              value: "us-east-1"
-            - name: OBJECT_STORAGE_BACKEND`
-		objectfsManifest = strings.ReplaceAll(objectfsManifest, "env:\n            - name: OBJECT_STORAGE_BACKEND", awsEnvController)
+		objectfsManifest = strings.ReplaceAll(objectfsManifest, `STORAGE_BACKEND: ""`, fmt.Sprintf("STORAGE_BACKEND: %q", s3BackendURL))
+		awsCredentialsEnv := [][2]string{
+			{"AWS_ACCESS_KEY_ID", "fakes3"},
+			{"AWS_SECRET_ACCESS_KEY", "fakes3"},
+			{"AWS_REGION", "us-east-1"},
+		}
+		objectfsManifest = prependEnvBefore(objectfsManifest, "POD_NAMESPACE", awsCredentialsEnv)
 
 		// Pin controller to node1 initially and add toleration
 		nodeSelectorNode1 := fmt.Sprintf("nodeSelector:\n        kubernetes.io/hostname: %s\n      tolerations:\n        - key: \"node-role.kubernetes.io/control-plane\"\n          operator: \"Exists\"\n          effect: \"NoSchedule\"\n      serviceAccountName: objectfs-controller", sharedMultiNode1)
@@ -1944,21 +1978,19 @@ spec:
 		walManifest = strings.ReplaceAll(walManifest, "namespace: kube-objectfs-system", "namespace: default")
 		walNodeSelectorNode1 := fmt.Sprintf("nodeSelector:\n        kubernetes.io/hostname: %s\n      tolerations:\n        - key: \"node-role.kubernetes.io/control-plane\"\n          operator: \"Exists\"\n          effect: \"NoSchedule\"\n      serviceAccountName: streamserver", sharedMultiNode1)
 		walManifest = strings.ReplaceAll(walManifest, "serviceAccountName: streamserver", walNodeSelectorNode1)
-
-		awsEnvWAL := `env:
-            - name: AWS_ACCESS_KEY_ID
-              value: "fakes3"
-            - name: AWS_SECRET_ACCESS_KEY
-              value: "fakes3"
-            - name: AWS_REGION
-              value: "us-east-1"
-            - name: OBJECT_STORAGE_BACKEND`
-		walManifest = strings.ReplaceAll(walManifest, "env:\n            - name: OBJECT_STORAGE_BACKEND", awsEnvWAL)
+		walManifest = prependEnvBefore(walManifest, "POD_NAMESPACE", awsCredentialsEnv)
 
 		objectfsManifest, walManifest, sharedMultiNodeOTelDeployed = enableClusterOTel(t.Logf, sharedMultiNodeClusterName, objectfsManifest, walManifest)
 		objectfsManifest, err = injectNodeDaemonGRPCLogging(objectfsManifest)
 		if err != nil {
 			sharedMultiNodeErr = fmt.Errorf("failed to inject node daemon gRPC logging: %w", err)
+			return
+		}
+		// Keep objectfs-controller data-dir on hostPath in kind multi-node tests so failover
+		// tests can move objectfs-controller-0 across nodes without local-path PVC node affinity.
+		objectfsManifest, err = useControllerHostPathDataDir(objectfsManifest)
+		if err != nil {
+			sharedMultiNodeErr = fmt.Errorf("failed to configure hostPath data-dir for controller: %w", err)
 			return
 		}
 
@@ -2053,7 +2085,7 @@ spec:
 		t.Logf("Warning: failed to query pvcs in default: %v", err)
 	} else {
 		for _, pvc := range strings.Fields(string(outPVC)) {
-			if strings.HasPrefix(pvc, "data-dir-streamserver") {
+			if strings.HasPrefix(pvc, "data-dir-streamserver") || strings.HasPrefix(pvc, "data-dir-objectfs-controller") {
 				continue
 			}
 			if err := exec.Command("kubectl", "delete", "pvc", pvc, "-n", "default", "--ignore-not-found").Run(); err != nil {

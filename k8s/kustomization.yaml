@@ -12,10 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Base Kustomization for ObjectFS (referenced by overlays such as k8s-overlays/fuse-only).
-# Deploy k8s/wal.yaml separately for the WAL streamserver.
+# Base Kustomization for ObjectFS (deployed directly with `kubectl apply -k k8s`
+# or referenced by overlays such as k8s-overlays/fuse-only).
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
 resources:
+  - wal.yaml
   - objectfs.yaml

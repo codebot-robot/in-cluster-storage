@@ -16,7 +16,7 @@ Local PVs (`streamserver` `--data-dir`, `objectfs-controller` `--wal-dir` and `-
 ## Cold-Bucket Cluster Rebuild
 
 1. **Fence the old deployment:** Confirm the previous `streamserver` and `objectfs-controller` instances are terminated and can no longer write to the bucket.
-2. **Configure bucket and keys in the new cluster:** Point `ConfigMap/objectfs-config` (`backend`) at the existing bucket. If the bucket is encrypted, recreate the Kubernetes `Secret` holding the backed-up KEK ring (`0600`) and pass `--encryption-key-file=<path>` to `objectfs-controller`.
+2. **Configure bucket and keys in the new cluster:** Point `ConfigMap/objectfs-config` (`STORAGE_BACKEND`) at the existing bucket. If the bucket is encrypted, recreate the Kubernetes `Secret` holding the backed-up KEK ring (`0600`) and pass `--encryption-key-file=<path>` to `objectfs-controller`.
 3. **Start `streamserver` with an empty `--data-dir`:** Deploy `k8s/wal.yaml` and wait for `/readyz`. On startup, `streamserver` scans `streams/` in the bucket and recovers all stream positions and uncovered segments into its fresh PV.
 4. **Start `objectfs-controller` with empty `--wal-dir` and `--metadata-dir`:** Deploy `k8s/objectfs.yaml` and wait for `/readyz`. On first request, the controller unwraps `K_meta` from `meta/encryption-key.json`, replays the meta stream, and rebuilds per-volume indexes on demand from each volume's latest snapshot and WAL stream.
 5. **Verify recovery:** Run `objectfsctl volumes list` and `objectfsctl snapshots list <volume>`, confirm expected files and snapshots read back intact, and confirm new writes succeed before resuming production traffic.
