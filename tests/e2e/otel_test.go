@@ -90,20 +90,28 @@ spec:
 
 func prependEnvBefore(manifest, anchorName string, entries [][2]string) string {
 	pattern := regexp.MustCompile(`(?m)^([ \t]*)- name: ` + regexp.QuoteMeta(anchorName) + `$`)
-	replaced := false
-	return pattern.ReplaceAllStringFunc(manifest, func(match string) string {
-		if replaced {
-			return match
+	jobKindPattern := regexp.MustCompile(`(?m)^kind:\s*Job\s*$`)
+	documents := splitYAMLDocuments(manifest)
+	for i, document := range documents {
+		if anchorName == "POD_NAMESPACE" && jobKindPattern.MatchString(document) {
+			continue
 		}
-		replaced = true
-		indent := match[:strings.Index(match, "- name:")]
-		var builder strings.Builder
-		for _, pair := range entries {
-			fmt.Fprintf(&builder, "%s- name: %s\n%s  value: %q\n", indent, pair[0], indent, pair[1])
-		}
-		builder.WriteString(match)
-		return builder.String()
-	})
+		replaced := false
+		documents[i] = pattern.ReplaceAllStringFunc(document, func(match string) string {
+			if replaced {
+				return match
+			}
+			replaced = true
+			indent := match[:strings.Index(match, "- name:")]
+			var builder strings.Builder
+			for _, pair := range entries {
+				fmt.Fprintf(&builder, "%s- name: %s\n%s  value: %q\n", indent, pair[0], indent, pair[1])
+			}
+			builder.WriteString(match)
+			return builder.String()
+		})
+	}
+	return strings.Join(documents, "\n---\n")
 }
 
 func injectOTelEnvironment(objectfsManifest, walManifest, endpoint string) (string, string) {
@@ -111,9 +119,9 @@ func injectOTelEnvironment(objectfsManifest, walManifest, endpoint string) (stri
 		{"OTEL_EXPORTER_OTLP_ENDPOINT", endpoint},
 		{"OTEL_METRIC_EXPORT_INTERVAL", otelMetricExportIntervalMilliseconds},
 	}
-	objectfsManifest = prependEnvBefore(objectfsManifest, "OBJECT_STORAGE_BACKEND", entries)
+	objectfsManifest = prependEnvBefore(objectfsManifest, "POD_NAMESPACE", entries)
 	objectfsManifest = prependEnvBefore(objectfsManifest, "NODE_ID", entries)
-	walManifest = prependEnvBefore(walManifest, "OBJECT_STORAGE_BACKEND", entries)
+	walManifest = prependEnvBefore(walManifest, "POD_NAMESPACE", entries)
 	return objectfsManifest, walManifest
 }
 

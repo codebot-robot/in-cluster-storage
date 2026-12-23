@@ -849,12 +849,12 @@ spec:
 				t.Fatalf("renderKustomizeOverlay(%s): %v", overlayPath, err)
 			}
 			adapted := strings.ReplaceAll(rendered, "namespace: kube-objectfs-system", "namespace: default")
-			adapted = prependEnvBefore(adapted, "OBJECT_STORAGE_BACKEND", [][2]string{
+			adapted = prependEnvBefore(adapted, "POD_NAMESPACE", [][2]string{
 				{"AWS_ACCESS_KEY_ID", "fakes3"},
 				{"AWS_SECRET_ACCESS_KEY", "fakes3"},
 				{"AWS_REGION", "us-east-1"},
 			})
-			withOTel, _ := injectOTelEnvironment(adapted, string(walBytes), otelEndpoint)
+			withOTel, _ := injectOTelEnvironment(adapted, "", otelEndpoint)
 			gotOverlay, err := injectNodeDaemonGRPCLogging(withOTel)
 			if err != nil {
 				t.Fatalf("injectNodeDaemonGRPCLogging on fuse-only overlay failed: %v", err)
@@ -890,8 +890,8 @@ spec:
 					}
 				}
 			}
-			if overlayOTelCount != 2 {
-				t.Fatalf("fuse-only overlay OTEL_EXPORTER_OTLP_ENDPOINT count = %d; want 2", overlayOTelCount)
+			if overlayOTelCount != 3 {
+				t.Fatalf("fuse-only overlay OTEL_EXPORTER_OTLP_ENDPOINT count = %d; want 3 (controller, streamserver, and node-daemon)", overlayOTelCount)
 			}
 			if overlayGRPCCount != 1 {
 				t.Fatalf("fuse-only overlay GRPC_GO_LOG_SEVERITY_LEVEL count = %d; want 1", overlayGRPCCount)
@@ -915,8 +915,8 @@ func TestOTelDisabledWhenArtifactsUnset(t *testing.T) {
 		t.Fatalf("otelArtifactsDirectory = %q; want empty when ARTIFACTS is unset", directory)
 	}
 
-	objectfsInput := "            - name: OBJECT_STORAGE_BACKEND\n            - name: NODE_ID\n"
-	walInput := "            - name: OBJECT_STORAGE_BACKEND\n"
+	objectfsInput := "            - name: POD_NAMESPACE\n            - name: NODE_ID\n"
+	walInput := "            - name: POD_NAMESPACE\n"
 	gotObjectFS, gotWAL, enabled := enableClusterOTel(t.Logf, sharedSingleNodeClusterName, objectfsInput, walInput)
 	if enabled {
 		t.Fatal("enableClusterOTel returned true; want false when ARTIFACTS is unset")

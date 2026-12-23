@@ -186,6 +186,12 @@ spec:
           image: objectfs-fuse-holder:latest
           args:
             - "--socket-path=/run/objectfs/fuse-holder.sock"
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
           volumeMounts:
             - name: socket-dir
               mountPath: /run/objectfs
@@ -219,12 +225,13 @@ spec:
         app: objectfs-node-daemon
     spec:
       hostPID: true
+      terminationGracePeriodSeconds: 45
       serviceAccountName: objectfs-node-daemon
       containers:
         - name: node-driver-registrar
           image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.13.0
           args:
-            - "--v=5"
+            - "--v=2"
             - "--csi-address=$(ADDRESS)"
             - "--kubelet-registration-path=$(DRIVER_REG_SOCK_PATH)"
           env:
@@ -232,6 +239,12 @@ spec:
               value: /csi/csi.sock
             - name: DRIVER_REG_SOCK_PATH
               value: /var/lib/kubelet/plugins/objectfs.labs.gke.io/csi.sock
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
           volumeMounts:
             - name: socket-dir
               mountPath: /csi
@@ -244,19 +257,25 @@ spec:
               add: ["SYS_ADMIN"]
           image: objectfs-node-daemon:latest
           args:
-            - "--v=5"
+            - "--v=2"
             - "--endpoint=unix:///csi/csi.sock"
             - "--health-address=:8081"
             - "--node-id=$(NODE_ID)"
-            - "--controller-address=objectfs-controller:50051"
             - "--fuse-holder-socket=/run/objectfs/fuse-holder.sock"
-            - "--cache-dir=/var/cache/objectfs"
-            - "--client-cert-dir=/etc/objectfs/certs/client"
+          envFrom:
+            - configMapRef:
+                name: objectfs-config
           env:
             - name: NODE_ID
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
           ports:
             - containerPort: 8081
               name: healthz
@@ -407,10 +426,22 @@ metadata:
   name: objectfs-config
   namespace: kube-objectfs-system
 data:
-  backend: "" # Required: object storage backend URL (e.g. gs://my-bucket/prefix or s3://my-bucket/prefix)
+  # Required: object storage backend URL (e.g. gs://my-bucket/prefix or s3://my-bucket/prefix).
+  # Loaded via envFrom into objectfs-controller, streamserver, and objectfs-node-daemon.
+  # Empty values preserve binary defaults; flags with different per-binary defaults
+  # (such as STORAGE_FLUSH_INTERVAL) should be set on the specific container's env:.
+  STORAGE_BACKEND: ""
+  # Optional operator overrides (uncomment to customize):
+  # STORAGE_WAL_DURABILITY: "witness"
+  # STORAGE_SNAPSHOT_POLICY: '{"keep_last":5,"tiers":[{"period":"DAILY","keep_count":30}]}'
+  # STORAGE_COMPACT_INTERVAL: "5m"
+  # STORAGE_GARBAGE_COLLECT_INTERVAL: "1h"
+  # STORAGE_ENCRYPTION_KEY_FILE: "/etc/objectfs/encryption/keys.json"
 
 ---
 
+# Only add a PodDisruptionBudget if objectfs-controller runs with more than 1 replica;
+# maxUnavailable: 0 on a single-replica workload blocks voluntary node drains.
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -427,66 +458,85 @@ spec:
       labels:
         app: objectfs-controller
     spec:
+      terminationGracePeriodSeconds: 60
       serviceAccountName: objectfs-controller
       containers:
         - name: csi-provisioner
           image: registry.k8s.io/sig-storage/csi-provisioner:v5.1.0
           args:
-            - "--v=5"
+            - "--v=2"
             - "--csi-address=$(ADDRESS)"
             - "--feature-gates=Topology=false"
             - "--extra-create-metadata"
           env:
             - name: ADDRESS
               value: /csi/csi.sock
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
           volumeMounts:
             - name: socket-dir
               mountPath: /csi
         - name: csi-attacher
           image: registry.k8s.io/sig-storage/csi-attacher:v4.8.0
           args:
-            - "--v=5"
+            - "--v=2"
             - "--csi-address=$(ADDRESS)"
           env:
             - name: ADDRESS
               value: /csi/csi.sock
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
           volumeMounts:
             - name: socket-dir
               mountPath: /csi
         - name: csi-snapshotter
           image: registry.k8s.io/sig-storage/csi-snapshotter:v8.7.1
           args:
-            - "--v=5"
+            - "--v=2"
             - "--csi-address=$(ADDRESS)"
           env:
             - name: ADDRESS
               value: /csi/csi.sock
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
           volumeMounts:
             - name: socket-dir
               mountPath: /csi
         - name: objectfs-controller
           image: objectfs-controller:latest
           args:
-            - "--v=5"
-            - "--port=50051"
+            - "--v=2"
             - "--health-address=:8081"
             - "--csi-endpoint=unix:///csi/csi.sock"
-            - "--backend=$(OBJECT_STORAGE_BACKEND)"
             - "--wal-dir=/var/lib/objectfs/controller/wal"
             - "--metadata-dir=/var/lib/objectfs/controller/metadata"
             - "--wal-target=streamserver-client:50051"
-            - "--wal-durability=witness"
-            - "--server-cert-dir=/etc/objectfs/certs/server"
+          envFrom:
+            - configMapRef:
+                name: objectfs-config
           env:
-            - name: OBJECT_STORAGE_BACKEND
-              valueFrom:
-                configMapKeyRef:
-                  name: objectfs-config
-                  key: backend
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              memory: 4Gi
           ports:
             - containerPort: 50051
             - containerPort: 8081
@@ -515,10 +565,6 @@ spec:
       volumes:
         - name: socket-dir
           emptyDir: {}
-        - name: data-dir
-          hostPath:
-            path: /var/lib/objectfs/controller
-            type: DirectoryOrCreate
         - name: certs-server
           secret:
             secretName: objectfs-controller-server
@@ -529,6 +575,24 @@ spec:
                 path: tls.crt
               - key: ca.crt
                 path: trust/ca.crt
+  # Persistent volume for controller metadata indices, write staging, and local WAL cache.
+  # Uses the cluster's default StorageClass (e.g. standard).
+  # For local single-node development without dynamic volume provisioning (dev-only),
+  # volumeClaimTemplates can be omitted and replaced by a hostPath volume in spec.template.spec.volumes:
+  # volumes:
+  #   - name: data-dir
+  #     hostPath:
+  #       path: /var/lib/objectfs/controller
+  #       type: DirectoryOrCreate
+  volumeClaimTemplates:
+    - metadata:
+        name: data-dir
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 50Gi
 
 ---
 

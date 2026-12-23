@@ -94,27 +94,29 @@ spec:
       labels:
         app: streamserver
     spec:
+      terminationGracePeriodSeconds: 45
       serviceAccountName: streamserver
       containers:
         - name: streamserver
           image: streamserver:latest
           args:
-            - "--v=5"
-            - "--port=50051"
+            - "--v=2"
             - "--health-address=:8081"
             - "--data-dir=/var/lib/objectfs/streamserver"
-            - "--backend=$(OBJECT_STORAGE_BACKEND)"
-            - "--server-cert-dir=/etc/objectfs/certs/server"
+          envFrom:
+            - configMapRef:
+                name: objectfs-config
           env:
-            - name: OBJECT_STORAGE_BACKEND
-              valueFrom:
-                configMapKeyRef:
-                  name: objectfs-config
-                  key: backend
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
           ports:
             - containerPort: 50051
               name: grpc

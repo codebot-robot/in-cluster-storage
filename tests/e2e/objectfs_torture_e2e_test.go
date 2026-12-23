@@ -776,27 +776,27 @@ spec:
 	}
 	objectfsManifest := string(b)
 	objectfsManifest = strings.ReplaceAll(objectfsManifest, "namespace: kube-objectfs-system", "namespace: default")
-	objectfsManifest = strings.ReplaceAll(objectfsManifest, `backend: ""`, fmt.Sprintf("backend: %q", s3BackendURL))
+	objectfsManifest = strings.ReplaceAll(objectfsManifest, `STORAGE_BACKEND: ""`, fmt.Sprintf("STORAGE_BACKEND: %q", s3BackendURL))
 
-	// Enable --debug-mutation-check and a short compaction delete grace period on controller
-	// (shorter than packCompactionInterval so later passes delete covered inputs during the run).
-	objectfsManifest = strings.ReplaceAll(objectfsManifest, `"--wal-durability=witness"`, `"--wal-durability=witness"`+"\n            - \"--debug-mutation-check\""+"\n            - \"--compact-delete-grace-period=60s\"")
+	// Enable mutation checking and a short compaction delete grace period on controller
+	// (shorter than packCompactionInterval so later passes delete covered inputs during the run),
+	// plus AWS credentials for fakes3.
+	objectfsManifest = prependEnvBefore(objectfsManifest, "POD_NAMESPACE", [][2]string{
+		{"AWS_ACCESS_KEY_ID", "fakes3"},
+		{"AWS_SECRET_ACCESS_KEY", "fakes3"},
+		{"AWS_REGION", "us-east-1"},
+		{"STORAGE_DEBUG_MUTATION_CHECK", "true"},
+		{"STORAGE_COMPACT_DELETE_GRACE_PERIOD", "60s"},
+	})
 
-	// Enable --debug on node daemon (mounts --debug)
-	objectfsManifest = strings.ReplaceAll(objectfsManifest, `"--cache-dir=/var/cache/objectfs"`, `"--cache-dir=/var/cache/objectfs"`+"\n            - \"--debug\"")
-
-	awsEnvController := `env:
-            - name: AWS_ACCESS_KEY_ID
-              value: "fakes3"
-            - name: AWS_SECRET_ACCESS_KEY
-              value: "fakes3"
-            - name: AWS_REGION
-              value: "us-east-1"
-            - name: OBJECT_STORAGE_BACKEND`
-	objectfsManifest = strings.ReplaceAll(objectfsManifest, "env:\n            - name: OBJECT_STORAGE_BACKEND", awsEnvController)
+	// Enable debug logging on node daemon.
+	objectfsManifest = prependEnvBefore(objectfsManifest, "NODE_ID", [][2]string{
+		{"STORAGE_DEBUG", "true"},
+	})
 
 	// Pin controller to node1 initially and set 5s termination grace period for fast pod recycling
-	nodeSelectorNode1 := fmt.Sprintf("nodeSelector:\n        kubernetes.io/hostname: %s\n      terminationGracePeriodSeconds: 5\n      tolerations:\n        - key: \"node-role.kubernetes.io/control-plane\"\n          operator: \"Exists\"\n          effect: \"NoSchedule\"\n      serviceAccountName: objectfs-controller", node1)
+	objectfsManifest = strings.ReplaceAll(objectfsManifest, "terminationGracePeriodSeconds: 60", "terminationGracePeriodSeconds: 5")
+	nodeSelectorNode1 := fmt.Sprintf("nodeSelector:\n        kubernetes.io/hostname: %s\n      tolerations:\n        - key: \"node-role.kubernetes.io/control-plane\"\n          operator: \"Exists\"\n          effect: \"NoSchedule\"\n      serviceAccountName: objectfs-controller", node1)
 	objectfsManifest = strings.ReplaceAll(objectfsManifest, "serviceAccountName: objectfs-controller", nodeSelectorNode1)
 
 	// WAL buffer manifest
@@ -807,18 +807,14 @@ spec:
 	}
 	walManifest := string(b)
 	walManifest = strings.ReplaceAll(walManifest, "namespace: kube-objectfs-system", "namespace: default")
-	walNodeSelectorNode1 := fmt.Sprintf("nodeSelector:\n        kubernetes.io/hostname: %s\n      terminationGracePeriodSeconds: 5\n      tolerations:\n        - key: \"node-role.kubernetes.io/control-plane\"\n          operator: \"Exists\"\n          effect: \"NoSchedule\"\n      serviceAccountName: streamserver", node1)
+	walManifest = strings.ReplaceAll(walManifest, "terminationGracePeriodSeconds: 45", "terminationGracePeriodSeconds: 5")
+	walNodeSelectorNode1 := fmt.Sprintf("nodeSelector:\n        kubernetes.io/hostname: %s\n      tolerations:\n        - key: \"node-role.kubernetes.io/control-plane\"\n          operator: \"Exists\"\n          effect: \"NoSchedule\"\n      serviceAccountName: streamserver", node1)
 	walManifest = strings.ReplaceAll(walManifest, "serviceAccountName: streamserver", walNodeSelectorNode1)
-
-	awsEnvWAL := `env:
-            - name: AWS_ACCESS_KEY_ID
-              value: "fakes3"
-            - name: AWS_SECRET_ACCESS_KEY
-              value: "fakes3"
-            - name: AWS_REGION
-              value: "us-east-1"
-            - name: OBJECT_STORAGE_BACKEND`
-	walManifest = strings.ReplaceAll(walManifest, "env:\n            - name: OBJECT_STORAGE_BACKEND", awsEnvWAL)
+	walManifest = prependEnvBefore(walManifest, "POD_NAMESPACE", [][2]string{
+		{"AWS_ACCESS_KEY_ID", "fakes3"},
+		{"AWS_SECRET_ACCESS_KEY", "fakes3"},
+		{"AWS_REGION", "us-east-1"},
+	})
 	var otelDeployed bool
 	objectfsManifest, walManifest, otelDeployed = enableClusterOTel(t.Logf, clusterName, objectfsManifest, walManifest)
 	if otelDeployed {
