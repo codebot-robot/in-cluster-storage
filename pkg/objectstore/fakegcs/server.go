@@ -19,6 +19,7 @@ limitations under the License.
 package fakegcs
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -26,6 +27,7 @@ import (
 	"hash/crc32"
 	"io"
 	"log"
+	"math/rand/v2"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -45,6 +47,8 @@ type Server struct {
 	buckets        map[string]map[string]*storedObject
 	nextGeneration int64
 	maxPageSize    int
+	latency        time.Duration
+	latencyJitter  time.Duration
 }
 
 type storedObject struct {
@@ -90,6 +94,15 @@ func WithMaxPageSize(limit int) Option {
 	}
 }
 
+// WithLatency adds a simulated delay of base plus a uniform random jitter in
+// [0, jitter) to every request. Negative values are treated as zero.
+func WithLatency(base, jitter time.Duration) Option {
+	return func(s *Server) {
+		s.latency = max(0, base)
+		s.latencyJitter = max(0, jitter)
+	}
+}
+
 // New returns an in-memory fake GCS server configured with the provided options.
 func New(options ...Option) *Server {
 	server := &Server{
@@ -100,6 +113,27 @@ func New(options ...Option) *Server {
 		option(server)
 	}
 	return server
+}
+
+func (s *Server) waitLatency(ctx context.Context) bool {
+	delay := s.latency
+	if s.latencyJitter > 0 {
+		delay += rand.N(s.latencyJitter)
+	}
+	if delay <= 0 {
+		return true
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // ServeHTTP dispatches GCS upload, JSON API, and XML media requests.
@@ -113,6 +147,10 @@ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 			return
 		}
 		s.handleUpload(writer, request, bucket)
+		return
+	}
+
+	if !s.waitLatency(request.Context()) {
 		return
 	}
 
@@ -201,6 +239,11 @@ func (s *Server) handleUpload(writer http.ResponseWriter, request *http.Request,
 	}
 	if contentType == "" {
 		contentType = "application/octet-stream"
+	}
+	// Wait after reading the upload body so net/http starts its HTTP/1.1
+	// background read and cancels request.Context() if the client disconnects.
+	if !s.waitLatency(request.Context()) {
+		return
 	}
 
 	s.mu.Lock()

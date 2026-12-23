@@ -110,6 +110,7 @@ func TestGCSBackendConformance(t *testing.T) {
 			server := httptest.NewServer(fakegcs.New(
 				fakegcs.WithBuckets(bucket),
 				fakegcs.WithMaxPageSize(2),
+				fakegcs.WithLatency(5*time.Millisecond, 5*time.Millisecond),
 			))
 			defer server.Close()
 			t.Setenv("STORAGE_EMULATOR_HOST", server.URL)
