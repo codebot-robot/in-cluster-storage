@@ -40,17 +40,24 @@ const DefaultChunkSize uint32 = 64 * 1024
 // authoritative over anything the controller reports in the meantime.
 type Generation uint64
 
+type unstableChunk struct {
+	verifier   uint64
+	token      uint64
+	generation Generation
+}
+
 type CachedEntry struct {
-	Inode       uint64
-	Path        string
-	Data        []byte
-	Size        int64
-	ModTime     time.Time
-	LastRead    time.Time
-	Sha256      string
-	ChunkSize   uint32
-	Chunks      map[int][]byte
-	DirtyChunks map[int]Generation
+	Inode          uint64
+	Path           string
+	Data           []byte
+	Size           int64
+	ModTime        time.Time
+	LastRead       time.Time
+	Sha256         string
+	ChunkSize      uint32
+	Chunks         map[int][]byte
+	DirtyChunks    map[int]Generation
+	UnstableChunks map[int]unstableChunk
 }
 
 // Dirty reports whether the entry holds locally-buffered dirty chunks that
@@ -62,14 +69,31 @@ func (e *CachedEntry) Dirty() bool {
 	return len(e.DirtyChunks) > 0
 }
 
+// HasUnstable reports whether the entry holds flushed chunks that the controller
+// has not yet confirmed durable.
+func (e *CachedEntry) HasUnstable() bool {
+	if e == nil {
+		return false
+	}
+	return len(e.UnstableChunks) > 0
+}
+
+func (e *CachedEntry) pinned() bool {
+	return e.Dirty() || e.HasUnstable()
+}
+
 type NodeCache struct {
-	mu             sync.RWMutex
-	entries        map[uint64]*CachedEntry
-	generations    map[uint64]Generation
-	knownPositions map[uint64]uint64
-	maxBytes       int64
-	curBytes       int64
-	dirtyBytes     int64
+	mu               sync.RWMutex
+	entries          map[uint64]*CachedEntry
+	generations      map[uint64]Generation
+	knownPositions   map[uint64]uint64
+	maxBytes         int64
+	curBytes         int64
+	dirtyBytes       int64
+	unstableBytes    int64
+	lastVerifier     uint64
+	lastDurableToken uint64
+	verifierEpoch    uint64
 }
 
 func NewNodeCache(maxBytes int64) *NodeCache {
@@ -262,8 +286,11 @@ func (c *NodeCache) PutChunk(inode uint64, chunkIdx int, chunkSize uint32, total
 		entry.DirtyChunks = make(map[int]Generation)
 	}
 
-	// Don't overwrite dirty chunk with data from remote
+	// Don't overwrite dirty or unstable chunk with data from remote
 	if _, isDirty := entry.DirtyChunks[chunkIdx]; isDirty {
+		return
+	}
+	if _, isUnstable := entry.UnstableChunks[chunkIdx]; isUnstable {
 		return
 	}
 
@@ -408,6 +435,156 @@ func (c *NodeCache) MarkChunkClean(inode uint64, chunkIdx int, gen Generation) {
 	}
 }
 
+// WriteVerifierEpoch returns a monotonic epoch that advances whenever
+// NodeCache adopts a new controller write_verifier. Callers capture it before
+// WriteFile so CompleteFlushRun can detect delayed responses from a superseded
+// controller instance without regressing lastVerifier.
+func (c *NodeCache) WriteVerifierEpoch() uint64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.verifierEpoch
+}
+
+// CompleteFlushRun atomically records streamPosition, reconciles
+// (verifier, durableToken), and transitions the flushed chunk run from Dirty
+// to Unstable (when verifier != 0 && writeToken > 0) or Clean (when writeToken == 0).
+// If another goroutine already advanced lastVerifier to a different verifier
+// since observedEpoch, lastVerifier is not regressed and an unstable run stays
+// Dirty for replay to the current controller.
+func (c *NodeCache) CompleteFlushRun(
+	inode uint64,
+	position uint64,
+	run []int,
+	generations map[int]Generation,
+	observedEpoch uint64,
+	verifier uint64,
+	writeToken uint64,
+	durableToken uint64,
+) (bool, []uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if position > 0 && len(run) > 0 {
+		if c.knownPositions == nil {
+			c.knownPositions = make(map[uint64]uint64)
+		}
+		if position > c.knownPositions[inode] {
+			c.knownPositions[inode] = position
+		}
+	}
+
+	var promoted bool
+	var confirmedInodes []uint64
+	if verifier != 0 {
+		if c.verifierEpoch != observedEpoch && c.lastVerifier != 0 && verifier != c.lastVerifier {
+			if writeToken > 0 {
+				return true, nil
+			}
+		} else {
+			promoted, confirmedInodes = c.observeWriteVerifierLocked(verifier, durableToken)
+		}
+	}
+
+	entry, ok := c.entries[inode]
+	if !ok || entry.DirtyChunks == nil {
+		return promoted, confirmedInodes
+	}
+	markUnstable := verifier != 0 && writeToken > 0 && !(verifier == c.lastVerifier && writeToken <= c.lastDurableToken)
+	for _, chunkIndex := range run {
+		dirtyGeneration, isDirty := entry.DirtyChunks[chunkIndex]
+		if !isDirty || dirtyGeneration > generations[chunkIndex] {
+			continue
+		}
+		delete(entry.DirtyChunks, chunkIndex)
+		chunk, exists := entry.Chunks[chunkIndex]
+		if !exists {
+			continue
+		}
+		chunkLength := int64(len(chunk))
+		c.dirtyBytes -= chunkLength
+		if markUnstable {
+			if entry.UnstableChunks == nil {
+				entry.UnstableChunks = make(map[int]unstableChunk)
+			}
+			entry.UnstableChunks[chunkIndex] = unstableChunk{
+				verifier:   verifier,
+				token:      writeToken,
+				generation: dirtyGeneration,
+			}
+			c.unstableBytes += chunkLength
+		}
+	}
+	return promoted, confirmedInodes
+}
+
+// ObserveWriteVerifier reconciles unstable chunks against a controller
+// (write_verifier, durable_write_token) report. Matching unstable chunks with
+// token <= durableToken become Clean; unstable chunks from a different verifier
+// are promoted back to Dirty for replay. Returns whether any chunk was promoted
+// and the inodes that became completely clean.
+func (c *NodeCache) ObserveWriteVerifier(verifier, durableToken uint64) (bool, []uint64) {
+	if c == nil || verifier == 0 {
+		return false, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.observeWriteVerifierLocked(verifier, durableToken)
+}
+
+func (c *NodeCache) observeWriteVerifierLocked(verifier, durableToken uint64) (bool, []uint64) {
+	if verifier == c.lastVerifier {
+		if durableToken > c.lastDurableToken {
+			c.lastDurableToken = durableToken
+		}
+		durableToken = c.lastDurableToken
+	} else {
+		c.lastVerifier = verifier
+		c.lastDurableToken = durableToken
+		c.verifierEpoch++
+	}
+
+	var promoted bool
+	var confirmedInodes []uint64
+	for inode, entry := range c.entries {
+		if len(entry.UnstableChunks) == 0 {
+			continue
+		}
+		confirmedAny := false
+		for chunkIndex, unstable := range entry.UnstableChunks {
+			if unstable.verifier != verifier {
+				delete(entry.UnstableChunks, chunkIndex)
+				if chunk, ok := entry.Chunks[chunkIndex]; ok {
+					chunkLength := int64(len(chunk))
+					c.unstableBytes -= chunkLength
+					if entry.DirtyChunks == nil {
+						entry.DirtyChunks = make(map[int]Generation)
+					}
+					if _, alreadyDirty := entry.DirtyChunks[chunkIndex]; !alreadyDirty {
+						entry.DirtyChunks[chunkIndex] = c.nextGenerationLocked(inode)
+						c.dirtyBytes += chunkLength
+					}
+					promoted = true
+				}
+				continue
+			}
+			if unstable.token <= durableToken {
+				delete(entry.UnstableChunks, chunkIndex)
+				if chunk, ok := entry.Chunks[chunkIndex]; ok {
+					c.unstableBytes -= int64(len(chunk))
+				}
+				confirmedAny = true
+			}
+		}
+		if confirmedAny && !entry.pinned() {
+			confirmedInodes = append(confirmedInodes, inode)
+		}
+	}
+	return promoted, confirmedInodes
+}
+
 func (c *NodeCache) GetDirtyEntries() []*CachedEntry {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -430,16 +607,30 @@ func (c *NodeCache) IsInodeDirty(inode uint64) bool {
 	return ok && entry.Dirty()
 }
 
+func (c *NodeCache) HasUnstableChunks(inode uint64) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	entry, ok := c.entries[inode]
+	return ok && entry.HasUnstable()
+}
+
 func (c *NodeCache) GetDirtyBytes() int64 {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.dirtyBytes
 }
 
+func (c *NodeCache) GetUnstableBytes() int64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.unstableBytes
+}
+
 func (c *NodeCache) WouldDirtyOverflow(addedBytes int64) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.dirtyBytes+addedBytes > c.maxBytes
+	return c.dirtyBytes+c.unstableBytes+addedBytes > c.maxBytes
 }
 
 func (c *NodeCache) MaxBytes() int64 {
@@ -467,8 +658,8 @@ func (c *NodeCache) Put(inode uint64, data []byte, modTime time.Time, sha256 str
 	defer c.mu.Unlock()
 
 	if old, ok := c.entries[inode]; ok {
-		// If existing entry is dirty, don't overwrite dirty uncommitted data with stale data
-		if old.Dirty() {
+		// If existing entry is dirty or unstable, don't overwrite unconfirmed data with stale data
+		if old.pinned() {
 			return
 		}
 		c.curBytes -= entryBytes(old)
@@ -633,6 +824,10 @@ func (c *NodeCache) WriteAt(inode uint64, offset int64, data []byte, knownSize i
 			if _, wasDirty := entry.DirtyChunks[i]; wasDirty {
 				oldDirtyLength = oldChunkLength
 			}
+			if _, wasUnstable := entry.UnstableChunks[i]; wasUnstable {
+				c.unstableBytes -= oldChunkLength
+				delete(entry.UnstableChunks, i)
+			}
 		}
 
 		if !cached {
@@ -702,6 +897,10 @@ func (c *NodeCache) Truncate(inode uint64, size int64, modTime time.Time) {
 				c.dirtyBytes -= int64(len(chunk))
 				delete(entry.DirtyChunks, idx)
 			}
+			if _, wasUnstable := entry.UnstableChunks[idx]; wasUnstable {
+				c.unstableBytes -= int64(len(chunk))
+				delete(entry.UnstableChunks, idx)
+			}
 		} else if idx == numChunks-1 && numChunks > 0 {
 			lastChunkLen := size - int64(idx)*cs
 			if int64(len(chunk)) > lastChunkLen {
@@ -710,6 +909,9 @@ func (c *NodeCache) Truncate(inode uint64, size int64, modTime time.Time) {
 				if _, wasDirty := entry.DirtyChunks[idx]; wasDirty {
 					c.dirtyBytes -= delta
 				}
+				if _, wasUnstable := entry.UnstableChunks[idx]; wasUnstable {
+					c.unstableBytes -= delta
+				}
 				entry.Chunks[idx] = chunk[:lastChunkLen]
 			}
 		}
@@ -717,6 +919,11 @@ func (c *NodeCache) Truncate(inode uint64, size int64, modTime time.Time) {
 	for idx := range entry.DirtyChunks {
 		if idx >= numChunks {
 			delete(entry.DirtyChunks, idx)
+		}
+	}
+	for idx := range entry.UnstableChunks {
+		if idx >= numChunks {
+			delete(entry.UnstableChunks, idx)
 		}
 	}
 
@@ -737,8 +944,8 @@ func (c *NodeCache) Truncate(inode uint64, size int64, modTime time.Time) {
 // size, its cached chunks are dropped so subsequent reads fetch authoritative
 // bytes from the controller rather than serving stale or zero-padded bytes. If
 // the entry has concurrent uncommitted local mutations, its size is only raised
-// and dirty chunks are preserved. If no entry is cached, it only advances the
-// inode generation so disk-cache eviction stays bounded and racing reads cannot
+// and dirty/unstable chunks are preserved. If no entry is cached, it only advances
+// the inode generation so disk-cache eviction stays bounded and racing reads cannot
 // install pre-resize bytes.
 func (c *NodeCache) SyncSize(inode uint64, size int64, modifiedTime time.Time) {
 	c.mu.Lock()
@@ -750,13 +957,15 @@ func (c *NodeCache) SyncSize(inode uint64, size int64, modifiedTime time.Time) {
 		return
 	}
 
-	if entry.Dirty() {
+	if entry.pinned() {
 		if size > entry.Size {
 			c.nextGenerationLocked(inode)
 			oldBytes := entryBytes(entry)
 			for index := range entry.Chunks {
 				if _, isDirty := entry.DirtyChunks[index]; !isDirty {
-					delete(entry.Chunks, index)
+					if _, isUnstable := entry.UnstableChunks[index]; !isUnstable {
+						delete(entry.Chunks, index)
+					}
 				}
 			}
 			entry.Data = nil
@@ -824,6 +1033,7 @@ func (c *NodeCache) PunchHole(inode uint64, offset, length int64, keepSize bool,
 			fullyCovered := punchStart <= cStart && punchEnd >= cEnd
 
 			_, isDirty := entry.DirtyChunks[idx]
+			_, isUnstable := entry.UnstableChunks[idx]
 
 			if fullyCovered {
 				c.curBytes -= int64(len(chunk))
@@ -832,13 +1042,17 @@ func (c *NodeCache) PunchHole(inode uint64, offset, length int64, keepSize bool,
 					c.dirtyBytes -= int64(len(chunk))
 					delete(entry.DirtyChunks, idx)
 				}
+				if isUnstable {
+					c.unstableBytes -= int64(len(chunk))
+					delete(entry.UnstableChunks, idx)
+				}
 			} else if punchStart < cEnd && punchEnd > cStart {
-				if !isDirty {
+				if !isDirty && !isUnstable {
 					// Drop clean chunk in the punched range so it re-fetches from controller
 					c.curBytes -= int64(len(chunk))
 					delete(entry.Chunks, idx)
 				} else {
-					// Zero dirty chunk in place
+					// Zero dirty or unstable chunk in place
 					zStart := punchStart - cStart
 					if zStart < 0 {
 						zStart = 0
@@ -867,9 +1081,9 @@ func (c *NodeCache) evictIfNeededLocked(neededBytes int64) {
 		var oldestTime time.Time
 		foundClean := false
 
-		// Prefer evicting non-dirty entries first
+		// Prefer evicting non-dirty, non-unstable entries first
 		for ino, e := range c.entries {
-			if !e.Dirty() {
+			if !e.pinned() {
 				if !foundClean || e.LastRead.Before(oldestTime) {
 					oldestInode = ino
 					oldestTime = e.LastRead
@@ -879,7 +1093,7 @@ func (c *NodeCache) evictIfNeededLocked(neededBytes int64) {
 		}
 
 		if !foundClean {
-			// Never evict dirty data to prevent uncommitted data loss
+			// Never evict dirty or unstable data to prevent unconfirmed data loss
 			break
 		}
 
@@ -903,15 +1117,19 @@ func (c *NodeCache) Invalidate(inode uint64) {
 				c.dirtyBytes -= int64(len(chunk))
 			}
 		}
+		for idx := range old.UnstableChunks {
+			if chunk, ok := old.Chunks[idx]; ok {
+				c.unstableBytes -= int64(len(chunk))
+			}
+		}
 		delete(c.entries, inode)
 	}
 	c.nextGenerationLocked(inode)
 }
 
-// InvalidateIfNotDirty evicts inode from cache if it has no uncommitted local mutations.
-// Watch events from the controller do not carry client generations; we drop clean cached
-// state and advance the inode generation so in-flight reads and write base fetches cannot
-// install or apply pre-invalidation bytes.
+// InvalidateIfNotDirty evicts clean cached state for inode while preserving
+// dirty and unstable chunks, and advances the inode generation so in-flight
+// reads and write base fetches cannot install or apply pre-invalidation bytes.
 func (c *NodeCache) InvalidateIfNotDirty(inode uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -920,13 +1138,24 @@ func (c *NodeCache) InvalidateIfNotDirty(inode uint64) {
 		if old.Dirty() {
 			return
 		}
-		c.curBytes -= entryBytes(old)
-		delete(c.entries, inode)
+		if old.HasUnstable() {
+			oldBytes := entryBytes(old)
+			for chunkIndex := range old.Chunks {
+				if _, isUnstable := old.UnstableChunks[chunkIndex]; !isUnstable {
+					delete(old.Chunks, chunkIndex)
+				}
+			}
+			old.Data = nil
+			c.curBytes += entryBytes(old) - oldBytes
+		} else {
+			c.curBytes -= entryBytes(old)
+			delete(c.entries, inode)
+		}
 	}
 	c.nextGenerationLocked(inode)
 }
 
-// EvictIfClean drops inode from cache if it has no uncommitted local mutations.
+// EvictIfClean drops inode from cache if it has no dirty or unstable chunks.
 // Unlike InvalidateIfNotDirty, it does not advance the inode generation because
 // it is used for RAM reclamation after a local sync rather than remote
 // invalidation.
@@ -934,7 +1163,7 @@ func (c *NodeCache) EvictIfClean(inode uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if entry, ok := c.entries[inode]; ok && !entry.Dirty() {
+	if entry, ok := c.entries[inode]; ok && !entry.pinned() {
 		c.curBytes -= entryBytes(entry)
 		delete(c.entries, inode)
 	}
@@ -945,7 +1174,7 @@ func (c *NodeCache) InvalidateAllClean() {
 	defer c.mu.Unlock()
 
 	for ino, entry := range c.entries {
-		if !entry.Dirty() {
+		if !entry.pinned() {
 			c.curBytes -= entryBytes(entry)
 			delete(c.entries, ino)
 		}
@@ -959,4 +1188,8 @@ func (c *NodeCache) Clear() {
 	c.entries = make(map[uint64]*CachedEntry)
 	c.curBytes = 0
 	c.dirtyBytes = 0
+	c.unstableBytes = 0
+	c.lastVerifier = 0
+	c.lastDurableToken = 0
+	c.verifierEpoch = 0
 }
