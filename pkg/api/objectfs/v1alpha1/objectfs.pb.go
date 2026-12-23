@@ -1826,8 +1826,20 @@ type WriteFileResponse struct {
 	ModTime        *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=mod_time,json=modTime,proto3" json:"mod_time,omitempty"`
 	Error          int32                  `protobuf:"varint,4,opt,name=error,proto3" json:"error,omitempty"`
 	StreamPosition uint64                 `protobuf:"varint,6,opt,name=stream_position,json=streamPosition,proto3" json:"stream_position,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Identifies the loaded controller volume instance; a changed non-zero value
+	// signals that the controller restarted or reloaded the volume. Zero when
+	// unset (e.g. legacy controllers).
+	WriteVerifier uint64 `protobuf:"varint,7,opt,name=write_verifier,json=writeVerifier,proto3" json:"write_verifier,omitempty"`
+	// Monotonic per-verifier token assigned when this write is UNSTABLE (buffered
+	// in a local pack awaiting object-store upload and WAL commit). Zero when the
+	// write is already durably committed (e.g. inline writes or
+	// BLOB_DURABILITY_OBJECT_STORE).
+	WriteToken uint64 `protobuf:"varint,8,opt,name=write_token,json=writeToken,proto3" json:"write_token,omitempty"`
+	// Highest write_token already durable in object storage and the WAL on this
+	// write_verifier, allowing clients to confirm earlier unstable writes.
+	DurableWriteToken uint64 `protobuf:"varint,9,opt,name=durable_write_token,json=durableWriteToken,proto3" json:"durable_write_token,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *WriteFileResponse) Reset() {
@@ -1891,6 +1903,27 @@ func (x *WriteFileResponse) GetError() int32 {
 func (x *WriteFileResponse) GetStreamPosition() uint64 {
 	if x != nil {
 		return x.StreamPosition
+	}
+	return 0
+}
+
+func (x *WriteFileResponse) GetWriteVerifier() uint64 {
+	if x != nil {
+		return x.WriteVerifier
+	}
+	return 0
+}
+
+func (x *WriteFileResponse) GetWriteToken() uint64 {
+	if x != nil {
+		return x.WriteToken
+	}
+	return 0
+}
+
+func (x *WriteFileResponse) GetDurableWriteToken() uint64 {
+	if x != nil {
+		return x.DurableWriteToken
 	}
 	return 0
 }
@@ -2686,8 +2719,14 @@ type FsyncResponse struct {
 	Success        bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
 	Error          int32                  `protobuf:"varint,2,opt,name=error,proto3" json:"error,omitempty"`
 	StreamPosition uint64                 `protobuf:"varint,4,opt,name=stream_position,json=streamPosition,proto3" json:"stream_position,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Identifies the loaded controller volume instance; a changed non-zero value
+	// signals that the controller restarted or reloaded the volume.
+	WriteVerifier uint64 `protobuf:"varint,5,opt,name=write_verifier,json=writeVerifier,proto3" json:"write_verifier,omitempty"`
+	// Highest write_token durable in object storage and the WAL on this
+	// write_verifier when this Fsync completed.
+	DurableWriteToken uint64 `protobuf:"varint,6,opt,name=durable_write_token,json=durableWriteToken,proto3" json:"durable_write_token,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *FsyncResponse) Reset() {
@@ -2737,6 +2776,20 @@ func (x *FsyncResponse) GetError() int32 {
 func (x *FsyncResponse) GetStreamPosition() uint64 {
 	if x != nil {
 		return x.StreamPosition
+	}
+	return 0
+}
+
+func (x *FsyncResponse) GetWriteVerifier() uint64 {
+	if x != nil {
+		return x.WriteVerifier
+	}
+	return 0
+}
+
+func (x *FsyncResponse) GetDurableWriteToken() uint64 {
+	if x != nil {
+		return x.DurableWriteToken
 	}
 	return 0
 }
@@ -2812,8 +2865,16 @@ type WatchVolumeResponse struct {
 	OldName             string                 `protobuf:"bytes,7,opt,name=old_name,json=oldName,proto3" json:"old_name,omitempty"`
 	StreamPosition      uint64                 `protobuf:"varint,8,opt,name=stream_position,json=streamPosition,proto3" json:"stream_position,omitempty"`
 	CheckpointRequestId string                 `protobuf:"bytes,9,opt,name=checkpoint_request_id,json=checkpointRequestId,proto3" json:"checkpoint_request_id,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// Identifies the loaded controller volume instance; carried on initial
+	// EVENT_BOOKMARK reconnects so clients immediately detect a restart or
+	// reload, and on broadcasts advancing durable_write_token.
+	WriteVerifier uint64 `protobuf:"varint,10,opt,name=write_verifier,json=writeVerifier,proto3" json:"write_verifier,omitempty"`
+	// Highest write_token durable in object storage and the WAL on this
+	// write_verifier, broadcast as background pack uploads and WAL commits
+	// advance.
+	DurableWriteToken uint64 `protobuf:"varint,11,opt,name=durable_write_token,json=durableWriteToken,proto3" json:"durable_write_token,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *WatchVolumeResponse) Reset() {
@@ -2907,6 +2968,20 @@ func (x *WatchVolumeResponse) GetCheckpointRequestId() string {
 		return x.CheckpointRequestId
 	}
 	return ""
+}
+
+func (x *WatchVolumeResponse) GetWriteVerifier() uint64 {
+	if x != nil {
+		return x.WriteVerifier
+	}
+	return 0
+}
+
+func (x *WatchVolumeResponse) GetDurableWriteToken() uint64 {
+	if x != nil {
+		return x.DurableWriteToken
+	}
+	return 0
 }
 
 type SymlinkRequest struct {
@@ -7665,13 +7740,17 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x06offset\x18\x03 \x01(\x03R\x06offset\x12\x12\n" +
 	"\x04data\x18\x04 \x01(\fR\x04data\x12\x19\n" +
 	"\blease_id\x18\x06 \x01(\tR\aleaseIdJ\x04\b\x05\x10\x06R\n" +
-	"write_mode\"\xde\x01\n" +
+	"write_mode\"\xd6\x02\n" +
 	"\x11WriteFileResponse\x12#\n" +
 	"\rbytes_written\x18\x01 \x01(\x03R\fbytesWritten\x12\x19\n" +
 	"\bnew_size\x18\x02 \x01(\x03R\anewSize\x125\n" +
 	"\bmod_time\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\amodTime\x12\x14\n" +
 	"\x05error\x18\x04 \x01(\x05R\x05error\x12'\n" +
-	"\x0fstream_position\x18\x06 \x01(\x04R\x0estreamPositionJ\x04\b\x05\x10\x06R\rstaging_epoch\"\x94\x01\n" +
+	"\x0fstream_position\x18\x06 \x01(\x04R\x0estreamPosition\x12%\n" +
+	"\x0ewrite_verifier\x18\a \x01(\x04R\rwriteVerifier\x12\x1f\n" +
+	"\vwrite_token\x18\b \x01(\x04R\n" +
+	"writeToken\x12.\n" +
+	"\x13durable_write_token\x18\t \x01(\x04R\x11durableWriteTokenJ\x04\b\x05\x10\x06R\rstaging_epoch\"\x94\x01\n" +
 	"\x13TruncateFileRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x14\n" +
 	"\x05inode\x18\x02 \x01(\x04R\x05inode\x12\x12\n" +
@@ -7739,15 +7818,17 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x15SYNC_TRIGGER_PERIODIC\x10\x01\x12\x16\n" +
 	"\x12SYNC_TRIGGER_CLOSE\x10\x02\x12\x1f\n" +
 	"\x1bSYNC_TRIGGER_CLIENT_REQUEST\x10\x03\x12!\n" +
-	"\x1dSYNC_TRIGGER_BEFORE_OPERATION\x10\x04J\x04\b\x04\x10\x05R\rstaging_epoch\"}\n" +
+	"\x1dSYNC_TRIGGER_BEFORE_OPERATION\x10\x04J\x04\b\x04\x10\x05R\rstaging_epoch\"\xd4\x01\n" +
 	"\rFsyncResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\x05R\x05error\x12'\n" +
-	"\x0fstream_position\x18\x04 \x01(\x04R\x0estreamPositionJ\x04\b\x03\x10\x04R\rstaging_epoch\"\x99\x01\n" +
+	"\x0fstream_position\x18\x04 \x01(\x04R\x0estreamPosition\x12%\n" +
+	"\x0ewrite_verifier\x18\x05 \x01(\x04R\rwriteVerifier\x12.\n" +
+	"\x13durable_write_token\x18\x06 \x01(\x04R\x11durableWriteTokenJ\x04\b\x03\x10\x04R\rstaging_epoch\"\x99\x01\n" +
 	"\x12WatchVolumeRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x17\n" +
 	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x12M\n" +
-	"\x10consistency_mode\x18\x03 \x01(\x0e2\".objectfs.v1alpha1.ConsistencyModeR\x0fconsistencyMode\"\xf8\x02\n" +
+	"\x10consistency_mode\x18\x03 \x01(\x0e2\".objectfs.v1alpha1.ConsistencyModeR\x0fconsistencyMode\"\xcf\x03\n" +
 	"\x13WatchVolumeResponse\x12@\n" +
 	"\n" +
 	"event_type\x18\x01 \x01(\x0e2!.objectfs.v1alpha1.WatchEventTypeR\teventType\x120\n" +
@@ -7758,7 +7839,10 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x10old_parent_inode\x18\x06 \x01(\x04R\x0eoldParentInode\x12\x19\n" +
 	"\bold_name\x18\a \x01(\tR\aoldName\x12'\n" +
 	"\x0fstream_position\x18\b \x01(\x04R\x0estreamPosition\x122\n" +
-	"\x15checkpoint_request_id\x18\t \x01(\tR\x13checkpointRequestId\"\xda\x01\n" +
+	"\x15checkpoint_request_id\x18\t \x01(\tR\x13checkpointRequestId\x12%\n" +
+	"\x0ewrite_verifier\x18\n" +
+	" \x01(\x04R\rwriteVerifier\x12.\n" +
+	"\x13durable_write_token\x18\v \x01(\x04R\x11durableWriteToken\"\xda\x01\n" +
 	"\x0eSymlinkRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12!\n" +
 	"\fparent_inode\x18\x02 \x01(\x04R\vparentInode\x12\x12\n" +
