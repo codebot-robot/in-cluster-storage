@@ -9,6 +9,7 @@ ObjectFS splits metadata (an append-only WAL/Structured Data Stream with periodi
 
 ## Deployment & Installation
 
+- **Install from a release:** `kubectl apply -f https://github.com/gke-labs/in-cluster-storage/releases/latest/download/install.yaml` (or `install-fuse-only.yaml`), or via Kustomize from a release branch with `kubectl apply -k github.com/gke-labs/in-cluster-storage/k8s?ref=release-X.Y`.
 - [Installation Guide](docs/install.md): Kubernetes deployment with GCS Workload Identity or S3/IRSA, WAL durability levels, and controller restart verification.
 - [ObjectFS Manifest](k8s/objectfs.yaml): `objectfs-controller` StatefulSet, `objectfs-node-daemon` and `objectfs-fuse-holder` DaemonSets, `objectfs-certsigner` Job, mTLS NetworkPolicy, StorageClasses (`objectfs-standard`, `objectfs-close-to-open`, `objectfs-exclusive-local`), and `VolumeSnapshotClass`.
 - [WAL Streamserver Manifest](k8s/wal.yaml): Central `streamserver` StatefulSet and PVC template for witness WAL durability.
