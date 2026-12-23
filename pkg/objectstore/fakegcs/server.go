@@ -149,10 +149,13 @@ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	if request.Method == http.MethodGet || request.Method == http.MethodHead {
 		bucket, object, ok := splitBucketPath(strings.TrimPrefix(escapedPath, "/"), "/")
 		if ok && bucket != "" && object != "" {
-			if unescaped, err := url.PathUnescape(object); err == nil {
-				s.handleDownload(writer, request, bucket, unescaped)
+			unescaped, err := url.PathUnescape(object)
+			if err != nil {
+				writeJSONError(writer, http.StatusBadRequest, "invalid object path")
 				return
 			}
+			s.handleDownload(writer, request, bucket, unescaped)
+			return
 		}
 	}
 
