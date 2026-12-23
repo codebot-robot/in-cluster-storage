@@ -286,47 +286,56 @@ func TestBlobDurabilityLocal_RecoverAndUploadAfterRestart(t *testing.T) {
 	const volumeID = "vol-local-restart-recovery"
 
 	backend := &toggleablePackPutBackend{ObjectStorageBackend: NewMemoryBackend()}
-	backend.failPackPut.Store(true)
 	metadataDirectory := t.TempDir()
 
-	// Phase 1: write and fsync while object store is failing, then close before upload completes.
+	// Phase 1: upload one file cleanly so its canonical sealed pack sits in the local cache,
+	// then fail PutObject and write a second unstable file before an unclean Close().
 	server1 := NewTestServer(t, backend, WithServerMetadataDir(metadataDirectory))
-	createLocalDurabilityVolume(t, ctx, server1, volumeID)
-	payload := makeIncompressiblePayload(128*1024, 10)
-	inodeID := createWriteAndFsyncFile(t, ctx, server1, volumeID, "/survive.bin", payload)
+	volume1 := createLocalDurabilityVolume(t, ctx, server1, volumeID)
+	verifier1 := volume1.WriteVerifier()
+	uploadedPayload := makeIncompressiblePayload(128*1024, 10)
+	uploadedInode := createWriteAndFsyncFile(t, ctx, server1, volumeID, "/uploaded.bin", uploadedPayload)
+	waitForLocalUploadsComplete(t, volume1)
 
-	if packCount := countVolumePacksInBackend(t, ctx, backend, volumeID); packCount != 0 {
-		t.Fatalf("backend pack count before close = %d, want 0", packCount)
+	backend.failPackPut.Store(true)
+	unstablePayload := makeIncompressiblePayload(128*1024, 20)
+	unstableInode := createWriteAndFsyncFile(t, ctx, server1, volumeID, "/unstable.bin", unstablePayload)
+	if packCount := countVolumePacksInBackend(t, ctx, backend, volumeID); packCount != 1 {
+		t.Fatalf("backend pack count before close = %d, want 1", packCount)
 	}
 	if err := server1.Close(); err != nil {
 		t.Fatalf("server1.Close failed: %v", err)
 	}
 
-	// Phase 2: reopen on the same metadataDirectory while object store is still failing.
-	// The recovered pack must serve reads immediately and count against staging budget.
+	// Phase 2: reopen on the same metadataDirectory. The already-uploaded canonical
+	// pack is retained as warm read cache, while the un-uploaded scratch pack is
+	// discarded with zero dangling WAL metadata and a fresh write_verifier.
 	server2 := NewTestServer(t, backend, WithServerMetadataDir(metadataDirectory))
+	defer closeTestServer(t, server2)
 	volume2, err := server2.getOrCreateVolume(ctx, volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume(server2) failed: %v", err)
 	}
-
-	assertReadFileMatches(t, ctx, server2, volumeID, inodeID, payload)
-	if volume2.UnuploadedPackBytes() <= 0 || server2.Stats().LocalStagingBytes <= 0 {
-		t.Fatalf("expected recovered unuploaded pack to count toward staging budget, got vol=%d server=%d",
-			volume2.UnuploadedPackBytes(), server2.Stats().LocalStagingBytes)
-	}
-
-	// Recover object store: recovered pack finishes uploading in the background.
-	backend.failPackPut.Store(false)
-	waitForLocalUploadsComplete(t, volume2)
-
-	if packCount := countVolumePacksInBackend(t, ctx, backend, volumeID); packCount != 1 {
-		t.Fatalf("backend pack count after restart upload = %d, want 1", packCount)
+	if volume2.WriteVerifier() == 0 || volume2.WriteVerifier() == verifier1 {
+		t.Fatalf("reopened write_verifier = %d, want fresh non-zero != %d", volume2.WriteVerifier(), verifier1)
 	}
 	if volume2.UnuploadedPackBytes() != 0 || server2.Stats().LocalStagingBytes != 0 {
-		t.Fatalf("expected staging budget released after upload, got vol=%d server=%d",
+		t.Fatalf("expected 0 unuploaded bytes after restart, got vol=%d server=%d",
 			volume2.UnuploadedPackBytes(), server2.Stats().LocalStagingBytes)
 	}
+	if server2.Stats().LocalPackCacheBytes <= 0 {
+		t.Fatalf("expected already-uploaded pack retained as warm read cache, got %d bytes",
+			server2.Stats().LocalPackCacheBytes)
+	}
+	assertReadFileMatches(t, ctx, server2, volumeID, uploadedInode, uploadedPayload)
+	// Unstable file inode survived in WAL (namespace ops are immediately durable),
+	// with size 0 and zero dangling chunk references.
+	attr, err := server2.GetAttr(ctx, &pb.GetAttrRequest{VolumeId: volumeID, Inode: unstableInode})
+	if err != nil || attr.GetError() != 0 || attr.GetAttr().GetInode().GetSize() != 0 {
+		t.Fatalf("GetAttr(unstable) size=%d code=%d err=%v, want size=0",
+			attr.GetAttr().GetInode().GetSize(), attr.GetError(), err)
+	}
+	assertReadFileMatches(t, ctx, server2, volumeID, unstableInode, nil)
 }
 
 func TestBlobDurabilityLocal_LostLocalPackBeforeUploadReturnsError(t *testing.T) {
@@ -344,7 +353,7 @@ func TestBlobDurabilityLocal_LostLocalPackBeforeUploadReturnsError(t *testing.T)
 	inodeA := createWriteAndFsyncFile(t, ctx, server1, volumeID, "/uploaded.bin", payloadA)
 	waitForLocalUploadsComplete(t, volume1)
 
-	// Block pack uploads, then write and fsync File B (local only, never uploaded).
+	// Block pack uploads, then write File B (local only, never uploaded).
 	backend.failPackPut.Store(true)
 	payloadB := makeIncompressiblePayload(128*1024, 200)
 	inodeB := createWriteAndFsyncFile(t, ctx, server1, volumeID, "/unuploaded.bin", payloadB)
@@ -355,30 +364,28 @@ func TestBlobDurabilityLocal_LostLocalPackBeforeUploadReturnsError(t *testing.T)
 	// Reopen on an empty localStorageDir (staging directory wiped before File B's pack uploaded).
 	backend.failPackPut.Store(false)
 	server2 := NewTestServer(t, backend, WithServerMetadataDir(t.TempDir()))
-	volume2, err := server2.getOrCreateVolume(ctx, volumeID)
-	if err != nil {
+	defer closeTestServer(t, server2)
+	if _, err := server2.getOrCreateVolume(ctx, volumeID); err != nil {
 		t.Fatalf("getOrCreateVolume(server2) failed: %v", err)
 	}
 
-	// File B must return EIO / blob.ErrNotFound, never zeros.
-	_, _, _, directReadErr := volume2.ReadFile(ctx, inodeB, 0, int64(len(payloadB)))
-	if !errors.Is(directReadErr, blob.ErrNotFound) {
-		t.Fatalf("volume2.ReadFile(unuploaded) err = %v, want wrapping blob.ErrNotFound", directReadErr)
-	}
+	// Because File B's WriteFile metadata was held until pack upload, reopening on an
+	// empty PVC leaves zero dangling chunk metadata: File B exists at size 0 and reads
+	// cleanly with zero bytes (no EIO), while its un-uploaded chunk blob is absent.
 	readBResponse, err := server2.ReadFile(ctx, &pb.ReadFileRequest{
 		VolumeId: volumeID,
 		Inode:    inodeB,
 		Offset:   0,
 		Size:     int64(len(payloadB)),
 	})
-	if err != nil {
-		t.Fatalf("server2.ReadFile(unuploaded) RPC error: %v", err)
+	if err != nil || readBResponse.GetError() != 0 || len(readBResponse.GetData()) != 0 {
+		t.Fatalf("server2.ReadFile(unuploaded) len=%d code=%d err=%v, want empty clean read",
+			len(readBResponse.GetData()), readBResponse.GetError(), err)
 	}
-	if readBResponse.GetError() != int32(syscall.EIO) {
-		t.Fatalf("server2.ReadFile(unuploaded) error = %d, want EIO (%d)", readBResponse.GetError(), syscall.EIO)
-	}
-	if len(readBResponse.GetData()) != 0 {
-		t.Fatalf("server2.ReadFile(unuploaded) returned %d bytes on error, want 0", len(readBResponse.GetData()))
+	manifestB, err := server2.GetManifest(ctx, &pb.GetManifestRequest{VolumeId: volumeID, Inode: inodeB})
+	if err != nil || manifestB.GetError() != 0 || len(manifestB.GetChunkSha256()) != 0 || manifestB.GetTotalSize() != 0 {
+		t.Fatalf("GetManifest(unuploaded) chunks=%d size=%d code=%d err=%v, want 0/0",
+			len(manifestB.GetChunkSha256()), manifestB.GetTotalSize(), manifestB.GetError(), err)
 	}
 
 	chunkBDigest := sha256.Sum256(payloadB[:64*1024])
@@ -563,45 +570,43 @@ func TestBlobDurabilityLocal_ExplicitFsyncWaitsForObjectStoreUpload(t *testing.T
 		t.Fatalf("backend pack count after client Fsync = %d, want 1", packCount)
 	}
 
-	// Packs written via TruncateFile (putBlobs) must also be waited on by Volume.Fsync.
+	// TruncateFile (putBlobs) on LOCAL uploads its modified boundary chunk to
+	// object storage before committing metadata referencing it.
 	backend.blockPackPuts()
-	truncateResponse, err := server.TruncateFile(ctx, &pb.TruncateFileRequest{
-		VolumeId: volumeID,
-		Inode:    inodeID,
-		Size:     96 * 1024,
-	})
-	if err != nil || truncateResponse.GetError() != 0 {
-		t.Fatalf("TruncateFile failed: err=%v code=%d", err, truncateResponse.GetError())
-	}
-	backend.waitForPackPutEntered(t)
-
-	truncateFsyncDone := make(chan error, 1)
+	truncateDone := make(chan error, 1)
 	go func() {
-		truncateFsyncDone <- volume.Fsync(ctx, inodeID)
+		truncateResponse, truncErr := server.TruncateFile(ctx, &pb.TruncateFileRequest{
+			VolumeId: volumeID,
+			Inode:    inodeID,
+			Size:     96 * 1024,
+		})
+		if truncErr == nil && truncateResponse.GetError() != 0 {
+			truncErr = syscall.Errno(truncateResponse.GetError())
+		}
+		truncateDone <- truncErr
 	}()
-
+	backend.waitForPackPutEntered(t)
 	select {
-	case fsyncErr := <-truncateFsyncDone:
-		t.Fatalf("Volume.Fsync returned before TruncateFile pack uploaded: %v", fsyncErr)
+	case truncErr := <-truncateDone:
+		t.Fatalf("TruncateFile returned before PutObject unblocked: %v", truncErr)
 	case <-time.After(100 * time.Millisecond):
 	}
-
 	backend.unblockPackPuts()
 	select {
-	case fsyncErr := <-truncateFsyncDone:
-		if fsyncErr != nil {
-			t.Fatalf("Volume.Fsync after TruncateFile failed: %v", fsyncErr)
+	case truncErr := <-truncateDone:
+		if truncErr != nil {
+			t.Fatalf("TruncateFile failed after unblock: %v", truncErr)
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for Volume.Fsync after TruncateFile")
+		t.Fatal("timed out waiting for TruncateFile after unblock")
 	}
 	if packCount := countVolumePacksInBackend(t, ctx, backend, volumeID); packCount != 2 {
-		t.Fatalf("backend pack count after TruncateFile Fsync = %d, want 2", packCount)
+		t.Fatalf("backend pack count after TruncateFile = %d, want 2", packCount)
 	}
 
-	// PunchHole must stay local-only while PutObject is blocked (including its
-	// internal pre-punch sync and modified boundary chunk pack), and Volume.Fsync
-	// waits for those packs once unblocked.
+	// PunchHole on an inode with a pending unstable WriteFile seals/uploads the
+	// blocking local pack and commits its metadata, then uploads its own boundary
+	// chunk to object storage before returning.
 	backend.blockPackPuts()
 	punchWriteResponse, err := server.WriteFile(ctx, &pb.WriteFileRequest{
 		VolumeId: volumeID,
@@ -612,36 +617,32 @@ func TestBlobDurabilityLocal_ExplicitFsyncWaitsForObjectStoreUpload(t *testing.T
 	if err != nil || punchWriteResponse.GetError() != 0 {
 		t.Fatalf("WriteFile before PunchHole failed: err=%v code=%d", err, punchWriteResponse.GetError())
 	}
-	if _, err := volume.PunchHole(ctx, inodeID, 1024, 4096, true); err != nil {
-		t.Fatalf("PunchHole blocked or failed while PutObject was blocked: %v", err)
-	}
+	punchDone := make(chan error, 1)
+	go func() {
+		_, punchErr := volume.PunchHole(ctx, inodeID, 1024, 4096, true)
+		punchDone <- punchErr
+	}()
 	backend.waitForPackPutEntered(t)
+	select {
+	case punchErr := <-punchDone:
+		t.Fatalf("PunchHole returned before blocking packs uploaded: %v", punchErr)
+	case <-time.After(100 * time.Millisecond):
+	}
 	if packCount := countVolumePacksInBackend(t, ctx, backend, volumeID); packCount != 2 {
 		t.Fatalf("backend pack count while PunchHole packs blocked = %d, want 2", packCount)
 	}
 
-	punchFsyncDone := make(chan error, 1)
-	go func() {
-		punchFsyncDone <- volume.Fsync(ctx, inodeID)
-	}()
-
-	select {
-	case fsyncErr := <-punchFsyncDone:
-		t.Fatalf("Volume.Fsync returned before PunchHole packs uploaded: %v", fsyncErr)
-	case <-time.After(100 * time.Millisecond):
-	}
-
 	backend.unblockPackPuts()
 	select {
-	case fsyncErr := <-punchFsyncDone:
-		if fsyncErr != nil {
-			t.Fatalf("Volume.Fsync after PunchHole failed: %v", fsyncErr)
+	case punchErr := <-punchDone:
+		if punchErr != nil {
+			t.Fatalf("PunchHole failed after unblock: %v", punchErr)
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for Volume.Fsync after PunchHole")
+		t.Fatal("timed out waiting for PunchHole after unblock")
 	}
 	if packCount := countVolumePacksInBackend(t, ctx, backend, volumeID); packCount != 4 {
-		t.Fatalf("backend pack count after PunchHole Fsync = %d, want 4", packCount)
+		t.Fatalf("backend pack count after PunchHole = %d, want 4", packCount)
 	}
 
 	// Blocking SYNC_TRIGGER_CLIENT_REQUEST Fsync directly after WriteFile (real-sync
