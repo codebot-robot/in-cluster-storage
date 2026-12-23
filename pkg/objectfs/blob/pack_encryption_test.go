@@ -85,7 +85,7 @@ func (r *testPackKeyResolver) ResolveDEK(_ context.Context, volumeID, keyID stri
 	return key, nil
 }
 
-func (r *testPackKeyResolver) RecordDEKBytes(volumeID string, written int64) {
+func (r *testPackKeyResolver) RecordDEKBytes(_ context.Context, volumeID string, written int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.bytesByVolume[volumeID] += written

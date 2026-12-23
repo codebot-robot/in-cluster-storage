@@ -1100,20 +1100,29 @@ func (s *Server) borrowVolume(ctx context.Context, volumeID string) (*Volume, fu
 		return nil, nil, status.Errorf(codes.InvalidArgument, "invalid volume ID %q (must match [A-Za-z0-9._-] and not be '.' or '..')", volumeID)
 	}
 
+	var checkedLostVolume *Volume
+	var checkedLostError *walclient.NotLeaderError
+
 	s.mu.RLock()
 	if s.closed {
 		s.mu.RUnlock()
 		return nil, nil, status.Error(codes.Unavailable, "server is closed")
 	}
 	var volume *Volume
-	if state := s.volumes[volumeID]; state != nil && state.done == nil && state.volume != nil && state.volume.LostLeadership() == nil {
+	if state := s.volumes[volumeID]; state != nil && state.done == nil && state.volume != nil {
 		volume = state.volume
 		volume.activeUses.Add(1)
-		volume.touchLastAccess()
 	}
 	s.mu.RUnlock()
 	if volume != nil {
-		return volume, func() { volume.releaseUse(true) }, nil
+		lostLeadershipError := volume.LostLeadership()
+		if lostLeadershipError == nil {
+			volume.touchLastAccess()
+			return volume, func() { volume.releaseUse(true) }, nil
+		}
+		volume.releaseUse(false)
+		checkedLostVolume = volume
+		checkedLostError = lostLeadershipError
 	}
 
 	for {
@@ -1127,15 +1136,22 @@ func (s *Server) borrowVolume(ctx context.Context, volumeID string) (*Volume, fu
 			var lostVolume *Volume
 			var lostLeadershipError *walclient.NotLeaderError
 			if state != nil && state.volume != nil {
-				lostLeadershipError = state.volume.LostLeadership()
-				if lostLeadershipError == nil {
-					loaded := state.volume
-					loaded.activeUses.Add(1)
-					loaded.touchLastAccess()
+				if state.volume != checkedLostVolume {
+					candidate := state.volume
+					candidate.activeUses.Add(1)
 					s.mu.Unlock()
-					return loaded, func() { loaded.releaseUse(true) }, nil
+					candidateLostError := candidate.LostLeadership()
+					if candidateLostError == nil {
+						candidate.touchLastAccess()
+						return candidate, func() { candidate.releaseUse(true) }, nil
+					}
+					candidate.releaseUse(false)
+					checkedLostVolume = candidate
+					checkedLostError = candidateLostError
+					continue
 				}
 				lostVolume = state.volume
+				lostLeadershipError = checkedLostError
 			}
 			if err := ctx.Err(); err != nil {
 				s.mu.Unlock()
@@ -2392,20 +2408,27 @@ func (s *Server) ListVolumes(ctx context.Context, req *pb.ListVolumesRequest) (r
 		volumeInfos = append(volumeInfos, info)
 	}
 
+	loadedVolumes := make([]*Volume, len(volumeInfos))
 	s.mu.RLock()
-	for _, info := range volumeInfos {
+	for i, info := range volumeInfos {
 		info.WrappedVolumeKey = nil
 		if state := s.volumes[info.GetVolumeId()]; state != nil && state.done == nil && state.volume != nil {
-			if degraded := state.volume.Degraded(); degraded != nil {
-				info.Degraded = &pb.Degraded{
-					Code:    pb.Degraded_WAL_STREAM_DEGRADED,
-					Message: degraded.Error(),
-					Since:   timestamppb.New(degraded.At),
-				}
-			}
+			loadedVolumes[i] = state.volume
 		}
 	}
 	s.mu.RUnlock()
+	for i, volume := range loadedVolumes {
+		if volume == nil {
+			continue
+		}
+		if degraded := volume.Degraded(); degraded != nil {
+			volumeInfos[i].Degraded = &pb.Degraded{
+				Code:    pb.Degraded_WAL_STREAM_DEGRADED,
+				Message: degraded.Error(),
+				Since:   timestamppb.New(degraded.At),
+			}
+		}
+	}
 
 	return &pb.ListVolumesResponse{
 		Volumes:   volumeInfos,

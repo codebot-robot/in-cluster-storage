@@ -46,7 +46,7 @@ var ErrKeyUnavailable = errors.New("pack encryption key unavailable")
 type PackKeyResolver interface {
 	ActiveDEK(ctx context.Context, volumeID string) (keyID string, dek [aead.KeySize]byte, err error)
 	ResolveDEK(ctx context.Context, volumeID, keyID string) ([aead.KeySize]byte, error)
-	RecordDEKBytes(volumeID string, written int64)
+	RecordDEKBytes(ctx context.Context, volumeID string, written int64)
 }
 
 type packCipherMetadata struct {
@@ -183,7 +183,7 @@ func (s *Store) putPackObject(ctx context.Context, packKey string, stream ByteSt
 		chunkSize: aead.DefaultChunkSize, ciphertextSize: ciphertextSize,
 	}
 	s.mu.Unlock()
-	resolver.RecordDEKBytes(volumeID, plaintextSize)
+	resolver.RecordDEKBytes(ctx, volumeID, plaintextSize)
 	return version, nil
 }
 
