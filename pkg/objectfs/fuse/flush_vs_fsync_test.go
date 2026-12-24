@@ -25,6 +25,7 @@ import (
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller"
 	"github.com/hanwen/go-fuse/v2/fuse"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
@@ -178,7 +179,7 @@ func TestFlushMarksCleanAndAvoidsDoubleUploadAndFsync(t *testing.T) {
 }
 
 func TestFlushInvalidatesManifestBeforeEvictionAndServesFreshRead(t *testing.T) {
-	baseClient, cleanup := createTestClient(t)
+	baseClient, cleanup := createTestClient(t, controller.WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE))
 	defer cleanup()
 
 	traceClient := &rpcTraceClient{ObjectFSControllerClient: baseClient}
@@ -545,7 +546,7 @@ func TestMetadataOpsFlushDirtyInodeBeforeMutating(t *testing.T) {
 }
 
 func TestWriteDirtyOverflowFlushesWithoutFsync(t *testing.T) {
-	baseClient, cleanup := createTestClient(t)
+	baseClient, cleanup := createTestClient(t, controller.WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE))
 	defer cleanup()
 
 	traceClient := &rpcTraceClient{ObjectFSControllerClient: baseClient}

@@ -65,7 +65,7 @@ func TestCSIBlobDurabilityParameter(t *testing.T) {
 		}
 	}
 
-	// Unset defaults to OBJECT_STORE while stored stays UNSPECIFIED.
+	// Unset defaults to LOCAL while stored stays UNSPECIFIED.
 	if _, err := csiController.CreateVolume(ctx, makeRequest("vol-blob-default", nil)); err != nil {
 		t.Fatalf("CreateVolume default failed: %v", err)
 	}
@@ -73,8 +73,8 @@ func TestCSIBlobDurabilityParameter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("getOrCreateVolume default failed: %v", err)
 	}
-	if defaultVolume.BlobDurability() != pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE {
-		t.Fatalf("default effective BlobDurability = %v, want OBJECT_STORE", defaultVolume.BlobDurability())
+	if defaultVolume.BlobDurability() != pb.BlobDurability_BLOB_DURABILITY_LOCAL {
+		t.Fatalf("default effective BlobDurability = %v, want LOCAL", defaultVolume.BlobDurability())
 	}
 	if defaultVolume.StoredBlobDurability() != pb.BlobDurability_BLOB_DURABILITY_UNSPECIFIED {
 		t.Fatalf("default stored BlobDurability = %v, want UNSPECIFIED", defaultVolume.StoredBlobDurability())
@@ -88,8 +88,8 @@ func TestCSIBlobDurabilityParameter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("getOrCreateVolume object-store failed: %v", err)
 	}
-	if objectStoreVolume.StoredBlobDurability() != pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE {
-		t.Fatalf("object-store stored BlobDurability = %v, want OBJECT_STORE", objectStoreVolume.StoredBlobDurability())
+	if objectStoreVolume.BlobDurability() != pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE || objectStoreVolume.StoredBlobDurability() != pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE {
+		t.Fatalf("object-store BlobDurability = (%v, %v), want (OBJECT_STORE, OBJECT_STORE)", objectStoreVolume.BlobDurability(), objectStoreVolume.StoredBlobDurability())
 	}
 
 	// Explicit "none" is persisted, idempotent on retry, and rejects conflicting re-create.

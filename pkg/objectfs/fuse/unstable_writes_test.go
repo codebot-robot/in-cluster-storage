@@ -188,6 +188,18 @@ func TestNodeCacheUnstableLifecycle(t *testing.T) {
 		t.Fatalf("stale response must keep chunk dirty: promoted=%v dirty=%v unstable=%v", promoted, cache.IsInodeDirty(inode), cache.HasUnstableChunks(inode))
 	}
 	cache.CompleteFlushRun(inode, 0, []int{0}, generations, cache.WriteVerifierEpoch(), verifier+1, 0, 0)
+
+	// InvalidateAllOnRestore discards unstable chunks so restored snapshots never serve or replay them.
+	cache.WriteAt(inode, 0, payload, 0, ChunkBase{}, time.Now())
+	_, generations, _, _, _ = cache.GetDirtyChunks(inode)
+	cache.CompleteFlushRun(inode, 0, []int{0, 1}, generations, cache.WriteVerifierEpoch(), verifier+1, 4, 0)
+	cache.InvalidateAllOnRestore()
+	if cache.HasUnstableChunks(inode) || cache.GetUnstableBytes() != 0 {
+		t.Fatalf("InvalidateAllOnRestore must clear unstable chunks: unstable=%v bytes=%d", cache.HasUnstableChunks(inode), cache.GetUnstableBytes())
+	}
+	if _, ok := cache.Get(inode); ok {
+		t.Fatal("expected InvalidateAllOnRestore to evict entry without dirty chunks")
+	}
 	if cache.IsInodeDirty(inode) || cache.HasUnstableChunks(inode) {
 		t.Fatal("expected writeToken==0 to mark chunk clean immediately")
 	}

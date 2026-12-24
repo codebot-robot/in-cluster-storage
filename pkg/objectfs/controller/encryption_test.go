@@ -695,6 +695,9 @@ func TestEndToEndEncryption_ZeroPlaintextAcrossAllBackendObjects(t *testing.T) {
 	_ = createAndWriteFile(t, ctx, server1, volumeID, fileGamma, contentGamma)
 	clock.Advance(time.Second)
 	deltaInode := createAndWriteFile(t, ctx, server1, volumeID, fileDelta, contentDelta)
+	if fsyncResponse, err := server1.Fsync(ctx, &pb.FsyncRequest{VolumeId: volumeID, Inode: deltaInode, Blocking: true}); err != nil || !fsyncResponse.GetSuccess() {
+		t.Fatalf("Fsync(%s): resp=%+v err=%v", fileDelta, fsyncResponse, err)
+	}
 
 	compactResponse, err := server1.CompactPacks(ctx, &pb.CompactPacksRequest{
 		VolumeId: volumeID, MaxInputPackBytes: 1024 * 1024, TargetPackBytes: 4 * 1024 * 1024,
@@ -727,7 +730,10 @@ func TestEndToEndEncryption_ZeroPlaintextAcrossAllBackendObjects(t *testing.T) {
 		t.Fatalf("CreateVolumeFromSnapshot: %v", err)
 	}
 	clock.Advance(time.Second)
-	_ = createAndWriteFile(t, ctx, server1, cloneVolumeID, "clone-unreferenced.txt", makeLargeSecretPayload("CLONE-TEMP|", 70*1024))
+	cloneTempInode := createAndWriteFile(t, ctx, server1, cloneVolumeID, "clone-unreferenced.txt", makeLargeSecretPayload("CLONE-TEMP|", 70*1024))
+	if fsyncResponse, err := server1.Fsync(ctx, &pb.FsyncRequest{VolumeId: cloneVolumeID, Inode: cloneTempInode, Blocking: true}); err != nil || !fsyncResponse.GetSuccess() {
+		t.Fatalf("Fsync(clone-unreferenced.txt): resp=%+v err=%v", fsyncResponse, err)
+	}
 
 	if err := server1.Close(); err != nil {
 		t.Fatalf("server1.Close: %v", err)

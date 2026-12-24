@@ -1181,6 +1181,37 @@ func (c *NodeCache) InvalidateAllClean() {
 	}
 }
 
+// InvalidateAllOnRestore drops all clean and unstable chunks after an in-place
+// snapshot restore because pre-restore unstable writes were discarded by the
+// controller and must neither be served to readers nor replayed.
+func (c *NodeCache) InvalidateAllOnRestore() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	for inode, entry := range c.entries {
+		for chunkIndex := range entry.UnstableChunks {
+			if chunk, ok := entry.Chunks[chunkIndex]; ok {
+				c.unstableBytes -= int64(len(chunk))
+			}
+		}
+		entry.UnstableChunks = nil
+		if !entry.Dirty() {
+			c.curBytes -= entryBytes(entry)
+			delete(c.entries, inode)
+		} else {
+			oldBytes := entryBytes(entry)
+			for chunkIndex := range entry.Chunks {
+				if _, isDirty := entry.DirtyChunks[chunkIndex]; !isDirty {
+					delete(entry.Chunks, chunkIndex)
+				}
+			}
+			entry.Data = nil
+			c.curBytes += entryBytes(entry) - oldBytes
+		}
+		c.nextGenerationLocked(inode)
+	}
+}
+
 func (c *NodeCache) Clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
