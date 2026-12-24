@@ -25,6 +25,8 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -38,6 +40,7 @@ const (
 	keepDataEnvironment           = "OBJECTFS_E2E_KEEP_DATA"
 	gcsCredentialsFileEnvironment = "OBJECTFS_E2E_GCS_CREDENTIALS_FILE"
 	encryptionEnabledEnvironment  = "OBJECTFS_E2E_ENCRYPTION"
+	externalBackendCleanupWorkers = 32
 )
 
 func deriveBackendRunURL(rawURL, subPrefix string) (string, string, error) {
@@ -93,26 +96,59 @@ func prepareExternalBackend(t *testing.T, label string) (string, string, bool) {
 
 func cleanupExternalBackendPrefix(t *testing.T, backendURL string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 2*time.Minute)
 	defer cancel()
 	store, err := objectstore.Open(ctx, backendURL)
 	if err != nil {
 		t.Errorf("open external backend %s for cleanup: %v", backendURL, err)
 		return
 	}
-	var deleted int
+
+	keys := make(chan string, externalBackendCleanupWorkers*2)
+	var deleted atomic.Int64
+	var waitGroup sync.WaitGroup
+	for range externalBackendCleanupWorkers {
+		waitGroup.Add(1)
+		go func() {
+			defer waitGroup.Done()
+			for key := range keys {
+				if ctx.Err() != nil {
+					return
+				}
+				if deleteErr := store.DeleteObject(ctx, "", key); deleteErr != nil {
+					t.Errorf("delete external backend object %s: %v", key, deleteErr)
+					if ctx.Err() != nil {
+						return
+					}
+					continue
+				}
+				deleted.Add(1)
+			}
+		}()
+	}
+
+	var listFailed bool
 	for entry, listErr := range store.ListObjects(ctx, "", "") {
 		if listErr != nil {
 			t.Errorf("list external backend %s for cleanup: %v", backendURL, listErr)
-			return
+			listFailed = true
+			break
 		}
-		if deleteErr := store.DeleteObject(ctx, "", entry.Key); deleteErr != nil {
-			t.Errorf("delete external backend object %s: %v", entry.Key, deleteErr)
-			continue
+		select {
+		case keys <- entry.Key:
+		case <-ctx.Done():
+			t.Errorf("cleanup external backend %s timed out while listing: %v", backendURL, ctx.Err())
+			listFailed = true
 		}
-		deleted++
+		if listFailed {
+			break
+		}
 	}
-	t.Logf("Cleaned up %d object(s) under %s", deleted, backendURL)
+	close(keys)
+	waitGroup.Wait()
+	if !listFailed {
+		t.Logf("Cleaned up %d object(s) under %s", deleted.Load(), backendURL)
+	}
 }
 
 func listVolumePacksFromStore(ctx context.Context, backendURL, volumeID string) (map[string]struct{}, error) {

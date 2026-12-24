@@ -514,7 +514,6 @@ func dumpAllDiagnosticLogs(t *testing.T, h *Harness, pod1, pod2 string) {
 		t.Logf("Pod 2 (%s) fsx Logs:\n%s", pod2, out)
 	}
 	t.Log("===================================")
-	captureGoroutineDumpsOnHang(t, h)
 }
 
 var hangDumpOnce sync.Once
@@ -1069,11 +1068,20 @@ func TestObjectFSTortureE2E(t *testing.T) {
 	for key, state := range expectedContainers {
 		t.Logf("Baseline container status: %s/%s uid=%s restarts=%d", key.pod, key.container, state.uid, state.restartCount)
 	}
+	failWithDiagnostics := func(format string, args ...any) {
+		t.Helper()
+		message := fmt.Sprintf(format, args...)
+		t.Error(message)
+		dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
+		if strings.Contains(message, "HANG_DETECTED") {
+			captureGoroutineDumpsOnHang(t, h)
+		}
+		t.FailNow()
+	}
 	checkContainers := func(when string) {
 		current, err := getContainerStates("default", tortureMonitoredContainers)
 		if err != nil {
-			dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-			t.Fatalf("Failed to inspect container states (%s): %v", when, err)
+			failWithDiagnostics("Failed to inspect container states (%s): %v", when, err)
 		}
 		mismatches := compareContainerStates(expectedContainers, current)
 		if len(mismatches) == 0 {
@@ -1090,15 +1098,13 @@ func TestObjectFSTortureE2E(t *testing.T) {
 				t.Logf("Previous container log for %s/%s:\n%s", key.pod, key.container, previousLogs)
 			}
 		}
-		dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-		t.Fatalf("Invariant 5 violated (%s): unexpected container restart(s):\n%s", when, strings.Join(details, "\n"))
+		failWithDiagnostics("Invariant 5 violated (%s): unexpected container restart(s):\n%s", when, strings.Join(details, "\n"))
 	}
 	recordKill := func(podName, containerName string) {
 		key := containerKey{pod: podName, container: containerName}
 		newUID := getPodUID(podName, "default")
 		if newUID == "" || newUID == expectedContainers[key].uid {
-			dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-			t.Fatalf("Failed to record replacement pod UID for %s/%s (old=%q, new=%q)", podName, containerName, expectedContainers[key].uid, newUID)
+			failWithDiagnostics("Failed to record replacement pod UID for %s/%s (old=%q, new=%q)", podName, containerName, expectedContainers[key].uid, newUID)
 		}
 		expectedContainers[key] = containerState{uid: newUID, restartCount: 0}
 		injectedKills[key]++
@@ -1254,12 +1260,21 @@ spec:
 
 	var fatalErrMu sync.Mutex
 	var fatalErr error
-	recordFatal := func(err error) {
+	recordFatal := func(err error, captureHangDump bool) {
 		fatalErrMu.Lock()
-		defer fatalErrMu.Unlock()
-		if fatalErr == nil {
+		isFirst := fatalErr == nil
+		if isFirst {
 			fatalErr = err
-			testCancel()
+		}
+		fatalErrMu.Unlock()
+		if !isFirst {
+			return
+		}
+		t.Errorf("%v", err)
+		testCancel()
+		dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
+		if captureHangDump {
+			captureGoroutineDumpsOnHang(t, h)
 		}
 	}
 
@@ -1275,6 +1290,7 @@ spec:
 		case <-time.After(duration + 10*time.Minute):
 			t.Errorf("WATCHDOG TIMEOUT: Total torture test duration exceeded")
 			dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
+			captureGoroutineDumpsOnHang(t, h)
 		}
 	}()
 
@@ -1323,8 +1339,7 @@ spec:
 			return true
 		}
 		if strings.Contains(err.Error(), "HANG_DETECTED") {
-			dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-			recordFatal(fmt.Errorf("Invariant 1 violated: %v", err))
+			recordFatal(fmt.Errorf("Invariant 1 violated: %v", err), true)
 			return true
 		}
 		if detail := tracker.RecordResult(stepName, output, err); detail != "" {
@@ -1424,8 +1439,7 @@ echo "$h1 $h2"
 
 			fields := strings.Fields(strings.TrimSpace(out))
 			if len(fields) != 2 || len(fields[0]) != 64 || len(fields[1]) != 64 {
-				dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-				recordFatal(fmt.Errorf("churn step %d produced unexpected hash output: %q", step, strings.TrimSpace(out)))
+				recordFatal(fmt.Errorf("churn step %d produced unexpected hash output: %q", step, strings.TrimSpace(out)), false)
 				return
 			}
 			churnMu.Lock()
@@ -1494,8 +1508,7 @@ echo "$hash"
 
 			hash := strings.TrimSpace(out)
 			if len(hash) != 64 {
-				dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-				recordFatal(fmt.Errorf("checkpoint writer step %s produced unexpected hash output: %q", stepName, hash))
+				recordFatal(fmt.Errorf("checkpoint writer step %s produced unexpected hash output: %q", stepName, hash), false)
 				return
 			}
 			manifestMu.Lock()
@@ -1545,8 +1558,7 @@ echo "$hash"
 				}
 				gotHash := strings.TrimSpace(out)
 				if gotHash != entry.hash {
-					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-					recordFatal(fmt.Errorf("Invariant 3 violated (Cross-node durability): %s expected %s, got %s", entry.path, entry.hash, gotHash))
+					recordFatal(fmt.Errorf("Invariant 3 violated (Cross-node durability): %s expected %s, got %s", entry.path, entry.hash, gotHash), false)
 					return
 				}
 				checkedCheckpoints[entry.path] = true
@@ -1586,13 +1598,11 @@ echo "$h1 $h2"
 					fields := strings.Fields(strings.TrimSpace(out))
 					if len(fields) == 2 {
 						if expectedF1 != "" && fields[0] != expectedF1 {
-							dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-							recordFatal(fmt.Errorf("Invariant 3 / Churn verification failed: %s expected hash %s, got %s", f1Path, expectedF1, fields[0]))
+							recordFatal(fmt.Errorf("Invariant 3 / Churn verification failed: %s expected hash %s, got %s", f1Path, expectedF1, fields[0]), false)
 							return
 						}
 						if expectedF2 != "" && fields[1] != expectedF2 {
-							dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-							recordFatal(fmt.Errorf("Invariant 3 / Churn verification failed: %s expected hash %s, got %s", f2Path, expectedF2, fields[1]))
+							recordFatal(fmt.Errorf("Invariant 3 / Churn verification failed: %s expected hash %s, got %s", f2Path, expectedF2, fields[1]), false)
 							return
 						}
 						readerChurnSteps++
@@ -1670,8 +1680,10 @@ disruptionLoop:
 				t.Logf("[%s] DISRUPTION: Creating mid-run snapshot via objectfsctl", now.Format("15:04:05"))
 				snapOut, snapErr := h.RunInPod("objectfs-admin-pod", "default", "objectfsctl", "--server", "objectfs-controller:50051", "snapshots", "create", volumeID)
 				if snapErr != nil {
-					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-					t.Fatalf("Failed to create mid-run snapshot: %v (out: %s)", snapErr, snapOut)
+					if testCtx.Err() != nil {
+						break disruptionLoop
+					}
+					failWithDiagnostics("Failed to create mid-run snapshot: %v (out: %s)", snapErr, snapOut)
 				}
 				t.Logf("[%s] Mid-run snapshot created: %s", time.Now().Format("15:04:05"), strings.TrimSpace(snapOut))
 			}
@@ -1689,20 +1701,20 @@ disruptionLoop:
 					"--target-pack-bytes", strconv.Itoa(packCompactionTargetBytes),
 				)
 				if compactErr != nil {
-					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-					t.Fatalf("Failed to compact packs: %v (out: %s)", compactErr, strings.TrimSpace(compactOutput))
+					if testCtx.Err() != nil {
+						break disruptionLoop
+					}
+					failWithDiagnostics("Failed to compact packs: %v (out: %s)", compactErr, strings.TrimSpace(compactOutput))
 				}
 				compactSummary, outputPack, inputPacks := parseCompactPacksOutput(compactOutput)
 				compactionsRun++
 				if outputPack != "" {
 					wantPrefix := "packs/" + volumeID + "/"
 					if !strings.HasPrefix(outputPack, wantPrefix) {
-						dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-						t.Fatalf("Compacted output pack %q does not have expected prefix %q", outputPack, wantPrefix)
+						failWithDiagnostics("Compacted output pack %q does not have expected prefix %q", outputPack, wantPrefix)
 					}
 					if len(inputPacks) == 0 {
-						dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-						t.Fatalf("Compacted output pack %q reported no input pack keys (out: %s)", outputPack, strings.TrimSpace(compactOutput))
+						failWithDiagnostics("Compacted output pack %q reported no input pack keys (out: %s)", outputPack, strings.TrimSpace(compactOutput))
 					}
 					mergedPasses = append(mergedPasses, compactPassRecord{
 						outputPack:  outputPack,
@@ -1732,8 +1744,10 @@ disruptionLoop:
 				outageURL := fmt.Sprintf("http://fakes3.default.svc:9000/_fakes3/outage?duration=%s", objectStoreOutageDuration)
 				out, err := runInPodWithDeadline(testCtx, h, pod1Name, "start_fakes3_outage", 30*time.Second, nil, "wget", "-q", "-O", "-", "--post-data=", outageURL)
 				if err != nil {
-					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-					t.Fatalf("Failed to start fakes3 outage: %v (out: %s)", err, strings.TrimSpace(out))
+					if testCtx.Err() != nil {
+						break disruptionLoop
+					}
+					failWithDiagnostics("Failed to start fakes3 outage: %v (out: %s)", err, strings.TrimSpace(out))
 				}
 				outageEnd := time.Now().Add(objectStoreOutageDuration)
 				t.Logf("[%s] DISRUPTION: fakes3 outage active (remaining: %s)", time.Now().Format("15:04:05"), strings.TrimSpace(out))
@@ -1775,12 +1789,10 @@ disruptionLoop:
 
 				recoveryStart := time.Now()
 				if err := waitForNewPodReady(t, h, "streamserver-0", "default", oldWalUID, 2*time.Minute); err != nil {
-					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-					t.Fatalf("StreamServer failed to recover after kill during object store outage: %v", err)
+					failWithDiagnostics("StreamServer failed to recover after kill during object store outage: %v", err)
 				}
 				if err := h.WaitForStatefulSet("streamserver", "default", 2*time.Minute); err != nil {
-					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-					t.Fatalf("StreamServer failed to recover after kill during object store outage: %v", err)
+					failWithDiagnostics("StreamServer failed to recover after kill during object store outage: %v", err)
 				}
 				recordKill("streamserver-0", "streamserver")
 				checkContainers("after streamserver recovery from object store outage")
@@ -1791,8 +1803,7 @@ disruptionLoop:
 					if testCtx.Err() != nil {
 						break disruptionLoop
 					}
-					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-					t.Fatalf("Fsync recovery probe failed after object store outage: %v", err)
+					failWithDiagnostics("Fsync recovery probe failed after object store outage: %v", err)
 				}
 				tracker.EndOutage(5 * time.Second)
 				t.Logf("[%s] DISRUPTION: Object store outage (with streamserver-0 restart) recovered in %v (fsync probe %v; 5s recovery window bounded)",
@@ -1824,12 +1835,10 @@ disruptionLoop:
 				recoveryStart := time.Now()
 				h.RunCommand("kubectl", "scale", "statefulset", "objectfs-controller", "-n", "default", "--replicas=1")
 				if err := waitForNewPodReady(t, h, "objectfs-controller-0", "default", oldUID, 2*time.Minute); err != nil {
-					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-					t.Fatalf("ObjectFS Controller failed to recover from scale to 0: %v", err)
+					failWithDiagnostics("ObjectFS Controller failed to recover from scale to 0: %v", err)
 				}
 				if err := h.WaitForStatefulSet("objectfs-controller", "default", 2*time.Minute); err != nil {
-					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-					t.Fatalf("ObjectFS Controller failed to recover from scale to 0: %v", err)
+					failWithDiagnostics("ObjectFS Controller failed to recover from scale to 0: %v", err)
 				}
 				recordKill("objectfs-controller-0", "objectfs-controller")
 				probeDuration, err := waitForFsyncRecovery(testCtx, t, h, pod1Name, 2*time.Minute)
@@ -1837,8 +1846,7 @@ disruptionLoop:
 					if testCtx.Err() != nil {
 						break disruptionLoop
 					}
-					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-					t.Fatalf("Fsync recovery probe failed after controller scale to 0: %v", err)
+					failWithDiagnostics("Fsync recovery probe failed after controller scale to 0: %v", err)
 				}
 				tracker.EndOutage(5 * time.Second)
 				t.Logf("[%s] DISRUPTION: Controller scale-to-0 outage recovered in %v (fsync probe %v; 5s recovery window bounded)", time.Now().Format("15:04:05"), time.Since(recoveryStart).Round(time.Millisecond), probeDuration.Round(time.Millisecond))
@@ -1855,12 +1863,10 @@ disruptionLoop:
 				recoveryStart := time.Now()
 				h.RunCommand("kubectl", "delete", "pod", "objectfs-controller-0", "-n", "default", "--force", "--grace-period=0")
 				if err := waitForNewPodReady(t, h, "objectfs-controller-0", "default", oldUID, 2*time.Minute); err != nil {
-					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-					t.Fatalf("ObjectFS Controller failed to recover after kill: %v", err)
+					failWithDiagnostics("ObjectFS Controller failed to recover after kill: %v", err)
 				}
 				if err := h.WaitForStatefulSet("objectfs-controller", "default", 2*time.Minute); err != nil {
-					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-					t.Fatalf("ObjectFS Controller failed to recover after kill: %v", err)
+					failWithDiagnostics("ObjectFS Controller failed to recover after kill: %v", err)
 				}
 				recordKill("objectfs-controller-0", "objectfs-controller")
 				probeDuration, err := waitForFsyncRecovery(testCtx, t, h, pod1Name, 2*time.Minute)
@@ -1868,8 +1874,7 @@ disruptionLoop:
 					if testCtx.Err() != nil {
 						break disruptionLoop
 					}
-					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-					t.Fatalf("Fsync recovery probe failed after controller kill: %v", err)
+					failWithDiagnostics("Fsync recovery probe failed after controller kill: %v", err)
 				}
 				t.Logf("[%s] DISRUPTION: objectfs-controller-0 recovered in %v (fsync probe %v)", time.Now().Format("15:04:05"), time.Since(recoveryStart).Round(time.Millisecond), probeDuration.Round(time.Millisecond))
 				saveNodeDaemons("after-controller-kill")
@@ -1888,12 +1893,10 @@ disruptionLoop:
 				recoveryStart := time.Now()
 				h.RunCommand("kubectl", "delete", "pod", "streamserver-0", "-n", "default", "--force", "--grace-period=0")
 				if err := waitForNewPodReady(t, h, "streamserver-0", "default", oldWalUID, 2*time.Minute); err != nil {
-					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-					t.Fatalf("StreamServer failed to recover after kill: %v", err)
+					failWithDiagnostics("StreamServer failed to recover after kill: %v", err)
 				}
 				if err := h.WaitForStatefulSet("streamserver", "default", 2*time.Minute); err != nil {
-					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-					t.Fatalf("StreamServer failed to recover after kill: %v", err)
+					failWithDiagnostics("StreamServer failed to recover after kill: %v", err)
 				}
 				recordKill("streamserver-0", "streamserver")
 				waitForControllerReplicationSessionIncrease(t, h, sessionsBeforeKill, streamCount, 2*time.Minute)
@@ -1902,8 +1905,7 @@ disruptionLoop:
 					if testCtx.Err() != nil {
 						break disruptionLoop
 					}
-					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-					t.Fatalf("Fsync recovery probe failed after streamserver kill: %v", err)
+					failWithDiagnostics("Fsync recovery probe failed after streamserver kill: %v", err)
 				}
 				t.Logf("[%s] DISRUPTION: streamserver-0 recovered in %v (fsync probe %v)", time.Now().Format("15:04:05"), time.Since(recoveryStart).Round(time.Millisecond), probeDuration.Round(time.Millisecond))
 				nextWalBufferKill = time.Now().Add(120 * time.Second)
@@ -1926,26 +1928,28 @@ disruptionLoop:
 	writerWg.Wait()
 	readerWg.Wait()
 
+	if fatalErr != nil {
+		t.Fatalf("%v", fatalErr)
+	}
+
 	checkContainers("after workloads stopped")
 	t.Logf("Container restart check passed (controller kills=%d, streamserver kills=%d)",
 		injectedKills[containerKey{pod: "objectfs-controller-0", container: "objectfs-controller"}],
 		injectedKills[containerKey{pod: "streamserver-0", container: "streamserver"}])
 
-	if fatalErr != nil {
-		t.Fatalf("%v", fatalErr)
-	}
 	if compactionsRun > 0 && len(mergedPasses) == 0 {
-		dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-		t.Fatalf("Expected pack compaction to merge packs for volume %s across %d pass(es), but 0 packs were merged", volumeID, compactionsRun)
+		failWithDiagnostics("Expected pack compaction to merge packs for volume %s across %d pass(es), but 0 packs were merged", volumeID, compactionsRun)
 	}
 
 	// Wait for all fsx instances to finish their --duration cleanly and check Invariant 2.
 	t.Logf("Waiting for fsx processes on all nodes to finish and checking Invariant 2...")
 	waitDeadline := time.Now().Add(stepDeadline)
 	var fsxFailures []string
+	var anyFsxHung bool
 	for _, instance := range fsxList {
 		exitCode, hasExitCode, hung := waitForFsxExit(h, instance, waitDeadline)
 		if hung {
+			anyFsxHung = true
 			if _, err := h.RunInPod(instance.pod, "default", "/bin/sh", "-c", fmt.Sprintf("kill -KILL $(cat %s 2>/dev/null) 2>/dev/null || true", instance.pidFile())); err != nil {
 				t.Logf("Warning: failed to force-kill hung fsx %s on %s: %v", instance.name, instance.pod, err)
 			}
@@ -1977,21 +1981,23 @@ disruptionLoop:
 		t.Logf("[%s] Saved %d fsx artifact(s) to %s", time.Now().Format("15:04:05"), len(savedFsxLogs), tortureFsxLogDirectory(h.GetGitRoot()))
 	}
 	if len(fsxFailures) > 0 {
-		dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-		t.Fatalf("Invariant 2 violated (%d/%d fsx instances did not run to the end and exit 0):\n%s",
+		t.Errorf("Invariant 2 violated (%d/%d fsx instances did not run to the end and exit 0):\n%s",
 			len(fsxFailures), len(fsxList), strings.Join(fsxFailures, "\n\n"))
+		dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
+		if anyFsxHung {
+			captureGoroutineDumpsOnHang(t, h)
+		}
+		t.FailNow()
 	}
 	t.Logf("Invariant 2: PASS (all %d fsx instances ran to the end and exited 0)", len(fsxList))
 
 	// Run explicit sync on both pods to ensure all written dirty buffers and metadata are committed
 	t.Logf("Flushing and syncing filesystems on both worker nodes...")
 	if out, err := runInPodWithDeadline(testCtx, h, pod1Name, "final_sync_pod1", stepDeadline, nil, "sync", "/data"); err != nil {
-		dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-		t.Fatalf("Invariant 1 violated: final sync on %s failed: %v (out: %s)", pod1Name, err, out)
+		failWithDiagnostics("Invariant 1 violated: final sync on %s failed: %v (out: %s)", pod1Name, err, out)
 	}
 	if out, err := runInPodWithDeadline(testCtx, h, pod2Name, "final_sync_pod2", stepDeadline, nil, "sync", "/data"); err != nil {
-		dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-		t.Fatalf("Invariant 1 violated: final sync on %s failed: %v (out: %s)", pod2Name, err, out)
+		failWithDiagnostics("Invariant 1 violated: final sync on %s failed: %v (out: %s)", pod2Name, err, out)
 	}
 
 	// -------------------------------------------------------------------------
@@ -2002,14 +2008,12 @@ disruptionLoop:
 	t.Logf("Shell workload summary: churn=%d writer=%d reader_checkpoints=%d reader_churn=%d eio_during_outage=%d unexpected_errors=%d",
 		churnSteps, writerSteps, readerCheckpointSteps, readerChurnSteps, tracker.eioDuringOutage, len(tracker.unexpectedErrors))
 	if len(tracker.unexpectedErrors) > 0 {
-		dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-		t.Fatalf("Invariant 4 violated: observed %d unexpected shell workload errors:\n%s",
+		failWithDiagnostics("Invariant 4 violated: observed %d unexpected shell workload errors:\n%s",
 			len(tracker.unexpectedErrors), strings.Join(tracker.unexpectedErrors, "\n"))
 	}
 	minSteps := max(1, int(duration/time.Minute))
 	if churnSteps < minSteps || writerSteps < minSteps || readerCheckpointSteps < minSteps || readerChurnSteps < minSteps {
-		dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-		t.Fatalf("Invariant 4 violated: shell workload progress below minimum %d for %v (churn=%d, writer=%d, reader_checkpoints=%d, reader_churn=%d)",
+		failWithDiagnostics("Invariant 4 violated: shell workload progress below minimum %d for %v (churn=%d, writer=%d, reader_checkpoints=%d, reader_churn=%d)",
 			minSteps, duration, churnSteps, writerSteps, readerCheckpointSteps, readerChurnSteps)
 	}
 	t.Logf("Invariant 4: PASS (all errors strictly EIO within outage windows; all shell workloads met progress minimum)")
@@ -2020,8 +2024,7 @@ disruptionLoop:
 	t.Logf("Creating final snapshot at end of torture run...")
 	finalSnapOut, err := h.RunInPod("objectfs-admin-pod", "default", "objectfsctl", "--server", "objectfs-controller:50051", "snapshots", "create", volumeID)
 	if err != nil {
-		dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-		t.Fatalf("Failed to create final snapshot: %v (out: %s)", err, finalSnapOut)
+		failWithDiagnostics("Failed to create final snapshot: %v (out: %s)", err, finalSnapOut)
 	}
 	t.Logf("Final snapshot: %s", strings.TrimSpace(finalSnapOut))
 
@@ -2053,8 +2056,7 @@ spec:
 	t.Logf("Deploying fresh cross-node verifier pod on %s", node2)
 	h.KubectlApplyContent(verifierPodName, verifierPodYaml)
 	if err := h.WaitForPodReady(verifierPodName, "default", 2*time.Minute); err != nil {
-		dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-		t.Fatalf("Verifier pod failed to start: %v", err)
+		failWithDiagnostics("Verifier pod failed to start: %v", err)
 	}
 
 	// -------------------------------------------------------------------------
@@ -2074,19 +2076,16 @@ spec:
 		checkCmd := fmt.Sprintf("dd if=/data/%s of=/tmp/durability.bin bs=4k status=none && sha256sum /tmp/durability.bin | awk '{print $1}'", relPath)
 		out, err := runInPodWithDeadline(testCtx, h, verifierPodName, "durability_verify_"+relPath, stepDeadline, nil, "/bin/sh", "-c", checkCmd)
 		if err != nil {
-			dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-			t.Fatalf("Invariant 3 violated: failed to read %s on verifier pod: %v", relPath, err)
+			failWithDiagnostics("Invariant 3 violated: failed to read %s on verifier pod: %v", relPath, err)
 		}
 		gotHash := strings.TrimSpace(out)
 		if gotHash != expectedHash {
-			dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-			t.Fatalf("Invariant 3 violated: file %s hash mismatch on fresh mount: expected %s, got %s", relPath, expectedHash, gotHash)
+			failWithDiagnostics("Invariant 3 violated: file %s hash mismatch on fresh mount: expected %s, got %s", relPath, expectedHash, gotHash)
 		}
 		durabilityChecked++
 	}
 	if durabilityChecked == 0 {
-		dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-		t.Fatalf("Invariant 3 violated: verified 0 checkpointed files on fresh cross-node mount")
+		failWithDiagnostics("Invariant 3 violated: verified 0 checkpointed files on fresh cross-node mount")
 	}
 	t.Logf("Invariant 3: PASS (%d checkpointed files verified with exact matching hashes on fresh cross-node mount; snapshot restore path pending #320)", durabilityChecked)
 
@@ -2101,8 +2100,7 @@ spec:
 	hashVerifier, err3 := runInPodWithDeadline(testCtx, h, verifierPodName, "tree_hash_verifier", stepDeadline, nil, "/bin/sh", "-c", treeHashCmd)
 
 	if err1 != nil || err2 != nil || err3 != nil {
-		dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-		t.Fatalf("Failed to calculate tree hashes: err1=%v, err2=%v, err3=%v", err1, err2, err3)
+		failWithDiagnostics("Failed to calculate tree hashes: err1=%v, err2=%v, err3=%v", err1, err2, err3)
 	}
 
 	h1 := strings.TrimSpace(hashPod1)
@@ -2111,8 +2109,7 @@ spec:
 	t.Logf("Recursive file tree hashes: Node 1=%s, Node 2=%s, Fresh Mount Verifier=%s", h1, h2, hV)
 
 	if h1 != h2 || h2 != hV {
-		dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-		t.Fatalf("Invariant 5 violated: silent tree divergence detected: Node 1=%s, Node 2=%s, Verifier=%s", h1, h2, hV)
+		failWithDiagnostics("Invariant 5 violated: silent tree divergence detected: Node 1=%s, Node 2=%s, Verifier=%s", h1, h2, hV)
 	}
 	t.Logf("Invariant 5: PASS (no unexpected container restarts and tree hashes are byte-identical across all nodes and fresh mount verifier; snapshot restore path pending #320)")
 
@@ -2133,8 +2130,7 @@ spec:
 			"--target-pack-bytes", strconv.Itoa(packCompactionTargetBytes),
 		)
 		if finalErr != nil {
-			dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-			t.Fatalf("Final pack compaction failed: %v (out: %s)", finalErr, strings.TrimSpace(finalOutput))
+			failWithDiagnostics("Final pack compaction failed: %v (out: %s)", finalErr, strings.TrimSpace(finalOutput))
 		}
 		finalSummary, finalOutputPack, finalInputPacks := parseCompactPacksOutput(finalOutput)
 		t.Logf("Final pack compaction completed in %v: %s", time.Since(finalCompactStart).Round(time.Millisecond), finalSummary)
@@ -2154,8 +2150,7 @@ spec:
 			packsInStore, err = listVolumePacks(testCtx, h, pod1Name, volumeID)
 		}
 		if err != nil {
-			dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-			t.Fatalf("Failed to list packs under packs/%s/: %v", volumeID, err)
+			failWithDiagnostics("Failed to list packs under packs/%s/: %v", volumeID, err)
 		}
 
 		maturedInputs := make(map[string]struct{})
@@ -2172,8 +2167,7 @@ spec:
 		}
 		for inputKey := range maturedInputs {
 			if _, stillPresent := packsInStore[inputKey]; stillPresent {
-				dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-				t.Fatalf("Expected matured compacted input pack %s to be deleted from object store, but it is still present (%d packs remaining)", inputKey, len(packsInStore))
+				failWithDiagnostics("Expected matured compacted input pack %s to be deleted from object store, but it is still present (%d packs remaining)", inputKey, len(packsInStore))
 			}
 		}
 		for _, pass := range mergedPasses {
@@ -2181,8 +2175,7 @@ spec:
 				continue
 			}
 			if _, present := packsInStore[pass.outputPack]; !present {
-				dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
-				t.Fatalf("Expected compacted output pack %s to be present in object store, but it is missing (%d packs remaining)", pass.outputPack, len(packsInStore))
+				failWithDiagnostics("Expected compacted output pack %s to be present in object store, but it is missing (%d packs remaining)", pass.outputPack, len(packsInStore))
 			}
 		}
 		t.Logf("Pack compaction verified against object store: %d matured input packs deleted, %d merged pass(es) checked, %d packs remaining under packs/%s/",
