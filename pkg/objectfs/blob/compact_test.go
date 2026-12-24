@@ -22,6 +22,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"iter"
 	"math"
@@ -30,6 +31,7 @@ import (
 	"reflect"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -858,5 +860,171 @@ func TestCompactPacks_LocalPackCache(t *testing.T) {
 		if got := readBlobBytes(t, coldStore, volumeID, sha256.Sum256(payload), at(index+1).UnixNano()); !bytes.Equal(got, payload) {
 			t.Fatalf("cold read mismatch for %q", payload)
 		}
+	}
+}
+
+type deleteTrackingBackend struct {
+	ObjectStorageBackend
+	inFlight     atomic.Int64
+	maxInFlight  atomic.Int64
+	totalDeletes atomic.Int64
+	onDelete     func(ctx context.Context, key string) error
+}
+
+func (b *deleteTrackingBackend) DeleteObject(ctx context.Context, volumeID, key string) error {
+	current := b.inFlight.Add(1)
+	for previous := b.maxInFlight.Load(); current > previous && !b.maxInFlight.CompareAndSwap(previous, current); previous = b.maxInFlight.Load() {
+	}
+	b.totalDeletes.Add(1)
+	defer b.inFlight.Add(-1)
+	if b.onDelete != nil {
+		if err := b.onDelete(ctx, key); err != nil {
+			return err
+		}
+	}
+	return b.ObjectStorageBackend.DeleteObject(ctx, volumeID, key)
+}
+
+func TestCompactPacks_ParallelDelete(t *testing.T) {
+	ctx := t.Context()
+	baseTime := time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC)
+	at := func(seconds int) time.Time { return baseTime.Add(time.Duration(seconds) * time.Second) }
+
+	clock := &testManualClock{now: baseTime}
+	memory := newTestMemoryBackend()
+	memory.clock = clock
+	tracking := &deleteTrackingBackend{ObjectStorageBackend: memory}
+	store := NewStore(tracking, DefaultLargeBlobThreshold)
+	store.SetClock(clock)
+
+	barrier := func() func(context.Context) error {
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		return func(callCtx context.Context) error {
+			if tracking.inFlight.Load() >= int64(compactDeleteConcurrency) {
+				releaseOnce.Do(func() { close(release) })
+			}
+			select {
+			case <-release:
+				return nil
+			case <-callCtx.Done():
+				return callCtx.Err()
+			}
+		}
+	}
+	hasBackendObject := func(key string) bool {
+		memory.mu.RLock()
+		defer memory.mu.RUnlock()
+		_, exists := memory.objects[key]
+		return exists
+	}
+	isIndexed := func(key string) bool {
+		store.mu.RLock()
+		defer store.mu.RUnlock()
+		_, indexed := store.packIndexes[key]
+		return indexed
+	}
+
+	seedVolume := func(volumeID string, count int, withCover bool) (keys []string, coverKey string, payloads [][]byte, digests map[string][32]byte) {
+		payloads = make([][]byte, count)
+		keys = make([]string, count)
+		digests = make(map[string][32]byte, count)
+		for i := range count {
+			payloads[i] = []byte(fmt.Sprintf("%s-payload-%03d", volumeID, i))
+			keys[i] = putCompactTestPack(t, memory, PackKey(volumeID, at(i+1), at(i+1), fmt.Sprintf("pack-%03d", i)), DefaultPackSlots, baseTime, payloads[i])
+			digests[keys[i]] = sha256.Sum256(payloads[i])
+		}
+		if withCover {
+			coverKey = putCompactTestPack(t, memory, PackKey(volumeID, at(1), at(count), "cover"), DefaultPackSlots*4, baseTime, payloads...)
+		}
+		if err := store.RefreshIndexes(ctx); err != nil {
+			t.Fatalf("RefreshIndexes(%s): %v", volumeID, err)
+		}
+		return keys, coverKey, payloads, digests
+	}
+
+	// 1. Matured covered packs delete in parallel after replacePacksInMemory and propagate DeleteObject errors.
+	const coveredVolume = "vol-parallel-covered"
+	const gracePeriod = 15 * time.Minute
+	packCount := compactDeleteConcurrency * 2
+	coveredKeys, coverKey, payloads, digestByKey := seedVolume(coveredVolume, packCount, true)
+
+	failKey := coveredKeys[0]
+	errInjected := errors.New("injected delete failure")
+	waitAll := barrier()
+	var routingMismatch atomic.Bool
+	tracking.onDelete = func(callCtx context.Context, key string) error {
+		if location, _, found := store.lookupLocation(digestByKey[key]); !found || location.PackKey != coverKey {
+			routingMismatch.Store(true)
+		}
+		if err := waitAll(callCtx); err != nil {
+			return err
+		}
+		if key == failKey {
+			return errInjected
+		}
+		return nil
+	}
+
+	clock.now = baseTime.Add(gracePeriod)
+	coveredOptions := CompactPacksOptions{
+		VolumeID: coveredVolume, MaxInputPackBytes: 100 * 1024, TargetPackBytes: 1024 * 1024, DeleteGracePeriod: gracePeriod,
+	}
+	if _, err := store.CompactPacks(ctx, coveredOptions); !errors.Is(err, errInjected) {
+		t.Fatalf("CompactPacks error = %v, want %v", err, errInjected)
+	}
+	if routingMismatch.Load() || tracking.maxInFlight.Load() != int64(compactDeleteConcurrency) {
+		t.Fatalf("routingMismatch=%v maxInFlight=%d, want false and %d", routingMismatch.Load(), tracking.maxInFlight.Load(), compactDeleteConcurrency)
+	}
+	for _, key := range coveredKeys {
+		wantPresent := key == failKey
+		if hasBackendObject(key) != wantPresent || isIndexed(key) != wantPresent {
+			t.Fatalf("pack %s backend=%v indexed=%v, want %v", key, hasBackendObject(key), isIndexed(key), wantPresent)
+		}
+	}
+	tracking.onDelete = nil
+	if _, err := store.CompactPacks(ctx, coveredOptions); err != nil {
+		t.Fatalf("retry CompactPacks: %v", err)
+	}
+	if hasBackendObject(failKey) || !hasBackendObject(coverKey) {
+		t.Fatalf("after retry fail=%v cover=%v, want false, true", hasBackendObject(failKey), hasBackendObject(coverKey))
+	}
+	if got := readBlobBytes(t, store, coveredVolume, sha256.Sum256(payloads[0]), at(1).UnixNano()); !bytes.Equal(got, payloads[0]) {
+		t.Fatalf("blob read mismatch after cleanup: got %q, want %q", got, payloads[0])
+	}
+
+	// 2. Immediate deletion (DeleteGracePeriod == 0) deletes merged inputs in parallel.
+	const immediateVolume = "vol-parallel-immediate"
+	seedVolume(immediateVolume, packCount, false)
+	tracking.maxInFlight.Store(0)
+	waitImmediate := barrier()
+	tracking.onDelete = func(callCtx context.Context, _ string) error { return waitImmediate(callCtx) }
+	result, err := store.CompactPacks(ctx, CompactPacksOptions{
+		VolumeID: immediateVolume, MaxInputPackBytes: 100 * 1024, TargetPackBytes: 16 * 1024 * 1024,
+	})
+	if err != nil || len(result.InputPackKeys) != packCount || tracking.maxInFlight.Load() != int64(compactDeleteConcurrency) {
+		t.Fatalf("immediate CompactPacks = (inputs=%d, maxInFlight=%d, err=%v)", len(result.InputPackKeys), tracking.maxInFlight.Load(), err)
+	}
+
+	// 3. Context cancellation stops remaining covered-pack deletions.
+	const cancelVolume = "vol-parallel-cancel"
+	cancelCount := compactDeleteConcurrency * 3
+	seedVolume(cancelVolume, cancelCount, true)
+	cancelCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	tracking.totalDeletes.Store(0)
+	var started atomic.Int64
+	tracking.onDelete = func(callCtx context.Context, _ string) error {
+		if started.Add(1) > 4 {
+			cancel()
+			return callCtx.Err()
+		}
+		return nil
+	}
+	_, err = store.CompactPacks(cancelCtx, CompactPacksOptions{
+		VolumeID: cancelVolume, MaxInputPackBytes: 100 * 1024, TargetPackBytes: 1024 * 1024,
+	})
+	if !errors.Is(err, context.Canceled) || tracking.totalDeletes.Load() >= int64(cancelCount) {
+		t.Fatalf("cancelled CompactPacks = (deletes=%d/%d, err=%v), want context.Canceled before all packs", tracking.totalDeletes.Load(), cancelCount, err)
 	}
 }
