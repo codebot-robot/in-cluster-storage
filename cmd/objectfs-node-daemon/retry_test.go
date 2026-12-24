@@ -29,6 +29,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -137,18 +138,32 @@ func (s *retryFaultControllerServer) ReleaseExclusive(ctx context.Context, reque
 	return s.ObjectFSControllerServer.ReleaseExclusive(ctx, request)
 }
 
+type blockingWatchControllerServer struct {
+	pb.UnimplementedObjectFSControllerServer
+}
+
+func (*blockingWatchControllerServer) WatchVolume(_ *pb.WatchVolumeRequest, stream grpc.ServerStreamingServer[pb.WatchVolumeResponse]) error {
+	<-stream.Context().Done()
+	return stream.Context().Err()
+}
+
 func startRetryFaultController(t *testing.T, extraDialOptions ...grpc.DialOption) (pb.ObjectFSControllerClient, *retryFaultControllerServer) {
+	t.Helper()
+	return startRetryFaultServer(t, controllertest.NewTestServer(controller.NewMemoryBackend()), extraDialOptions...)
+}
+
+func startRetryFaultServer(t *testing.T, delegate pb.ObjectFSControllerServer, extraDialOptions ...grpc.DialOption) (pb.ObjectFSControllerClient, *retryFaultControllerServer) {
 	t.Helper()
 
 	listener := bufconn.Listen(1024 * 1024)
 	t.Cleanup(func() {
-		if err := listener.Close(); err != nil {
+		if err := listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 			t.Errorf("close listener: %v", err)
 		}
 	})
 
 	grpcServer := grpc.NewServer()
-	wrapper := newRetryFaultControllerServer(controllertest.NewTestServer(controller.NewMemoryBackend()))
+	wrapper := newRetryFaultControllerServer(delegate)
 	pb.RegisterObjectFSControllerServer(grpcServer, wrapper)
 
 	serveDone := make(chan error, 1)
@@ -319,6 +334,10 @@ func TestExclusiveLocal_RetriesUnavailable(t *testing.T) {
 }
 
 func TestStartExclusiveLocalSync_PeriodicCheckpointBoundedOnUnavailable(t *testing.T) {
+	synctest.Test(t, runPeriodicCheckpointBoundedOnUnavailable)
+}
+
+func runPeriodicCheckpointBoundedOnUnavailable(t *testing.T) {
 	interval := 120 * time.Millisecond
 
 	var mu sync.Mutex
@@ -363,7 +382,7 @@ func TestStartExclusiveLocalSync_PeriodicCheckpointBoundedOnUnavailable(t *testi
 		return invoker(callCtx, method, request, reply, connection, options...)
 	})
 
-	client, wrapper := startRetryFaultController(t, interceptor)
+	client, wrapper := startRetryFaultServer(t, &blockingWatchControllerServer{}, interceptor)
 	wrapper.setFailForever("CreateFile")
 
 	volumeID := "vol-periodic-bounded"
@@ -407,8 +426,11 @@ func TestStartExclusiveLocalSync_PeriodicCheckpointBoundedOnUnavailable(t *testi
 	if firstTickAttempts < 2 {
 		t.Fatalf("first periodic tick made %d CreateFile attempts, want at least 2 retries before deadline", firstTickAttempts)
 	}
-	if elapsed := secondTickStart.Sub(firstTickStart); elapsed < interval/2 || elapsed > 10*interval {
-		t.Fatalf("elapsed time between first and second periodic ticks was %v, want bounded near %v", elapsed, interval)
+	if elapsed := secondTickStart.Sub(firstTickStart); elapsed != interval {
+		t.Fatalf("elapsed time between first and second periodic ticks was %v, want %v", elapsed, interval)
+	}
+	if deadlineSpan := secondDeadline.Sub(firstDeadline); deadlineSpan != interval {
+		t.Fatalf("deadline span between first and second periodic ticks was %v, want %v", deadlineSpan, interval)
 	}
 	if attempts, applied := wrapper.counts("CreateFile"); attempts < 3 || applied != 0 {
 		t.Fatalf("CreateFile attempts=%d applied=%d, want >=3 attempts and 0 applied", attempts, applied)
