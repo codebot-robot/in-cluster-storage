@@ -503,6 +503,7 @@ func dumpAllDiagnosticLogs(t *testing.T, h *Harness, pod1, pod2 string) {
 	t.Logf("ObjectFS Controller Logs:\n%s", h.GetPodLogsByName("objectfs-controller-0", "default"))
 	t.Logf("StreamServer Logs:\n%s", h.GetPodLogsByName("streamserver-0", "default"))
 	t.Logf("Node Daemon Logs:\n%s", h.GetPodLogs("app=objectfs-node-daemon", "default"))
+	t.Logf("Snapshot Controller Logs:\n%s", h.GetPodLogs("app.kubernetes.io/name=snapshot-controller", "kube-system"))
 	if pod1 != "" {
 		out, _ := h.RunInPod(pod1, "default", "/bin/sh", "-c", "tail -n 200 /tmp/fsx_*.log 2>/dev/null || true")
 		t.Logf("Pod 1 (%s) fsx Logs:\n%s", pod1, out)
@@ -830,6 +831,13 @@ spec:
 
 	// Pin controller to node1 initially and set 5s termination grace period for fast pod recycling
 	objectfsManifest = strings.ReplaceAll(objectfsManifest, "terminationGracePeriodSeconds: 60", "terminationGracePeriodSeconds: 5")
+	// Snapshot clones copy all referenced blobs synchronously in CreateVolume; give csi-provisioner
+	// headroom beyond its 15s default timeout when cloning a multi-thousand-blob torture snapshot.
+	const extraCreateMetadataArg = `            - "--extra-create-metadata"`
+	if !strings.Contains(objectfsManifest, extraCreateMetadataArg) {
+		t.Fatalf("expected csi-provisioner arg %q in %s", extraCreateMetadataArg, objectfsManifestPath)
+	}
+	objectfsManifest = strings.Replace(objectfsManifest, extraCreateMetadataArg, extraCreateMetadataArg+"\n            - \"--timeout=5m\"", 1)
 	nodeSelectorNode1 := fmt.Sprintf("nodeSelector:\n        kubernetes.io/hostname: %s\n      tolerations:\n        - key: \"node-role.kubernetes.io/control-plane\"\n          operator: \"Exists\"\n          effect: \"NoSchedule\"\n      serviceAccountName: objectfs-controller", node1)
 	objectfsManifest = strings.ReplaceAll(objectfsManifest, "serviceAccountName: objectfs-controller", nodeSelectorNode1)
 
@@ -1022,6 +1030,70 @@ func parseCompactPacksOutput(output string) (summary, outputPack string, inputPa
 	return strings.Join(strings.Fields(trimmed), " "), "", nil
 }
 
+func parseGarbageCollectOutput(output string) (summary string, deletedPacks []string) {
+	trimmed := strings.TrimSpace(output)
+	var mode, scanned, skipped, retained, rewritten, packCount, byteCount string
+	var isApply bool
+	for _, line := range strings.Split(trimmed, "\n") {
+		trimmedLine := strings.TrimSpace(line)
+		if trimmedLine == "" {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(trimmedLine, "Mode:"):
+			mode = strings.TrimSpace(strings.TrimPrefix(trimmedLine, "Mode:"))
+			isApply = mode == "apply"
+		case strings.HasPrefix(trimmedLine, "Packs scanned:"):
+			scanned = strings.TrimSpace(strings.TrimPrefix(trimmedLine, "Packs scanned:"))
+		case strings.HasPrefix(trimmedLine, "Packs skipped:"):
+			skipped = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(strings.TrimPrefix(trimmedLine, "Packs skipped:")), "(grace period)"))
+		case strings.HasPrefix(trimmedLine, "Packs retained:"):
+			retained = strings.TrimSpace(strings.TrimPrefix(trimmedLine, "Packs retained:"))
+		case strings.HasPrefix(trimmedLine, "Rewritten packs:"):
+			rewritten = strings.TrimSpace(strings.TrimPrefix(trimmedLine, "Rewritten packs:"))
+		case strings.HasPrefix(trimmedLine, "Deleted packs:"):
+			packCount = strings.TrimSpace(strings.TrimPrefix(trimmedLine, "Deleted packs:"))
+		case strings.HasPrefix(trimmedLine, "Candidate packs:"):
+			packCount = strings.TrimSpace(strings.TrimPrefix(trimmedLine, "Candidate packs:"))
+		case strings.HasPrefix(trimmedLine, "Deleted bytes:"):
+			byteCount = strings.TrimSpace(strings.TrimPrefix(trimmedLine, "Deleted bytes:"))
+		case strings.HasPrefix(trimmedLine, "Reclaimable bytes:"):
+			byteCount = strings.TrimSpace(strings.TrimPrefix(trimmedLine, "Reclaimable bytes:"))
+		case isApply && strings.HasPrefix(line, "  ") && strings.HasSuffix(trimmedLine, ".pack"):
+			deletedPacks = append(deletedPacks, trimmedLine)
+		}
+	}
+	if mode != "" {
+		return fmt.Sprintf("mode=%s scanned=%s skipped=%s retained=%s rewritten=%s packs=%s bytes=%s",
+			mode, scanned, skipped, retained, rewritten, packCount, byteCount), deletedPacks
+	}
+	return strings.Join(strings.Fields(trimmed), " "), deletedPacks
+}
+
+func torturePVCPodYAML(podName, nodeName, claimName string, sleepSeconds int) string {
+	return fmt.Sprintf(`
+apiVersion: v1
+kind: Pod
+metadata:
+  name: %s
+spec:
+  nodeSelector:
+    kubernetes.io/hostname: %s
+  containers:
+    - name: app
+      image: `+e2eTestClientImage+`
+      imagePullPolicy: Never
+      command: ["/bin/sh", "-c", "sleep %d"]
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: %s
+`, podName, nodeName, sleepSeconds, claimName)
+}
+
 func TestObjectFSTortureE2E(t *testing.T) {
 	requireE2EGroup(t, "torture")
 
@@ -1048,13 +1120,20 @@ func TestObjectFSTortureE2E(t *testing.T) {
 
 	t.Logf("================================================================================")
 	t.Logf("ObjectFS Torture Test: duration=%v, K=%d/node, masterSeed=%d", duration, kPerNode, masterSeed)
-	t.Logf("Disruptions active: controller kill (~90s), streamserver kill (~120s), controller outage, object store outage with streamserver restart (~240s), snapshot, pack compaction (~180s)")
+	t.Logf("Disruptions active: controller kill (~90s), streamserver kill (~120s), controller outage, object store outage with streamserver restart (~240s), VolumeSnapshot + clone, blob GC, pack compaction (~180s)")
 	t.Logf("Deferred disruptions: node daemon restart pending #132 (FUSE fd handoff)")
 	t.Logf("================================================================================")
 
 	h, node1, node2, externalBackendURL := setupObjectFSTortureCluster(t, "objectfs-torture-e2e")
 
-	volumeID := "torture-shared-vol"
+	const (
+		sharedPVCName          = "torture-shared-pvc"
+		midRunSnapshotName     = "torture-midrun-snapshot"
+		midRunClonePVCName     = "torture-midrun-clone-pvc"
+		midRunVerifierPodName  = "torture-midrun-snapshot-verifier"
+		snapshotOnlyFile       = "snapshot_only_before_midrun.bin"
+		postMidRunSentinelFile = "post_midrun_snapshot.txt"
+	)
 	pod1Name := "torture-worker-node1"
 	pod2Name := "torture-worker-node2"
 
@@ -1178,53 +1257,23 @@ func TestObjectFSTortureE2E(t *testing.T) {
 		}
 	})
 
-	pod1Yaml := fmt.Sprintf(`
+	sharedPVCYaml := fmt.Sprintf(`
 apiVersion: v1
-kind: Pod
+kind: PersistentVolumeClaim
 metadata:
   name: %s
+  namespace: default
 spec:
-  nodeSelector:
-    kubernetes.io/hostname: %s
-  containers:
-    - name: app
-      image: `+e2eTestClientImage+`
-      imagePullPolicy: Never
-      command: ["/bin/sh", "-c", "sleep 7200"]
-      volumeMounts:
-        - name: data
-          mountPath: /data
-  volumes:
-    - name: data
-      csi:
-        driver: objectfs.labs.gke.io
-        volumeAttributes:
-          volumeID: %s
-`, pod1Name, node1, volumeID)
+  accessModes: [ReadWriteMany]
+  storageClassName: objectfs-standard
+  resources:
+    requests:
+      storage: 10Gi
+`, sharedPVCName)
+	h.KubectlApplyContent(sharedPVCName, sharedPVCYaml)
 
-	pod2Yaml := fmt.Sprintf(`
-apiVersion: v1
-kind: Pod
-metadata:
-  name: %s
-spec:
-  nodeSelector:
-    kubernetes.io/hostname: %s
-  containers:
-    - name: app
-      image: `+e2eTestClientImage+`
-      imagePullPolicy: Never
-      command: ["/bin/sh", "-c", "sleep 7200"]
-      volumeMounts:
-        - name: data
-          mountPath: /data
-  volumes:
-    - name: data
-      csi:
-        driver: objectfs.labs.gke.io
-        volumeAttributes:
-          volumeID: %s
-`, pod2Name, node2, volumeID)
+	pod1Yaml := torturePVCPodYAML(pod1Name, node1, sharedPVCName, 7200)
+	pod2Yaml := torturePVCPodYAML(pod2Name, node2, sharedPVCName, 7200)
 
 	t.Logf("Deploying torture worker Pod 1 on %s and Pod 2 on %s", node1, node2)
 	h.KubectlApplyContent(pod1Name, pod1Yaml)
@@ -1236,6 +1285,11 @@ spec:
 	if err := h.WaitForPodReady(pod2Name, "default", 2*time.Minute); err != nil {
 		t.Fatalf("Pod 2 failed to start: %v", err)
 	}
+	volumeID, err := h.GetPVForPVC(sharedPVCName, "default")
+	if err != nil {
+		t.Fatalf("Failed to resolve PV for %s: %v", sharedPVCName, err)
+	}
+	t.Logf("Provisioned shared torture PVC %s -> volume %s", sharedPVCName, volumeID)
 
 	// Copy statically built fsx binary to both pods
 	t.Logf("Installing fsx binary to worker pods...")
@@ -1244,7 +1298,7 @@ spec:
 
 	// Warm both mounts
 	t.Logf("Warming mounts and establishing WatchVolume streams")
-	_, err := h.RunInPod(pod1Name, "default", "/bin/sh", "-c", "echo 'warm-pod1' > /data/warm1.txt && sync /data/warm1.txt && cat /data/warm1.txt")
+	_, err = h.RunInPod(pod1Name, "default", "/bin/sh", "-c", "echo 'warm-pod1' > /data/warm1.txt && sync /data/warm1.txt && cat /data/warm1.txt")
 	if err != nil {
 		t.Fatalf("Warm write on Pod 1 failed: %v", err)
 	}
@@ -1638,6 +1692,7 @@ echo "$h1 $h2"
 		packCompactionTargetBytes       = 64 << 20
 		packCompactionInterval          = 180 * time.Second
 		packCompactionDeleteGracePeriod = 60 * time.Second
+		blobGCGracePeriod               = 30 * time.Second
 	)
 
 	nextWalBufferKill := runStart.Add(45 * time.Second) // offset from controller kills
@@ -1658,6 +1713,37 @@ echo "$h1 $h2"
 	snapshotDone := false
 	compactionsRun := 0
 	var mergedPasses []compactPassRecord
+	var midRunManifest map[string]string
+	var snapshotOnlyHash string
+	gcDeletedPacks := make(map[string]struct{})
+	gcPassesRun := 0
+	runBlobGC := func(phase string) {
+		gcStart := time.Now()
+		gcOut, gcErr := h.RunInPod(
+			"objectfs-admin-pod", "default",
+			"objectfsctl", "--server", "objectfs-controller:50051",
+			"volumes", "gc", volumeID,
+			"--apply",
+			"--grace-period", blobGCGracePeriod.String(),
+		)
+		if gcErr != nil {
+			if testCtx.Err() != nil {
+				return
+			}
+			failWithDiagnostics("Failed to run blob GC (%s): %v (out: %s)", phase, gcErr, strings.TrimSpace(gcOut))
+		}
+		gcSummary, deletedPacks := parseGarbageCollectOutput(gcOut)
+		wantPrefix := "packs/" + volumeID + "/"
+		for _, packKey := range deletedPacks {
+			if !strings.HasPrefix(packKey, wantPrefix) {
+				failWithDiagnostics("Blob GC (%s) deleted pack %q without expected prefix %q", phase, packKey, wantPrefix)
+			}
+			gcDeletedPacks[packKey] = struct{}{}
+		}
+		gcPassesRun++
+		t.Logf("[%s] DISRUPTION: Blob GC (%s) completed in %v: %s",
+			time.Now().Format("15:04:05"), phase, time.Since(gcStart).Round(time.Millisecond), gcSummary)
+	}
 
 	disruptionTicker := time.NewTicker(1 * time.Second)
 	defer disruptionTicker.Stop()
@@ -1672,18 +1758,49 @@ disruptionLoop:
 				break disruptionLoop
 			}
 
-			// Disruption 5: Mid-run snapshot
+			// Disruption 5: Mid-run VolumeSnapshot + blob GC under active load.
+			// Write a >4KiB pack-backed file before the snapshot and unlink it right
+			// after so later GC passes must retain its blob solely via the snapshot.
 			if !snapshotDone && now.After(snapshotTriggerTime) {
 				snapshotDone = true
-				t.Logf("[%s] DISRUPTION: Creating mid-run snapshot via objectfsctl", now.Format("15:04:05"))
-				snapOut, snapErr := h.RunInPod("objectfs-admin-pod", "default", "objectfsctl", "--server", "objectfs-controller:50051", "snapshots", "create", volumeID)
-				if snapErr != nil {
+				snapFileCmd := fmt.Sprintf(
+					"dd if=/dev/urandom of=/data/%s bs=4k count=16 conv=fsync status=none && sha256sum /data/%s | awk '{print $1}'",
+					snapshotOnlyFile, snapshotOnlyFile,
+				)
+				hashOut, hashErr := runInPodWithDeadline(testCtx, h, pod1Name, "write_snapshot_only_file", stepDeadline, tracker, "/bin/sh", "-c", snapFileCmd)
+				if hashErr != nil {
 					if testCtx.Err() != nil {
 						break disruptionLoop
 					}
-					failWithDiagnostics("Failed to create mid-run snapshot: %v (out: %s)", snapErr, snapOut)
+					failWithDiagnostics("Failed to write pre-snapshot file %s: %v (out: %s)", snapshotOnlyFile, hashErr, strings.TrimSpace(hashOut))
 				}
-				t.Logf("[%s] Mid-run snapshot created: %s", time.Now().Format("15:04:05"), strings.TrimSpace(snapOut))
+				snapshotOnlyHash = strings.TrimSpace(hashOut)
+				if len(snapshotOnlyHash) != 64 {
+					failWithDiagnostics("Unexpected SHA256 hash for %s: %q", snapshotOnlyFile, snapshotOnlyHash)
+				}
+
+				manifestMu.RLock()
+				midRunManifest = maps.Clone(manifest)
+				manifestMu.RUnlock()
+
+				t.Logf("[%s] DISRUPTION: Creating mid-run VolumeSnapshot %s (%d checkpointed files recorded before snapshot)",
+					now.Format("15:04:05"), midRunSnapshotName, len(midRunManifest))
+				midRunObjectFSSnapshot := createAndWaitVolumeSnapshot(t, h, "default", midRunSnapshotName, sharedPVCName, volumeID)
+				t.Logf("[%s] Mid-run VolumeSnapshot %s ready (objectfs snapshot=%s)", time.Now().Format("15:04:05"), midRunSnapshotName, midRunObjectFSSnapshot)
+
+				postSnapCmd := fmt.Sprintf(
+					"rm -f /data/%s && printf 'after-midrun-snapshot\\n' > /data/%s && sync /data",
+					snapshotOnlyFile, postMidRunSentinelFile,
+				)
+				if out, err := runInPodWithDeadline(testCtx, h, pod1Name, "post_midrun_snapshot_markers", stepDeadline, tracker, "/bin/sh", "-c", postSnapCmd); err != nil {
+					if testCtx.Err() != nil {
+						break disruptionLoop
+					}
+					failWithDiagnostics("Failed to update post-mid-run snapshot markers: %v (out: %s)", err, strings.TrimSpace(out))
+				}
+
+				runBlobGC("mid-run under load")
+				continue
 			}
 
 			// Disruption 6: Pack compaction (merges neighbouring small packs
@@ -2017,7 +2134,7 @@ disruptionLoop:
 	t.Logf("Invariant 4: PASS (all errors strictly EIO within outage windows; all shell workloads met progress minimum)")
 
 	// -------------------------------------------------------------------------
-	// Take final snapshot and create fresh mount verifier pod
+	// Take final snapshot, run end-of-run blob GC, and create verifier pods
 	// -------------------------------------------------------------------------
 	t.Logf("Creating final snapshot at end of torture run...")
 	finalSnapOut, err := h.RunInPod("objectfs-admin-pod", "default", "objectfsctl", "--server", "objectfs-controller:50051", "snapshots", "create", volumeID)
@@ -2026,47 +2143,27 @@ disruptionLoop:
 	}
 	t.Logf("Final snapshot: %s", strings.TrimSpace(finalSnapOut))
 
-	verifierPodName := "torture-fresh-mount-verifier"
-	verifierPodYaml := fmt.Sprintf(`
-apiVersion: v1
-kind: Pod
-metadata:
-  name: %s
-spec:
-  nodeSelector:
-    kubernetes.io/hostname: %s
-  containers:
-    - name: app
-      image: `+e2eTestClientImage+`
-      imagePullPolicy: Never
-      command: ["/bin/sh", "-c", "sleep 3600"]
-      volumeMounts:
-        - name: data
-          mountPath: /data
-  volumes:
-    - name: data
-      csi:
-        driver: objectfs.labs.gke.io
-        volumeAttributes:
-          volumeID: %s
-`, verifierPodName, node2, volumeID)
+	// Run a second blob GC pass once the mid-run snapshot and snapshot-only file
+	// have aged past blobGCGracePeriod so GC must retain snapshot-referenced blobs.
+	runBlobGC("post-final-snapshot")
+	if gcPassesRun < 2 {
+		failWithDiagnostics("Expected at least 2 blob GC passes (mid-run and post-final-snapshot), ran %d", gcPassesRun)
+	}
 
+	verifierPodName := "torture-fresh-mount-verifier"
 	t.Logf("Deploying fresh cross-node verifier pod on %s", node2)
-	h.KubectlApplyContent(verifierPodName, verifierPodYaml)
+	h.KubectlApplyContent(verifierPodName, torturePVCPodYAML(verifierPodName, node2, sharedPVCName, 3600))
 	if err := h.WaitForPodReady(verifierPodName, "default", 2*time.Minute); err != nil {
 		failWithDiagnostics("Verifier pod failed to start: %v", err)
 	}
 
 	// -------------------------------------------------------------------------
-	// Invariant 3: Durability across restarts and fresh cross-node mount
-	// (Note: snapshot restore is pending a restore RPC/dataSource path, tracked in #320)
+	// Invariant 3: Durability across restarts, fresh cross-node mount, and
+	// point-in-time VolumeSnapshot clone verification
 	// -------------------------------------------------------------------------
-	t.Logf("Checking Invariant 3 (Durability across acknowledged writes on fresh cross-node mount; snapshot restore path pending #320)...")
+	t.Logf("Checking Invariant 3 (Durability across acknowledged writes on fresh cross-node mount and mid-run VolumeSnapshot clone)...")
 	manifestMu.RLock()
-	manifestCopy := make(map[string]string)
-	for k, v := range manifest {
-		manifestCopy[k] = v
-	}
+	manifestCopy := maps.Clone(manifest)
 	manifestMu.RUnlock()
 
 	durabilityChecked := 0
@@ -2085,7 +2182,90 @@ spec:
 	if durabilityChecked == 0 {
 		failWithDiagnostics("Invariant 3 violated: verified 0 checkpointed files on fresh cross-node mount")
 	}
-	t.Logf("Invariant 3: PASS (%d checkpointed files verified with exact matching hashes on fresh cross-node mount; snapshot restore path pending #320)", durabilityChecked)
+
+	if !snapshotDone {
+		failWithDiagnostics("Invariant 3 violated: mid-run VolumeSnapshot was never created")
+	}
+	if len(midRunManifest) == 0 {
+		failWithDiagnostics("Invariant 3 violated: recorded 0 checkpointed files before mid-run VolumeSnapshot")
+	}
+	liveMarkerCmd := fmt.Sprintf("test ! -e /data/%s && test -f /data/%s", snapshotOnlyFile, postMidRunSentinelFile)
+	if out, err := runInPodWithDeadline(testCtx, h, verifierPodName, "verify_live_snapshot_markers", stepDeadline, nil, "/bin/sh", "-c", liveMarkerCmd); err != nil {
+		failWithDiagnostics("Invariant 3 violated: unexpected live snapshot marker state on %s: %v (out: %s)", verifierPodName, err, strings.TrimSpace(out))
+	}
+
+	midRunClonePVCYaml := fmt.Sprintf(`
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: %s
+  namespace: default
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: objectfs-standard
+  dataSource:
+    apiGroup: snapshot.storage.k8s.io
+    kind: VolumeSnapshot
+    name: %s
+  resources:
+    requests:
+      storage: 10Gi
+`, midRunClonePVCName, midRunSnapshotName)
+
+	t.Logf("Provisioning cloned PVC %s from mid-run VolumeSnapshot %s and mounting in %s on %s",
+		midRunClonePVCName, midRunSnapshotName, midRunVerifierPodName, node2)
+	h.KubectlApplyContent(midRunClonePVCName, midRunClonePVCYaml)
+	h.KubectlApplyContent(midRunVerifierPodName, torturePVCPodYAML(midRunVerifierPodName, node2, midRunClonePVCName, 3600))
+	if err := h.WaitForPodReady(midRunVerifierPodName, "default", 5*time.Minute); err != nil {
+		failWithDiagnostics("Snapshot clone verifier pod %s failed to start: %v", midRunVerifierPodName, err)
+	}
+
+	expectedCloneFiles := make([]string, 0, len(midRunManifest)+1)
+	expectedCloneHashes := make(map[string]string, len(midRunManifest)+1)
+	for relPath, expectedHash := range midRunManifest {
+		expectedCloneFiles = append(expectedCloneFiles, relPath)
+		expectedCloneHashes[relPath] = expectedHash
+	}
+	expectedCloneFiles = append(expectedCloneFiles, snapshotOnlyFile)
+	expectedCloneHashes[snapshotOnlyFile] = snapshotOnlyHash
+	slices.Sort(expectedCloneFiles)
+
+	const cloneHashBatchSize = 50
+	for start := 0; start < len(expectedCloneFiles); start += cloneHashBatchSize {
+		batch := expectedCloneFiles[start:min(start+cloneHashBatchSize, len(expectedCloneFiles))]
+		args := make([]string, 0, len(batch)+1)
+		args = append(args, "sha256sum")
+		for _, relPath := range batch {
+			args = append(args, "/data/"+relPath)
+		}
+		out, err := runInPodWithDeadline(testCtx, h, midRunVerifierPodName, fmt.Sprintf("snapshot_clone_verify_%d", start), stepDeadline, nil, args...)
+		if err != nil {
+			failWithDiagnostics("Invariant 3 violated: failed to hash snapshot clone files starting at %s: %v (out: %s)", batch[0], err, strings.TrimSpace(out))
+		}
+		gotHashes := make(map[string]string, len(batch))
+		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) != 2 {
+				failWithDiagnostics("Invariant 3 violated: unexpected sha256sum output line on snapshot clone: %q", line)
+			}
+			gotHashes[strings.TrimPrefix(fields[1], "/data/")] = fields[0]
+		}
+		for _, relPath := range batch {
+			gotHash, ok := gotHashes[relPath]
+			if !ok {
+				failWithDiagnostics("Invariant 3 violated: snapshot clone missing expected file %s", relPath)
+			}
+			if gotHash != expectedCloneHashes[relPath] {
+				failWithDiagnostics("Invariant 3 violated: snapshot clone file %s hash mismatch: expected %s, got %s", relPath, expectedCloneHashes[relPath], gotHash)
+			}
+		}
+	}
+	cloneMarkerCmd := fmt.Sprintf("test ! -e /data/%s", postMidRunSentinelFile)
+	if out, err := runInPodWithDeadline(testCtx, h, midRunVerifierPodName, "verify_clone_excludes_post_snapshot", stepDeadline, nil, "/bin/sh", "-c", cloneMarkerCmd); err != nil {
+		failWithDiagnostics("Invariant 3 violated: post-snapshot sentinel %s unexpectedly present on snapshot clone: %v (out: %s)", postMidRunSentinelFile, err, strings.TrimSpace(out))
+	}
+	t.Logf("Invariant 3: PASS (%d live checkpointed files verified on fresh cross-node mount; %d pre-snapshot checkpointed files + deleted snapshot-only blob verified with exact hashes on mid-run VolumeSnapshot clone after %d GC pass(es))",
+		durabilityChecked, len(midRunManifest), gcPassesRun)
 
 	// -------------------------------------------------------------------------
 	// Invariant 5: No silent divergence (byte-identical tree across nodes and verifier)
@@ -2109,7 +2289,7 @@ spec:
 	if h1 != h2 || h2 != hV {
 		failWithDiagnostics("Invariant 5 violated: silent tree divergence detected: Node 1=%s, Node 2=%s, Verifier=%s", h1, h2, hV)
 	}
-	t.Logf("Invariant 5: PASS (no unexpected container restarts and tree hashes are byte-identical across all nodes and fresh mount verifier; snapshot restore path pending #320)")
+	t.Logf("Invariant 5: PASS (no unexpected container restarts and tree hashes are byte-identical across all nodes and fresh mount verifier)")
 
 	// Verify deferred compaction cleanup directly against fakes3 once the oldest
 	// merged pass has matured past the delete grace period (+2s margin for
@@ -2168,16 +2348,24 @@ spec:
 				failWithDiagnostics("Expected matured compacted input pack %s to be deleted from object store, but it is still present (%d packs remaining)", inputKey, len(packsInStore))
 			}
 		}
+		for deletedKey := range gcDeletedPacks {
+			if _, stillPresent := packsInStore[deletedKey]; stillPresent {
+				failWithDiagnostics("Expected GC-deleted pack %s to be absent from object store, but it is still present (%d packs remaining)", deletedKey, len(packsInStore))
+			}
+		}
 		for _, pass := range mergedPasses {
 			if _, superseded := allInputs[pass.outputPack]; superseded {
+				continue
+			}
+			if _, deletedByGC := gcDeletedPacks[pass.outputPack]; deletedByGC {
 				continue
 			}
 			if _, present := packsInStore[pass.outputPack]; !present {
 				failWithDiagnostics("Expected compacted output pack %s to be present in object store, but it is missing (%d packs remaining)", pass.outputPack, len(packsInStore))
 			}
 		}
-		t.Logf("Pack compaction verified against object store: %d matured input packs deleted, %d merged pass(es) checked, %d packs remaining under packs/%s/",
-			len(maturedInputs), len(mergedPasses), len(packsInStore), volumeID)
+		t.Logf("Pack compaction and GC verified against object store: %d matured input packs deleted, %d GC-deleted packs confirmed absent, %d merged pass(es) checked, %d packs remaining under packs/%s/",
+			len(maturedInputs), len(gcDeletedPacks), len(mergedPasses), len(packsInStore), volumeID)
 	}
 
 	t.Logf("================================================================================")

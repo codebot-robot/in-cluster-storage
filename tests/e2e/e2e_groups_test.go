@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -1339,5 +1340,45 @@ func TestRunCommandStdout(t *testing.T) {
 	stdout, err = runCommandStdout(context.Background(), "/bin/sh", "-c", "exit 2")
 	if err == nil || stdout != "" || strings.HasSuffix(err.Error(), ":") {
 		t.Fatalf("unexpected empty-stderr failure: stdout=%q err=%v", stdout, err)
+	}
+}
+
+func TestParseGarbageCollectOutput(t *testing.T) {
+	applyOutput := `Mode:              apply
+Packs scanned:     12
+Packs skipped:     3 (grace period)
+Packs retained:    6
+Rewritten packs:   1
+Deleted packs:     2
+Deleted bytes:     65536
+  packs/pvc-1/100-200.pack
+  packs/pvc-1/201-300.pack
+`
+	summary, deletedPacks := parseGarbageCollectOutput(applyOutput)
+	wantSummary := "mode=apply scanned=12 skipped=3 retained=6 rewritten=1 packs=2 bytes=65536"
+	if summary != wantSummary {
+		t.Fatalf("summary = %q, want %q", summary, wantSummary)
+	}
+	wantDeleted := []string{"packs/pvc-1/100-200.pack", "packs/pvc-1/201-300.pack"}
+	if !slices.Equal(deletedPacks, wantDeleted) {
+		t.Fatalf("deletedPacks = %v, want %v", deletedPacks, wantDeleted)
+	}
+
+	dryRunOutput := `Mode:              dry-run
+Packs scanned:     4
+Packs skipped:     1 (grace period)
+Packs retained:    2
+Rewritten packs:   0
+Candidate packs:   1
+Reclaimable bytes: 4096
+  packs/pvc-1/500-600.pack
+`
+	summary, deletedPacks = parseGarbageCollectOutput(dryRunOutput)
+	wantDrySummary := "mode=dry-run scanned=4 skipped=1 retained=2 rewritten=0 packs=1 bytes=4096"
+	if summary != wantDrySummary {
+		t.Fatalf("dry-run summary = %q, want %q", summary, wantDrySummary)
+	}
+	if len(deletedPacks) != 0 {
+		t.Fatalf("expected 0 deleted packs in dry-run output, got %v", deletedPacks)
 	}
 }
