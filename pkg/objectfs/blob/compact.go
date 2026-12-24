@@ -36,9 +36,14 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/tempfile"
 	"go.opentelemetry.io/otel/attribute"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
+	// compactDeleteConcurrency bounds concurrent backend DeleteObject calls
+	// during compaction cleanup, matching refreshIndexConcurrency.
+	compactDeleteConcurrency = 16
+
 	spanCompactPacks = "blob.CompactPacks"
 
 	attributeCompactMaxInputPackBytes = "blob.compact.max_input_pack_bytes"
@@ -253,14 +258,15 @@ func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (
 
 	s.replacePacksInMemory(writtenPack.key, writtenPack.packFile, result.InputPackKeys)
 	if options.DeleteGracePeriod == 0 {
+		inputKeysToDelete := make([]string, 0, len(inputs))
 		for _, input := range inputs {
 			if input.key == writtenPack.key {
 				continue
 			}
-			if err := s.backend.DeleteObject(ctx, "", input.key); err != nil {
-				return result, candidateCount, fmt.Errorf("delete input pack %s: %w", input.key, err)
-			}
-			s.evictDeletedPack(ctx, input.key)
+			inputKeysToDelete = append(inputKeysToDelete, input.key)
+		}
+		if err := s.deletePacks(ctx, inputKeysToDelete, "input"); err != nil {
+			return result, candidateCount, err
 		}
 	}
 	return result, candidateCount, nil
@@ -435,12 +441,12 @@ func (s *Store) deleteCoveredPacks(
 	now := s.now()
 	surviving := make([]compactCandidate, 0, len(packs))
 	var active []activeCover
+	var coveredToDelete []string
 	for packIndex, pack := range packs {
 		var containing []activeCover
 		active, containing = collectContainingCovers(packs, active, packIndex)
 
 		var decision packCoverageDecision
-		deleted := false
 		if pack.indexed && len(containing) > 0 {
 			packFile, err := loadTable(pack.key)
 			if err != nil {
@@ -456,11 +462,7 @@ func (s *Store) deleteCoveredPacks(
 				if decision.covered {
 					s.replacePacksInMemory(decision.routingCoverKey, decision.routingCoverFile, []string{pack.key})
 					if decision.readyToDelete {
-						if err := s.backend.DeleteObject(ctx, "", pack.key); err != nil {
-							return nil, fmt.Errorf("delete covered pack %s: %w", pack.key, err)
-						}
-						s.evictDeletedPack(ctx, pack.key)
-						deleted = true
+						coveredToDelete = append(coveredToDelete, pack.key)
 					}
 				}
 			}
@@ -468,11 +470,51 @@ func (s *Store) deleteCoveredPacks(
 		if !decision.covered {
 			surviving = append(surviving, pack)
 			active = append(active, activeCover{index: packIndex})
-		} else if !deleted {
+		} else if !decision.readyToDelete {
 			active = append(active, activeCover{index: packIndex, deferred: true})
 		}
 	}
+	if err := s.deletePacks(ctx, coveredToDelete, "covered"); err != nil {
+		return nil, err
+	}
 	return surviving, nil
+}
+
+func (s *Store) deletePacks(ctx context.Context, packKeys []string, kind string) error {
+	if len(packKeys) == 0 {
+		return nil
+	}
+	var group errgroup.Group
+	group.SetLimit(compactDeleteConcurrency)
+	deleteErrors := make([]error, len(packKeys))
+	var cancelErr error
+
+	for index, packKey := range packKeys {
+		if err := ctx.Err(); err != nil {
+			cancelErr = err
+			break
+		}
+		group.Go(func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := s.backend.DeleteObject(ctx, "", packKey); err != nil {
+				deleteErrors[index] = fmt.Errorf("delete %s pack %s: %w", kind, packKey, err)
+				return nil
+			}
+			s.evictDeletedPack(ctx, packKey)
+			return nil
+		})
+	}
+	waitErr := group.Wait()
+
+	joined := errors.Join(deleteErrors...)
+	for _, extraErr := range []error{waitErr, cancelErr} {
+		if extraErr != nil && !errors.Is(joined, extraErr) {
+			joined = errors.Join(joined, extraErr)
+		}
+	}
+	return joined
 }
 
 func collectContainingCovers(packs []compactCandidate, active []activeCover, packIndex int) ([]activeCover, []activeCover) {
