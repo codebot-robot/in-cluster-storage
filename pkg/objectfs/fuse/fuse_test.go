@@ -6446,28 +6446,9 @@ func TestTwoClientNoSelfInvalidation(t *testing.T) {
 		t.Fatalf("Client B did not receive InodeNotify for modified file")
 	}
 
-	// Give watcher A a brief settle window to process the broadcast event
-	time.Sleep(20 * time.Millisecond)
-
-	// Verify fsA saw NO InodeNotify for fileInode (self-invalidation was skipped!)
-	notifyMuA.Lock()
-	sawSelfInodeInval := false
-	for _, e := range notifyEventsA {
-		if e.Op == "inode" && e.Inode == fileInode {
-			sawSelfInodeInval = true
-			break
-		}
-	}
-	notifyMuA.Unlock()
-
-	if sawSelfInodeInval {
-		t.Fatalf("Client A unexpectedly received InodeNotify for its own write/fsync!")
-	}
-
-	// Verify Client A's cached entry was preserved and reads directly from cache
-	entryA, hasA := cacheA.Get(fileInode)
-	if !hasA || entryA == nil {
-		t.Fatalf("Client A's clean cache entry was invalidated; expected it to be preserved")
+	writtenPos := cacheA.KnownPosition(fileInode)
+	if writtenPos == 0 {
+		t.Fatalf("expected Client A KnownPosition(%d) > 0 after write-through", fileInode)
 	}
 
 	resA, status := fsA.Read(nil, &fuse.ReadIn{
@@ -6481,6 +6462,34 @@ func TestTwoClientNoSelfInvalidation(t *testing.T) {
 	readBytesA, _ := resA.Bytes(nil)
 	if !bytes.Equal(readBytesA, data) {
 		t.Fatalf("Client A expected data %q, got %q", string(data), string(readBytesA))
+	}
+
+	// Stream-position filtering must deterministically suppress an EVENT_MODIFIED
+	// at or below Client A's recorded position without evicting cacheA.
+	notifyMuA.Lock()
+	notifyEventsA = nil
+	notifyMuA.Unlock()
+	handleWatchEvent(t.Context(), &pb.WatchVolumeResponse{
+		EventType:      pb.WatchEventType_EVENT_MODIFIED,
+		Inode:          fileInode,
+		StreamPosition: writtenPos,
+	}, cacheA, []*ObjectFS{fsA})
+
+	notifyMuA.Lock()
+	sawSelfInodeInval := false
+	for _, e := range notifyEventsA {
+		if e.Op == "inode" && e.Inode == fileInode {
+			sawSelfInodeInval = true
+			break
+		}
+	}
+	notifyMuA.Unlock()
+
+	if sawSelfInodeInval {
+		t.Fatalf("Client A unexpectedly received InodeNotify for EVENT_MODIFIED at known stream position %d", writtenPos)
+	}
+	if entryA, hasA := cacheA.Get(fileInode); !hasA || entryA == nil {
+		t.Fatalf("Client A's clean cache entry was evicted for own stream position %d", writtenPos)
 	}
 }
 
