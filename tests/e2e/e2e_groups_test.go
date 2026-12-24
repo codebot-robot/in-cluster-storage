@@ -1270,3 +1270,41 @@ func TestDeriveBackendRunURL(t *testing.T) {
 		}
 	}
 }
+
+func TestCleanupExternalBackendPrefix(t *testing.T) {
+	rootDirectory := t.TempDir()
+	const objectCount = 100
+	for i := range objectCount {
+		objectPath := filepath.Join(rootDirectory, "packs", fmt.Sprintf("bucket-%d", i%5), fmt.Sprintf("object-%03d.pack", i))
+		if err := os.MkdirAll(filepath.Dir(objectPath), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", filepath.Dir(objectPath), err)
+		}
+		if err := os.WriteFile(objectPath, []byte("payload"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", objectPath, err)
+		}
+	}
+
+	backendURL := "file://" + rootDirectory
+	t.Run("cleanup_after_cancel", func(subtest *testing.T) {
+		subtest.Cleanup(func() {
+			cleanupExternalBackendPrefix(subtest, backendURL)
+		})
+	})
+
+	var remaining []string
+	err := filepath.WalkDir(rootDirectory, func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if !entry.IsDir() {
+			remaining = append(remaining, path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", rootDirectory, err)
+	}
+	if len(remaining) != 0 {
+		t.Fatalf("expected 0 remaining files after cleanup, found %d (first: %s)", len(remaining), remaining[0])
+	}
+}
