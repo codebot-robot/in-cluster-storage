@@ -11,7 +11,7 @@ Only two artifacts are required to rebuild an ObjectFS deployment from scratch:
 1. **Remote object-storage bucket** containing `meta/encryption-key.json` (when encrypted), `streams/` (WAL segments and SDS snapshots), and `packs/` (file data packfiles).
 2. **`--encryption-key-file` KEK ring** (when encryption is enabled) containing every KEK ID referenced by `meta/encryption-key.json` or any volume's `VolumeInfo`.
 
-Local PVs (`streamserver` `--data-dir`, `objectfs-controller` `--wal-dir` and `--metadata-dir`) are derived caches and do not require backups. Recovery includes every write durable in object storage at the time of loss (packs uploaded under `OBJECT_STORE` durability, snapshots, and WAL segments flushed via `--wal-durability=permanent`, periodic `--flush-interval`, or explicit `Flush`).
+Local PVs (`streamserver` `--data-dir`, `objectfs-controller` `--wal-dir` and `--metadata-dir`) are derived caches and do not require backups. Because default `blob-durability: local` holds chunked `WriteFile` WAL commits until pack upload completes (strict blob-before-metadata ordering), losing the controller PV leaves zero dangling blob references in the WAL. Recovery includes every write durable in object storage at the time of loss (packs uploaded via `fsync`/background writeback or `blob-durability: object-store`, snapshots, and WAL segments flushed via `--wal-durability=permanent`, periodic `--flush-interval`, or explicit `Flush`), and any surviving FUSE client replays its unconfirmed active-window writes on reconnect.
 
 ## Cold-Bucket Cluster Rebuild
 

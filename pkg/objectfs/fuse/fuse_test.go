@@ -54,10 +54,10 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-func createTestClient(t *testing.T) (pb.ObjectFSControllerClient, func()) {
+func createTestClient(t *testing.T, opts ...controller.ServerOption) (pb.ObjectFSControllerClient, func()) {
 	lis := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
-	server := controllertest.NewTestServer(controller.NewMemoryBackend())
+	server := controllertest.NewTestServer(controller.NewMemoryBackend(), opts...)
 	pb.RegisterObjectFSControllerServer(grpcServer, server)
 
 	go func() {

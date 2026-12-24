@@ -26,9 +26,9 @@ import (
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 )
 
-func newStagedDropVolume(t *testing.T, backend ObjectStorageBackend) (*Server, *Volume) {
+func newStagedDropVolume(t *testing.T, backend ObjectStorageBackend, opts ...ServerOption) (*Server, *Volume) {
 	t.Helper()
-	server := NewTestServer(t, backend)
+	server := NewTestServer(t, backend, opts...)
 	volume, err := server.getOrCreateVolume(t.Context(), "test-vol")
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
@@ -168,7 +168,7 @@ func TestStagedChunks_RenameOverStagedTargetDropsData(t *testing.T) {
 func TestStagedChunks_SyncSkipsInodeDeletedDuringUpload(t *testing.T) {
 	ctx := t.Context()
 	backend := newRecordingBackend(NewMemoryBackend())
-	server, volume := newStagedDropVolume(t, backend)
+	server, volume := newStagedDropVolume(t, backend, WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE))
 
 	victimInodeID := createClosedFile(t, server, volume, "/victim.bin")
 	survivorInodeID := createClosedFile(t, server, volume, "/survivor.bin")

@@ -1666,21 +1666,23 @@ func (fs *ObjectFS) Open(ctx context.Context, input *fuse.OpenIn, out *fuse.Open
 	if fs.consistencyMode == pb.ConsistencyMode_CLOSE_TO_OPEN {
 		pos := resp.GetStreamPosition()
 		streamPosMoved := false
-		if pos > 0 {
-			if fs.cache != nil {
-				knownPos := fs.cache.KnownPosition(input.NodeId)
-				if pos > knownPos {
-					streamPosMoved = true
-				}
-			} else {
+		if pos == 0 {
+			streamPosMoved = true
+		} else if fs.cache != nil {
+			knownPos := fs.cache.KnownPosition(input.NodeId)
+			if pos > knownPos {
 				streamPosMoved = true
 			}
+		} else {
+			streamPosMoved = true
 		}
 
 		if streamPosMoved {
 			if fs.cache != nil {
 				fs.cache.InvalidateIfNotDirty(input.NodeId)
-				fs.cache.RecordPosition(input.NodeId, pos)
+				if pos > 0 {
+					fs.cache.RecordPosition(input.NodeId, pos)
+				}
 			}
 			fs.invalidateManifest(input.NodeId)
 			// notifyInode is called synchronously inside the OPEN handler for the same inode.
@@ -3035,7 +3037,7 @@ func handleWatchEvent(ctx context.Context, ev *pb.WatchVolumeResponse, cache *No
 	if ev.GetEventType() == pb.WatchEventType_EVENT_RESTORED {
 		if cache != nil {
 			cache.ResetKnownPositions()
-			cache.InvalidateAllClean()
+			cache.InvalidateAllOnRestore()
 		}
 		for _, filesystem := range fs {
 			if filesystem != nil {
