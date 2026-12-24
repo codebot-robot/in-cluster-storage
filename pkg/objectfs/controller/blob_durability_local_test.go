@@ -102,6 +102,7 @@ func createWriteAndFsyncFile(t *testing.T, ctx context.Context, server *Server, 
 		VolumeId: volumeID,
 		Inode:    inodeID,
 		Blocking: true,
+		Trigger:  pb.FsyncRequest_SYNC_TRIGGER_CLOSE,
 	})
 	if err != nil || fsyncResponse.GetError() != 0 {
 		t.Fatalf("Fsync(%s) failed: err=%v code=%d", filePath, err, fsyncResponse.GetError())

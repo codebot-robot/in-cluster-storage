@@ -861,7 +861,7 @@ func (v *Volume) FsyncWithTrigger(ctx context.Context, inodeID uint64, blocking 
 		}
 	}
 
-	if trigger == pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST && blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL {
+	if (trigger == pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST || trigger == pb.FsyncRequest_SYNC_TRIGGER_UNSPECIFIED) && blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL {
 		v.stagingMu.Lock()
 		if v.stagingClosed {
 			v.stagingMu.Unlock()
