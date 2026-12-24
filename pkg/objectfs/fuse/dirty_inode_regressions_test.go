@@ -43,13 +43,10 @@ func createDirtyTestFile(t *testing.T, rawFS *ObjectFS, name string, data []byte
 	}
 	inode := created.EntryOut.NodeId
 	fileHandle := created.OpenOut.Fh
-	written, status := rawFS.Write(nil, &fuse.WriteIn{
-		InHeader: fuse.InHeader{NodeId: inode},
-		Fh:       fileHandle,
-		Size:     uint32(len(data)),
-	}, data)
-	if status != fuse.OK || written != uint32(len(data)) {
-		t.Fatalf("Write(%s) = (%d, %v), want (%d, OK)", name, written, status, len(data))
+	// Stage dirty chunks directly to simulate promoted unstable writes awaiting replay.
+	generation := rawFS.cache.GetGeneration(inode)
+	if _, ok := rawFS.cache.WriteAt(inode, 0, data, 0, ChunkBase{Generation: generation}, time.Now()); !ok {
+		t.Fatalf("cache.WriteAt(%s) failed", name)
 	}
 	return inode, fileHandle
 }

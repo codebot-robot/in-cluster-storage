@@ -39,6 +39,7 @@ type fakeUnstableController struct {
 	restartAfterWriteN int
 	writeCalls         int
 	fsyncCalls         int
+	readErr            error
 	deletedInodes      map[uint64]bool
 	unstable           map[uint64][]byte
 	durable            map[uint64][]byte
@@ -83,6 +84,25 @@ func (c *fakeUnstableController) Open(_ context.Context, _ *pb.OpenRequest, _ ..
 	return &pb.OpenResponse{Fh: 1, StreamPosition: 99}, nil
 }
 
+func (c *fakeUnstableController) ReadFile(_ context.Context, request *pb.ReadFileRequest, _ ...grpc.CallOption) (*pb.ReadFileResponse, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.readErr != nil {
+		return nil, c.readErr
+	}
+	inode := request.GetInode()
+	data := c.unstable[inode]
+	if data == nil {
+		data = c.durable[inode]
+	}
+	start := min(int(request.GetOffset()), len(data))
+	end := min(start+int(request.GetSize()), len(data))
+	return &pb.ReadFileResponse{
+		Data:      append([]byte(nil), data[start:end]...),
+		TotalSize: int64(len(data)),
+	}, nil
+}
+
 func (c *fakeUnstableController) WriteFile(_ context.Context, request *pb.WriteFileRequest, _ ...grpc.CallOption) (*pb.WriteFileResponse, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -90,13 +110,22 @@ func (c *fakeUnstableController) WriteFile(_ context.Context, request *pb.WriteF
 	verifier, durableToken := c.verifier, c.durableToken
 	c.nextToken++
 	token := c.nextToken
-	c.unstable[request.GetInode()] = append([]byte(nil), request.GetData()...)
+	inode := request.GetInode()
+	existing := c.unstable[inode]
+	if existing == nil {
+		existing = c.durable[inode]
+	}
+	end := int(request.GetOffset()) + len(request.GetData())
+	merged := make([]byte, max(len(existing), end))
+	copy(merged, existing)
+	copy(merged[request.GetOffset():], request.GetData())
+	c.unstable[inode] = merged
 	if c.restartAfterWriteN > 0 && c.writeCalls == c.restartAfterWriteN {
 		c.restartAfterWriteN = 0
 		c.restartLocked()
 	}
 	return &pb.WriteFileResponse{
-		NewSize:           request.GetOffset() + int64(len(request.GetData())),
+		NewSize:           int64(len(merged)),
 		WriteVerifier:     verifier,
 		WriteToken:        token,
 		DurableWriteToken: durableToken,
@@ -332,6 +361,81 @@ func TestObjectFSUnstableReplay(t *testing.T) {
 		controller.mu.Unlock()
 		if fsyncs < 2 || !bytes.Equal(gotA, dataA) || !bytes.Equal(gotB, dataB) {
 			t.Fatalf("overflow replay mismatch: fsyncs=%d lenA=%d lenB=%d", fsyncs, len(gotA), len(gotB))
+		}
+	})
+
+	t.Run("PartialOverwriteOfUnstableChunkAcrossRestart", func(t *testing.T) {
+		const inode uint64 = 40
+		initial := append(bytes.Repeat([]byte("A"), int(DefaultChunkSize)), bytes.Repeat([]byte("B"), int(DefaultChunkSize))...)
+		patch := []byte("CCCC")
+		expected := append([]byte(nil), initial...)
+		copy(expected[:len(patch)], patch)
+
+		controller := newFakeUnstableController(1)
+		cache := NewNodeCache(1024 * 1024)
+		filesystem := NewObjectFS(controller, "vol-partial-unstable-restart", cache)
+
+		if _, status := filesystem.Write(t.Context(), &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: inode}}, initial); status != fuse.OK {
+			t.Fatalf("initial Write failed: %v", status)
+		}
+		if cache.GetDirtyBytes() != 0 || !cache.HasUnstableChunks(inode) {
+			t.Fatalf("after write-through: dirty=%d unstable=%v, want 0 and true", cache.GetDirtyBytes(), cache.HasUnstableChunks(inode))
+		}
+
+		// Simulate controller restart before WatchVolume delivers a new bookmark.
+		controller.restart()
+
+		// Partial overwrite of chunk 0 must send the full merged chunk 0 and replay sibling chunk 1.
+		if _, status := filesystem.Write(t.Context(), &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: inode}, Offset: 0}, patch); status != fuse.OK {
+			t.Fatalf("partial Write after restart failed: %v", status)
+		}
+		if status := filesystem.Fsync(t.Context(), &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: inode}}); status != fuse.OK {
+			t.Fatalf("Fsync failed: %v", status)
+		}
+
+		controller.mu.Lock()
+		got := append([]byte(nil), controller.durable[inode]...)
+		controller.mu.Unlock()
+		if !bytes.Equal(got, expected) {
+			t.Fatalf("durable payload mismatch after partial overwrite across restart: got len=%d want len=%d", len(got), len(expected))
+		}
+	})
+
+	t.Run("RefreshFailureForcesDurableFsyncInsteadOfCachingShortChunk", func(t *testing.T) {
+		const inode uint64 = 41
+		controller := newFakeUnstableController(1)
+		// Remote client grew the file to 16 KiB while this node's cache still thinks size is 4 KiB.
+		remoteData := bytes.Repeat([]byte("R"), 16*1024)
+		controller.durable[inode] = append([]byte(nil), remoteData...)
+		controller.readErr = syscall.EIO
+
+		cache := NewNodeCache(1024 * 1024)
+		cache.Put(inode, bytes.Repeat([]byte("L"), 4*1024), time.Now(), "")
+		filesystem := NewObjectFS(controller, "vol-refresh-fail-fsync", cache)
+
+		patch := []byte("PPPP")
+		if _, status := filesystem.Write(t.Context(), &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: inode}, Offset: 0}, patch); status != fuse.OK {
+			t.Fatalf("Write failed when refresh ReadFile failed and fallback Fsync succeeded: %v", status)
+		}
+
+		// Write must have forced a blocking Fsync, left zero unstable/short bytes, and evicted stale clean chunk 0.
+		controller.mu.Lock()
+		fsyncs := controller.fsyncCalls
+		gotDurable := append([]byte(nil), controller.durable[inode]...)
+		controller.mu.Unlock()
+		if fsyncs != 1 {
+			t.Fatalf("fsyncCalls = %d, want 1", fsyncs)
+		}
+		if cache.HasUnstableChunks(inode) || cache.GetUnstableBytes() != 0 {
+			t.Fatalf("expected no unstable chunks after fallback Fsync, got unstable=%v bytes=%d", cache.HasUnstableChunks(inode), cache.GetUnstableBytes())
+		}
+		if _, cached := cache.GetChunk(inode, 0); cached {
+			t.Fatalf("expected stale clean chunk 0 to be evicted after fallback Fsync")
+		}
+		wantDurable := append([]byte(nil), remoteData...)
+		copy(wantDurable[:len(patch)], patch)
+		if !bytes.Equal(gotDurable, wantDurable) {
+			t.Fatalf("controller durable bytes mismatch after fallback Fsync")
 		}
 	})
 }

@@ -17,6 +17,7 @@ limitations under the License.
 package fuse
 
 import (
+	"bytes"
 	"testing"
 	"time"
 )
@@ -509,5 +510,37 @@ func TestNodeCacheGetDirtyAttr(t *testing.T) {
 	})
 	if allocations != 0 {
 		t.Fatalf("GetDirtyAttr allocated %v times per call, want 0", allocations)
+	}
+}
+
+func TestNodeCacheRecordWriteThrough_EvictsUnpinnedChunksWhenSiblingPinned(t *testing.T) {
+	cache := NewNodeCache(1024 * 1024)
+	const inode uint64 = 77
+	now := time.Now()
+	chunk0 := bytes.Repeat([]byte("A"), int(DefaultChunkSize))
+	chunk1 := bytes.Repeat([]byte("B"), int(DefaultChunkSize))
+
+	// Pin chunk 0 as unstable and populate chunk 1 as clean.
+	cache.RecordWriteThrough(inode, 1, map[int][]byte{0: chunk0}, int64(DefaultChunkSize), now, 0, 1, 1, 0)
+	generation := cache.GetGeneration(inode)
+	cache.PutChunk(inode, 1, DefaultChunkSize, int64(2*DefaultChunkSize), chunk1, now, generation)
+
+	if _, ok := cache.GetChunk(inode, 1); !ok {
+		t.Fatalf("expected clean chunk 1 to be cached before eviction")
+	}
+
+	// Recording an empty chunk map must still evict unpinned chunk 1 while
+	// preserving pinned chunk 0 and keeping curBytes accurate.
+	cache.RecordWriteThrough(inode, 2, nil, int64(2*DefaultChunkSize), now, cache.WriteVerifierEpoch(), 1, 0, 0)
+
+	if _, ok := cache.GetChunk(inode, 1); ok {
+		t.Fatalf("expected unpinned chunk 1 to be evicted even with pinned sibling chunk 0")
+	}
+	got0, ok := cache.GetChunk(inode, 0)
+	if !ok || !bytes.Equal(got0, chunk0) {
+		t.Fatalf("expected pinned chunk 0 to remain intact")
+	}
+	if cache.GetUnstableBytes() != int64(len(chunk0)) {
+		t.Fatalf("unstableBytes = %d, want %d", cache.GetUnstableBytes(), len(chunk0))
 	}
 }

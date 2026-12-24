@@ -467,25 +467,14 @@ func (c *NodeCache) CompleteFlushRun(
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if position > 0 && len(run) > 0 {
-		if c.knownPositions == nil {
-			c.knownPositions = make(map[uint64]uint64)
-		}
-		if position > c.knownPositions[inode] {
-			c.knownPositions[inode] = position
-		}
+	if len(run) == 0 {
+		position = 0
 	}
-
-	var promoted bool
-	var confirmedInodes []uint64
-	if verifier != 0 {
-		if c.verifierEpoch != observedEpoch && c.lastVerifier != 0 && verifier != c.lastVerifier {
-			if writeToken > 0 {
-				return true, nil
-			}
-		} else {
-			promoted, confirmedInodes = c.observeWriteVerifierLocked(verifier, durableToken)
-		}
+	promoted, confirmedInodes, staleUnstable := c.reconcileWriteResultLocked(
+		inode, position, observedEpoch, verifier, writeToken, durableToken,
+	)
+	if staleUnstable {
+		return true, nil
 	}
 
 	entry, ok := c.entries[inode]
@@ -517,6 +506,203 @@ func (c *NodeCache) CompleteFlushRun(
 			c.unstableBytes += chunkLength
 		}
 	}
+	return promoted, confirmedInodes
+}
+
+func (c *NodeCache) reconcileWriteResultLocked(
+	inode uint64,
+	position uint64,
+	observedEpoch uint64,
+	verifier uint64,
+	writeToken uint64,
+	durableToken uint64,
+) (bool, []uint64, bool) {
+	if position > 0 {
+		if c.knownPositions == nil {
+			c.knownPositions = make(map[uint64]uint64)
+		}
+		if position > c.knownPositions[inode] {
+			c.knownPositions[inode] = position
+		}
+	}
+
+	if verifier == 0 {
+		return false, nil, false
+	}
+	if c.verifierEpoch != observedEpoch && c.lastVerifier != 0 && verifier != c.lastVerifier {
+		if writeToken > 0 {
+			return true, nil, true
+		}
+		return false, nil, false
+	}
+	promoted, confirmedInodes := c.observeWriteVerifierLocked(verifier, durableToken)
+	return promoted, confirmedInodes, false
+}
+
+func (c *NodeCache) evictUnpinnedChunksLocked(entry *CachedEntry, keep map[int][]byte) {
+	for chunkIndex, chunk := range entry.Chunks {
+		if _, kept := keep[chunkIndex]; kept {
+			continue
+		}
+		if _, isDirty := entry.DirtyChunks[chunkIndex]; isDirty {
+			continue
+		}
+		if _, isUnstable := entry.UnstableChunks[chunkIndex]; isUnstable {
+			continue
+		}
+		c.curBytes -= int64(len(chunk))
+		delete(entry.Chunks, chunkIndex)
+	}
+	if len(entry.Chunks) == 0 && len(entry.Data) > 0 {
+		c.curBytes -= int64(len(entry.Data))
+	}
+	entry.Data = nil
+}
+
+func (c *NodeCache) getOrCreateEntryLocked(inode uint64, size int64, modifiedTime time.Time) *CachedEntry {
+	entry, ok := c.entries[inode]
+	if !ok {
+		entry = &CachedEntry{
+			Inode:       inode,
+			Size:        size,
+			ModTime:     modifiedTime,
+			LastRead:    time.Now(),
+			ChunkSize:   DefaultChunkSize,
+			Chunks:      make(map[int][]byte),
+			DirtyChunks: make(map[int]Generation),
+		}
+		c.entries[inode] = entry
+		return entry
+	}
+	if entry.Chunks == nil {
+		entry.Chunks = make(map[int][]byte)
+	}
+	if entry.DirtyChunks == nil {
+		entry.DirtyChunks = make(map[int]Generation)
+	}
+	if entry.ChunkSize == 0 {
+		entry.ChunkSize = DefaultChunkSize
+	}
+	if len(entry.Chunks) == 0 && len(entry.Data) > 0 {
+		c.curBytes -= int64(len(entry.Data))
+		entry.Data = nil
+	}
+	return entry
+}
+
+// HasPinnedInRange reports whether inode currently holds any dirty or unstable
+// chunk in [startChunk, endChunk].
+func (c *NodeCache) HasPinnedInRange(inode uint64, startChunk, endChunk int) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	entry, ok := c.entries[inode]
+	if !ok {
+		return false
+	}
+	for i := startChunk; i <= endChunk; i++ {
+		if _, isDirty := entry.DirtyChunks[i]; isDirty {
+			return true
+		}
+		if _, isUnstable := entry.UnstableChunks[i]; isUnstable {
+			return true
+		}
+	}
+	return false
+}
+
+// RecordWriteThrough atomically records a controller-acknowledged WriteFile RPC
+// into NodeCache. It updates streamPosition, reconciles (verifier, durableToken),
+// installs the written chunk payloads, and marks them Unstable (when
+// verifier != 0 && writeToken > 0 and not yet confirmed durable), Dirty (when an
+// unstable response arrived from a superseded verifier and must be replayed), or
+// Clean. When chunks is empty, all unpinned cached chunks on inode are evicted
+// regardless of whether sibling chunks are pinned.
+func (c *NodeCache) RecordWriteThrough(
+	inode uint64,
+	position uint64,
+	chunks map[int][]byte,
+	newSize int64,
+	modifiedTime time.Time,
+	observedEpoch uint64,
+	verifier uint64,
+	writeToken uint64,
+	durableToken uint64,
+) (bool, []uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	promoted, confirmedInodes, staleUnstable := c.reconcileWriteResultLocked(
+		inode, position, observedEpoch, verifier, writeToken, durableToken,
+	)
+	generation := c.nextGenerationLocked(inode)
+
+	if len(chunks) == 0 {
+		if entry, ok := c.entries[inode]; ok {
+			c.evictUnpinnedChunksLocked(entry, nil)
+			if newSize > entry.Size || !entry.pinned() {
+				entry.Size = newSize
+			}
+			entry.ModTime = modifiedTime
+			entry.LastRead = time.Now()
+		}
+		return promoted, confirmedInodes
+	}
+
+	entry := c.getOrCreateEntryLocked(inode, newSize, modifiedTime)
+	wasPinned := entry.pinned()
+	if !wasPinned && newSize < entry.Size {
+		c.evictUnpinnedChunksLocked(entry, chunks)
+	}
+
+	markUnstable := !staleUnstable && verifier != 0 && writeToken > 0 && !(verifier == c.lastVerifier && writeToken <= c.lastDurableToken)
+	for chunkIndex, chunkData := range chunks {
+		if oldChunk, exists := entry.Chunks[chunkIndex]; exists {
+			oldLength := int64(len(oldChunk))
+			c.curBytes -= oldLength
+			if _, wasDirty := entry.DirtyChunks[chunkIndex]; wasDirty {
+				c.dirtyBytes -= oldLength
+				delete(entry.DirtyChunks, chunkIndex)
+			}
+			if _, wasUnstable := entry.UnstableChunks[chunkIndex]; wasUnstable {
+				c.unstableBytes -= oldLength
+				delete(entry.UnstableChunks, chunkIndex)
+			}
+		}
+
+		chunkCopy := make([]byte, len(chunkData))
+		copy(chunkCopy, chunkData)
+		chunkLength := int64(len(chunkCopy))
+		entry.Chunks[chunkIndex] = chunkCopy
+		c.curBytes += chunkLength
+
+		if staleUnstable {
+			entry.DirtyChunks[chunkIndex] = generation
+			c.dirtyBytes += chunkLength
+		} else if markUnstable {
+			if entry.UnstableChunks == nil {
+				entry.UnstableChunks = make(map[int]unstableChunk)
+			}
+			entry.UnstableChunks[chunkIndex] = unstableChunk{
+				verifier:   verifier,
+				token:      writeToken,
+				generation: generation,
+			}
+			c.unstableBytes += chunkLength
+		}
+	}
+
+	if newSize > entry.Size || !wasPinned {
+		entry.Size = newSize
+	}
+	entry.ModTime = modifiedTime
+	entry.LastRead = time.Now()
+	entry.Data = nil
+
+	c.evictIfNeededLocked(0)
 	return promoted, confirmedInodes
 }
 

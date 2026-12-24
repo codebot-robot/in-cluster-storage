@@ -410,12 +410,16 @@ func TestSetAttrAndFallocateCleanVsDirtyFlushNoFsync(t *testing.T) {
 
 	for _, tc := range dirtyCases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, st := rawFS.Write(nil, &fuse.WriteIn{
-				InHeader: fuse.InHeader{NodeId: inode},
-				Fh:       fh,
-				Offset:   0,
-			}, []byte("dirty-before-"+tc.name)); st != fuse.OK {
-				t.Fatalf("Write failed: %v", st)
+			knownSize, _ := cache.GetSize(inode)
+			generation := cache.GetGeneration(inode)
+			base := map[int][]byte{}
+			if chunk, ok := cache.GetChunk(inode, 0); ok {
+				base[0] = chunk
+			} else if knownSize > 0 {
+				base[0] = readControllerFile(t, baseClient, volumeID, inode, min(knownSize, int64(DefaultChunkSize)))
+			}
+			if _, ok := cache.WriteAt(inode, 0, []byte("dirty-before-"+tc.name), knownSize, ChunkBase{Chunks: base, Generation: generation}, time.Now()); !ok {
+				t.Fatalf("cache.WriteAt failed")
 			}
 			traceClient.reset()
 			if st := tc.op(); st != fuse.OK {
@@ -522,13 +526,12 @@ func TestMetadataOpsFlushDirtyInodeBeforeMutating(t *testing.T) {
 
 	// 4. RemoveXAttr flushes dirty inode before controller RemoveXAttr RPC.
 	xattrPayload2 := []byte("dirty-before-removexattr-longer")
-	if _, status := rawFS.Write(nil, &fuse.WriteIn{
-		InHeader: fuse.InHeader{NodeId: xattrInode},
-		Fh:       xattrFH,
-		Offset:   0,
-	}, xattrPayload2); status != fuse.OK {
-		t.Fatalf("Write before RemoveXAttr failed: %v", status)
+	knownSize, _ := cache.GetSize(xattrInode)
+	generation := cache.GetGeneration(xattrInode)
+	if _, ok := cache.WriteAt(xattrInode, 0, xattrPayload2, knownSize, ChunkBase{Generation: generation}, time.Now()); !ok {
+		t.Fatalf("cache.WriteAt before RemoveXAttr failed")
 	}
+	_ = xattrFH
 	traceClient.reset()
 	if status := rawFS.RemoveXAttr(nil, &fuse.InHeader{NodeId: xattrInode}, "user.test"); status != fuse.OK {
 		t.Fatalf("RemoveXAttr failed: %v", status)
@@ -551,7 +554,7 @@ func TestWriteDirtyOverflowFlushesWithoutFsync(t *testing.T) {
 
 	traceClient := &rpcTraceClient{ObjectFSControllerClient: baseClient}
 	const volumeID = "vol-write-overflow-no-fsync"
-	// Small 128 KiB cache so writing two 96 KiB files overflows dirty budget.
+	// Small 128 KiB cache so writing 96 KiB while 96 KiB is promoted-dirty overflows budget.
 	cache := NewNodeCache(128 * 1024)
 	rawFS := NewObjectFS(traceClient, volumeID, cache)
 
@@ -559,12 +562,28 @@ func TestWriteDirtyOverflowFlushesWithoutFsync(t *testing.T) {
 	dataB := bytes.Repeat([]byte("B"), 96*1024)
 	inodeA, _ := createDirtyTestFile(t, rawFS, "a.bin", dataA)
 
+	var createdB fuse.CreateOut
+	if status := rawFS.Create(nil, &fuse.CreateIn{
+		InHeader: fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID},
+		Mode:     0644,
+		Flags:    syscall.O_CREAT | syscall.O_RDWR,
+	}, "b.bin", &createdB); status != fuse.OK {
+		t.Fatalf("Create(b.bin) failed: %v", status)
+	}
+	inodeB := createdB.EntryOut.NodeId
+
 	traceClient.reset()
-	inodeB, _ := createDirtyTestFile(t, rawFS, "b.bin", dataB)
+	if written, status := rawFS.Write(nil, &fuse.WriteIn{
+		InHeader: fuse.InHeader{NodeId: inodeB},
+		Fh:       createdB.OpenOut.Fh,
+		Size:     uint32(len(dataB)),
+	}, dataB); status != fuse.OK || written != uint32(len(dataB)) {
+		t.Fatalf("Write(b.bin) = (%d, %v), want (%d, OK)", written, status, len(dataB))
+	}
 
 	_, writes, fsyncs := traceClient.snapshot()
-	if len(writes) == 0 {
-		t.Fatalf("expected dirty overflow to flush via WriteFile")
+	if len(writes) < 2 {
+		t.Fatalf("expected overflow flush + write-through WriteFile RPCs, got %d", len(writes))
 	}
 	if len(fsyncs) != 0 {
 		t.Fatalf("expected 0 Fsync RPCs on Write dirty overflow, got %d", len(fsyncs))
@@ -572,11 +591,14 @@ func TestWriteDirtyOverflowFlushesWithoutFsync(t *testing.T) {
 	if cache.IsInodeDirty(inodeA) {
 		t.Fatalf("expected inodeA to be clean after overflow flush")
 	}
-	if !cache.IsInodeDirty(inodeB) {
-		t.Fatalf("expected newly written inodeB to remain dirty in cache")
+	if cache.IsInodeDirty(inodeB) {
+		t.Fatalf("expected write-through inodeB not to remain dirty in cache")
 	}
 	if got := readControllerFile(t, baseClient, volumeID, inodeA, int64(len(dataA))); !bytes.Equal(got, dataA) {
 		t.Fatalf("controller ReadFile(a.bin) mismatch after overflow flush")
+	}
+	if got := readControllerFile(t, baseClient, volumeID, inodeB, int64(len(dataB))); !bytes.Equal(got, dataB) {
+		t.Fatalf("controller ReadFile(b.bin) mismatch after write-through")
 	}
 }
 
