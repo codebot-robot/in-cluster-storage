@@ -15,6 +15,7 @@
 package e2e
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -1306,5 +1307,37 @@ func TestCleanupExternalBackendPrefix(t *testing.T) {
 	}
 	if len(remaining) != 0 {
 		t.Fatalf("expected 0 remaining files after cleanup, found %d (first: %s)", len(remaining), remaining[0])
+	}
+}
+
+func TestRunCommandStdout(t *testing.T) {
+	stdout, err := runCommandStdout(context.Background(), "/bin/sh", "-c",
+		"printf 'E1224 websocket.go:296] Unknown stream id 1\\n' >&2; printf 'hash1 hash2\\n'")
+	if err != nil {
+		t.Fatalf("expected success despite stderr warning, got err=%v", err)
+	}
+	if stdout != "hash1 hash2\n" {
+		t.Fatalf("stdout = %q, want %q", stdout, "hash1 hash2\n")
+	}
+
+	stdout, err = runCommandStdout(context.Background(), "/bin/sh", "-c",
+		"printf 'partial\\n'; printf 'cat: /data/x: Input/output error\\n' >&2; exit 1")
+	if err == nil {
+		t.Fatal("expected non-zero exit error, got nil")
+	}
+	if stdout != "partial\n" {
+		t.Fatalf("stdout on error = %q, want %q", stdout, "partial\n")
+	}
+	if !strings.Contains(err.Error(), "Input/output error") {
+		t.Fatalf("expected stderr in error, got %v", err)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("expected wrapped *exec.ExitError, got %T (%v)", err, err)
+	}
+
+	stdout, err = runCommandStdout(context.Background(), "/bin/sh", "-c", "exit 2")
+	if err == nil || stdout != "" || strings.HasSuffix(err.Error(), ":") {
+		t.Fatalf("unexpected empty-stderr failure: stdout=%q err=%v", stdout, err)
 	}
 }

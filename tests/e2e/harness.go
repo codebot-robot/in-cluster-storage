@@ -15,6 +15,8 @@
 package e2e
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -407,6 +409,37 @@ func (h *Harness) WaitForPodReady(name, namespace string, timeout time.Duration)
 	}
 
 	return waitErr
+}
+
+// RunInPod executes a command inside podName via kubectl exec, returning stdout
+// only so kubectl warnings on stderr do not corrupt parsed output. On failure,
+// any non-empty stderr is included in the returned error.
+func (h *Harness) RunInPod(podName, namespace string, command ...string) (string, error) {
+	h.t.Helper()
+	return h.RunInPodContext(context.Background(), podName, namespace, command...)
+}
+
+// RunInPodContext executes a command inside podName with ctx via kubectl exec,
+// returning stdout only and attaching stderr to the returned error on failure.
+func (h *Harness) RunInPodContext(ctx context.Context, podName, namespace string, command ...string) (string, error) {
+	h.t.Helper()
+	arguments := append([]string{"exec", podName, "-n", namespace, "--"}, command...)
+	return runCommandStdout(ctx, "kubectl", arguments...)
+}
+
+func runCommandStdout(ctx context.Context, name string, arguments ...string) (string, error) {
+	var stdout, stderr bytes.Buffer
+	command := exec.CommandContext(ctx, name, arguments...)
+	command.Stdout = &stdout
+	command.Stderr = &stderr
+	err := command.Run()
+	if err != nil {
+		if stderrText := strings.TrimSpace(stderr.String()); stderrText != "" {
+			return stdout.String(), fmt.Errorf("%w: %s", err, stderrText)
+		}
+		return stdout.String(), err
+	}
+	return stdout.String(), nil
 }
 
 // resolveApCommand returns the command name and initial arguments to execute ap.

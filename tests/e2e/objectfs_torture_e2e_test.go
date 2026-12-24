@@ -157,6 +157,7 @@ func (ot *outageTracker) recordResultAt(now time.Time, stepName, out string, err
 		strings.Contains(err.Error(), "I/O error") ||
 		strings.Contains(out, "I/O error") ||
 		strings.Contains(err.Error(), "exit status 5") ||
+		strings.Contains(err.Error(), "EIO") ||
 		strings.Contains(out, "EIO")
 
 	ot.mu.Lock()
@@ -211,13 +212,10 @@ func runInPodWithDeadline(ctx context.Context, h *Harness, pod, stepName string,
 		}
 	}()
 
-	args := append([]string{"exec", pod, "-n", "default", "--"}, cmd...)
-	command := exec.CommandContext(stepCtx, "kubectl", args...)
-	output, err := command.CombinedOutput()
+	outputString, err := h.RunInPodContext(stepCtx, pod, "default", cmd...)
 	close(done)
 	<-watcherDone
 
-	outputString := string(output)
 	if err != nil && hung && ctx.Err() == nil {
 		return outputString, fmt.Errorf("HANG_DETECTED: step %q timed out after %v (deadline %v + %v injected downtime)", stepName, hungElapsed.Round(time.Millisecond), timeout, hungDowntime.Round(time.Millisecond))
 	}
