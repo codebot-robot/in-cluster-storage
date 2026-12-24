@@ -20,15 +20,20 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"iter"
 	"math"
+	"os"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/gke-labs/in-cluster-storage/pkg/crypto/aead"
 )
 
 func putCompactTestPack(t *testing.T, backend *testMemoryBackend, key string, slots uint32, modified time.Time, payloads ...[]byte) string {
@@ -714,4 +719,144 @@ func TestCompactPacks_UnindexedCoverAfterRestart(t *testing.T) {
 		t.Fatalf("backend objects after restart cleanup = %v, want [%s]", got, compactedKey)
 	}
 	assertRoutedReads(maturedRestartStore)
+}
+
+type keyGetRecordingBackend struct {
+	ObjectStorageBackend
+	mu       sync.Mutex
+	getCount map[string]int
+}
+
+func (b *keyGetRecordingBackend) GetObject(ctx context.Context, volumeID, key string, offset, length int64, writer io.Writer) (ObjectVersion, error) {
+	b.mu.Lock()
+	b.getCount[key]++
+	b.mu.Unlock()
+	return b.ObjectStorageBackend.GetObject(ctx, volumeID, key, offset, length, writer)
+}
+
+func TestCompactPacks_LocalPackCache(t *testing.T) {
+	ctx := t.Context()
+	memory := newTestMemoryBackend()
+	recording := &keyGetRecordingBackend{ObjectStorageBackend: memory, getCount: make(map[string]int)}
+	resolver := newTestPackKeyResolver()
+	const volumeID = "vol-local-cache"
+	resolver.setActive(volumeID, "dek-00000001-aabbccdd", [aead.KeySize]byte{0x42})
+
+	store := NewStore(recording, DefaultLargeBlobThreshold)
+	store.SetPackKeyResolver(resolver)
+	stagingDirectory := t.TempDir()
+	baseTime := time.Date(2026, 12, 24, 1, 0, 0, 0, time.UTC)
+	at := func(seconds int) time.Time { return baseTime.Add(time.Duration(seconds) * time.Second) }
+	getCount := func(key string) int {
+		recording.mu.Lock()
+		defer recording.mu.Unlock()
+		return recording.getCount[key]
+	}
+	resetCounts := func() {
+		recording.mu.Lock()
+		recording.getCount = make(map[string]int)
+		recording.mu.Unlock()
+	}
+
+	putLocalPack := func(name string, packTime time.Time, retain bool, payloads ...[]byte) (string, *IncrementalPack) {
+		t.Helper()
+		scratchPath := filepath.Join(stagingDirectory, name+".scratch")
+		pack, err := NewIncrementalPack(ctx, scratchPath, uint32(len(payloads)))
+		if err != nil {
+			t.Fatalf("NewIncrementalPack(%s): %v", name, err)
+		}
+		for _, payload := range payloads {
+			if _, err := pack.Append(ctx, payload); err != nil {
+				t.Fatalf("Append(%s): %v", name, err)
+			}
+		}
+		if err := pack.Seal(ctx); err != nil {
+			t.Fatalf("Seal(%s): %v", name, err)
+		}
+		packBytes, err := os.ReadFile(scratchPath)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", name, err)
+		}
+		packDigest := sha256.Sum256(packBytes)
+		packKey := PackKey(volumeID, packTime, packTime, hex.EncodeToString(packDigest[:]))
+		// Rename like controller staging to confirm local reads use the open descriptor.
+		if err := os.Rename(scratchPath, filepath.Join(stagingDirectory, name+".pack")); err != nil {
+			t.Fatalf("Rename(%s): %v", name, err)
+		}
+		var retained *IncrementalPack
+		if retain {
+			retained = pack
+			t.Cleanup(func() {
+				if closeErr := pack.Close(); closeErr != nil {
+					t.Errorf("close local pack %s: %v", name, closeErr)
+				}
+			})
+		} else if err := pack.Close(); err != nil {
+			t.Fatalf("Close(%s): %v", name, err)
+		}
+		if err := store.PutPackFile(ctx, packKey, NewByteStreamFromBytes(packBytes), pack.Entries(), retained); err != nil {
+			t.Fatalf("PutPackFile(%s): %v", name, err)
+		}
+		return packKey, retained
+	}
+
+	payloadA, payloadB := []byte("cached-alpha"), bytes.Repeat([]byte("cached-bravo-"), 32)
+	payloadC, payloadD := []byte("closed-charlie"), []byte("absent-delta")
+
+	pack1Key, _ := putLocalPack("p1", at(1), true, payloadA, payloadB)
+	pack2Key, _ := putLocalPack("p2", at(2), true, payloadB)
+
+	// VerifyBlobs must continue reading from the backend even when packs are locally cached.
+	if verifyResult, err := store.VerifyBlobs(ctx, volumeID, map[[32]byte]struct{}{sha256.Sum256(payloadA): {}}); err != nil || verifyResult.BlobsVerified != 1 || getCount(pack1Key) == 0 {
+		t.Fatalf("VerifyBlobs = (%+v, %v), gets(p1)=%d, want backend read", verifyResult, err, getCount(pack1Key))
+	}
+
+	options := CompactPacksOptions{VolumeID: volumeID, MaxInputPackBytes: 100 * 1024, TargetPackBytes: 1024 * 1024}
+
+	// Pass 1: cached inputs avoid backend GetObject; output verification still reads backend.
+	resetCounts()
+	firstResult, err := store.CompactPacks(ctx, options)
+	if err != nil || !reflect.DeepEqual(firstResult.InputPackKeys, []string{pack1Key, pack2Key}) || firstResult.OutputPackKey == "" {
+		t.Fatalf("pass 1 = (%+v, %v), want inputs [%s %s]", firstResult, err, pack1Key, pack2Key)
+	}
+	if getCount(pack1Key) != 0 || getCount(pack2Key) != 0 || getCount(firstResult.OutputPackKey) == 0 {
+		t.Fatalf("pass 1 gets: p1=%d p2=%d out=%d, want 0, 0, >0", getCount(pack1Key), getCount(pack2Key), getCount(firstResult.OutputPackKey))
+	}
+
+	// Pass 2: concurrent Close defers fd close until stream finishes, then closed and absent local packs fall back to backend.
+	pack3Key, pack3Local := putLocalPack("p3", at(3), true, payloadC)
+	rangeReader, finishRange, err := pack3Local.openRange(0, PackV2HeaderSize)
+	if err != nil {
+		t.Fatalf("openRange(p3): %v", err)
+	}
+	if err := pack3Local.Close(); err != nil {
+		t.Fatalf("close pack3Local: %v", err)
+	}
+	if _, err := io.ReadAll(rangeReader); err != nil {
+		t.Fatalf("read pack3Local after concurrent Close: %v", err)
+	}
+	if err := finishRange(nil); err != nil {
+		t.Fatalf("finishRange(p3): %v", err)
+	}
+	pack4Key, _ := putLocalPack("p4", at(4), false, payloadD)
+
+	resetCounts()
+	secondResult, err := store.CompactPacks(ctx, options)
+	wantPass2Inputs := []string{firstResult.OutputPackKey, pack3Key, pack4Key}
+	if err != nil || !reflect.DeepEqual(secondResult.InputPackKeys, wantPass2Inputs) || secondResult.OutputPackKey == "" {
+		t.Fatalf("pass 2 = (%+v, %v), want inputs %v", secondResult, err, wantPass2Inputs)
+	}
+	for _, key := range append(wantPass2Inputs, secondResult.OutputPackKey) {
+		if getCount(key) == 0 {
+			t.Fatalf("expected backend fallback GetObject for %s", key)
+		}
+	}
+
+	coldStore := NewStore(memory, DefaultLargeBlobThreshold)
+	coldStore.SetPackKeyResolver(resolver)
+	for index, payload := range [][]byte{payloadA, payloadB, payloadC, payloadD} {
+		if got := readBlobBytes(t, coldStore, volumeID, sha256.Sum256(payload), at(index+1).UnixNano()); !bytes.Equal(got, payload) {
+			t.Fatalf("cold read mismatch for %q", payload)
+		}
+	}
 }

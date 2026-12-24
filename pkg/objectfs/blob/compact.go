@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -188,9 +189,13 @@ func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (
 		if packFile, ok := loadedTables[key]; ok {
 			return packFile, nil
 		}
-		packFile, rawTable, loadErr := s.loadPackTable(ctx, key)
-		if loadErr != nil {
-			return nil, fmt.Errorf("load pack table %s: %w", key, loadErr)
+		packFile, rawTable, ok := s.loadLocalPackTable(ctx, key)
+		if !ok {
+			var loadErr error
+			packFile, rawTable, loadErr = s.loadPackTable(ctx, key)
+			if loadErr != nil {
+				return nil, fmt.Errorf("load pack table %s: %w", key, loadErr)
+			}
 		}
 		result.BytesRead += int64(len(rawTable))
 		loadedTables[key] = packFile
@@ -608,6 +613,46 @@ func selectCompactRun(packs []compactCandidate, maxInputPackBytes, targetPackByt
 	return chosen, candidateCount
 }
 
+func (s *Store) localPack(packKey string) *IncrementalPack {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.localPacks[packKey]
+}
+
+func logLocalPackFallback(ctx context.Context, packKey, operation string, err error) {
+	if errors.Is(err, ErrPackClosed) || errors.Is(err, os.ErrNotExist) {
+		scoped.Log(ctx).V(2).Info("local pack unavailable, falling back to backend", "operation", operation, "pack", packKey, "err", err)
+		return
+	}
+	scoped.Log(ctx).Info("local pack read failed, falling back to backend", "operation", operation, "pack", packKey, "err", err)
+}
+
+func (s *Store) loadLocalPackTable(ctx context.Context, packKey string) (*PackFile, []byte, bool) {
+	localPack := s.localPack(packKey)
+	if localPack == nil {
+		return nil, nil, false
+	}
+	packFile, rawTable, err := localPack.readTable()
+	if err != nil {
+		logLocalPackFallback(ctx, packKey, "table", err)
+		return nil, nil, false
+	}
+	return packFile, rawTable, true
+}
+
+func (s *Store) openLocalPackStream(ctx context.Context, packKey string, firstOffset, rangeLength int64) (io.Reader, func(error) error, bool) {
+	localPack := s.localPack(packKey)
+	if localPack == nil {
+		return nil, nil, false
+	}
+	reader, finishStream, err := localPack.openRange(firstOffset, rangeLength)
+	if err != nil {
+		logLocalPackFallback(ctx, packKey, "stream", err)
+		return nil, nil, false
+	}
+	return reader, finishStream, true
+}
+
 func (s *Store) copyInputPack(ctx context.Context, pack compactInputPack, outputPack *IncrementalPack, written map[[32]byte]bool) (int64, error) {
 	if len(pack.entries) == 0 {
 		return 0, nil
@@ -616,9 +661,13 @@ func (s *Store) copyInputPack(ctx context.Context, pack compactInputPack, output
 	lastEntry := pack.entries[len(pack.entries)-1]
 	rangeLength := int64(lastEntry.DataOffset) + int64(lastEntry.StoredLength) - firstOffset
 
-	reader, finishStream, err := s.openPackStream(ctx, pack.key, firstOffset, rangeLength)
-	if err != nil {
-		return 0, err
+	reader, finishStream, ok := s.openLocalPackStream(ctx, pack.key, firstOffset, rangeLength)
+	if !ok {
+		var err error
+		reader, finishStream, err = s.openPackStream(ctx, pack.key, firstOffset, rangeLength)
+		if err != nil {
+			return 0, err
+		}
 	}
 
 	var bytesRead int64
