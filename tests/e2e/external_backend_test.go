@@ -168,6 +168,21 @@ func listVolumePacksFromStore(ctx context.Context, backendURL, volumeID string) 
 	return packs, nil
 }
 
+func countObjectsInStore(ctx context.Context, backendURL string) (int, error) {
+	store, err := objectstore.Open(ctx, backendURL)
+	if err != nil {
+		return 0, fmt.Errorf("open external backend %s: %w", backendURL, err)
+	}
+	count := 0
+	for _, listErr := range store.ListObjects(ctx, "", "") {
+		if listErr != nil {
+			return 0, fmt.Errorf("list objects in %s: %w", backendURL, listErr)
+		}
+		count++
+	}
+	return count, nil
+}
+
 func applySecretInDefault(t *testing.T, secretName, dataKey string, payload []byte) {
 	t.Helper()
 	manifest := fmt.Sprintf(`apiVersion: v1

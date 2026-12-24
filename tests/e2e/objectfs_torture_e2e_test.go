@@ -979,6 +979,197 @@ func listVolumePacks(ctx context.Context, h *Harness, podName, volumeID string) 
 	}
 }
 
+// sampleProcessResourcesScript locates the target binary under /proc in the
+// container's cgroup (avoiding PID 1 on hostPID: true node daemons) and prints
+// "<VmRSS_KiB> <open_fds> <disk_bytes>".
+const sampleProcessResourcesScript = `target="$1"; data_dir="${2:-}"
+self_cg="$(cat /proc/self/cgroup 2>/dev/null || true)"
+for proc in /proc/[0-9]*; do
+	[ -d "$proc" ] && [ "${proc##*/}" != "$$" ] || continue
+	[ -z "$self_cg" ] || [ "$(cat "$proc/cgroup" 2>/dev/null || true)" = "$self_cg" ] || continue
+	case "$(tr '\0' ' ' 2>/dev/null < "$proc/cmdline" || true)" in "$target"|"$target "*)
+		rss=""
+		while IFS= read -r line; do
+			case "$line" in VmRSS:*) set -- $line; rss="$2"; break ;; esac
+		done < "$proc/status"
+		[ -n "$rss" ] || { echo "VmRSS not found" >&2; exit 1; }
+		fds=0; for fd in "$proc/fd"/*; do [ -e "$fd" ] || [ -L "$fd" ] || continue; fds=$((fds + 1)); done
+		disk=-1; [ -n "$data_dir" ] && [ -d "$data_dir" ] && disk="$(du -sb "$data_dir" 2>/dev/null | cut -f1)"
+		printf '%s %s %s\n' "$rss" "$fds" "${disk:--1}"; exit 0 ;;
+	esac
+done
+echo "no matching process found for $target" >&2; exit 1`
+
+func countFakeS3Objects(ctx context.Context, h *Harness, podName string) (int, error) {
+	count, token := 0, ""
+	for {
+		listURL := "http://fakes3.default.svc:9000/objectfs-bucket?list-type=2"
+		if token != "" {
+			listURL += "&continuation-token=" + url.QueryEscape(token)
+		}
+		output, err := h.RunInPodContext(ctx, podName, "default", "wget", "-q", "-O", "-", listURL)
+		if err != nil {
+			return 0, err
+		}
+		var page struct {
+			IsTruncated           bool       `xml:"IsTruncated"`
+			NextContinuationToken string     `xml:"NextContinuationToken"`
+			Contents              []struct{} `xml:"Contents"`
+		}
+		if err := xml.Unmarshal([]byte(output), &page); err != nil {
+			return 0, err
+		}
+		count += len(page.Contents)
+		if !page.IsTruncated {
+			return count, nil
+		}
+		token = page.NextContinuationToken
+	}
+}
+
+type resourceMetricRange struct {
+	baseline, peak, end int64
+	samples             int
+}
+
+func (r *resourceMetricRange) record(value int64) {
+	if r.samples == 0 {
+		r.baseline, r.peak = value, value
+	} else if value > r.peak {
+		r.peak = value
+	}
+	r.end = value
+	r.samples++
+}
+
+func (r resourceMetricRange) format(asBytes bool) string {
+	if r.samples == 0 {
+		return "n/a"
+	}
+	if asBytes {
+		return fmt.Sprintf("%s -> %s -> %s", formatResourceBytes(r.baseline), formatResourceBytes(r.peak), formatResourceBytes(r.end))
+	}
+	return fmt.Sprintf("%d -> %d -> %d", r.baseline, r.peak, r.end)
+}
+
+type podResourceSeries struct{ rssBytes, openFDs, diskBytes resourceMetricRange }
+
+type tortureResourceSampler struct {
+	harness            *Harness
+	objectStorePod     string
+	externalBackendURL string
+	pods               map[string]*podResourceSeries
+	objects            resourceMetricRange
+	summaryLogged      bool
+}
+
+func (s *tortureResourceSampler) Sample(ctx context.Context, t *testing.T, phase string) {
+	t.Helper()
+	targets := [][3]string{
+		{"objectfs-controller-0", "objectfs-controller", "/var/lib/objectfs/controller"},
+		{"streamserver-0", "streamserver", ""},
+	}
+	daemonPods := s.harness.getPodNames("app=objectfs-node-daemon", "default")
+	slices.Sort(daemonPods)
+	for _, pod := range daemonPods {
+		targets = append(targets, [3]string{pod, "objectfs-node-daemon", ""})
+	}
+
+	sampleCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	type sampleResult struct {
+		rssBytes, openFDs, diskBytes int64
+		err                          error
+	}
+	results := make([]sampleResult, len(targets))
+	var objectCount int
+	var objectCountErr error
+	var waitGroup sync.WaitGroup
+	for index, target := range targets {
+		waitGroup.Go(func() {
+			output, err := runCommandStdout(sampleCtx, "kubectl", "exec", target[0], "-n", "default", "-c", target[1], "--",
+				"/bin/sh", "-c", sampleProcessResourcesScript, "_", "/usr/local/bin/"+target[1], target[2])
+			if err != nil {
+				results[index].err = err
+				return
+			}
+			var rssKiB, openFDs, diskBytes int64
+			if parsed, scanErr := fmt.Sscanf(strings.TrimSpace(output), "%d %d %d", &rssKiB, &openFDs, &diskBytes); scanErr != nil || parsed != 3 || rssKiB < 0 || openFDs < 0 {
+				results[index].err = fmt.Errorf("unexpected resource sample %q", strings.TrimSpace(output))
+				return
+			}
+			results[index] = sampleResult{rssBytes: rssKiB * 1024, openFDs: openFDs, diskBytes: diskBytes}
+		})
+	}
+	waitGroup.Go(func() {
+		if s.externalBackendURL != "" {
+			objectCount, objectCountErr = countObjectsInStore(sampleCtx, s.externalBackendURL)
+		} else {
+			objectCount, objectCountErr = countFakeS3Objects(sampleCtx, s.harness, s.objectStorePod)
+		}
+	})
+	waitGroup.Wait()
+
+	parts := make([]string, 0, len(targets)+1)
+	for index, target := range targets {
+		result := results[index]
+		if result.err != nil {
+			parts = append(parts, fmt.Sprintf("%s(skipped: %v)", target[0], result.err))
+			continue
+		}
+		series := s.pods[target[0]]
+		if series == nil {
+			series = &podResourceSeries{}
+			s.pods[target[0]] = series
+		}
+		series.rssBytes.record(result.rssBytes)
+		series.openFDs.record(result.openFDs)
+		part := fmt.Sprintf("%s(rss=%s fds=%d", target[0], formatResourceBytes(result.rssBytes), result.openFDs)
+		if result.diskBytes >= 0 {
+			series.diskBytes.record(result.diskBytes)
+			part += " disk=" + formatResourceBytes(result.diskBytes)
+		}
+		parts = append(parts, part+")")
+	}
+	if objectCountErr != nil {
+		parts = append(parts, fmt.Sprintf("object-store(skipped: %v)", objectCountErr))
+	} else {
+		s.objects.record(int64(objectCount))
+		parts = append(parts, fmt.Sprintf("object-store(objects=%d)", objectCount))
+	}
+	t.Logf("[%s] Resource sample (%s): %s", time.Now().Format("15:04:05"), phase, strings.Join(parts, " "))
+}
+
+func formatResourceBytes(bytes int64) string {
+	switch {
+	case bytes >= 1<<30:
+		return fmt.Sprintf("%.1fGiB", float64(bytes)/(1<<30))
+	case bytes >= 1<<20:
+		return fmt.Sprintf("%.1fMiB", float64(bytes)/(1<<20))
+	case bytes >= 1<<10:
+		return fmt.Sprintf("%.1fKiB", float64(bytes)/(1<<10))
+	}
+	return fmt.Sprintf("%dB", bytes)
+}
+
+func (s *tortureResourceSampler) LogSummary(t *testing.T) {
+	t.Helper()
+	if s.summaryLogged || (len(s.pods) == 0 && s.objects.samples == 0) {
+		return
+	}
+	s.summaryLogged = true
+	var builder strings.Builder
+	builder.WriteString("Torture resource usage summary (baseline -> peak -> end):\n")
+	for _, podName := range slices.Sorted(maps.Keys(s.pods)) {
+		series := s.pods[podName]
+		fmt.Fprintf(&builder, "  %-28s samples=%-3d rss=%-32s fds=%-18s staging_disk=%s\n",
+			podName, series.rssBytes.samples, series.rssBytes.format(true), series.openFDs.format(false), series.diskBytes.format(true))
+	}
+	fmt.Fprintf(&builder, "  %-28s samples=%-3d objects=%s", "object-store", s.objects.samples, s.objects.format(false))
+	t.Log(builder.String())
+}
+
 type compactPassRecord struct {
 	outputPack  string
 	inputPacks  []string
@@ -1239,7 +1430,13 @@ func TestObjectFSTortureE2E(t *testing.T) {
 		}
 	}
 
+	resourceSampler := &tortureResourceSampler{
+		harness: h, objectStorePod: pod1Name, externalBackendURL: externalBackendURL,
+		pods: make(map[string]*podResourceSeries),
+	}
+
 	t.Cleanup(func() {
+		resourceSampler.LogSummary(t)
 		saveFsxArtifacts()
 		saveController("end")
 		saveStreamServer("end")
@@ -1309,6 +1506,8 @@ spec:
 
 	testCtx, testCancel := context.WithCancel(t.Context())
 	defer testCancel()
+
+	resourceSampler.Sample(testCtx, t, "baseline")
 
 	var fatalErrMu sync.Mutex
 	var fatalErr error
@@ -1693,10 +1892,12 @@ echo "$h1 $h2"
 		packCompactionInterval          = 180 * time.Second
 		packCompactionDeleteGracePeriod = 60 * time.Second
 		blobGCGracePeriod               = 30 * time.Second
+		resourceSampleInterval          = 2 * time.Minute
 	)
 
 	nextWalBufferKill := runStart.Add(45 * time.Second) // offset from controller kills
 	nextControllerKill := runStart.Add(120 * time.Second)
+	nextResourceSample := runStart.Add(resourceSampleInterval)
 	objectStoreOutageInitialDelay := 165 * time.Second
 	if maxDelay := duration / 4; maxDelay < objectStoreOutageInitialDelay {
 		objectStoreOutageInitialDelay = maxDelay
@@ -1756,6 +1957,11 @@ disruptionLoop:
 		case now := <-disruptionTicker.C:
 			if testCtx.Err() != nil {
 				break disruptionLoop
+			}
+
+			if now.After(nextResourceSample) {
+				resourceSampler.Sample(testCtx, t, fmt.Sprintf("t+%s", time.Since(runStart).Round(time.Second)))
+				nextResourceSample = time.Now().Add(resourceSampleInterval)
 			}
 
 			// Disruption 5: Mid-run VolumeSnapshot + blob GC under active load.
@@ -2367,6 +2573,9 @@ spec:
 		t.Logf("Pack compaction and GC verified against object store: %d matured input packs deleted, %d GC-deleted packs confirmed absent, %d merged pass(es) checked, %d packs remaining under packs/%s/",
 			len(maturedInputs), len(gcDeletedPacks), len(mergedPasses), len(packsInStore), volumeID)
 	}
+
+	resourceSampler.Sample(testCtx, t, "end")
+	resourceSampler.LogSummary(t)
 
 	t.Logf("================================================================================")
 	t.Logf("ALL 5 INVARIANTS PASSED! ObjectFS Torture E2E Test SUCCESSFUL")
