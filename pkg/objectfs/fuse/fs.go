@@ -136,6 +136,7 @@ type ObjectFS struct {
 
 	inodeSyncMu    sync.Mutex
 	inodeSyncLocks map[uint64]*inodeSyncLock
+	inFlightWrites map[uint64]int
 
 	inodeAttrsMu   sync.RWMutex
 	inodeAttrs     map[uint64]*pb.Inode
@@ -172,6 +173,33 @@ func (fs *ObjectFS) lockInodeSync(inode uint64) func() {
 		}
 		fs.inodeSyncMu.Unlock()
 	}
+}
+
+func (fs *ObjectFS) beginInFlightWrite(inode uint64) func() {
+	fs.inodeSyncMu.Lock()
+	if fs.inFlightWrites == nil {
+		fs.inFlightWrites = make(map[uint64]int)
+	}
+	fs.inFlightWrites[inode]++
+	fs.inodeSyncMu.Unlock()
+
+	return func() {
+		fs.inodeSyncMu.Lock()
+		fs.inFlightWrites[inode]--
+		if fs.inFlightWrites[inode] <= 0 {
+			delete(fs.inFlightWrites, inode)
+		}
+		fs.inodeSyncMu.Unlock()
+	}
+}
+
+func (fs *ObjectFS) hasInFlightWrite(inode uint64) bool {
+	if fs == nil || inode == 0 {
+		return false
+	}
+	fs.inodeSyncMu.Lock()
+	defer fs.inodeSyncMu.Unlock()
+	return fs.inFlightWrites[inode] > 0
 }
 
 var _ fuse.RawFileSystem = (*ObjectFS)(nil)
@@ -745,6 +773,10 @@ func (fs *ObjectFS) logRPCError(ctx context.Context, op string, err error) {
 func grpcErrorToStatus(err error) fuse.Status {
 	if err == nil {
 		return fuse.OK
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return fuse.Status(errno)
 	}
 	st, ok := status.FromError(err)
 	if !ok {
@@ -2326,130 +2358,338 @@ func (fs *ObjectFS) Read(ctx context.Context, input *fuse.ReadIn, buf []byte) (f
 	return fuse.ReadResultData(result), fuse.OK
 }
 
-func (fs *ObjectFS) Write(ctx context.Context, input *fuse.WriteIn, data []byte) (uint32, fuse.Status) {
+func (fs *ObjectFS) Write(requestContext context.Context, input *fuse.WriteIn, data []byte) (uint32, fuse.Status) {
 	if len(data) == 0 {
 		return 0, fuse.OK
 	}
-	for {
-		if ctx != nil && ctx.Err() != nil {
-			return 0, fuse.EINTR
-		}
-		written, status, applied := fs.writeAttempt(ctx, input, data)
-		if applied || status != fuse.OK {
-			return written, status
+	if requestContext != nil && requestContext.Err() != nil {
+		return 0, fuse.EINTR
+	}
+
+	originalLength := uint32(len(data))
+
+	// Drain volatile dirty+unstable budget before acquiring lockInodeSync so
+	// flushing other inodes cannot deadlock with per-inode sync locks.
+	if fs.cache != nil && fs.cache.WouldDirtyOverflow(int64(len(data))) {
+		drainCtx, cancelDrain := fs.makeSyncContext(requestContext)
+		drainStatus := fs.drainCacheForWrite(drainCtx, input.NodeId, int64(len(data)))
+		cancelDrain()
+		if drainStatus != fuse.OK {
+			return 0, drainStatus
 		}
 	}
+
+	written, status, promoted := fs.writeThroughLocked(requestContext, input, data, originalLength)
+	if status != fuse.OK {
+		return written, status
+	}
+	if promoted && fs.cache != nil && fs.cache.GetDirtyBytes() > 0 {
+		fs.replayPromotedDirty(requestContext)
+	}
+	return written, fuse.OK
 }
 
-func (fs *ObjectFS) writeAttempt(requestContext context.Context, input *fuse.WriteIn, data []byte) (uint32, fuse.Status, bool) {
-	origLen := uint32(len(data))
-	baseGeneration := fs.cache.GetGeneration(input.NodeId)
-	knownSize, hasSize := fs.cache.GetSize(input.NodeId)
-	if !hasSize {
-		ctx, cancelFunc := fs.makeSyncContext(requestContext)
-		request := &pb.GetAttrRequest{
-			VolumeId: fs.volumeID,
-			Inode:    input.NodeId,
-		}
-		resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.GetAttrResponse, error) {
-			return fs.client.GetAttr(ctx, request)
-		})
-		cancelFunc()
-		if err != nil {
-			return 0, fs.grpcErrorToStatus(ctx, "Write:GetAttr", err), false
-		}
-		if resp.GetError() != 0 {
-			return 0, fuse.Status(resp.GetError()), false
-		}
-		if resp.GetAttr() == nil || resp.GetAttr().GetInode() == nil {
-			return 0, fuse.EIO, false
-		}
-		knownSize = resp.GetAttr().GetInode().GetSize()
-	}
+func (fs *ObjectFS) writeThroughLocked(requestContext context.Context, input *fuse.WriteIn, data []byte, originalLength uint32) (uint32, fuse.Status, bool) {
+	unlock := fs.lockInodeSync(input.NodeId)
+	defer unlock()
 
-	if input.WriteFlags&fuse.WRITE_CACHE != 0 {
-		if int64(input.Offset) >= knownSize {
-			// Mapped page writeback completely beyond EOF (e.g. truncated page) is discarded.
-			fs.Logger().V(4).Info("Write: discarding WRITE_CACHE write beyond EOF", "inode", input.NodeId, "offset", input.Offset, "length", len(data), "clientSize", knownSize)
-			return origLen, fuse.OK, true
-		}
-		if int64(input.Offset)+int64(len(data)) > knownSize {
-			// Page-aligned writeback must not grow the file beyond EOF.
-			fs.Logger().V(4).Info("Write: clamping WRITE_CACHE write to EOF", "inode", input.NodeId, "offset", input.Offset, "length", len(data), "clientSize", knownSize)
-			data = data[:knownSize-int64(input.Offset)]
+	syncCtx, cancelSync := fs.makeSyncContext(requestContext)
+	defer cancelSync()
+
+	// Replay any promoted dirty chunks on this inode before applying a new write
+	// so partial writes layer on top of prior unconfirmed writes after controller restart.
+	if fs.cache != nil && fs.cache.IsInodeDirty(input.NodeId) {
+		if err := fs.flushInodeToControllerLocked(syncCtx, input.NodeId); err != nil {
+			return 0, fs.grpcErrorToStatus(syncCtx, "Write:Flush", err), false
 		}
 	}
 
-	if fs.cache.WouldDirtyOverflow(int64(len(data))) {
-		if cachedSize, ok := fs.cache.GetSize(input.NodeId); ok {
-			knownSize = cachedSize
-		}
-		syncCtx, cancelFunc := fs.makeSyncContext(requestContext)
-		status := fs.drainCacheForWrite(syncCtx, input.NodeId, int64(len(data)))
-		cancelFunc()
-		if status != fuse.OK {
-			return 0, status, false
-		}
-	}
-
-	// Collect existing content for any partly written chunk inside the file locally
-	// rather than parking clean chunks in the shared cache where concurrent invalidation can drop them.
 	const chunkSize = int64(DefaultChunkSize)
 	offset := int64(input.Offset)
 	dataLength := int64(len(data))
-	startChunk := offset / chunkSize
-	endChunk := (offset + dataLength - 1) / chunkSize
-	var baseChunks map[int][]byte
 
-	for i := startChunk; i <= endChunk; i++ {
-		chunkStart := i * chunkSize
-		currentSize := knownSize
+	knownSize, hasSize := int64(0), false
+	if fs.cache != nil {
+		knownSize, hasSize = fs.cache.GetSize(input.NodeId)
+	}
+	needsSize := !hasSize && (input.WriteFlags&fuse.WRITE_CACHE != 0 || offset%chunkSize != 0 || dataLength%chunkSize != 0)
+	if needsSize {
+		attrRequest := &pb.GetAttrRequest{
+			VolumeId: fs.volumeID,
+			Inode:    input.NodeId,
+		}
+		attrResponse, err := grpcutil.Retry(syncCtx, func(ctx context.Context) (*pb.GetAttrResponse, error) {
+			return fs.client.GetAttr(ctx, attrRequest)
+		})
+		if err != nil {
+			return 0, fs.grpcErrorToStatus(syncCtx, "Write:GetAttr", err), false
+		}
+		if attrResponse.GetError() != 0 {
+			return 0, fuse.Status(attrResponse.GetError()), false
+		}
+		if attrResponse.GetAttr() == nil || attrResponse.GetAttr().GetInode() == nil {
+			return 0, fuse.EIO, false
+		}
+		knownSize = attrResponse.GetAttr().GetInode().GetSize()
+	}
+
+	if input.WriteFlags&fuse.WRITE_CACHE != 0 {
+		if offset >= knownSize {
+			scoped.Log(syncCtx).V(4).Info("Write: discarding WRITE_CACHE write beyond EOF", "inode", input.NodeId, "offset", input.Offset, "length", len(data), "clientSize", knownSize)
+			return originalLength, fuse.OK, false
+		}
+		if offset+dataLength > knownSize {
+			scoped.Log(syncCtx).V(4).Info("Write: clamping WRITE_CACHE write to EOF", "inode", input.NodeId, "offset", input.Offset, "length", len(data), "clientSize", knownSize)
+			data = data[:knownSize-offset]
+			dataLength = int64(len(data))
+		}
+	}
+
+	startChunk := int(offset / chunkSize)
+	endChunk := int((offset + dataLength - 1) / chunkSize)
+	currentSize := knownSize
+	var baseGeneration Generation
+	if fs.cache != nil {
+		baseGeneration = fs.cache.GetGeneration(input.NodeId)
 		if cachedSize, ok := fs.cache.GetSize(input.NodeId); ok {
 			currentSize = cachedSize
 		}
+	}
+
+	var baseChunks map[int][]byte
+	for i := startChunk; i <= endChunk; i++ {
+		chunkStart := int64(i) * chunkSize
 		if _, needsBase := chunkNeedsBase(chunkStart, chunkSize, currentSize, offset, dataLength); !needsBase {
 			continue
 		}
 		if baseChunks == nil {
 			baseChunks = make(map[int][]byte)
 		}
-		if cachedChunk, ok := fs.cache.GetChunk(input.NodeId, int(i)); ok {
-			baseChunks[int(i)] = cachedChunk
-			continue
+		if fs.cache != nil {
+			if cachedChunk, ok := fs.cache.GetChunk(input.NodeId, i); ok {
+				baseChunks[i] = cachedChunk
+				continue
+			}
 		}
-
-		ctx, cancelFunc := fs.makeSyncContext(requestContext)
-		request := &pb.ReadFileRequest{
+		readRequest := &pb.ReadFileRequest{
 			VolumeId: fs.volumeID,
 			Inode:    input.NodeId,
 			Offset:   chunkStart,
 			Size:     chunkSize,
 		}
-		response, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.ReadFileResponse, error) {
-			return fs.client.ReadFile(ctx, request)
+		readResponse, err := grpcutil.Retry(syncCtx, func(ctx context.Context) (*pb.ReadFileResponse, error) {
+			return fs.client.ReadFile(ctx, readRequest)
 		})
-		cancelFunc()
 		if err != nil {
-			return 0, fs.grpcErrorToStatus(ctx, "Write:ReadFile", err), false
+			return 0, fs.grpcErrorToStatus(syncCtx, "Write:ReadFile", err), false
 		}
-		if response.GetError() != 0 {
-			return 0, fuse.Status(response.GetError()), false
+		if readResponse.GetError() != 0 {
+			return 0, fuse.Status(readResponse.GetError()), false
 		}
-		baseChunks[int(i)] = response.GetData()
-		if !hasSize && response.GetTotalSize() > knownSize {
-			knownSize = response.GetTotalSize()
+		baseChunks[i] = readResponse.GetData()
+		if readResponse.GetTotalSize() > currentSize {
+			currentSize = readResponse.GetTotalSize()
 		}
 	}
 
-	// Buffer write locally and mark dirty per chunk.
-	base := ChunkBase{
-		Chunks:     baseChunks,
-		Generation: baseGeneration,
+	localNewSize := max(currentSize, offset+dataLength)
+	chunks := make(map[int][]byte, endChunk-startChunk+1)
+	for i := startChunk; i <= endChunk; i++ {
+		chunkStart := int64(i) * chunkSize
+		chunkEnd := chunkStart + chunkSize
+		writeStart := max(offset-chunkStart, 0)
+		writeEnd := min(offset+dataLength-chunkStart, chunkSize)
+		dataStart := max(chunkStart-offset, 0)
+		dataEnd := min(chunkEnd-offset, dataLength)
+		expectedLength := min(chunkSize, localNewSize-chunkStart)
+
+		chunkBuffer := make([]byte, expectedLength)
+		if base, ok := baseChunks[i]; ok {
+			copy(chunkBuffer, base)
+		}
+		copy(chunkBuffer[writeStart:writeEnd], data[dataStart:dataEnd])
+		chunks[i] = chunkBuffer
 	}
-	if _, ok := fs.cache.WriteAt(input.NodeId, offset, data, knownSize, base, time.Now()); !ok {
-		return 0, fuse.OK, false
+
+	staleBase := fs.cache != nil && len(baseChunks) > 0 && fs.cache.GetGeneration(input.NodeId) != baseGeneration
+
+	var promoted bool
+	for runStart := startChunk; runStart <= endChunk; runStart += MaxSyncRunChunks {
+		runEnd := min(endChunk, runStart+MaxSyncRunChunks-1)
+		runByteStart := max(offset, int64(runStart)*chunkSize)
+		runByteEnd := min(offset+dataLength, int64(runEnd+1)*chunkSize)
+
+		var requestOffset int64
+		var requestData []byte
+		if fs.cache != nil && fs.cache.HasPinnedInRange(input.NodeId, runStart, runEnd) {
+			requestOffset = int64(runStart) * chunkSize
+			totalRunBytes := 0
+			for i := runStart; i <= runEnd; i++ {
+				totalRunBytes += len(chunks[i])
+			}
+			requestData = make([]byte, 0, totalRunBytes)
+			for i := runStart; i <= runEnd; i++ {
+				requestData = append(requestData, chunks[i]...)
+			}
+		} else {
+			requestOffset = runByteStart
+			requestData = data[runByteStart-offset : runByteEnd-offset]
+		}
+
+		endWrite := fs.beginInFlightWrite(input.NodeId)
+		writeResponse, observedEpoch, drainPromoted, err := fs.sendWriteFileWithENOSPCDrain(syncCtx, input.NodeId, requestOffset, requestData)
+		if drainPromoted {
+			promoted = true
+		}
+		if err != nil {
+			endWrite()
+			return 0, fs.grpcErrorToStatus(syncCtx, "Write", err), promoted
+		}
+
+		responseNewSize := max(writeResponse.GetNewSize(), runByteEnd)
+		modifiedTime := time.Now()
+		if writeResponse.GetModTime() != nil {
+			modifiedTime = writeResponse.GetModTime().AsTime()
+		}
+
+		runChunks := make(map[int][]byte, runEnd-runStart+1)
+		for i := runStart; i <= runEnd; i++ {
+			chunkStart := int64(i) * chunkSize
+			authoritativeLength := min(chunkSize, responseNewSize-chunkStart)
+			chunkData := chunks[i]
+			_, usedBase := baseChunks[i]
+			needsRefresh := (staleBase && usedBase) || int64(len(chunkData)) < authoritativeLength
+			if needsRefresh {
+				if writeResponse.GetWriteToken() == 0 {
+					runChunks = nil
+					break
+				}
+				refreshRequest := &pb.ReadFileRequest{
+					VolumeId: fs.volumeID,
+					Inode:    input.NodeId,
+					Offset:   chunkStart,
+					Size:     chunkSize,
+				}
+				refreshResponse, refreshErr := grpcutil.Retry(syncCtx, func(ctx context.Context) (*pb.ReadFileResponse, error) {
+					return fs.client.ReadFile(ctx, refreshRequest)
+				})
+				if refreshErr == nil && refreshResponse.GetError() == 0 && int64(len(refreshResponse.GetData())) == authoritativeLength {
+					chunkData = refreshResponse.GetData()
+				}
+			} else if int64(len(chunkData)) > authoritativeLength {
+				chunkData = chunkData[:authoritativeLength]
+			}
+			runChunks[i] = chunkData
+		}
+
+		if fs.diskCache != nil {
+			for _, chunkData := range runChunks {
+				if putErr := fs.diskCache.PutBlob(syncCtx, sha256.Sum256(chunkData), chunkData); putErr != nil {
+					scoped.Log(syncCtx).V(4).Info("write PutBlob failed", "err", putErr)
+				}
+			}
+		}
+
+		fs.invalidateManifest(input.NodeId)
+		if fs.cache != nil {
+			runPromoted, confirmedInodes := fs.cache.RecordWriteThrough(
+				input.NodeId,
+				writeResponse.GetStreamPosition(),
+				runChunks,
+				responseNewSize,
+				modifiedTime,
+				observedEpoch,
+				writeResponse.GetWriteVerifier(),
+				writeResponse.GetWriteToken(),
+				writeResponse.GetDurableWriteToken(),
+			)
+			if fs.applyVerifierResult(syncCtx, writeResponse.GetWriteVerifier(), runPromoted, confirmedInodes) {
+				promoted = true
+			}
+		}
+		endWrite()
 	}
-	return origLen, fuse.OK, true
+
+	if fs.cache != nil {
+		if fs.cache.IsInodeDirty(input.NodeId) {
+			if err := fs.flushInodeToControllerLocked(syncCtx, input.NodeId); err != nil {
+				return 0, fs.grpcErrorToStatus(syncCtx, "Write:Replay", err), promoted
+			}
+		}
+		if fs.diskCache != nil {
+			fs.cache.EvictIfClean(input.NodeId)
+		}
+	}
+
+	return originalLength, fuse.OK, promoted
+}
+
+// sendWriteFileWithENOSPCDrain sends a WriteFile RPC, issuing one blocking
+// Fsync and retrying when the controller reports ENOSPC on local-pack staging.
+func (fs *ObjectFS) sendWriteFileWithENOSPCDrain(ctx context.Context, inode uint64, offset int64, data []byte) (*pb.WriteFileResponse, uint64, bool, error) {
+	writeRequest := &pb.WriteFileRequest{
+		VolumeId: fs.volumeID,
+		Inode:    inode,
+		Offset:   offset,
+		Data:     data,
+	}
+	var drained bool
+	var promoted bool
+	for {
+		var observedEpoch uint64
+		if fs.cache != nil {
+			observedEpoch = fs.cache.WriteVerifierEpoch()
+		}
+		response, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.WriteFileResponse, error) {
+			return fs.client.WriteFile(ctx, writeRequest)
+		})
+		if err != nil {
+			fs.logRPCError(ctx, "WriteFile", err)
+			return nil, 0, promoted, err
+		}
+		if response.GetError() == int32(syscall.ENOSPC) {
+			// Controller local-pack staging cap reached (BLOB_DURABILITY_LOCAL).
+			// Issue a blocking Fsync with SYNC_TRIGGER_CLIENT_REQUEST so the
+			// controller drains pending local pack uploads and frees
+			// unuploadedPackBytes before retrying this run.
+			if !drained {
+				drained = true
+				fsyncRequest := &pb.FsyncRequest{
+					VolumeId: fs.volumeID,
+					Inode:    inode,
+					Blocking: true,
+					Trigger:  pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST,
+				}
+				fsyncResponse, fsyncErr := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
+					return fs.client.Fsync(ctx, fsyncRequest)
+				})
+				if fsyncErr != nil {
+					fs.logRPCError(ctx, "Fsync(ENOSPC)", fsyncErr)
+					return nil, 0, promoted, fsyncErr
+				}
+				if fsyncResponse.GetError() == int32(syscall.ENOENT) {
+					fs.discardDeletedInode(inode)
+					return nil, 0, promoted, syscall.ENOENT
+				}
+				if fsyncResponse.GetError() != 0 {
+					return nil, 0, promoted, syscall.Errno(fsyncResponse.GetError())
+				}
+				if fs.observeWriteVerifier(ctx, fsyncResponse.GetWriteVerifier(), fsyncResponse.GetDurableWriteToken()) {
+					promoted = true
+				}
+				continue
+			}
+			return nil, 0, promoted, syscall.ENOSPC
+		}
+		if response.GetError() == int32(syscall.ENOENT) {
+			fs.discardDeletedInode(inode)
+			return nil, 0, promoted, syscall.ENOENT
+		}
+		if response.GetError() != 0 {
+			return nil, 0, promoted, syscall.Errno(response.GetError())
+		}
+		return response, observedEpoch, promoted, nil
+	}
 }
 
 // MaxSyncRunChunks is the maximum number of contiguous chunks coalesced into a single WriteFile RPC.
@@ -2542,11 +2782,9 @@ func (fs *ObjectFS) flushInodeToControllerPassLocked(ctx context.Context, inode 
 		runs = append(runs, currentRun)
 	}
 
-	var drained bool
 	var promoted bool
 
-	for i := 0; i < len(runs); i++ {
-		run := runs[i]
+	for _, run := range runs {
 		startIdx := run[0]
 		chunkOffset := int64(startIdx) * int64(chunkSize)
 
@@ -2564,62 +2802,12 @@ func (fs *ObjectFS) flushInodeToControllerPassLocked(ctx context.Context, inode 
 			}
 		}
 
-		writeRequest := &pb.WriteFileRequest{
-			VolumeId: fs.volumeID,
-			Inode:    inode,
-			Offset:   chunkOffset,
-			Data:     data,
+		resp, observedEpoch, drainPromoted, err := fs.sendWriteFileWithENOSPCDrain(ctx, inode, chunkOffset, data)
+		if drainPromoted {
+			promoted = true
 		}
-		observedEpoch := fs.cache.WriteVerifierEpoch()
-		resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.WriteFileResponse, error) {
-			return fs.client.WriteFile(ctx, writeRequest)
-		})
 		if err != nil {
-			fs.logRPCError(ctx, "WriteFile", err)
 			return false, err
-		}
-		if resp.GetError() == int32(syscall.ENOSPC) {
-			// Controller local-pack staging cap reached (BLOB_DURABILITY_LOCAL).
-			// Issue a blocking Fsync with SYNC_TRIGGER_CLIENT_REQUEST so the
-			// controller drains pending local pack uploads and frees
-			// unuploadedPackBytes before retrying this run.
-			if !drained {
-				drained = true
-				fsyncRequest := &pb.FsyncRequest{
-					VolumeId: fs.volumeID,
-					Inode:    inode,
-					Blocking: true,
-					Trigger:  pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST,
-				}
-				fResp, fErr := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.FsyncResponse, error) {
-					return fs.client.Fsync(ctx, fsyncRequest)
-				})
-				if fErr != nil {
-					fs.logRPCError(ctx, "Fsync(ENOSPC)", fErr)
-					return false, fErr
-				}
-				if fResp.GetError() == int32(syscall.ENOENT) {
-					fs.discardDeletedInode(inode)
-					return false, syscall.ENOENT
-				}
-				if fResp.GetError() != 0 {
-					return false, syscall.Errno(fResp.GetError())
-				}
-				if fs.observeWriteVerifier(ctx, fResp.GetWriteVerifier(), fResp.GetDurableWriteToken()) {
-					promoted = true
-				}
-				i--
-				continue
-			}
-			return false, syscall.ENOSPC
-		}
-		drained = false
-		if resp.GetError() == int32(syscall.ENOENT) {
-			fs.discardDeletedInode(inode)
-			return false, syscall.ENOENT
-		}
-		if resp.GetError() != 0 {
-			return false, syscall.Errno(resp.GetError())
 		}
 
 		if fs.diskCache != nil {
@@ -3113,7 +3301,16 @@ func handleWatchEvent(ctx context.Context, ev *pb.WatchVolumeResponse, cache *No
 			}
 		}
 	}
-	if isDirty || skip {
+	inFlightWrite := false
+	if ino != 0 && ev.GetEventType() == pb.WatchEventType_EVENT_MODIFIED {
+		for _, f := range fs {
+			if f.hasInFlightWrite(ino) {
+				inFlightWrite = true
+				break
+			}
+		}
+	}
+	if isDirty || skip || inFlightWrite {
 		return
 	}
 

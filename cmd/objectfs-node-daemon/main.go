@@ -392,9 +392,12 @@ func (d *objectFSDriver) Close() error {
 	return errors.Join(closeErrors...)
 }
 
-// shutdown stops background goroutines for active mounts and flushes dirty FUSE
-// caches to the controller without unmounting held FUSE or exclusive-local
-// mounts so a replacement daemon can re-attach or re-adopt them.
+// shutdown stops background goroutines for active mounts and flushes any
+// promoted dirty FUSE replay buffers without unmounting held FUSE or
+// exclusive-local mounts so a replacement daemon can re-attach or re-adopt
+// them. Because FUSE_WRITE writes through to the controller before returning
+// OK, in-flight writes either finish on the controller or are replayed by
+// FUSE_NOTIFY_RESEND on re-attach without a flush-vs-write race window.
 func (d *objectFSDriver) shutdown(ctx context.Context) {
 	d.mu.Lock()
 	mounts := maps.Clone(d.mounts)

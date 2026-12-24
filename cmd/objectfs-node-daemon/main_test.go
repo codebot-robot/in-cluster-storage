@@ -989,13 +989,9 @@ func TestNodeUnpublishVolume_FlushesDirtyNodeCacheWithoutFsync(t *testing.T) {
 		t.Fatalf("Create failed: %v", st)
 	}
 	inode := created.EntryOut.NodeId
-	payload := []byte("buffered-until-unpublish")
-	if n, st := rawFS.Write(nil, &gofuse.WriteIn{
-		InHeader: gofuse.InHeader{NodeId: inode},
-		Fh:       created.OpenOut.Fh,
-		Offset:   0,
-	}, payload); st != gofuse.OK || int(n) != len(payload) {
-		t.Fatalf("Write failed: written=%d status=%v", n, st)
+	payload := []byte("promoted-dirty-until-unpublish")
+	if _, ok := cache.WriteAt(inode, 0, payload, 0, objectfuse.ChunkBase{Generation: cache.GetGeneration(inode)}, time.Now()); !ok {
+		t.Fatalf("cache.WriteAt failed")
 	}
 	if !cache.IsInodeDirty(inode) {
 		t.Fatalf("expected inode %d to be dirty before NodeUnpublishVolume", inode)
@@ -1078,24 +1074,54 @@ func TestDriverShutdown_FlushesDirtyFUSECachesWithoutUnmounting(t *testing.T) {
 		t.Fatalf("getClient failed: %v", err)
 	}
 
-	writeDirty := func(client pb.ObjectFSControllerClient, volumeID string, payload []byte) (*objectfuse.NodeCache, *objectfuse.ObjectFS, uint64) {
+	stagePromotedDirty := func(client pb.ObjectFSControllerClient, volumeID string, payload []byte) (*objectfuse.NodeCache, *objectfuse.ObjectFS, uint64) {
 		cache := objectfuse.NewNodeCache(4 * 1024 * 1024)
 		rawFS := objectfuse.NewObjectFS(client, volumeID, cache)
 		var created gofuse.CreateOut
 		if fuseStatus := rawFS.Create(nil, &gofuse.CreateIn{InHeader: gofuse.InHeader{NodeId: gofuse.FUSE_ROOT_ID}, Mode: 0644}, "dirty.txt", &created); fuseStatus != gofuse.OK {
 			t.Fatalf("Create(%s) failed: %v", volumeID, fuseStatus)
 		}
-		if written, fuseStatus := rawFS.Write(nil, &gofuse.WriteIn{InHeader: gofuse.InHeader{NodeId: created.EntryOut.NodeId}, Fh: created.OpenOut.Fh}, payload); fuseStatus != gofuse.OK || int(written) != len(payload) {
-			t.Fatalf("Write(%s) failed: written=%d status=%v", volumeID, written, fuseStatus)
+		inode := created.EntryOut.NodeId
+		if _, ok := cache.WriteAt(inode, 0, payload, 0, objectfuse.ChunkBase{Generation: cache.GetGeneration(inode)}, time.Now()); !ok {
+			t.Fatalf("cache.WriteAt(%s) failed", volumeID)
 		}
-		return cache, rawFS, created.EntryOut.NodeId
+		return cache, rawFS, inode
 	}
 
-	_, failingFS, _ := writeDirty(&unpublishTraceClient{ObjectFSControllerClient: baseClient, failWrite: true}, "vol-shutdown-fail", []byte("failing-write"))
-	payload := []byte("buffered-across-sigterm")
-	healthyCache, healthyFS, healthyInode := writeDirty(baseClient, "vol-shutdown-ok", payload)
+	// Verify write-through Write fails immediately when controller WriteFile fails and leaves no dirty bytes.
+	failingCache, failingFS, failingInode := stagePromotedDirty(&unpublishTraceClient{ObjectFSControllerClient: baseClient, failWrite: true}, "vol-shutdown-fail", []byte("failing-promoted"))
+	var createdWriteThrough gofuse.CreateOut
+	if fuseStatus := failingFS.Create(nil, &gofuse.CreateIn{InHeader: gofuse.InHeader{NodeId: gofuse.FUSE_ROOT_ID}, Mode: 0644}, "wt-fail.txt", &createdWriteThrough); fuseStatus != gofuse.OK {
+		t.Fatalf("Create(wt-fail.txt) failed: %v", fuseStatus)
+	}
+	if _, fuseStatus := failingFS.Write(nil, &gofuse.WriteIn{InHeader: gofuse.InHeader{NodeId: createdWriteThrough.EntryOut.NodeId}, Fh: createdWriteThrough.OpenOut.Fh}, []byte("must-fail")); fuseStatus == gofuse.OK {
+		t.Fatalf("expected write-through Write to fail when controller WriteFile fails")
+	}
+	if failingCache.IsInodeDirty(createdWriteThrough.EntryOut.NodeId) {
+		t.Fatalf("expected failed write-through Write not to leave dirty data in cache")
+	}
+	_ = failingInode
+
+	payload := []byte("promoted-across-sigterm")
+	healthyCache, healthyFS, healthyInode := stagePromotedDirty(baseClient, "vol-shutdown-ok", payload)
 	if healthyCache.GetDirtyBytes() == 0 {
 		t.Fatalf("expected dirty bytes > 0 before shutdown")
+	}
+
+	// Verify acknowledged write-through FUSE_WRITE is already visible on controller before shutdown (SIGKILL-safe).
+	var createdWT gofuse.CreateOut
+	if fuseStatus := healthyFS.Create(nil, &gofuse.CreateIn{InHeader: gofuse.InHeader{NodeId: gofuse.FUSE_ROOT_ID}, Mode: 0644}, "wt-ok.txt", &createdWT); fuseStatus != gofuse.OK {
+		t.Fatalf("Create(wt-ok.txt) failed: %v", fuseStatus)
+	}
+	writeThroughPayload := []byte("sigkill-safe-write-through")
+	if written, fuseStatus := healthyFS.Write(nil, &gofuse.WriteIn{InHeader: gofuse.InHeader{NodeId: createdWT.EntryOut.NodeId}, Fh: createdWT.OpenOut.Fh}, writeThroughPayload); fuseStatus != gofuse.OK || int(written) != len(writeThroughPayload) {
+		t.Fatalf("Write(wt-ok.txt) failed: written=%d status=%v", written, fuseStatus)
+	}
+	if healthyCache.IsInodeDirty(createdWT.EntryOut.NodeId) {
+		t.Fatalf("expected write-through inode not to be dirty after Write")
+	}
+	if beforeShutdownResp, err := baseClient.ReadFile(ctx, &pb.ReadFileRequest{VolumeId: "vol-shutdown-ok", Inode: createdWT.EntryOut.NodeId, Size: int64(len(writeThroughPayload))}); err != nil || beforeShutdownResp.GetError() != 0 || string(beforeShutdownResp.GetData()) != string(writeThroughPayload) {
+		t.Fatalf("controller ReadFile before shutdown = (%q, err=%v, errno=%d), want %q", beforeShutdownResp.GetData(), err, beforeShutdownResp.GetError(), writeThroughPayload)
 	}
 
 	watchCtx, watchCancel := context.WithCancel(ctx)

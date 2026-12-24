@@ -325,20 +325,22 @@ func TestLocalWriteBufferingAndSync(t *testing.T) {
 	}
 	fileID := createOut.EntryOut.NodeId
 
-	// Write locally
-	localData := []byte("buffered content not yet on service")
+	// Write through to controller
+	localData := []byte("write-through content committed on controller")
 	written, status := rawFS.Write(nil, &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: fileID}}, localData)
 	if status != fuse.OK || int(written) != len(localData) {
 		t.Fatalf("Write failed: status=%v, written=%d", status, written)
 	}
 
-	// Verify local cache has it and marks it dirty
-	entry, isDirty := cache.GetDirty(fileID)
-	if !isDirty || string(entry.Data) != string(localData) {
-		t.Fatalf("Expected dirty cache entry with local data")
+	// Verify write-through leaves no dirty bytes in NodeCache while retaining read cache
+	if _, isDirty := cache.GetDirty(fileID); isDirty {
+		t.Fatalf("Expected write-through cache entry not to be dirty")
+	}
+	if entry, ok := cache.Get(fileID); !ok || string(entry.Chunks[0]) != string(localData) {
+		t.Fatalf("Expected clean read cache entry with written data")
 	}
 
-	// Direct controller ReadFile before sync should NOT have the written data yet (it has 0 bytes initial)
+	// Direct controller ReadFile immediately after Write must already have the written data
 	ctx := t.Context()
 	ctrlResp, err := client.ReadFile(ctx, &pb.ReadFileRequest{
 		VolumeId: "vol-buffering",
@@ -349,25 +351,13 @@ func TestLocalWriteBufferingAndSync(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Controller read failed: %v", err)
 	}
-	if len(ctrlResp.GetData()) != 0 {
-		t.Fatalf("Expected controller to have 0 bytes before sync, got: %q", string(ctrlResp.GetData()))
+	if string(ctrlResp.GetData()) != string(localData) {
+		t.Fatalf("Expected controller to have %q immediately after Write, got: %q", string(localData), string(ctrlResp.GetData()))
 	}
 
-	// Flush pushes dirty chunks via WriteFile, which commits directly on the controller
+	// Flush on clean inode is a no-op and succeeds
 	if status := rawFS.Flush(nil, &fuse.FlushIn{InHeader: fuse.InHeader{NodeId: fileID}}); status != fuse.OK {
 		t.Fatalf("Flush failed: %v", status)
-	}
-	ctrlRespFlushed, err := client.ReadFile(ctx, &pb.ReadFileRequest{
-		VolumeId: "vol-buffering",
-		Inode:    fileID,
-		Offset:   0,
-		Size:     1024,
-	})
-	if err != nil {
-		t.Fatalf("Controller read after flush failed: %v", err)
-	}
-	if string(ctrlRespFlushed.GetData()) != string(localData) {
-		t.Fatalf("Expected controller to have %q immediately after flush, got: %q", string(localData), string(ctrlRespFlushed.GetData()))
 	}
 
 	// Now call Fsync on the FUSE layer
@@ -375,7 +365,7 @@ func TestLocalWriteBufferingAndSync(t *testing.T) {
 		t.Fatalf("Fsync failed: %v", status)
 	}
 
-	// Controller should now have the synced data
+	// Controller should still have the synced data
 	ctrlResp2, err := client.ReadFile(ctx, &pb.ReadFileRequest{
 		VolumeId: "vol-buffering",
 		Inode:    fileID,
@@ -383,15 +373,15 @@ func TestLocalWriteBufferingAndSync(t *testing.T) {
 		Size:     1024,
 	})
 	if err != nil {
-		t.Fatalf("Controller read after flush failed: %v", err)
+		t.Fatalf("Controller read after fsync failed: %v", err)
 	}
 	if string(ctrlResp2.GetData()) != string(localData) {
 		t.Fatalf("Expected controller to have %q, got %q", string(localData), string(ctrlResp2.GetData()))
 	}
 
-	// Cache entry should no longer be dirty
+	// Cache entry remains clean
 	if _, isDirty := cache.GetDirty(fileID); isDirty {
-		t.Fatalf("Expected cache entry to be marked clean after flush")
+		t.Fatalf("Expected cache entry to remain clean after fsync")
 	}
 }
 
@@ -4071,29 +4061,28 @@ func testPushDirtyChunksToStagingDrainAndRetryOnInitialENOSPC(t *testing.T, gate
 		t.Fatalf("WriteFile A failed: %v, errCode=%d", err, wResp.GetError())
 	}
 
-	// 2. Write 64 KiB to File B locally in the FUSE cache (does not push to controller yet)
-	bData := bytes.Repeat([]byte("B"), 64*1024)
-	n, status := rawFS.Write(nil, &fuse.WriteIn{
-		InHeader: fuse.InHeader{NodeId: fileB},
-		Offset:   0,
-	}, bData)
-	if status != fuse.OK || int(n) != len(bData) {
-		t.Fatalf("Write B failed: status=%v, n=%d", status, n)
-	}
-
-	// 3. Flush File B's dirty chunks. Its very first run receives ENOSPC from the controller
-	// because File A occupies the staging cap. flushInodeToController must issue a blocking
+	// 2. Write 64 KiB to File B through FUSE. Its very first WriteFile receives ENOSPC from
+	// the controller because File A occupies the staging cap. Write must issue a blocking
 	// Fsync to drain File A's unuploaded local pack uploads on LOCAL volumes, then successfully
-	// retry, commit File B, and mark its chunks clean.
+	// retry and commit File B without leaving dirty bytes in NodeCache.
+	bData := bytes.Repeat([]byte("B"), 64*1024)
 	pushDone := make(chan error, 1)
 	go func() {
-		pushDone <- rawFS.flushInodeToController(t.Context(), fileB)
+		n, status := rawFS.Write(t.Context(), &fuse.WriteIn{
+			InHeader: fuse.InHeader{NodeId: fileB},
+			Offset:   0,
+		}, bData)
+		if status != fuse.OK || int(n) != len(bData) {
+			pushDone <- fmt.Errorf("Write B failed: status=%v, n=%d", status, n)
+			return
+		}
+		pushDone <- nil
 	}()
 	if packGate != nil {
 		select {
 		case <-packGate.entered:
 		case err := <-pushDone:
-			t.Fatalf("flushInodeToController returned before pack upload entered gate: err=%v", err)
+			t.Fatalf("Write returned before pack upload entered gate: err=%v", err)
 		case <-time.After(5 * time.Second):
 			t.Fatal("timed out waiting for local pack upload to enter gate")
 		}
@@ -4106,22 +4095,22 @@ func testPushDirtyChunksToStagingDrainAndRetryOnInitialENOSPC(t *testing.T, gate
 			}
 			select {
 			case err := <-pushDone:
-				t.Fatalf("flushInodeToController returned while local pack upload was still gated: err=%v", err)
+				t.Fatalf("Write returned while local pack upload was still gated: err=%v", err)
 			case <-time.After(2 * time.Millisecond):
 			}
 		}
 		select {
 		case err := <-pushDone:
-			t.Fatalf("flushInodeToController returned before local pack upload finished: err=%v", err)
+			t.Fatalf("Write returned before local pack upload finished: err=%v", err)
 		default:
 		}
 		close(packGate.release)
 	}
 	if err := <-pushDone; err != nil {
-		t.Fatalf("flushInodeToController failed on initial ENOSPC drain-and-retry: %v", err)
+		t.Fatalf("Write failed on initial ENOSPC drain-and-retry: %v", err)
 	}
 	if cache.IsInodeDirty(fileB) {
-		t.Fatalf("expected File B to be marked clean after flushInodeToController")
+		t.Fatalf("expected File B not to be dirty after write-through")
 	}
 
 	// 4. Verify Fsync on File B succeeds
@@ -4784,13 +4773,9 @@ func TestDirtyReadSurvivesControllerRestartWhileSyncInFlight(t *testing.T) {
 	fileID := createOut.EntryOut.NodeId
 	fileContent := []byte("node1-final-content")
 
-	// 3. Write data to final.txt locally (buffered in FUSE cache, not yet flushed to controller)
-	n, status := rawFS.Write(nil, &fuse.WriteIn{
-		InHeader: fuse.InHeader{NodeId: fileID},
-		Offset:   0,
-	}, fileContent)
-	if status != fuse.OK || int(n) != len(fileContent) {
-		t.Fatalf("Write failed: status=%v, n=%d", status, n)
+	// 3. Stage promoted dirty data for final.txt locally (simulating unstable writes promoted on controller restart)
+	if _, ok := cache.WriteAt(fileID, 0, fileContent, 0, ChunkBase{Generation: cache.GetGeneration(fileID)}, time.Now()); !ok {
+		t.Fatalf("cache.WriteAt failed")
 	}
 
 	// 4. Controller 1 crashes/stops before the local dirty write is pushed/committed
@@ -5309,11 +5294,11 @@ func TestFUSEFallocatePunchHoleWholeChunks(t *testing.T) {
 		t.Fatalf("Chunk 2 data corrupted")
 	}
 
-	// Now test punch-hole with prior unsynced dirty writes in client cache:
-	// Overwrite chunk 1 with unsynced dirty data 'D'
+	// Now test punch-hole with promoted dirty writes in client cache:
+	// Stage dirty data 'D' into chunk 1.
 	dirtyChunk1 := bytes.Repeat([]byte("D"), cs)
-	if _, st := rawFS.Write(nil, &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: fileID}, Offset: uint64(cs)}, dirtyChunk1); st != fuse.OK {
-		t.Fatalf("Dirty write failed: %v", st)
+	if _, ok := cache.WriteAt(fileID, int64(cs), dirtyChunk1, int64(3*cs), ChunkBase{Generation: cache.GetGeneration(fileID)}, time.Now()); !ok {
+		t.Fatalf("cache.WriteAt failed")
 	}
 	// Verify it's dirty in cache
 	if _, _, _, _, isDirty := cache.GetDirtyChunks(fileID); !isDirty {
@@ -7247,23 +7232,15 @@ func TestFlush_FlushesOnlyTargetInodeWithoutFsync(t *testing.T) {
 	}
 	fileB := createOutB.EntryOut.NodeId
 
-	// Write dirty data to both fileA and fileB
+	// Stage promoted dirty data for both fileA and fileB
 	dataA := []byte("content of file A")
-	if _, st := rawFS.Write(nil, &fuse.WriteIn{
-		InHeader: fuse.InHeader{NodeId: fileA},
-		Fh:       createOutA.OpenOut.Fh,
-		Offset:   0,
-	}, dataA); st != fuse.OK {
-		t.Fatalf("Write fileA failed: %v", st)
+	if _, ok := rawFS.cache.WriteAt(fileA, 0, dataA, 0, ChunkBase{Generation: rawFS.cache.GetGeneration(fileA)}, time.Now()); !ok {
+		t.Fatalf("cache.WriteAt fileA failed")
 	}
 
 	dataB := []byte("content of file B")
-	if _, st := rawFS.Write(nil, &fuse.WriteIn{
-		InHeader: fuse.InHeader{NodeId: fileB},
-		Fh:       createOutB.OpenOut.Fh,
-		Offset:   0,
-	}, dataB); st != fuse.OK {
-		t.Fatalf("Write fileB failed: %v", st)
+	if _, ok := rawFS.cache.WriteAt(fileB, 0, dataB, 0, ChunkBase{Generation: rawFS.cache.GetGeneration(fileB)}, time.Now()); !ok {
+		t.Fatalf("cache.WriteAt fileB failed")
 	}
 
 	if !rawFS.cache.IsInodeDirty(fileA) {

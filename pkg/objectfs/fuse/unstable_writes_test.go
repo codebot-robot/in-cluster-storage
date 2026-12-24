@@ -90,13 +90,22 @@ func (c *fakeUnstableController) WriteFile(_ context.Context, request *pb.WriteF
 	verifier, durableToken := c.verifier, c.durableToken
 	c.nextToken++
 	token := c.nextToken
-	c.unstable[request.GetInode()] = append([]byte(nil), request.GetData()...)
+	inode := request.GetInode()
+	existing := c.unstable[inode]
+	if existing == nil {
+		existing = c.durable[inode]
+	}
+	end := int(request.GetOffset()) + len(request.GetData())
+	merged := make([]byte, max(len(existing), end))
+	copy(merged, existing)
+	copy(merged[request.GetOffset():], request.GetData())
+	c.unstable[inode] = merged
 	if c.restartAfterWriteN > 0 && c.writeCalls == c.restartAfterWriteN {
 		c.restartAfterWriteN = 0
 		c.restartLocked()
 	}
 	return &pb.WriteFileResponse{
-		NewSize:           request.GetOffset() + int64(len(request.GetData())),
+		NewSize:           int64(len(merged)),
 		WriteVerifier:     verifier,
 		WriteToken:        token,
 		DurableWriteToken: durableToken,
@@ -332,6 +341,43 @@ func TestObjectFSUnstableReplay(t *testing.T) {
 		controller.mu.Unlock()
 		if fsyncs < 2 || !bytes.Equal(gotA, dataA) || !bytes.Equal(gotB, dataB) {
 			t.Fatalf("overflow replay mismatch: fsyncs=%d lenA=%d lenB=%d", fsyncs, len(gotA), len(gotB))
+		}
+	})
+
+	t.Run("PartialOverwriteOfUnstableChunkAcrossRestart", func(t *testing.T) {
+		const inode uint64 = 40
+		initial := append(bytes.Repeat([]byte("A"), int(DefaultChunkSize)), bytes.Repeat([]byte("B"), int(DefaultChunkSize))...)
+		patch := []byte("CCCC")
+		expected := append([]byte(nil), initial...)
+		copy(expected[:len(patch)], patch)
+
+		controller := newFakeUnstableController(1)
+		cache := NewNodeCache(1024 * 1024)
+		filesystem := NewObjectFS(controller, "vol-partial-unstable-restart", cache)
+
+		if _, status := filesystem.Write(t.Context(), &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: inode}}, initial); status != fuse.OK {
+			t.Fatalf("initial Write failed: %v", status)
+		}
+		if cache.GetDirtyBytes() != 0 || !cache.HasUnstableChunks(inode) {
+			t.Fatalf("after write-through: dirty=%d unstable=%v, want 0 and true", cache.GetDirtyBytes(), cache.HasUnstableChunks(inode))
+		}
+
+		// Simulate controller restart before WatchVolume delivers a new bookmark.
+		controller.restart()
+
+		// Partial overwrite of chunk 0 must send the full merged chunk 0 and replay sibling chunk 1.
+		if _, status := filesystem.Write(t.Context(), &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: inode}, Offset: 0}, patch); status != fuse.OK {
+			t.Fatalf("partial Write after restart failed: %v", status)
+		}
+		if status := filesystem.Fsync(t.Context(), &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: inode}}); status != fuse.OK {
+			t.Fatalf("Fsync failed: %v", status)
+		}
+
+		controller.mu.Lock()
+		got := append([]byte(nil), controller.durable[inode]...)
+		controller.mu.Unlock()
+		if !bytes.Equal(got, expected) {
+			t.Fatalf("durable payload mismatch after partial overwrite across restart: got len=%d want len=%d", len(got), len(expected))
 		}
 	})
 }
