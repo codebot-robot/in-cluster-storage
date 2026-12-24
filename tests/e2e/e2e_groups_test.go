@@ -1082,6 +1082,38 @@ func TestCompareContainerStates(t *testing.T) {
 	}
 }
 
+func TestRecordExpectedPodReplacement(t *testing.T) {
+	holder := containerKey{pod: "objectfs-fuse-holder-a", container: "objectfs-fuse-holder"}
+	daemonOld := containerKey{pod: "objectfs-node-daemon-a", container: "objectfs-node-daemon"}
+	daemonNew := containerKey{pod: "objectfs-node-daemon-b", container: "objectfs-node-daemon"}
+	expected := map[containerKey]containerState{
+		holder:    {uid: "holder-1", restartCount: 0},
+		daemonOld: {uid: "nd-1", restartCount: 0},
+	}
+	if err := recordExpectedPodReplacement(expected, daemonOld.pod, daemonNew.pod, "objectfs-node-daemon", "nd-1"); err == nil {
+		t.Fatal("expected error when replacement UID matches previous UID")
+	}
+	if err := recordExpectedPodReplacement(expected, daemonOld.pod, daemonNew.pod, "objectfs-node-daemon", "nd-2"); err != nil {
+		t.Fatalf("recordExpectedPodReplacement failed: %v", err)
+	}
+	current := map[containerKey]containerState{holder: {uid: "holder-1"}, daemonNew: {uid: "nd-2"}}
+	if mismatches := compareContainerStates(expected, current); len(mismatches) != 0 {
+		t.Fatalf("unexpected mismatches after recorded daemon replacement: %v", mismatches)
+	}
+	current[holder] = containerState{uid: "holder-1", restartCount: 1}
+	if mismatches := compareContainerStates(expected, current); len(mismatches) != 1 || mismatches[holder] == "" {
+		t.Fatalf("expected fuse-holder restart mismatch, got: %v", mismatches)
+	}
+
+	pods, err := parseDaemonPodList("objectfs-node-daemon-a\tuid-1\tTrue\nobjectfs-node-daemon-b\tuid-2\t\n")
+	if err != nil || len(pods) != 2 || !pods[0].ready || pods[1].ready {
+		t.Fatalf("parseDaemonPodList = %+v, %v", pods, err)
+	}
+	if _, err := parseDaemonPodList("malformed-line\n"); err == nil {
+		t.Fatal("expected error for malformed daemon pod line")
+	}
+}
+
 func TestFsxErrorBlock(t *testing.T) {
 	var logBuilder strings.Builder
 	logBuilder.WriteString("Seed set to 42\n200 read\t0x0 thru 0x1000\n")

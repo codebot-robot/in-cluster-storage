@@ -303,6 +303,68 @@ func compareContainerStates(expected, current map[containerKey]containerState) m
 	return mismatches
 }
 
+func recordExpectedPodReplacement(expected map[containerKey]containerState, oldPod, newPod, containerName, newUID string) error {
+	oldKey := containerKey{pod: oldPod, container: containerName}
+	previous, exists := expected[oldKey]
+	if !exists {
+		return fmt.Errorf("missing baseline state for %s/%s", oldPod, containerName)
+	}
+	if newPod == "" || newUID == "" || newUID == previous.uid {
+		return fmt.Errorf("invalid replacement pod for %s/%s (old=%s/%q, new=%s/%q)", oldPod, containerName, oldPod, previous.uid, newPod, newUID)
+	}
+	if oldPod != newPod {
+		delete(expected, oldKey)
+	}
+	expected[containerKey{pod: newPod, container: containerName}] = containerState{uid: newUID, restartCount: 0}
+	return nil
+}
+
+type daemonPodInfo struct {
+	name  string
+	uid   string
+	ready bool
+}
+
+func parseDaemonPodList(output string) ([]daemonPodInfo, error) {
+	var pods []daemonPodInfo
+	for _, line := range strings.Split(strings.TrimRight(output, "\n"), "\n") {
+		if line == "" {
+			continue
+		}
+		fields := strings.Split(line, "\t")
+		if len(fields) != 3 || fields[0] == "" || fields[1] == "" {
+			return nil, fmt.Errorf("unexpected daemon pod entry %q", line)
+		}
+		pods = append(pods, daemonPodInfo{name: fields[0], uid: fields[1], ready: fields[2] == "True"})
+	}
+	return pods, nil
+}
+
+func listDaemonPodsOnNode(nodeName, namespace, appLabel string) ([]daemonPodInfo, error) {
+	query := `jsonpath={range .items[*]}{.metadata.name}{"\t"}{.metadata.uid}{"\t"}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}`
+	command := exec.Command("kubectl", "get", "pods", "-n", namespace, "-l", "app="+appLabel, "--field-selector", "spec.nodeName="+nodeName, "-o", query)
+	var stderr strings.Builder
+	command.Stderr = &stderr
+	output, err := command.Output()
+	if err != nil {
+		return nil, fmt.Errorf("kubectl get pods -l app=%s on %s: %w (%s)", appLabel, nodeName, err, strings.TrimSpace(stderr.String()))
+	}
+	return parseDaemonPodList(string(output))
+}
+
+func waitForDaemonPodReplacedAndReady(t *testing.T, nodeName, namespace, appLabel, oldPodName, oldUID string, timeout time.Duration) (string, string, error) {
+	t.Helper()
+	t.Logf("Waiting up to %v for %s pod on %s to be replaced (old=%s/%s) and ready", timeout, appLabel, nodeName, oldPodName, oldUID)
+	for deadline := time.Now().Add(timeout); time.Now().Before(deadline); time.Sleep(500 * time.Millisecond) {
+		pods, err := listDaemonPodsOnNode(nodeName, namespace, appLabel)
+		if err == nil && len(pods) == 1 && pods[0].name != oldPodName && pods[0].uid != oldUID && pods[0].ready {
+			t.Logf("DaemonSet pod %s on %s replaced and ready as %s (UID: %s)", oldPodName, nodeName, pods[0].name, pods[0].uid)
+			return pods[0].name, pods[0].uid, nil
+		}
+	}
+	return "", "", fmt.Errorf("timed out waiting %v for %s pod on %s to be replaced and ready (old=%s/%s)", timeout, appLabel, nodeName, oldPodName, oldUID)
+}
+
 func waitForNewPodReady(t *testing.T, h *Harness, podName, namespace, oldUID string, timeout time.Duration) error {
 	t.Helper()
 	t.Logf("Waiting up to %v for pod %s to be replaced (new UID != %q) and ready in namespace %s", timeout, podName, oldUID, namespace)
@@ -321,11 +383,20 @@ func waitForNewPodReady(t *testing.T, h *Harness, podName, namespace, oldUID str
 	return fmt.Errorf("timed out waiting %v for pod %s to be replaced and ready (old UID: %s)", timeout, podName, oldUID)
 }
 
-// waitForFsyncRecovery writes and fsyncs a small probe file (> 4 KiB inline
-// threshold) until it succeeds, confirming the controller, stream server, and
-// object store have recovered before another disruption may start.
+// waitForFsyncRecovery writes, fsyncs, and reads back a small probe file
+// (> 4 KiB inline threshold) until it succeeds with matching SHA256, confirming
+// the mount, controller, stream server, and object store have recovered before
+// another disruption may start.
 func waitForFsyncRecovery(ctx context.Context, t *testing.T, h *Harness, podName string, timeout time.Duration) (time.Duration, error) {
 	t.Helper()
+	const probeScript = `set -e
+dd if=/dev/urandom of=/tmp/recovery_probe.src bs=4k count=2 status=none
+expected=$(sha256sum /tmp/recovery_probe.src | awk '{print $1}')
+dd if=/tmp/recovery_probe.src of=/data/.recovery_probe bs=4k conv=fsync status=none
+dd if=/data/.recovery_probe of=/tmp/recovery_probe.dst bs=4k status=none
+actual=$(sha256sum /tmp/recovery_probe.dst | awk '{print $1}')
+rm -f /tmp/recovery_probe.src /tmp/recovery_probe.dst
+[ "$expected" = "$actual" ]`
 	start := time.Now()
 	deadline := start.Add(timeout)
 	var lastError error
@@ -338,10 +409,7 @@ func waitForFsyncRecovery(ctx context.Context, t *testing.T, h *Harness, podName
 		if remaining := time.Until(deadline); remaining < attemptTimeout {
 			attemptTimeout = remaining
 		}
-		output, err := runInPodWithDeadline(
-			ctx, h, podName, "recovery_fsync_probe", attemptTimeout, nil,
-			"dd", "if=/dev/urandom", "of=/data/.recovery_probe", "bs=4k", "count=2", "conv=fsync", "status=none",
-		)
+		output, err := runInPodWithDeadline(ctx, h, podName, "recovery_fsync_probe", attemptTimeout, nil, "/bin/sh", "-c", probeScript)
 		if err == nil {
 			return time.Since(start), nil
 		}
@@ -1311,8 +1379,7 @@ func TestObjectFSTortureE2E(t *testing.T) {
 
 	t.Logf("================================================================================")
 	t.Logf("ObjectFS Torture Test: duration=%v, K=%d/node, masterSeed=%d", duration, kPerNode, masterSeed)
-	t.Logf("Disruptions active: controller kill (~90s), streamserver kill (~120s), controller outage, object store outage with streamserver restart (~240s), VolumeSnapshot + clone, blob GC, pack compaction (~180s)")
-	t.Logf("Deferred disruptions: node daemon restart pending #132 (FUSE fd handoff)")
+	t.Logf("Disruptions active: controller kill (~90s), streamserver kill (~120s), node daemon kill (FUSE fd handoff, ~155s), controller outage, object store outage with streamserver restart (~240s), VolumeSnapshot + clone, blob GC, pack compaction (~180s)")
 	t.Logf("================================================================================")
 
 	h, node1, node2, externalBackendURL := setupObjectFSTortureCluster(t, "objectfs-torture-e2e")
@@ -1368,14 +1435,14 @@ func TestObjectFSTortureE2E(t *testing.T) {
 		}
 		failWithDiagnostics("Invariant 5 violated (%s): unexpected container restart(s):\n%s", when, strings.Join(details, "\n"))
 	}
-	recordKill := func(podName, containerName string) {
-		key := containerKey{pod: podName, container: containerName}
-		newUID := getPodUID(podName, "default")
-		if newUID == "" || newUID == expectedContainers[key].uid {
-			failWithDiagnostics("Failed to record replacement pod UID for %s/%s (old=%q, new=%q)", podName, containerName, expectedContainers[key].uid, newUID)
+	recordPodReplacement := func(oldPod, newPod, containerName, newUID string) {
+		if err := recordExpectedPodReplacement(expectedContainers, oldPod, newPod, containerName, newUID); err != nil {
+			failWithDiagnostics("Failed to record replacement pod for %s/%s: %v", oldPod, containerName, err)
 		}
-		expectedContainers[key] = containerState{uid: newUID, restartCount: 0}
-		injectedKills[key]++
+		injectedKills[containerKey{pod: oldPod, container: containerName}]++
+	}
+	recordKill := func(podName, containerName string) {
+		recordPodReplacement(podName, podName, containerName, getPodUID(podName, "default"))
 	}
 
 	var savedControllerLogs []string
@@ -1893,11 +1960,26 @@ echo "$h1 $h2"
 		packCompactionDeleteGracePeriod = 60 * time.Second
 		blobGCGracePeriod               = 30 * time.Second
 		resourceSampleInterval          = 2 * time.Minute
+		nodeDaemonKillInterval          = 155 * time.Second
 	)
 
 	nextWalBufferKill := runStart.Add(45 * time.Second) // offset from controller kills
 	nextControllerKill := runStart.Add(120 * time.Second)
 	nextResourceSample := runStart.Add(resourceSampleInterval)
+	nodeDaemonKillInitialDelay := 95 * time.Second
+	if maxDelay := duration / 3; maxDelay < nodeDaemonKillInitialDelay {
+		nodeDaemonKillInitialDelay = maxDelay
+	}
+	nextNodeDaemonKill := runStart.Add(nodeDaemonKillInitialDelay)
+	workerTargets := []struct {
+		node string
+		pod  string
+	}{
+		{node: node1, pod: pod1Name},
+		{node: node2, pod: pod2Name},
+	}
+	nodeDaemonTargetIndex := 0
+	nodeDaemonKills := 0
 	objectStoreOutageInitialDelay := 165 * time.Second
 	if maxDelay := duration / 4; maxDelay < objectStoreOutageInitialDelay {
 		objectStoreOutageInitialDelay = maxDelay
@@ -2175,6 +2257,71 @@ disruptionLoop:
 				continue
 			}
 
+			// Disruption 7: Force-kill objectfs-node-daemon on one worker node (~155s)
+			// to exercise FUSE fd handoff via objectfs-fuse-holder and ReattachConn
+			// without remounting worker pods.
+			if now.After(nextNodeDaemonKill) && time.Until(runDeadline) > 30*time.Second {
+				target := workerTargets[nodeDaemonTargetIndex%len(workerTargets)]
+				nodeDaemonTargetIndex++
+				daemonPods, listErr := listDaemonPodsOnNode(target.node, "default", "objectfs-node-daemon")
+				if listErr != nil || len(daemonPods) != 1 {
+					failWithDiagnostics("Failed to locate single objectfs-node-daemon pod on %s (found=%d): %v", target.node, len(daemonPods), listErr)
+				}
+				oldDaemonPod := daemonPods[0]
+				mountDeviceBefore, mountErr := runInPodWithDeadline(testCtx, h, target.pod, "node_daemon_mount_device_before", 30*time.Second, nil, "stat", "-c", "%d", "/data")
+				if mountErr != nil {
+					if testCtx.Err() != nil {
+						break disruptionLoop
+					}
+					failWithDiagnostics("Failed to inspect /data mount device on %s before node daemon kill: %v (out: %s)", target.pod, mountErr, strings.TrimSpace(mountDeviceBefore))
+				}
+				mountDeviceBefore = strings.TrimSpace(mountDeviceBefore)
+
+				podSuffix := strings.TrimPrefix(oldDaemonPod.name, "objectfs-node-daemon-")
+				if path := saveContainerLog(t, h, oldDaemonPod.name, "objectfs-node-daemon", "node-daemon", "before-kill-"+podSuffix, len(savedNodeDaemonLogs)+1); path != "" {
+					savedNodeDaemonLogs = append(savedNodeDaemonLogs, path)
+				}
+				checkContainers("before node daemon kill")
+				t.Logf("[%s] DISRUPTION: Force-killing %s on %s (FUSE fd handoff, mount device %s)", time.Now().Format("15:04:05"), oldDaemonPod.name, target.node, mountDeviceBefore)
+				recoveryStart := time.Now()
+				h.RunCommand("kubectl", "delete", "pod", oldDaemonPod.name, "-n", "default", "--force", "--grace-period=0")
+				newDaemonPod, newDaemonUID, replaceErr := waitForDaemonPodReplacedAndReady(t, target.node, "default", "objectfs-node-daemon", oldDaemonPod.name, oldDaemonPod.uid, 2*time.Minute)
+				if replaceErr != nil {
+					failWithDiagnostics("ObjectFS Node Daemon on %s failed to recover after kill: %v", target.node, replaceErr)
+				}
+				if err := h.WaitForDaemonSet("objectfs-node-daemon", "default", 2*time.Minute); err != nil {
+					failWithDiagnostics("ObjectFS Node DaemonSet failed to recover after kill on %s: %v", target.node, err)
+				}
+				recordPodReplacement(oldDaemonPod.name, newDaemonPod, "objectfs-node-daemon", newDaemonUID)
+				nodeDaemonKills++
+				checkContainers("after node daemon kill")
+
+				mountDeviceAfter, mountAfterErr := runInPodWithDeadline(testCtx, h, target.pod, "node_daemon_mount_device_after", 30*time.Second, nil, "stat", "-c", "%d", "/data")
+				if mountAfterErr != nil {
+					if testCtx.Err() != nil {
+						break disruptionLoop
+					}
+					failWithDiagnostics("Failed to inspect /data mount device on %s after node daemon kill: %v (out: %s)", target.pod, mountAfterErr, strings.TrimSpace(mountDeviceAfter))
+				}
+				mountDeviceAfter = strings.TrimSpace(mountDeviceAfter)
+				if mountDeviceAfter != mountDeviceBefore {
+					failWithDiagnostics("Worker pod %s mount device changed across node daemon kill on %s: before=%s after=%s", target.pod, target.node, mountDeviceBefore, mountDeviceAfter)
+				}
+
+				probeDuration, probeErr := waitForFsyncRecovery(testCtx, t, h, target.pod, 2*time.Minute)
+				if probeErr != nil {
+					if testCtx.Err() != nil {
+						break disruptionLoop
+					}
+					failWithDiagnostics("Mount read/write/fsync probe failed on %s after node daemon kill on %s: %v", target.pod, target.node, probeErr)
+				}
+				t.Logf("[%s] DISRUPTION: %s on %s replaced by %s in %v (mount device %s preserved, read/write/fsync probe %v)",
+					time.Now().Format("15:04:05"), oldDaemonPod.name, target.node, newDaemonPod,
+					time.Since(recoveryStart).Round(time.Millisecond), mountDeviceAfter, probeDuration.Round(time.Millisecond))
+				nextNodeDaemonKill = time.Now().Add(nodeDaemonKillInterval)
+				continue
+			}
+
 			// Disruption 1: Force-kill objectfs-controller-0 (~90s)
 			if now.After(nextControllerKill) {
 				saveController("before-kill")
@@ -2254,9 +2401,10 @@ disruptionLoop:
 	}
 
 	checkContainers("after workloads stopped")
-	t.Logf("Container restart check passed (controller kills=%d, streamserver kills=%d)",
+	t.Logf("Container restart check passed (controller kills=%d, streamserver kills=%d, node-daemon kills=%d)",
 		injectedKills[containerKey{pod: "objectfs-controller-0", container: "objectfs-controller"}],
-		injectedKills[containerKey{pod: "streamserver-0", container: "streamserver"}])
+		injectedKills[containerKey{pod: "streamserver-0", container: "streamserver"}],
+		nodeDaemonKills)
 
 	if compactionsRun > 0 && len(mergedPasses) == 0 {
 		failWithDiagnostics("Expected pack compaction to merge packs for volume %s across %d pass(es), but 0 packs were merged", volumeID, compactionsRun)
