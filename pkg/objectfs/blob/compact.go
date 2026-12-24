@@ -84,6 +84,7 @@ type compactCandidate struct {
 	packRange
 	size         int64
 	lastModified time.Time
+	indexed      bool
 }
 
 type compactInputPack struct {
@@ -95,13 +96,16 @@ type compactInputPack struct {
 // (deleting them only once a covering pack is at least DeleteGracePeriod old),
 // then merges a contiguous run of neighbouring small version-2 packs under
 // packs/<volume>/ into one sealed version-2 pack covering the union of their
-// pack-time ranges with as many slots as unique entries. Only packs already
-// recorded in the store's in-memory tables are considered so a pass never races
-// with an upload whose index entry has not been recorded yet. After verifying
-// the uploaded output table from the store, it updates the store's in-memory
-// index and either deletes input packs immediately (when DeleteGracePeriod is
-// zero) or leaves them for deletion on a later pass once the grace period
-// elapses. Legacy packs under blobs/ are left alone.
+// pack-time ranges with as many slots as unique entries. All valid listed packs
+// under packs/<volume>/ are considered as potential covering packs (even if not
+// yet present in the store's in-memory tables, such as after a controller
+// restart), while only already-indexed packs are eligible for covered-pack
+// deletion or merging so a pass never races with an upload whose index entry
+// has not been recorded yet. After verifying the uploaded output table from the
+// store, it updates the store's in-memory index and either deletes input packs
+// immediately (when DeleteGracePeriod is zero) or leaves them for deletion on a
+// later pass once the grace period elapses. Legacy packs under blobs/ are left
+// alone.
 func (s *Store) CompactPacks(ctx context.Context, options CompactPacksOptions) (CompactPacksResult, error) {
 	ctx, span := scoped.StartSpan(ctx, spanCompactPacks,
 		scoped.VolumeID(options.VolumeID),
@@ -156,11 +160,14 @@ func (s *Store) compactPacks(ctx context.Context, options CompactPacksOptions) (
 	packs := make([]compactCandidate, 0, len(objects))
 	for _, object := range objects {
 		s.recordPackSizeLocked(object.Key, object.Size)
-		if _, indexed := s.packIndexes[object.Key]; !indexed {
-			continue
-		}
+		_, indexed := s.packIndexes[object.Key]
 		if parsedVolume, item, ok := parsePackKey(object.Key); ok && parsedVolume == options.VolumeID {
-			packs = append(packs, compactCandidate{packRange: item, size: object.Size, lastModified: object.LastModified})
+			packs = append(packs, compactCandidate{
+				packRange:    item,
+				size:         object.Size,
+				lastModified: object.LastModified,
+				indexed:      indexed,
+			})
 		}
 	}
 	s.mu.Unlock()
@@ -429,7 +436,7 @@ func (s *Store) deleteCoveredPacks(
 
 		var decision packCoverageDecision
 		deleted := false
-		if len(containing) > 0 {
+		if pack.indexed && len(containing) > 0 {
 			packFile, err := loadTable(pack.key)
 			if err != nil {
 				return nil, err
@@ -583,7 +590,7 @@ func selectCompactRun(packs []compactCandidate, maxInputPackBytes, targetPackByt
 	}
 
 	for _, pack := range packs {
-		if pack.size >= maxInputPackBytes {
+		if !pack.indexed || pack.size >= maxInputPackBytes {
 			finishRun()
 			continue
 		}

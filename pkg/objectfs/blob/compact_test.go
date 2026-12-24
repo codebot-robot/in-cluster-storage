@@ -593,3 +593,125 @@ func TestCompactPacks_LiveBlobsFiltering(t *testing.T) {
 		t.Fatalf("dead blob deadOldA error = %v, want ErrNotFound", err)
 	}
 }
+
+func TestCompactPacks_UnindexedCoverAfterRestart(t *testing.T) {
+	ctx := t.Context()
+	baseTime := time.Date(2026, 12, 24, 14, 30, 0, 0, time.UTC)
+	clock := &testManualClock{now: baseTime}
+	backend := newTestMemoryBackend()
+	backend.clock = clock
+	counted := &countingBackend{ObjectStorageBackend: backend}
+
+	const volumeID = "vol-restart"
+	const gracePeriod = 15 * time.Minute
+	at := func(seconds int) time.Time { return baseTime.Add(time.Duration(seconds) * time.Second) }
+	options := CompactPacksOptions{
+		VolumeID:          volumeID,
+		MaxInputPackBytes: 100 * 1024,
+		TargetPackBytes:   1024 * 1024,
+		DeleteGracePeriod: gracePeriod,
+	}
+
+	blobs := []struct {
+		payload  []byte
+		packTime time.Time
+		hash     string
+	}{
+		{[]byte("restart-alpha"), at(1), "p1"},
+		{[]byte("restart-bravo"), at(2), "p2"},
+		{[]byte("restart-charlie"), at(3), "p3"},
+	}
+	inputKeys := make([]string, len(blobs))
+	for i, item := range blobs {
+		inputKeys[i] = putCompactTestPack(t, backend, PackKey(volumeID, item.packTime, item.packTime, item.hash), DefaultPackSlots, baseTime, item.payload)
+	}
+
+	initialStore := NewStore(counted, DefaultLargeBlobThreshold)
+	initialStore.SetClock(clock)
+	if err := initialStore.RefreshIndexes(ctx); err != nil {
+		t.Fatalf("RefreshIndexes: %v", err)
+	}
+	firstResult, err := initialStore.CompactPacks(ctx, options)
+	if err != nil || firstResult.OutputPackKey == "" || !reflect.DeepEqual(firstResult.InputPackKeys, inputKeys) {
+		t.Fatalf("initial CompactPacks = (%+v, %v), want inputs %v and non-empty output", firstResult, err, inputKeys)
+	}
+	compactedKey := firstResult.OutputPackKey
+
+	inputTables := make(map[string][]BlobEntry, len(inputKeys))
+	for _, key := range inputKeys {
+		packFile, _, loadErr := initialStore.loadPackTable(ctx, key)
+		if loadErr != nil {
+			t.Fatalf("loadPackTable(%s): %v", key, loadErr)
+		}
+		inputTables[key] = packFile.Entries
+	}
+
+	newRestartedStore := func() *Store {
+		restarted := NewStore(counted, DefaultLargeBlobThreshold)
+		restarted.SetClock(clock)
+		// Simulate reloading warm local staging input packs without indexing compactedKey.
+		for _, key := range inputKeys {
+			restarted.RegisterLocalPack(key, inputTables[key], nil)
+		}
+		return restarted
+	}
+	assertRoutedReads := func(target *Store) {
+		t.Helper()
+		counted.listCalls.Store(0)
+		for _, item := range blobs {
+			digest := sha256.Sum256(item.payload)
+			location, _, found := target.lookupLocation(digest)
+			if !found || location.PackKey != compactedKey {
+				t.Fatalf("lookupLocation(%x) = (%+v, %v), want pack %s", digest, location, found, compactedKey)
+			}
+			stream, getErr := target.GetBlobByPackTime(ctx, volumeID, digest, item.packTime.UnixNano())
+			if getErr != nil {
+				t.Fatalf("GetBlobByPackTime(%q): %v", item.payload, getErr)
+			}
+			got, readErr := io.ReadAll(stream)
+			if closeErr := stream.Close(); readErr != nil || closeErr != nil || !bytes.Equal(got, item.payload) {
+				t.Fatalf("read %q: read=%v close=%v got=%q", item.payload, readErr, closeErr, got)
+			}
+		}
+		if lists := counted.listCalls.Load(); lists != 0 {
+			t.Fatalf("reads after cover discovery triggered %d ListObjects calls, want 0", lists)
+		}
+	}
+
+	backendKeys := func() []string {
+		backend.mu.RLock()
+		defer backend.mu.RUnlock()
+		keys := make([]string, 0, len(backend.objects))
+		for key := range backend.objects {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		return keys
+	}
+
+	// Before DeleteGracePeriod elapses, a restarted store discovers the unindexed cover,
+	// routes lookups to it, keeps inputs in backend, and does not re-compact them.
+	clock.now = baseTime.Add(gracePeriod - time.Second)
+	earlyRestartStore := newRestartedStore()
+	if earlyResult, err := earlyRestartStore.CompactPacks(ctx, options); err != nil || earlyResult.OutputPackKey != "" || len(earlyResult.InputPackKeys) != 0 {
+		t.Fatalf("CompactPacks before grace period after restart = (%+v, %v), want no-op", earlyResult, err)
+	}
+	wantBeforeGrace := append([]string{compactedKey}, inputKeys...)
+	sort.Strings(wantBeforeGrace)
+	if got := backendKeys(); !reflect.DeepEqual(got, wantBeforeGrace) {
+		t.Fatalf("backend objects before grace period = %v, want %v", got, wantBeforeGrace)
+	}
+	assertRoutedReads(earlyRestartStore)
+
+	// Once DeleteGracePeriod elapses, a fresh restarted store with only the small input
+	// packs indexed deletes the matured inputs without creating a duplicate output pack.
+	clock.now = baseTime.Add(gracePeriod)
+	maturedRestartStore := newRestartedStore()
+	if maturedResult, err := maturedRestartStore.CompactPacks(ctx, options); err != nil || maturedResult.OutputPackKey != "" || len(maturedResult.InputPackKeys) != 0 {
+		t.Fatalf("CompactPacks after grace period on restart = (%+v, %v), want cleanup only", maturedResult, err)
+	}
+	if got := backendKeys(); !reflect.DeepEqual(got, []string{compactedKey}) {
+		t.Fatalf("backend objects after restart cleanup = %v, want [%s]", got, compactedKey)
+	}
+	assertRoutedReads(maturedRestartStore)
+}
