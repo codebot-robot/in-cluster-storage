@@ -41,12 +41,14 @@ var ErrPackSlotsFull = errors.New("incremental pack slots are full")
 var ErrPackClosed = errors.New("incremental pack is closed")
 
 type IncrementalPack struct {
-	mu      sync.Mutex
-	file    *os.File
-	slots   uint32
-	offset  int64
-	sealed  bool
-	entries []BlobEntry
+	mu            sync.Mutex
+	file          *os.File
+	slots         uint32
+	offset        int64
+	sealed        bool
+	closed        bool
+	activeReaders int
+	entries       []BlobEntry
 
 	// lastReadNanoseconds holds the Unix nanosecond timestamp when this pack was last read or uploaded.
 	// Accessed atomically without locks.
@@ -88,7 +90,7 @@ func NewIncrementalPack(ctx context.Context, path string, slots uint32) (*Increm
 }
 
 func (p *IncrementalPack) verifyOpenLocked() error {
-	if p.file == nil {
+	if p.file == nil || p.closed {
 		return ErrPackClosed
 	}
 	return nil
@@ -542,6 +544,72 @@ func RecoverUnsealedIncrementalPack(ctx context.Context, packPath string) (*Incr
 	}, nil
 }
 
+func (p *IncrementalPack) retainSealedFile() (*os.File, uint32, int64, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.verifyOpenLocked(); err != nil {
+		return nil, 0, 0, err
+	}
+	if !p.sealed {
+		return nil, 0, 0, errors.New("incremental pack is not sealed")
+	}
+	p.activeReaders++
+	return p.file, p.slots, p.offset, nil
+}
+
+func (p *IncrementalPack) releaseReader() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.activeReaders--
+	if p.closed && p.activeReaders == 0 && p.file != nil {
+		if err := p.file.Close(); err != nil {
+			return err
+		}
+		p.file = nil
+	}
+	return nil
+}
+
+func (p *IncrementalPack) readTable() (packFile *PackFile, rawTable []byte, err error) {
+	file, slots, _, err := p.retainSealedFile()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { err = errors.Join(err, p.releaseReader()) }()
+
+	rawTable = make([]byte, int64(PackV2HeaderSize)+int64(slots)*int64(PackV2SlotSize))
+	if _, err = file.ReadAt(rawTable, 0); err != nil {
+		return nil, nil, err
+	}
+	if packFile, err = DecodePackTable(bytes.NewReader(rawTable)); err != nil {
+		return nil, nil, err
+	}
+	return packFile, rawTable, nil
+}
+
+func (p *IncrementalPack) openRange(firstOffset, rangeLength int64) (io.Reader, func(error) error, error) {
+	if rangeLength == 0 {
+		return bytes.NewReader(nil), func(err error) error { return err }, nil
+	}
+	file, _, fileSize, err := p.retainSealedFile()
+	if err != nil {
+		return nil, nil, err
+	}
+	if firstOffset < 0 || rangeLength < 0 || firstOffset+rangeLength > fileSize {
+		return nil, nil, errors.Join(
+			fmt.Errorf("local pack range [%d,%d) out of bounds for size %d", firstOffset, firstOffset+rangeLength, fileSize),
+			p.releaseReader(),
+		)
+	}
+	var releaseOnce sync.Once
+	finishStream := func(readErr error) error {
+		var releaseErr error
+		releaseOnce.Do(func() { releaseErr = p.releaseReader() })
+		return errors.Join(readErr, releaseErr)
+	}
+	return io.NewSectionReader(file, firstOffset, rangeLength), finishStream, nil
+}
+
 // Sync flushes the pack file contents and metadata to stable storage.
 func (p *IncrementalPack) Sync() error {
 	p.mu.Lock()
@@ -558,10 +626,16 @@ func (p *IncrementalPack) Close() error {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.file == nil {
+	if p.closed || p.file == nil {
+		p.closed = true
+		return nil
+	}
+	p.closed = true
+	if p.activeReaders > 0 {
 		return nil
 	}
 	if err := p.file.Close(); err != nil {
+		p.closed = false
 		return err
 	}
 	p.file = nil
