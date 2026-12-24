@@ -1188,27 +1188,27 @@ func (c *NodeCache) InvalidateAllOnRestore() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	for ino, entry := range c.entries {
-		for idx := range entry.UnstableChunks {
-			if chunk, ok := entry.Chunks[idx]; ok {
+	for inode, entry := range c.entries {
+		for chunkIndex := range entry.UnstableChunks {
+			if chunk, ok := entry.Chunks[chunkIndex]; ok {
 				c.unstableBytes -= int64(len(chunk))
 			}
 		}
 		entry.UnstableChunks = nil
 		if !entry.Dirty() {
 			c.curBytes -= entryBytes(entry)
-			delete(c.entries, ino)
+			delete(c.entries, inode)
 		} else {
 			oldBytes := entryBytes(entry)
-			for idx := range entry.Chunks {
-				if _, isDirty := entry.DirtyChunks[idx]; !isDirty {
-					delete(entry.Chunks, idx)
+			for chunkIndex := range entry.Chunks {
+				if _, isDirty := entry.DirtyChunks[chunkIndex]; !isDirty {
+					delete(entry.Chunks, chunkIndex)
 				}
 			}
 			entry.Data = nil
 			c.curBytes += entryBytes(entry) - oldBytes
 		}
-		c.nextGenerationLocked(ino)
+		c.nextGenerationLocked(inode)
 	}
 }
 
