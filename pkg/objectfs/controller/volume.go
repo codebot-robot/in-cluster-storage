@@ -97,6 +97,10 @@ const (
 
 	// MaxXAttrValueLength is the maximum allowed byte length for an extended attribute value (Linux XATTR_SIZE_MAX)
 	MaxXAttrValueLength = 64 * 1024
+
+	// DefaultOrphanCleanupGracePeriod is how long volume startup waits for
+	// surviving watchers to re-register open orphans before sweeping them.
+	DefaultOrphanCleanupGracePeriod = 30 * time.Second
 )
 
 // packState represents the upload lifecycle of a local packfile.
@@ -323,10 +327,15 @@ type Volume struct {
 	batchCheckCond   *sync.Cond
 	batchCheckActive int
 
-	nextFh     atomic.Uint64
-	handlesMu  sync.Mutex
-	handles    map[uint64]uint64
-	openInodes map[uint64]int
+	nextFh            atomic.Uint64
+	handlesMu         sync.Mutex
+	handles           map[uint64]uint64
+	openInodes        map[uint64]int
+	registeredOrphans map[uint64]int
+
+	orphanCleanupGracePeriod time.Duration
+	orphanCleanupCancel      context.CancelFunc
+	orphanCleanupWG          sync.WaitGroup
 
 	acceptUnversioned bool
 	trimWALHistory    bool
@@ -392,6 +401,18 @@ func WithSyncTimeout(d time.Duration) VolumeOption {
 		if d > 0 {
 			v.limits.syncTimeout = d
 		}
+	}
+}
+
+// WithOrphanCleanupGracePeriod sets how long volume startup waits for surviving
+// watchers to re-register open orphans before sweeping them. A zero duration
+// cleans orphans synchronously during volume load.
+func WithOrphanCleanupGracePeriod(duration time.Duration) VolumeOption {
+	return func(v *Volume) {
+		if duration < 0 {
+			duration = 0
+		}
+		v.orphanCleanupGracePeriod = duration
 	}
 }
 
@@ -702,24 +723,26 @@ func NewVolume(ctx context.Context, volumeID string, backend ObjectStorageBacken
 			maxStagingBytes:    64 * 1024 * 1024,
 			maxPackBytes:       defaultMaxLocalPackBytes,
 		},
-		volumeID:        volumeID,
-		rootInodeID:     1,
-		nextInode:       erofs.DefaultInodeStride,
-		backend:         backend,
-		blobStore:       blobStore,
-		broadcaster:     broadcaster,
-		maxInlineLen:    4096,      // 4KB default inline threshold for tiny files
-		chunkSize:       64 * 1024, // 64KB default chunk size
-		indexFactory:    f,
-		streamID:        StreamIDForVolume(volumeID),
-		closedCh:        make(chan struct{}),
-		handles:         make(map[uint64]uint64),
-		openInodes:      make(map[uint64]int),
-		packs:           make(map[uint64]*packInfo),
-		uploadedPackIDs: make(map[uint64]struct{}),
-		writeVerifier:   newWriteVerifier(),
-		uploadSemaphore: make(chan struct{}, 2),
-		trimWALHistory:  true,
+		volumeID:                 volumeID,
+		rootInodeID:              1,
+		nextInode:                erofs.DefaultInodeStride,
+		backend:                  backend,
+		blobStore:                blobStore,
+		broadcaster:              broadcaster,
+		maxInlineLen:             4096,      // 4KB default inline threshold for tiny files
+		chunkSize:                64 * 1024, // 64KB default chunk size
+		indexFactory:             f,
+		streamID:                 StreamIDForVolume(volumeID),
+		closedCh:                 make(chan struct{}),
+		handles:                  make(map[uint64]uint64),
+		openInodes:               make(map[uint64]int),
+		registeredOrphans:        make(map[uint64]int),
+		orphanCleanupGracePeriod: DefaultOrphanCleanupGracePeriod,
+		packs:                    make(map[uint64]*packInfo),
+		uploadedPackIDs:          make(map[uint64]struct{}),
+		writeVerifier:            newWriteVerifier(),
+		uploadSemaphore:          make(chan struct{}, 2),
+		trimWALHistory:           true,
 	}
 	uploadContext, cancelUpload := context.WithCancel(context.Background())
 	v.uploadContext = uploadContext
@@ -2180,10 +2203,12 @@ func (v *Volume) Close() error {
 			close(v.closedCh)
 		}
 	}
+	v.cancelOrphanCleanupLocked()
 	mView := v.metadataView
 	blobDurability := v.effective.blobDurability
 	v.mu.Unlock()
 
+	v.orphanCleanupWG.Wait()
 	v.closeStagingLocked()
 	v.uploadWaitGroup.Wait()
 
@@ -2609,8 +2634,10 @@ func (v *Volume) normalizeInodeID(id uint64) uint64 {
 	return id
 }
 
-// cleanOrphanInodesLocked scans the Orphan table and deletes orphan inodes during
-// volume open, always waiting for the deletion transaction to achieve durability.
+// cleanOrphanInodesLocked scans the Orphan table during volume open. When
+// orphanCleanupGracePeriod is positive and orphans exist, cleanup is scheduled
+// after the grace period so surviving watchers can re-register open orphans;
+// otherwise orphans are deleted synchronously before open finishes.
 // Requires v.mu held.
 func (v *Volume) cleanOrphanInodesLocked(ctx context.Context) (cleanedCount int, err error) {
 	ctx, span := scoped.StartSpan(ctx, spanVolumeOpenCleanOrphans)
@@ -2618,15 +2645,96 @@ func (v *Volume) cleanOrphanInodesLocked(ctx context.Context) (cleanedCount int,
 		span.SetAttributes(attribute.Int64(attributeOpenCleanOrphansCleaned, int64(cleanedCount)))
 		scoped.EndSpan(span, &err)
 	}()
-	tx := v.beginTxLocked("cleanOrphanInodes")
 
-	orphanMessages, err := v.scanSQLiteRowsLocked(ctx, tx, OrphanTypeName, nil)
+	orphanMessages, err := v.scanSQLiteRowsLocked(ctx, nil, OrphanTypeName, nil)
 	if err != nil {
 		return 0, fmt.Errorf("failed to scan orphan rows: %w", err)
 	}
 	if len(orphanMessages) == 0 {
 		return 0, nil
 	}
+
+	candidateInodes := make([]uint64, 0, len(orphanMessages))
+	for _, message := range orphanMessages {
+		candidateInodes = append(candidateInodes, message.(*pb.Orphan).GetIno())
+	}
+
+	if v.orphanCleanupGracePeriod > 0 {
+		v.scheduleOrphanCleanupLocked(ctx, candidateInodes)
+		return 0, nil
+	}
+
+	waitFn, count, err := v.cleanOrphanInodesTxLocked(ctx, candidateInodes)
+	if err != nil {
+		return 0, err
+	}
+	if waitFn != nil {
+		if err := waitFn(ctx); err != nil {
+			return 0, fmt.Errorf("failed to wait for orphan deletion sync: %w", err)
+		}
+	}
+	return count, nil
+}
+
+func (v *Volume) cancelOrphanCleanupLocked() {
+	if v.orphanCleanupCancel != nil {
+		v.orphanCleanupCancel()
+		v.orphanCleanupCancel = nil
+	}
+}
+
+func (v *Volume) scheduleOrphanCleanupLocked(ctx context.Context, candidateInodes []uint64) {
+	if v.closed || len(candidateInodes) == 0 {
+		return
+	}
+	v.cancelOrphanCleanupLocked()
+	gracePeriod := v.orphanCleanupGracePeriod
+	cleanupCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	v.orphanCleanupCancel = cancel
+	v.orphanCleanupWG.Add(1)
+	go func() {
+		defer v.orphanCleanupWG.Done()
+		defer cancel()
+		timer := time.NewTimer(gracePeriod)
+		defer timer.Stop()
+		select {
+		case <-v.closedCh:
+			return
+		case <-cleanupCtx.Done():
+			return
+		case <-timer.C:
+		}
+		v.runDelayedOrphanCleanup(cleanupCtx, candidateInodes)
+	}()
+}
+
+func (v *Volume) runDelayedOrphanCleanup(ctx context.Context, candidateInodes []uint64) {
+	waitFn, _, err := func() (func(context.Context) error, int, error) {
+		v.mu.Lock()
+		defer v.mu.Unlock()
+		if v.closed || ctx.Err() != nil || v.rejectMutation() != nil {
+			return nil, 0, nil
+		}
+		return v.cleanOrphanInodesTxLocked(ctx, candidateInodes)
+	}()
+	if err != nil {
+		if ctx.Err() == nil {
+			scoped.Log(ctx).Info("failed to clean startup orphan inodes after grace period", "volume", v.volumeID, "err", err)
+		}
+		return
+	}
+	if waitFn != nil {
+		if err := waitFn(ctx); err != nil && ctx.Err() == nil {
+			scoped.Log(ctx).Info("failed waiting for startup orphan deletion sync", "volume", v.volumeID, "err", err)
+		}
+	}
+}
+
+// cleanOrphanInodesTxLocked deletes any still-present, unprotected orphan rows
+// from candidateInodes in a single transaction, returning a durability waiter
+// to be run outside v.mu when applicable. Requires v.mu held.
+func (v *Volume) cleanOrphanInodesTxLocked(ctx context.Context, candidateInodes []uint64) (func(context.Context) error, int, error) {
+	tx := v.beginTxLocked("cleanOrphanInodes")
 
 	type orphanCleanup struct {
 		ino           uint64
@@ -2635,35 +2743,44 @@ func (v *Volume) cleanOrphanInodesLocked(ctx context.Context) (cleanedCount int,
 		xattrMessages []proto.Message
 	}
 
-	// Reads before writes: load each orphan's Inode, FileChunk, and XAttr rows
-	// before buffering any deletions into tx.
-	cleanups := make([]orphanCleanup, 0, len(orphanMessages))
-	for _, message := range orphanMessages {
-		ino := message.(*pb.Orphan).GetIno()
-		entry := orphanCleanup{ino: ino}
+	// Reads before writes: load each unprotected orphan's Orphan, Inode,
+	// FileChunk, and XAttr rows before buffering any deletions into tx.
+	cleanups := make([]orphanCleanup, 0, len(candidateInodes))
+	for _, ino := range candidateInodes {
+		if v.isOrphanProtectedLocked(ino) {
+			continue
+		}
+		_, orphanExists, err := v.getSQLiteRowLocked(ctx, tx, OrphanTypeName, pb.OrphanKey(ino))
+		if err != nil {
+			return nil, 0, fmt.Errorf("failed to get orphan row %d: %w", ino, err)
+		}
+		if !orphanExists {
+			continue
+		}
 
+		entry := orphanCleanup{ino: ino}
 		inodeMessage, exists, err := v.getSQLiteRowLocked(ctx, tx, InodeTypeName, pb.InodeKey(ino))
 		if err != nil {
-			return 0, fmt.Errorf("failed to get orphan inode %d: %w", ino, err)
+			return nil, 0, fmt.Errorf("failed to get orphan inode %d: %w", ino, err)
 		}
 		if exists {
 			node := inodeMessage.(*pb.Inode)
 			if !node.GetIsDir() && node.GetNlink() == 0 {
 				chunkPrefix, err := sds.EncodeKeyPrefix(&pb.FileChunk{Ino: proto.Uint64(ino)}, 1)
 				if err != nil {
-					return 0, fmt.Errorf("failed to encode chunk key prefix for inode %d: %w", ino, err)
+					return nil, 0, fmt.Errorf("failed to encode chunk key prefix for inode %d: %w", ino, err)
 				}
 				chunkMessages, err := v.scanSQLiteRowsLocked(ctx, tx, FileChunkTypeName, chunkPrefix)
 				if err != nil {
-					return 0, fmt.Errorf("failed to scan chunk rows for orphan inode %d: %w", ino, err)
+					return nil, 0, fmt.Errorf("failed to scan chunk rows for orphan inode %d: %w", ino, err)
 				}
 				xattrPrefix, err := sds.EncodeKeyPrefix(&pb.XAttr{Ino: proto.Uint64(ino)}, 1)
 				if err != nil {
-					return 0, fmt.Errorf("failed to encode xattr key prefix for inode %d: %w", ino, err)
+					return nil, 0, fmt.Errorf("failed to encode xattr key prefix for inode %d: %w", ino, err)
 				}
 				xattrMessages, err := v.scanSQLiteRowsLocked(ctx, tx, "objectfs.v1alpha1.XAttr", xattrPrefix)
 				if err != nil {
-					return 0, fmt.Errorf("failed to scan xattr rows for orphan inode %d: %w", ino, err)
+					return nil, 0, fmt.Errorf("failed to scan xattr rows for orphan inode %d: %w", ino, err)
 				}
 				entry.deleteInode = true
 				entry.chunkMessages = chunkMessages
@@ -2672,40 +2789,42 @@ func (v *Volume) cleanOrphanInodesLocked(ctx context.Context) (cleanedCount int,
 		}
 		cleanups = append(cleanups, entry)
 	}
+	if len(cleanups) == 0 {
+		return nil, 0, nil
+	}
 
 	for _, entry := range cleanups {
 		if entry.deleteInode {
 			if _, err := tx.Delete(ctx, &pb.Inode{Ino: proto.Uint64(entry.ino)}); err != nil {
-				return 0, fmt.Errorf("failed to log orphan inode %d deletion: %w", entry.ino, err)
+				return nil, 0, fmt.Errorf("failed to log orphan inode %d deletion: %w", entry.ino, err)
 			}
 			for _, chunkMessage := range entry.chunkMessages {
 				chunk := chunkMessage.(*pb.FileChunk)
 				if _, err := tx.Delete(ctx, &pb.FileChunk{Ino: proto.Uint64(entry.ino), Index: proto.Uint32(chunk.GetIndex())}); err != nil {
-					return 0, fmt.Errorf("failed to log chunk deletion for orphan inode %d: %w", entry.ino, err)
+					return nil, 0, fmt.Errorf("failed to log chunk deletion for orphan inode %d: %w", entry.ino, err)
 				}
 			}
 			for _, xattrMessage := range entry.xattrMessages {
 				xattr := xattrMessage.(*pb.XAttr)
 				if _, err := tx.Delete(ctx, &pb.XAttr{Ino: proto.Uint64(entry.ino), Name: proto.String(xattr.GetName())}); err != nil {
-					return 0, fmt.Errorf("failed to log xattr deletion for orphan inode %d: %w", entry.ino, err)
+					return nil, 0, fmt.Errorf("failed to log xattr deletion for orphan inode %d: %w", entry.ino, err)
 				}
 			}
 		}
 		if _, err := tx.Delete(ctx, &pb.Orphan{Ino: proto.Uint64(entry.ino)}); err != nil {
-			return 0, fmt.Errorf("failed to log orphan row %d deletion: %w", entry.ino, err)
+			return nil, 0, fmt.Errorf("failed to log orphan row %d deletion: %w", entry.ino, err)
 		}
 	}
 	commitSeq, err := v.commitTxLocked(ctx, tx)
 	if err != nil {
-		return 0, fmt.Errorf("failed to commit orphan deletion transaction: %w", err)
+		return nil, 0, fmt.Errorf("failed to commit orphan deletion transaction: %w", err)
 	}
-	waitFn := v.makeWaitFn(commitSeq, v.effective.walDurability)
-	if waitFn != nil {
-		if err := waitFn(ctx); err != nil {
-			return 0, fmt.Errorf("failed to wait for orphan deletion sync: %w", err)
+	for _, entry := range cleanups {
+		if entry.deleteInode {
+			v.dropUnstableForInodeLocked(entry.ino)
 		}
 	}
-	return len(cleanups), nil
+	return v.makeWaitFn(commitSeq, v.effective.walDurability), len(cleanups), nil
 }
 
 // deleteInodeRowsLocked deletes the Inode row, all FileChunk rows, and all XAttr rows
@@ -6350,6 +6469,60 @@ func (v *Volume) hasOpenHandlesLocked(inodeID uint64) bool {
 	return v.openInodes != nil && v.openInodes[inodeID] > 0
 }
 
+func (v *Volume) isOrphanProtectedLocked(inodeID uint64) bool {
+	v.handlesMu.Lock()
+	defer v.handlesMu.Unlock()
+	return (v.openInodes != nil && v.openInodes[inodeID] > 0) ||
+		(v.registeredOrphans != nil && v.registeredOrphans[inodeID] > 0)
+}
+
+// RegisterOrphans records orphan inode IDs held open by a connected WatchVolume
+// client so delayed startup orphan cleanup preserves them while the watcher is
+// connected. The returned function decrements those registrations on disconnect.
+func (v *Volume) RegisterOrphans(inodeIDs []uint64) func() {
+	if len(inodeIDs) == 0 {
+		return func() {}
+	}
+	unique := make([]uint64, 0, len(inodeIDs))
+	seen := make(map[uint64]struct{}, len(inodeIDs))
+	for _, inodeID := range inodeIDs {
+		if inodeID == 0 {
+			continue
+		}
+		if _, dup := seen[inodeID]; dup {
+			continue
+		}
+		seen[inodeID] = struct{}{}
+		unique = append(unique, inodeID)
+	}
+	if len(unique) == 0 {
+		return func() {}
+	}
+	v.handlesMu.Lock()
+	if v.registeredOrphans == nil {
+		v.registeredOrphans = make(map[uint64]int, len(unique))
+	}
+	for _, inodeID := range unique {
+		v.registeredOrphans[inodeID]++
+	}
+	v.handlesMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			v.handlesMu.Lock()
+			for _, inodeID := range unique {
+				if v.registeredOrphans[inodeID] > 1 {
+					v.registeredOrphans[inodeID]--
+				} else {
+					delete(v.registeredOrphans, inodeID)
+				}
+			}
+			v.handlesMu.Unlock()
+		})
+	}
+}
+
 func (v *Volume) Open(ctx context.Context, inodeID uint64, flags uint32) (uint64, *pb.EntryAttr, uint64, error) {
 	v.mu.RLock()
 	inodeID = v.normalizeInodeID(inodeID)
@@ -8121,6 +8294,7 @@ func (v *Volume) writeRestoreRecord(ctx context.Context, snapshotName string) (*
 		}
 	}
 
+	v.cancelOrphanCleanupLocked()
 	if v.metadataView != nil {
 		if err := v.metadataView.Close(); err != nil {
 			return nil, 0, fmt.Errorf("failed to close metadata view: %w", err)

@@ -336,6 +336,8 @@ type Server struct {
 	garbageCollectInterval time.Duration
 	// volumeIdleTimeout sets how long an idle volume remains loaded before background eviction (0 disables).
 	volumeIdleTimeout time.Duration
+	// orphanCleanupGracePeriod sets how long volume startup waits for surviving watchers to re-register open orphans.
+	orphanCleanupGracePeriod time.Duration
 	// acceptUnversioned configures whether unversioned segments, streams, and snapshots are accepted.
 	acceptUnversioned bool
 	// defaultBlobDurability configures the default blob durability level for volumes whose catalogue info leaves it unspecified.
@@ -606,6 +608,18 @@ func WithServerVolumeIdleTimeout(timeout time.Duration) ServerOption {
 	}
 }
 
+// WithServerOrphanCleanupGracePeriod configures how long volume startup waits
+// for surviving watchers to re-register open orphans before sweeping them.
+// A zero duration cleans orphans synchronously during volume load.
+func WithServerOrphanCleanupGracePeriod(duration time.Duration) ServerOption {
+	return func(s *Server) {
+		if duration < 0 {
+			duration = 0
+		}
+		s.orphanCleanupGracePeriod = duration
+	}
+}
+
 // WithServerAcceptUnversioned configures whether unversioned segments, streams, and snapshots are accepted.
 func WithServerAcceptUnversioned(accept bool) ServerOption {
 	return func(s *Server) {
@@ -696,6 +710,7 @@ func NewServer(ctx context.Context, backend ObjectStorageBackend, opts ...Server
 		compactDeleteGracePeriod: DefaultCompactDeleteGracePeriod,
 		garbageCollectInterval:   DefaultGarbageCollectInterval,
 		volumeIdleTimeout:        DefaultVolumeIdleTimeout,
+		orphanCleanupGracePeriod: DefaultOrphanCleanupGracePeriod,
 		wal: serverWAL{
 			defaultDurability: walclient.Local,
 			trimHistory:       true,
@@ -917,6 +932,7 @@ func (s *Server) createVolumeInstance(ctx context.Context, volumeID string, volu
 	if s.syncTimeout > 0 {
 		volumeOptions = append(volumeOptions, WithSyncTimeout(s.syncTimeout))
 	}
+	volumeOptions = append(volumeOptions, WithOrphanCleanupGracePeriod(s.orphanCleanupGracePeriod))
 	if s.acceptUnversioned {
 		volumeOptions = append(volumeOptions, WithAcceptUnversioned(true))
 	}
@@ -2142,6 +2158,9 @@ func (s *Server) WatchVolume(req *pb.WatchVolumeRequest, stream pb.ObjectFSContr
 			return status.Errorf(codes.InvalidArgument, "consistency mode mismatch: volume is %v, client requested %v", currentMode, clientMode)
 		}
 	}
+
+	unregisterOrphans := volume.RegisterOrphans(req.GetOpenOrphanInodes())
+	defer unregisterOrphans()
 
 	volumeID := req.GetVolumeId()
 	ch := s.broadcaster.SubscribeWithClientID(volumeID, ClientIDFromContext(stream.Context()))
