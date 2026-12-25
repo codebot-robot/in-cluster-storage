@@ -85,3 +85,15 @@ func EncryptionKeyKey(keyId string) sdskey.Key {
 	}
 	return sdskey.NewKeyFromBytes(encoded)
 }
+
+// OrphanPrimaryKey is the SDS primary key definition for Orphan.
+var OrphanPrimaryKey = sdskey.NewPrimaryKey(1)
+
+// OrphanKey builds the canonical SDS primary key for Orphan.
+func OrphanKey(ino uint64) sdskey.Key {
+	var buffer [11]byte
+	encoded := buffer[:0]
+	encoded = protowire.AppendTag(encoded, 1, protowire.VarintType)
+	encoded = protowire.AppendVarint(encoded, ino)
+	return sdskey.NewKeyFromBytes(encoded)
+}

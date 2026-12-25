@@ -28,6 +28,7 @@ const (
 	VolumeStatsTypeName   = "objectfs.v1alpha1.VolumeStats"
 	VolumeInfoTypeName    = "objectfs.v1alpha1.VolumeInfo"
 	EncryptionKeyTypeName = "objectfs.v1alpha1.EncryptionKey"
+	OrphanTypeName        = "objectfs.v1alpha1.Orphan"
 	VolumeStatsRowName    = "volume"
 )
 
@@ -156,6 +157,10 @@ func UpdateVolumeStats(stats, before, after proto.Message) error {
 
 	case *pb.EncryptionKey:
 		// EncryptionKey row changes do not affect VolumeStats
+		return nil
+
+	case *pb.Orphan:
+		// Orphan row changes do not affect VolumeStats
 		return nil
 
 	default:

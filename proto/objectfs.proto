@@ -943,6 +943,13 @@ message EncryptionKey {
   google.protobuf.Timestamp created_at = 3;
 }
 
+// Orphan tracks an unlinked regular file inode that still has open handles.
+message Orphan {
+  option (sds.v1.primary_key) = { fields: [1] };
+
+  optional uint64 ino = 1;
+}
+
 message RepairVolumeRequest {
   string volume_id = 1;
   bool force = 2;

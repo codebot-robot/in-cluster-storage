@@ -76,6 +76,11 @@ func TestGeneratedObjectFSKeysMatchExtract(t *testing.T) {
 			}
 		}
 	})
+	t.Run("Orphan", func(t *testing.T) {
+		for _, ino := range uint64Values {
+			assertKeyMatchesExtract(t, pb.OrphanPrimaryKey, &pb.Orphan{Ino: proto.Uint64(ino)}, pb.OrphanKey(ino))
+		}
+	})
 	t.Run("VolumeInfo", func(t *testing.T) {
 		for _, volumeID := range stringValues {
 			if volumeID == "" {

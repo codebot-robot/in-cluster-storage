@@ -1545,6 +1545,7 @@ var metadataStreamTypes = []metadataStreamType{
 	{message: &pb.VolumeStats{}, keyFields: []int32{1}},
 	{message: &pb.XAttr{}, keyFields: pb.XAttrPrimaryKey.FieldNumbers()},
 	{message: &pb.EncryptionKey{}, keyFields: pb.EncryptionKeyPrimaryKey.FieldNumbers()},
+	{message: &pb.Orphan{}, keyFields: pb.OrphanPrimaryKey.FieldNumbers()},
 }
 
 func registerMetadataTypes(writer *sds.Writer) error {
@@ -2557,6 +2558,8 @@ func (v *Volume) scanLimitSQLiteRowsLocked(ctx context.Context, tx *sds.Tx, type
 				pk = pb.XAttrPrimaryKey
 			case EncryptionKeyTypeName:
 				pk = pb.EncryptionKeyPrimaryKey
+			case OrphanTypeName:
+				pk = pb.OrphanPrimaryKey
 			}
 			if pk != nil {
 				k, err := pk.Extract(msg)
@@ -2606,8 +2609,8 @@ func (v *Volume) normalizeInodeID(id uint64) uint64 {
 	return id
 }
 
-// cleanOrphanInodesLocked scans and deletes orphan inodes during volume open,
-// always waiting for the deletion transaction to achieve durability.
+// cleanOrphanInodesLocked scans the Orphan table and deletes orphan inodes during
+// volume open, always waiting for the deletion transaction to achieve durability.
 // Requires v.mu held.
 func (v *Volume) cleanOrphanInodesLocked(ctx context.Context) (cleanedCount int, err error) {
 	ctx, span := scoped.StartSpan(ctx, spanVolumeOpenCleanOrphans)
@@ -2617,48 +2620,79 @@ func (v *Volume) cleanOrphanInodesLocked(ctx context.Context) (cleanedCount int,
 	}()
 	tx := v.beginTxLocked("cleanOrphanInodes")
 
-	prefix, err := sds.EncodeKeyPrefix(&pb.Inode{}, 0)
+	orphanMessages, err := v.scanSQLiteRowsLocked(ctx, tx, OrphanTypeName, nil)
 	if err != nil {
-		return 0, fmt.Errorf("failed to encode inode key prefix: %w", err)
+		return 0, fmt.Errorf("failed to scan orphan rows: %w", err)
 	}
-	msgs, err := v.scanSQLiteRowsLocked(ctx, tx, "objectfs.v1alpha1.Inode", prefix)
-	if err != nil {
-		return 0, fmt.Errorf("failed to scan orphan inodes: %w", err)
-	}
-	var orphanInos []uint64
-	for _, msg := range msgs {
-		node := msg.(*pb.Inode)
-		if !node.GetIsDir() && node.GetNlink() == 0 {
-			orphanInos = append(orphanInos, node.GetIno())
-		}
-	}
-	if len(orphanInos) == 0 {
+	if len(orphanMessages) == 0 {
 		return 0, nil
 	}
 
-	// Reads before writes: scan all orphan chunk rows before buffering any deletions into tx.
-	orphanChunks := make(map[uint64][]proto.Message, len(orphanInos))
-	for _, ino := range orphanInos {
-		chunkPrefix, err := sds.EncodeKeyPrefix(&pb.FileChunk{Ino: proto.Uint64(ino)}, 1)
-		if err != nil {
-			return 0, fmt.Errorf("failed to encode chunk key prefix for inode %d: %w", ino, err)
-		}
-		chunkMsgs, err := v.scanSQLiteRowsLocked(ctx, tx, "objectfs.v1alpha1.FileChunk", chunkPrefix)
-		if err != nil {
-			return 0, fmt.Errorf("failed to scan chunk rows for orphan inode %d: %w", ino, err)
-		}
-		orphanChunks[ino] = chunkMsgs
+	type orphanCleanup struct {
+		ino           uint64
+		deleteInode   bool
+		chunkMessages []proto.Message
+		xattrMessages []proto.Message
 	}
 
-	for _, ino := range orphanInos {
-		if _, err := tx.Delete(ctx, &pb.Inode{Ino: proto.Uint64(ino)}); err != nil {
-			return 0, fmt.Errorf("failed to log orphan inode %d deletion: %w", ino, err)
+	// Reads before writes: load each orphan's Inode, FileChunk, and XAttr rows
+	// before buffering any deletions into tx.
+	cleanups := make([]orphanCleanup, 0, len(orphanMessages))
+	for _, message := range orphanMessages {
+		ino := message.(*pb.Orphan).GetIno()
+		entry := orphanCleanup{ino: ino}
+
+		inodeMessage, exists, err := v.getSQLiteRowLocked(ctx, tx, InodeTypeName, pb.InodeKey(ino))
+		if err != nil {
+			return 0, fmt.Errorf("failed to get orphan inode %d: %w", ino, err)
 		}
-		for _, cMsg := range orphanChunks[ino] {
-			c := cMsg.(*pb.FileChunk)
-			if _, err := tx.Delete(ctx, &pb.FileChunk{Ino: proto.Uint64(ino), Index: proto.Uint32(c.GetIndex())}); err != nil {
-				return 0, fmt.Errorf("failed to log chunk deletion for orphan inode %d: %w", ino, err)
+		if exists {
+			node := inodeMessage.(*pb.Inode)
+			if !node.GetIsDir() && node.GetNlink() == 0 {
+				chunkPrefix, err := sds.EncodeKeyPrefix(&pb.FileChunk{Ino: proto.Uint64(ino)}, 1)
+				if err != nil {
+					return 0, fmt.Errorf("failed to encode chunk key prefix for inode %d: %w", ino, err)
+				}
+				chunkMessages, err := v.scanSQLiteRowsLocked(ctx, tx, FileChunkTypeName, chunkPrefix)
+				if err != nil {
+					return 0, fmt.Errorf("failed to scan chunk rows for orphan inode %d: %w", ino, err)
+				}
+				xattrPrefix, err := sds.EncodeKeyPrefix(&pb.XAttr{Ino: proto.Uint64(ino)}, 1)
+				if err != nil {
+					return 0, fmt.Errorf("failed to encode xattr key prefix for inode %d: %w", ino, err)
+				}
+				xattrMessages, err := v.scanSQLiteRowsLocked(ctx, tx, "objectfs.v1alpha1.XAttr", xattrPrefix)
+				if err != nil {
+					return 0, fmt.Errorf("failed to scan xattr rows for orphan inode %d: %w", ino, err)
+				}
+				entry.deleteInode = true
+				entry.chunkMessages = chunkMessages
+				entry.xattrMessages = xattrMessages
 			}
+		}
+		cleanups = append(cleanups, entry)
+	}
+
+	for _, entry := range cleanups {
+		if entry.deleteInode {
+			if _, err := tx.Delete(ctx, &pb.Inode{Ino: proto.Uint64(entry.ino)}); err != nil {
+				return 0, fmt.Errorf("failed to log orphan inode %d deletion: %w", entry.ino, err)
+			}
+			for _, chunkMessage := range entry.chunkMessages {
+				chunk := chunkMessage.(*pb.FileChunk)
+				if _, err := tx.Delete(ctx, &pb.FileChunk{Ino: proto.Uint64(entry.ino), Index: proto.Uint32(chunk.GetIndex())}); err != nil {
+					return 0, fmt.Errorf("failed to log chunk deletion for orphan inode %d: %w", entry.ino, err)
+				}
+			}
+			for _, xattrMessage := range entry.xattrMessages {
+				xattr := xattrMessage.(*pb.XAttr)
+				if _, err := tx.Delete(ctx, &pb.XAttr{Ino: proto.Uint64(entry.ino), Name: proto.String(xattr.GetName())}); err != nil {
+					return 0, fmt.Errorf("failed to log xattr deletion for orphan inode %d: %w", entry.ino, err)
+				}
+			}
+		}
+		if _, err := tx.Delete(ctx, &pb.Orphan{Ino: proto.Uint64(entry.ino)}); err != nil {
+			return 0, fmt.Errorf("failed to log orphan row %d deletion: %w", entry.ino, err)
 		}
 	}
 	commitSeq, err := v.commitTxLocked(ctx, tx)
@@ -2671,7 +2705,7 @@ func (v *Volume) cleanOrphanInodesLocked(ctx context.Context) (cleanedCount int,
 			return 0, fmt.Errorf("failed to wait for orphan deletion sync: %w", err)
 		}
 	}
-	return len(orphanInos), nil
+	return len(cleanups), nil
 }
 
 // deleteInodeRowsLocked deletes the Inode row, all FileChunk rows, and all XAttr rows
@@ -5795,6 +5829,10 @@ func (v *Volume) Unlink(ctx context.Context, request *pb.UnlinkRequest) (uint64,
 
 		var commitSeq uint64
 		deletingChild := childInode.Row.GetNlink() == 0 && !v.hasOpenHandlesLocked(childInodeID)
+		becomingOrphan := childInode.Row.GetNlink() == 0 && !deletingChild
+		if becomingOrphan {
+			v.recordReadLocked(tx, OrphanTypeName, pb.OrphanKey(childInodeID), nil)
+		}
 		if deletingChild {
 			if err := v.deleteInodeRowsLocked(ctx, tx, childInodeID); err != nil {
 				return nil, 0, err
@@ -5802,6 +5840,11 @@ func (v *Volume) Unlink(ctx context.Context, request *pb.UnlinkRequest) (uint64,
 		} else {
 			if _, err := tx.Update(ctx, childInode.Row); err != nil {
 				return nil, 0, fmt.Errorf("failed to log child inode update: %w", err)
+			}
+			if becomingOrphan {
+				if _, err := tx.Insert(ctx, &pb.Orphan{Ino: proto.Uint64(childInodeID)}); err != nil {
+					return nil, 0, fmt.Errorf("failed to log orphan row insertion: %w", err)
+				}
 			}
 		}
 
@@ -6046,12 +6089,14 @@ func (v *Volume) Rename(ctx context.Context, request *pb.RenameRequest) (*pb.Ent
 
 		var targetInode *CachedInode
 		var targetChunkMsgs []proto.Message
+		var targetHasOpenHandles bool
 		if targetExists {
 			targetInode, err = v.getOrLoadInodeLocked(ctx, tx, targetInodeID)
 			if err != nil {
 				return nil, nil, err
 			}
-			if !targetInode.Row.GetIsDir() && targetInode.Row.GetNlink() <= 1 && !v.hasOpenHandlesLocked(targetInodeID) {
+			targetHasOpenHandles = v.hasOpenHandlesLocked(targetInodeID)
+			if !targetInode.Row.GetIsDir() && targetInode.Row.GetNlink() <= 1 && !targetHasOpenHandles {
 				chunkPrefix, pErr := sds.EncodeKeyPrefix(&pb.FileChunk{Ino: proto.Uint64(targetInodeID)}, 1)
 				if pErr != nil {
 					return nil, nil, pErr
@@ -6178,6 +6223,11 @@ func (v *Volume) Rename(ctx context.Context, request *pb.RenameRequest) (*pb.Ent
 			})
 		}
 
+		targetBecomingOrphan := targetExists && targetInode != nil && !targetInode.Row.GetIsDir() && targetInode.Row.GetNlink() == 0 && targetHasOpenHandles
+		if targetBecomingOrphan {
+			v.recordReadLocked(tx, OrphanTypeName, pb.OrphanKey(targetInodeID), nil)
+		}
+
 		var commitSeq uint64
 		if _, err := tx.Delete(ctx, &pb.DirEntry{ParentIno: proto.Uint64(oldParentInodeID), Name: proto.String(oldName)}); err != nil {
 			return nil, nil, fmt.Errorf("failed to log old dir entry deletion: %w", err)
@@ -6192,9 +6242,12 @@ func (v *Volume) Rename(ctx context.Context, request *pb.RenameRequest) (*pb.Ent
 						return nil, nil, fmt.Errorf("failed to log target inode deletion: %w", err)
 					}
 				} else if targetInode.Row.GetNlink() == 0 {
-					if v.hasOpenHandlesLocked(targetInodeID) {
+					if targetBecomingOrphan {
 						if _, err := tx.Update(ctx, targetInode.Row); err != nil {
 							return nil, nil, fmt.Errorf("failed to log target orphan inode update: %w", err)
+						}
+						if _, err := tx.Insert(ctx, &pb.Orphan{Ino: proto.Uint64(targetInodeID)}); err != nil {
+							return nil, nil, fmt.Errorf("failed to log target orphan row insertion: %w", err)
 						}
 					} else {
 						if _, err := tx.Delete(ctx, &pb.Inode{Ino: proto.Uint64(targetInode.Row.GetIno())}); err != nil {
@@ -6243,7 +6296,7 @@ func (v *Volume) Rename(ctx context.Context, request *pb.RenameRequest) (*pb.Ent
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to commit rename transaction: %w", err)
 		}
-		if targetInode != nil && !targetInode.Row.GetIsDir() && targetInode.Row.GetNlink() == 0 && !v.hasOpenHandlesLocked(targetInodeID) {
+		if targetInode != nil && !targetInode.Row.GetIsDir() && targetInode.Row.GetNlink() == 0 && !targetHasOpenHandles {
 			v.dropUnstableForInodeLocked(targetInodeID)
 		}
 
@@ -6371,8 +6424,17 @@ func (v *Volume) Release(ctx context.Context, inodeID uint64, fh uint64) error {
 		}
 
 		if !node.Row.GetIsDir() && node.Row.GetNlink() == 0 {
+			_, hasOrphanRow, err := v.getSQLiteRowLocked(ctx, tx, OrphanTypeName, pb.OrphanKey(inodeID))
+			if err != nil {
+				return nil, fmt.Errorf("failed to look up orphan row for inode %d: %w", inodeID, err)
+			}
 			if err := v.deleteInodeRowsLocked(ctx, tx, inodeID); err != nil {
 				return nil, err
+			}
+			if hasOrphanRow {
+				if _, err := tx.Delete(ctx, &pb.Orphan{Ino: proto.Uint64(inodeID)}); err != nil {
+					return nil, fmt.Errorf("failed to log orphan row deletion for inode %d: %w", inodeID, err)
+				}
 			}
 			commitSeq, err := v.commitTxLocked(ctx, tx)
 			if err != nil {
