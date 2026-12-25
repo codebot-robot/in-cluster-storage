@@ -1347,3 +1347,65 @@ func TestOptionsParseAndValidate(t *testing.T) {
 		t.Fatalf("Validate(missing socket) = %v, want --fuse-holder-socket error", err)
 	}
 }
+
+func TestFUSEWritebackCache_AccessModeAndReattach(t *testing.T) {
+	cases := []struct {
+		name     string
+		mode     csi.VolumeCapability_AccessMode_Mode
+		readonly bool
+		wantWB   bool
+	}{
+		{"single-node-writer", csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER, false, true},
+		{"single-node-single-writer", csi.VolumeCapability_AccessMode_SINGLE_NODE_SINGLE_WRITER, false, true},
+		{"single-node-writer-readonly", csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER, true, false},
+		{"single-node-multi-writer", csi.VolumeCapability_AccessMode_SINGLE_NODE_MULTI_WRITER, false, false},
+		{"multi-node-multi-writer", csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			driver := setupTestDriver(t)
+			mountFD, peerFD := newFakeMountSocketPair(t)
+			target := t.TempDir()
+			holder := &fakeHolderClient{
+				mountDescriptor: mountFD,
+				peerDescriptor:  peerFD,
+				initMinor:       40,
+				initFlags:       gofuse.CAP_INIT_EXT | gofuse.CAP_HAS_RESEND | gofuse.CAP_WRITEBACK_CACHE,
+				heldMounts:      make(map[string]*fakeHeldMount),
+			}
+			driver.dialHolder = func(string) (fuseHolderClient, error) { return holder, nil }
+			if _, err := driver.NodePublishVolume(ctx, &csi.NodePublishVolumeRequest{
+				VolumeId:   "vol-wb-" + tc.name,
+				TargetPath: target,
+				Readonly:   tc.readonly,
+				VolumeCapability: &csi.VolumeCapability{
+					AccessMode: &csi.VolumeCapability_AccessMode{Mode: tc.mode},
+				},
+			}); err != nil {
+				t.Fatalf("NodePublishVolume: %v", err)
+			}
+			recorded, err := parseFUSEInitAttribute(holder.heldMounts[target].entry.Attributes)
+			if err != nil {
+				t.Fatalf("parseFUSEInitAttribute: %v", err)
+			}
+			if gotWB := recorded.Out.Flags&gofuse.CAP_WRITEBACK_CACHE != 0; gotWB != tc.wantWB {
+				t.Fatalf("CAP_WRITEBACK_CACHE negotiated = %v, want %v", gotWB, tc.wantWB)
+			}
+			if tc.wantWB {
+				reattachFD, reattachPeerFD := newFakeMountSocketPair(t)
+				holder.heldMounts[target].mountDescriptor = reattachFD
+				holder.heldMounts[target].peerDescriptor = reattachPeerFD
+				reattachedDriver := setupTestDriver(t)
+				reattachedDriver.dialHolder = func(string) (fuseHolderClient, error) { return holder, nil }
+				if err := reattachedDriver.reattachHeldMounts(ctx); err != nil {
+					t.Fatalf("reattachHeldMounts: %v", err)
+				}
+				conn := reattachedDriver.mounts[target].rawFS.Conn()
+				if conn == nil || conn.Out().Flags&gofuse.CAP_WRITEBACK_CACHE == 0 {
+					t.Fatalf("reattached mount lost CAP_WRITEBACK_CACHE")
+				}
+			}
+		})
+	}
+}
