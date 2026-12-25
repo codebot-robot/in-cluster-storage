@@ -16,15 +16,24 @@ package fuse
 
 import (
 	"context"
+	"net"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller/controllertest"
+	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
 	"github.com/hanwen/go-fuse/v2/fuse"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
 )
 
 type countingHandleClient struct {
@@ -176,4 +185,165 @@ func TestLocalOpenHandleTracking(t *testing.T) {
 				client.openCalls.Load(), client.releaseCalls.Load())
 		}
 	})
+}
+
+func TestOrphanSurvivesControllerRestartOnWatchReconnect(t *testing.T) {
+	ctx := t.Context()
+	backend := controller.NewMemoryBackend()
+	const volumeID = "vol-orphan-restart"
+
+	bt, cleanupBuf := streamservertest.Start(ctx, t, streamservertest.WithDataDir(t.TempDir()), streamservertest.WithBackend(backend))
+	defer cleanupBuf()
+
+	startController := func(gracePeriod time.Duration) (*controller.Server, *grpc.Server, *bufconn.Listener) {
+		lis := bufconn.Listen(1024 * 1024)
+		grpcSrv := grpc.NewServer()
+		ctrl := controllertest.NewTestServer(backend,
+			controller.WithServerWAL(t.TempDir(), bt.Target, walclient.Witness),
+			controller.WithServerWALDialOptions(bt.DialOpts...),
+			controller.WithServerOrphanCleanupGracePeriod(gracePeriod),
+		)
+		pb.RegisterObjectFSControllerServer(grpcSrv, ctrl)
+		go func() { _ = grpcSrv.Serve(lis) }()
+		return ctrl, grpcSrv, lis
+	}
+
+	ctrl1, grpcServer1, lis1 := startController(controller.DefaultOrphanCleanupGracePeriod)
+	var lisMu sync.RWMutex
+	currentLis := lis1
+	var dialedLis2 atomic.Bool
+
+	conn, err := grpc.NewClient("passthrough://bufnet-orphan-restart",
+		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) {
+			lisMu.RLock()
+			lis := currentLis
+			lisMu.RUnlock()
+			if lis != lis1 {
+				dialedLis2.Store(true)
+			}
+			return lis.Dial()
+		}),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		t.Fatalf("grpc.NewClient failed: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	client := pb.NewObjectFSControllerClient(conn)
+	cache := NewNodeCache(1024 * 1024)
+	rawFS := NewObjectFS(client, volumeID, cache)
+	rawFS.SetConsistencyMode(pb.ConsistencyMode_STANDARD)
+
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	defer cancelWatch()
+	StartWatcher(watchCtx, client, volumeID, "node-1", pb.ConsistencyMode_STANDARD, cache, rawFS)
+
+	waitForCondition(t, 5*time.Second, "initial WatchVolume connect", rawFS.IsWatcherConnected)
+
+	// Create, write, flush, fsync, and unlink a locally-open file on rawFS.
+	var created fuse.CreateOut
+	if status := rawFS.Create(nil, &fuse.CreateIn{
+		InHeader: fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID},
+		Mode:     0644,
+	}, "open-orphan.txt", &created); status != fuse.OK {
+		t.Fatalf("Create open-orphan.txt failed: %v", status)
+	}
+	keptIno := created.NodeId
+	keptHandle := created.OpenOut.Fh
+	payload := []byte("open orphan survives controller restart")
+	if _, status := rawFS.Write(nil, &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: keptIno}, Fh: keptHandle}, payload); status != fuse.OK {
+		t.Fatalf("Write failed: %v", status)
+	}
+	if status := rawFS.Flush(nil, &fuse.FlushIn{InHeader: fuse.InHeader{NodeId: keptIno}, Fh: keptHandle}); status != fuse.OK {
+		t.Fatalf("Flush failed: %v", status)
+	}
+	if status := rawFS.Fsync(nil, &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: keptIno}, Fh: keptHandle}); status != fuse.OK {
+		t.Fatalf("Fsync failed: %v", status)
+	}
+	if status := rawFS.Unlink(nil, &fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID}, "open-orphan.txt"); status != fuse.OK {
+		t.Fatalf("Unlink open-orphan.txt failed: %v", status)
+	}
+
+	// Create a second orphan directly on the controller that no FUSE client holds open.
+	abandonedCreate, err := ctrl1.CreateFile(ctx, &pb.CreateFileRequest{
+		VolumeId: volumeID, ParentInode: 1, Name: "abandoned.txt", Mode: 0644, InitialContent: []byte("gone"), NoHandle: true,
+	})
+	if err != nil || abandonedCreate.GetError() != 0 {
+		t.Fatalf("CreateFile abandoned.txt failed: %v (code %d)", err, abandonedCreate.GetError())
+	}
+	abandonedIno := abandonedCreate.GetAttr().GetInode().GetIno()
+	if resp, err := ctrl1.Unlink(ctx, &pb.UnlinkRequest{
+		VolumeId: volumeID, ParentInode: 1, Name: "abandoned.txt", KeepOrphan: true,
+	}); err != nil || resp.GetError() != 0 {
+		t.Fatalf("Unlink abandoned.txt failed: %v (code %d)", err, resp.GetError())
+	}
+
+	// Restart the controller with a short startup orphan grace period.
+	if err := ctrl1.FlushAll(ctx); err != nil {
+		t.Fatalf("ctrl1.FlushAll failed: %v", err)
+	}
+	ctrl2, grpcServer2, lis2 := startController(150 * time.Millisecond)
+	defer func() {
+		cancelWatch()
+		grpcServer2.Stop()
+		_ = ctrl2.Close()
+		_ = lis2.Close()
+	}()
+
+	lisMu.Lock()
+	currentLis = lis2
+	lisMu.Unlock()
+
+	grpcServer1.Stop()
+	_ = ctrl1.Close()
+	_ = lis1.Close()
+
+	// Wait for StartWatcher to reconnect to ctrl2 and re-register open orphans.
+	waitForCondition(t, 5*time.Second, "WatchVolume reconnect to ctrl2", func() bool {
+		return dialedLis2.Load() && rawFS.IsWatcherConnected()
+	})
+
+	// Wait until the restarted controller sweeps the abandoned orphan after the grace period.
+	waitForCondition(t, 5*time.Second, "abandoned orphan swept after grace period", func() bool {
+		resp, getErr := ctrl2.GetAttr(ctx, &pb.GetAttrRequest{VolumeId: volumeID, Inode: abandonedIno})
+		return getErr == nil && resp.GetError() == int32(syscall.ENOENT)
+	})
+
+	// Force a fresh controller read on the still-open orphan; it must survive and be readable.
+	cache.Clear()
+	buffer := make([]byte, len(payload))
+	readResult, status := rawFS.Read(nil, &fuse.ReadIn{
+		InHeader: fuse.InHeader{NodeId: keptIno},
+		Fh:       keptHandle,
+		Size:     uint32(len(buffer)),
+	}, buffer)
+	if status != fuse.OK {
+		t.Fatalf("Read on surviving orphan after restart failed: %v", status)
+	}
+	data, _ := readResult.Bytes(buffer)
+	if string(data) != string(payload) {
+		t.Fatalf("Read on surviving orphan = %q, want %q", data, payload)
+	}
+
+	// Closing the last local handle must now delete the orphan on ctrl2.
+	rawFS.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: keptIno}, Fh: keptHandle})
+	attrResp, err := ctrl2.GetAttr(ctx, &pb.GetAttrRequest{VolumeId: volumeID, Inode: keptIno})
+	if err != nil || attrResp.GetError() != int32(syscall.ENOENT) {
+		t.Fatalf("expected surviving orphan %d deleted after Release, got err=%v errno=%d", keptIno, err, attrResp.GetError())
+	}
+}
+
+func waitForCondition(t *testing.T, timeout time.Duration, description string, check func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		if check() {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", description)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }

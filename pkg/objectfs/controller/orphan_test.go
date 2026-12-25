@@ -17,6 +17,7 @@ package controller
 import (
 	"bytes"
 	"testing"
+	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/inmemorystorage"
@@ -152,7 +153,7 @@ func TestOrphanTable_CleanupOnVolumeReopen(t *testing.T) {
 		t.Fatalf("FlushAll failed: %v", err)
 	}
 
-	server2 := NewTestServer(t, backend)
+	server2 := NewTestServer(t, backend, WithServerOrphanCleanupGracePeriod(0))
 	vol2 := mustGetVolume(t, server2, volumeID)
 	if err := vol2.FlushOverlay(ctx); err != nil {
 		t.Fatalf("FlushOverlay failed: %v", err)
@@ -246,4 +247,84 @@ func TestOrphanTable_KeepOrphanAndHandlelessRelease(t *testing.T) {
 	}
 	assertRowPresence(t, volume, OrphanTypeName, pb.OrphanKey(targetIno), false)
 	assertRowPresence(t, volume, InodeTypeName, pb.InodeKey(targetIno), false)
+}
+
+func TestOrphanTable_GracePeriodCleanupAndReRegistration(t *testing.T) {
+	ctx := t.Context()
+	backend := inmemorystorage.New()
+	server1 := NewTestServer(t, backend)
+	const volumeID = "test-orphan-grace"
+
+	keptResp, err := testCreateFile(ctx, server1, volumeID, "/kept-orphan.txt", 0644, []byte("survives-restart"), 0, 0)
+	if err != nil || keptResp.GetError() != 0 {
+		t.Fatalf("CreateFile kept orphan failed: %v (code %d)", err, keptResp.GetError())
+	}
+	keptIno := keptResp.GetAttr().GetInode().GetIno()
+
+	abandonedResp, err := testCreateFile(ctx, server1, volumeID, "/abandoned-orphan.txt", 0644, []byte("abandoned"), 0, 0)
+	if err != nil || abandonedResp.GetError() != 0 {
+		t.Fatalf("CreateFile abandoned orphan failed: %v (code %d)", err, abandonedResp.GetError())
+	}
+	abandonedIno := abandonedResp.GetAttr().GetInode().GetIno()
+
+	if _, err := testUnlink(ctx, server1, volumeID, "/kept-orphan.txt"); err != nil {
+		t.Fatalf("Unlink kept orphan failed: %v", err)
+	}
+	if _, err := testUnlink(ctx, server1, volumeID, "/abandoned-orphan.txt"); err != nil {
+		t.Fatalf("Unlink abandoned orphan failed: %v", err)
+	}
+	if err := server1.FlushAll(ctx); err != nil {
+		t.Fatalf("FlushAll failed: %v", err)
+	}
+
+	// Verify Close cancels a long pending grace timer promptly without leaking.
+	serverCloseCheck := NewTestServer(t, backend, WithServerOrphanCleanupGracePeriod(time.Hour))
+	volCloseCheck := mustGetVolume(t, serverCloseCheck, volumeID)
+	assertRowPresence(t, volCloseCheck, OrphanTypeName, pb.OrphanKey(abandonedIno), true)
+	if err := serverCloseCheck.Close(); err != nil {
+		t.Fatalf("serverCloseCheck.Close failed: %v", err)
+	}
+
+	// Reopen with a short grace period; register keptIno before the timer fires.
+	server2 := NewTestServer(t, backend, WithServerOrphanCleanupGracePeriod(150*time.Millisecond))
+	vol2 := mustGetVolume(t, server2, volumeID)
+	unregister := vol2.RegisterOrphans([]uint64{keptIno, keptIno})
+	defer unregister()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_, exists, getErr := vol2.View().Get(ctx, OrphanTypeName, pb.OrphanKey(abandonedIno))
+		if getErr != nil {
+			t.Fatalf("View.Get(Orphan %d) failed: %v", abandonedIno, getErr)
+		}
+		if !exists {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for abandoned orphan %d to be swept after grace period", abandonedIno)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	assertRowPresence(t, vol2, InodeTypeName, pb.InodeKey(abandonedIno), false)
+	assertRowPresence(t, vol2, OrphanTypeName, pb.OrphanKey(keptIno), true)
+	assertRowPresence(t, vol2, InodeTypeName, pb.InodeKey(keptIno), true)
+	data, _, _, err := vol2.ReadFile(ctx, keptIno, 0, 100)
+	if err != nil || string(data) != "survives-restart" {
+		t.Fatalf("ReadFile kept orphan = (%q, %v), want %q", string(data), err, "survives-restart")
+	}
+
+	if err := vol2.Release(ctx, keptIno, 0); err != nil {
+		t.Fatalf("Release(keptIno, 0) failed: %v", err)
+	}
+	assertRowPresence(t, vol2, OrphanTypeName, pb.OrphanKey(keptIno), false)
+	assertRowPresence(t, vol2, InodeTypeName, pb.InodeKey(keptIno), false)
+
+	unregister()
+	vol2.handlesMu.Lock()
+	remaining := len(vol2.registeredOrphans)
+	vol2.handlesMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected 0 remaining registeredOrphans after unregister, got %d", remaining)
+	}
 }

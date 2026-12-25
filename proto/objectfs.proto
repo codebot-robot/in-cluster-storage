@@ -414,6 +414,9 @@ message WatchVolumeRequest {
   string volume_id = 1;
   string node_id = 2;
   ConsistencyMode consistency_mode = 3;
+  // Locally-open unlinked orphan inode IDs held by the watching client,
+  // preserved across controller startup orphan cleanup while the watch is open.
+  repeated uint64 open_orphan_inodes = 4;
 }
 
 enum WatchEventType {

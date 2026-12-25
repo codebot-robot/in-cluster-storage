@@ -1093,6 +1093,7 @@ func TestVolume_RecoverOrphanInodeStatsConsistency(t *testing.T) {
 
 	// 4. Recover on a new server with no open handles. LoadFromBackend cleans orphan file1.
 	newServer := NewTestServer(t, backend,
+		WithServerOrphanCleanupGracePeriod(0),
 		WithServerViewOptions(view.WithFaultHook(func() error {
 			time.Sleep(50 * time.Millisecond)
 			return nil

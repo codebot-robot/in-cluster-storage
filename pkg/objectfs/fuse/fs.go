@@ -3280,6 +3280,34 @@ func (fs *ObjectFS) releaseLocalHandle(inodeID, fileHandle uint64) bool {
 	return false
 }
 
+func collectOpenOrphanInodes(filesystems []*ObjectFS) []uint64 {
+	var seen map[uint64]struct{}
+	var inodes []uint64
+	for _, filesystem := range filesystems {
+		if filesystem == nil {
+			continue
+		}
+		filesystem.handlesMu.Lock()
+		for inodeID := range filesystem.localOrphans {
+			if filesystem.openInodes[inodeID] <= 0 {
+				continue
+			}
+			if seen == nil {
+				seen = make(map[uint64]struct{})
+			}
+			if _, dup := seen[inodeID]; !dup {
+				seen[inodeID] = struct{}{}
+				inodes = append(inodes, inodeID)
+			}
+		}
+		filesystem.handlesMu.Unlock()
+	}
+	if len(inodes) > 1 {
+		sort.Slice(inodes, func(i, j int) bool { return inodes[i] < inodes[j] })
+	}
+	return inodes
+}
+
 func (fs *ObjectFS) releaseControllerHandle(ctx context.Context, inodeID, fileHandle uint64) {
 	ctx, cancelFunc := fs.makeContext(ctx)
 	defer cancelFunc()
@@ -3673,9 +3701,10 @@ func StartWatcher(ctx context.Context, client pb.ObjectFSControllerClient, volum
 
 			watchCtx := withClientID(ctx, watchClientID)
 			stream, err := client.WatchVolume(watchCtx, &pb.WatchVolumeRequest{
-				VolumeId:        volumeID,
-				NodeId:          nodeID,
-				ConsistencyMode: consistency,
+				VolumeId:         volumeID,
+				NodeId:           nodeID,
+				ConsistencyMode:  consistency,
+				OpenOrphanInodes: collectOpenOrphanInodes(fs),
 			})
 			var firstEvent *pb.WatchVolumeResponse
 			if err == nil {
