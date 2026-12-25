@@ -625,3 +625,133 @@ func TestIncrementalPack_AppendBlobRaw(t *testing.T) {
 		t.Fatalf("decoded mismatch: len=%d err=%v", len(decoded), closeErr)
 	}
 }
+
+func TestIncrementalPack_AppendBlobs(t *testing.T) {
+	ctx := t.Context()
+	directory := t.TempDir()
+
+	closeOnCleanup := func(closer io.Closer) {
+		t.Cleanup(func() {
+			if closeErr := closer.Close(); closeErr != nil {
+				t.Errorf("close: %v", closeErr)
+			}
+		})
+	}
+	encode := func(data []byte, compress bool) *EncodedBlob {
+		t.Helper()
+		encoded, err := EncodeBlob(ctx, NewByteStreamFromBytes(data), compress)
+		if err != nil {
+			t.Fatalf("EncodeBlob: %v", err)
+		}
+		closeOnCleanup(encoded)
+		return encoded
+	}
+	newPack := func(name string, slots uint32) (*IncrementalPack, string) {
+		t.Helper()
+		path := filepath.Join(directory, name)
+		pack, err := NewIncrementalPack(ctx, path, slots)
+		if err != nil {
+			t.Fatalf("NewIncrementalPack(%s): %v", name, err)
+		}
+		closeOnCleanup(pack)
+		return pack, path
+	}
+	readFile := func(path string) []byte {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", path, err)
+		}
+		return data
+	}
+	assertRead := func(pack *IncrementalPack, entry BlobEntry, want []byte) {
+		t.Helper()
+		stream, err := pack.ReadBlob(ctx, entry)
+		if err != nil {
+			t.Fatalf("ReadBlob(%s): %v", entry.SHA256Hex(), err)
+		}
+		got, readErr := io.ReadAll(stream)
+		if err := errors.Join(readErr, stream.Close()); err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("ReadBlob mismatch: got %d want %d err=%v", len(got), len(want), err)
+		}
+	}
+
+	payloads := [][]byte{
+		[]byte("existing-alpha"),
+		bytes.Repeat([]byte("compressible-beta-"), 128),
+		{},
+		bytes.Repeat([]byte("raw-delta-"), 64),
+		[]byte("overflow-epsilon"),
+	}
+	encoded := []*EncodedBlob{
+		encode(payloads[0], false),
+		encode(payloads[1], true),
+		encode(payloads[2], false),
+		encode(payloads[3], false),
+		encode(payloads[4], false),
+	}
+
+	batchPack, batchPath := newPack("batch.pack", 4)
+	if _, err := batchPack.AppendBlobs([]*EncodedBlob{nil}, 0); err == nil {
+		t.Fatal("expected AppendBlobs with nil element to fail")
+	}
+	entry0, err := batchPack.AppendBlob(encoded[0])
+	if err != nil {
+		t.Fatalf("AppendBlob: %v", err)
+	}
+	entries, err := batchPack.AppendBlobs([]*EncodedBlob{encoded[0], encoded[1], encoded[2], encoded[1], encoded[3], encoded[4]}, 0)
+	if err != nil || len(entries) != 5 || batchPack.Count() != 4 || entries[0] != entry0 || entries[1] != entries[3] {
+		t.Fatalf("AppendBlobs = (%v, %v) count=%d, want 5 entries and count 4", entries, err, batchPack.Count())
+	}
+	if _, err := batchPack.AppendBlobs([]*EncodedBlob{encoded[4]}, 0); !errors.Is(err, ErrPackSlotsFull) {
+		t.Fatalf("expected ErrPackSlotsFull, got %v", err)
+	}
+	if duplicateOnly, err := batchPack.AppendBlobs([]*EncodedBlob{encoded[0]}, 0); err != nil || len(duplicateOnly) != 1 || duplicateOnly[0] != entry0 {
+		t.Fatalf("duplicate on full pack = (%v, %v), want [%v]", duplicateOnly, err, entry0)
+	}
+
+	singlePack, singlePath := newPack("single.pack", 4)
+	for _, item := range encoded[:4] {
+		if _, err := singlePack.AppendBlob(item); err != nil {
+			t.Fatalf("single AppendBlob: %v", err)
+		}
+	}
+	unsealedBatchBytes := readFile(batchPath)
+	if !bytes.Equal(unsealedBatchBytes, readFile(singlePath)) {
+		t.Fatal("unsealed pack bytes differ between AppendBlobs and AppendBlob")
+	}
+
+	for i, entry := range []BlobEntry{entries[0], entries[1], entries[2], entries[4]} {
+		assertRead(batchPack, entry, payloads[i])
+	}
+	recoverPath := filepath.Join(directory, "recover.pack")
+	if err := os.WriteFile(recoverPath, unsealedBatchBytes, 0644); err != nil {
+		t.Fatalf("WriteFile(recover): %v", err)
+	}
+	recovered, err := RecoverUnsealedIncrementalPack(ctx, recoverPath)
+	if err != nil || recovered == nil || recovered.Count() != 4 {
+		t.Fatalf("RecoverUnsealedIncrementalPack = (%v, %v), want 4 entries", recovered, err)
+	}
+	closeOnCleanup(recovered)
+	for i, want := range payloads[:4] {
+		entry, ok := recovered.Lookup(sha256.Sum256(want))
+		if !ok {
+			t.Fatalf("recovered.Lookup missing payload %d", i)
+		}
+		assertRead(recovered, entry, want)
+	}
+
+	if err := errors.Join(batchPack.Seal(ctx), singlePack.Seal(ctx)); err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	if !bytes.Equal(readFile(batchPath), readFile(singlePath)) {
+		t.Fatal("sealed pack bytes differ between AppendBlobs and AppendBlob")
+	}
+
+	cappedPack, _ := newPack("capped.pack", 4)
+	byteLimit := cappedPack.ByteSize() + int64(BlobItemHeaderSize+len(payloads[3]))
+	cappedEntries, err := cappedPack.AppendBlobs(encoded[3:], byteLimit)
+	if err != nil || len(cappedEntries) != 1 || cappedEntries[0].SHA256 != encoded[3].SHA256 {
+		t.Fatalf("capped AppendBlobs = (%v, %v), want 1 entry for payload 3", cappedEntries, err)
+	}
+}

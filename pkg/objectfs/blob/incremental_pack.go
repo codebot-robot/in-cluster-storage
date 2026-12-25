@@ -142,6 +142,119 @@ func (p *IncrementalPack) AppendBlob(encoded *EncodedBlob) (BlobEntry, error) {
 	})
 }
 
+// AppendBlobs appends a prefix of pre-encoded blobs under a single lock using
+// at most two contiguous WriteAt syscalls (payloads + slot table) and zero Seek
+// calls. Blobs matching an existing entry or an earlier blob in the batch
+// return the existing BlobEntry. It stops cleanly at the slot cap or positive
+// maxPackBytes so callers can seal and spill remaining blobs to a fresh pack.
+func (p *IncrementalPack) AppendBlobs(blobs []*EncodedBlob, maxPackBytes int64) ([]BlobEntry, error) {
+	if len(blobs) == 0 {
+		return nil, nil
+	}
+	for _, encoded := range blobs {
+		if encoded == nil || encoded.Stream == nil {
+			return nil, errors.New("encoded blob and stream must not be nil")
+		}
+		if encoded.StoredLength > math.MaxUint32 || encoded.FinalLength > math.MaxUint32 {
+			return nil, errors.New("encoded blob exceeds uint32 length limit")
+		}
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.verifyWritableLocked(); err != nil {
+		return nil, err
+	}
+
+	type pendingBlob struct {
+		encoded *EncodedBlob
+		entry   BlobEntry
+	}
+	results := make([]BlobEntry, 0, len(blobs))
+	pending := make([]pendingBlob, 0, len(blobs))
+	batchEntries := make(map[[32]byte]BlobEntry, len(blobs))
+	projectedOffset := p.offset
+
+	for _, encoded := range blobs {
+		if existing, ok := p.lookupLocked(encoded.SHA256); ok {
+			results = append(results, existing)
+			continue
+		}
+		if existing, ok := batchEntries[encoded.SHA256]; ok {
+			results = append(results, existing)
+			continue
+		}
+		if maxPackBytes > 0 && projectedOffset >= maxPackBytes && len(results) > 0 {
+			break
+		}
+		if uint32(len(p.entries)+len(pending)) >= p.slots {
+			if len(results) == 0 {
+				return nil, ErrPackSlotsFull
+			}
+			break
+		}
+		payloadStart := projectedOffset + int64(BlobItemHeaderSize)
+		itemEnd := payloadStart + int64(encoded.StoredLength)
+		if itemEnd > math.MaxUint32 {
+			if len(results) == 0 {
+				return nil, errors.New("incremental pack exceeds uint32 offset limit")
+			}
+			break
+		}
+		entry := BlobEntry{
+			SHA256:       encoded.SHA256,
+			DataOffset:   uint32(payloadStart),
+			StoredLength: uint32(encoded.StoredLength),
+			FinalLength:  uint32(encoded.FinalLength),
+			Encoding:     encoded.Encoding,
+		}
+		batchEntries[entry.SHA256] = entry
+		pending = append(pending, pendingBlob{encoded: encoded, entry: entry})
+		results = append(results, entry)
+		projectedOffset = itemEnd
+		if maxPackBytes > 0 && projectedOffset >= maxPackBytes {
+			break
+		}
+	}
+
+	if len(pending) == 0 {
+		return results, nil
+	}
+
+	payloadBuffer := make([]byte, projectedOffset-p.offset)
+	slotBuffer := make([]byte, len(pending)*PackV2SlotSize)
+	writeOffset := 0
+	for i, item := range pending {
+		if err := item.encoded.Stream.Rewind(); err != nil {
+			return nil, err
+		}
+		binary.BigEndian.PutUint32(payloadBuffer[writeOffset:writeOffset+4], item.entry.Encoding)
+		binary.BigEndian.PutUint32(payloadBuffer[writeOffset+4:writeOffset+8], item.entry.FinalLength)
+		writeOffset += BlobItemHeaderSize
+		storedLength := int(item.entry.StoredLength)
+		if storedLength > 0 {
+			if _, err := io.ReadFull(item.encoded.Stream, payloadBuffer[writeOffset:writeOffset+storedLength]); err != nil {
+				return nil, err
+			}
+			writeOffset += storedLength
+		}
+		writeSlot(slotBuffer[i*PackV2SlotSize:(i+1)*PackV2SlotSize], item.entry)
+	}
+
+	if _, err := p.file.WriteAt(payloadBuffer, p.offset); err != nil {
+		return nil, err
+	}
+	if _, err := p.file.WriteAt(slotBuffer, int64(PackV2HeaderSize+len(p.entries)*PackV2SlotSize)); err != nil {
+		return nil, err
+	}
+
+	p.offset = projectedOffset
+	for _, item := range pending {
+		p.entries = append(p.entries, item.entry)
+	}
+	return results, nil
+}
+
 func (p *IncrementalPack) appendStream(sha [32]byte, encoding, storedLength, finalLength uint32, writePayload func(io.Writer) error) (BlobEntry, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -224,14 +337,18 @@ func buildItemHeader(encoding uint32, finalLength uint32) []byte {
 	return hdr
 }
 
-func buildSlot(e BlobEntry) []byte {
-	buf := make([]byte, PackV2SlotSize)
-	copy(buf[0:32], e.SHA256[:])
-	binary.BigEndian.PutUint32(buf[32:36], e.DataOffset)
-	binary.BigEndian.PutUint32(buf[36:40], e.StoredLength)
-	binary.BigEndian.PutUint32(buf[40:44], e.FinalLength)
-	binary.BigEndian.PutUint32(buf[44:48], e.Encoding)
-	return buf
+func writeSlot(destination []byte, entry BlobEntry) {
+	copy(destination[0:32], entry.SHA256[:])
+	binary.BigEndian.PutUint32(destination[32:36], entry.DataOffset)
+	binary.BigEndian.PutUint32(destination[36:40], entry.StoredLength)
+	binary.BigEndian.PutUint32(destination[40:44], entry.FinalLength)
+	binary.BigEndian.PutUint32(destination[44:48], entry.Encoding)
+}
+
+func buildSlot(entry BlobEntry) []byte {
+	slot := make([]byte, PackV2SlotSize)
+	writeSlot(slot, entry)
+	return slot
 }
 
 // Seal marks the pack sealed without syncing; caller syncs if durability is needed.
