@@ -39,8 +39,10 @@ import (
 )
 
 const (
-	defaultAsyncPutMaxItems = 512
-	defaultAsyncPutMaxBytes = 32 * 1024 * 1024 // 32 MiB
+	defaultAsyncPutMaxItems    = 512
+	defaultAsyncPutMaxBytes    = 32 * 1024 * 1024 // 32 MiB
+	defaultAccessFlushInterval = 5 * time.Second
+	defaultAccessMaxPending    = 4096
 )
 
 type asyncPutItem struct {
@@ -71,6 +73,15 @@ type DiskBlobCache struct {
 	asyncMaxBytes int64
 	asyncClosed   bool
 	asyncWorkers  sync.WaitGroup
+
+	accessMu            sync.Mutex
+	pendingAccess       map[string]int64
+	accessStop          chan struct{}
+	accessFlushSignal   chan struct{}
+	accessFlushInterval time.Duration
+	accessMaxPending    int
+	accessClosed        bool
+	accessWorkers       sync.WaitGroup
 }
 
 const spanDiskCacheOpen = "objectfs.fuse.disk_cache.open"
@@ -139,8 +150,10 @@ func NewDiskBlobCache(ctx context.Context, dir string, maxBytes int64) (diskCach
 		db:       db,
 		maxBytes: maxBytes,
 
-		asyncMaxItems: defaultAsyncPutMaxItems,
-		asyncMaxBytes: defaultAsyncPutMaxBytes,
+		asyncMaxItems:       defaultAsyncPutMaxItems,
+		asyncMaxBytes:       defaultAsyncPutMaxBytes,
+		accessFlushInterval: defaultAccessFlushInterval,
+		accessMaxPending:    defaultAccessMaxPending,
 	}
 
 	if err := cache.reconcileDiskState(ctx); err != nil {
@@ -219,20 +232,119 @@ func (c *DiskBlobCache) ReadBlob(ctx context.Context, digest [32]byte) ([]byte, 
 		return nil, err
 	}
 
-	// Update last_access asynchronously/non-blockingly
-	now := time.Now().UnixNano()
-	go func() {
-		if c.closed.Load() {
+	c.recordAccess(sha, time.Now().UnixNano())
+
+	return data, nil
+}
+
+func (c *DiskBlobCache) recordAccess(sha string, accessTime int64) {
+	if c.closed.Load() {
+		return
+	}
+	c.accessMu.Lock()
+	defer c.accessMu.Unlock()
+
+	if c.accessClosed || c.accessMaxPending <= 0 {
+		return
+	}
+	if c.accessStop == nil {
+		c.accessStop = make(chan struct{})
+		c.accessFlushSignal = make(chan struct{}, 1)
+		c.accessWorkers.Add(1)
+		go c.runAccessFlushWorker(c.accessStop, c.accessFlushSignal, c.accessFlushInterval)
+	}
+	if c.pendingAccess == nil {
+		c.pendingAccess = make(map[string]int64)
+	}
+	if existing, ok := c.pendingAccess[sha]; (ok && accessTime > existing) || (!ok && len(c.pendingAccess) < c.accessMaxPending) {
+		c.pendingAccess[sha] = accessTime
+	}
+	if len(c.pendingAccess) >= c.accessMaxPending {
+		select {
+		case c.accessFlushSignal <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (c *DiskBlobCache) runAccessFlushWorker(stop, signal <-chan struct{}, interval time.Duration) {
+	defer c.accessWorkers.Done()
+	if interval <= 0 {
+		interval = defaultAccessFlushInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	ctx := context.Background()
+	for {
+		select {
+		case <-ticker.C:
+			c.flushPendingAccess(ctx)
+		case <-signal:
+			c.flushPendingAccess(ctx)
+		case <-stop:
+			c.flushPendingAccess(ctx)
 			return
 		}
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if _, err := c.db.Exec("UPDATE blobs SET last_access = ? WHERE sha256 = ?", now, sha); err != nil {
-			scoped.Log(ctx).V(4).Info("DiskBlobCache: error updating last_access", "sha", sha, "err", err)
+	}
+}
+
+func (c *DiskBlobCache) flushPendingAccess(ctx context.Context) {
+	c.accessMu.Lock()
+	empty := len(c.pendingAccess) == 0
+	c.accessMu.Unlock()
+	if empty {
+		return
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.flushPendingAccessLocked(ctx)
+}
+
+func (c *DiskBlobCache) flushPendingAccessLocked(ctx context.Context) {
+	if c.db == nil {
+		return
+	}
+	c.accessMu.Lock()
+	batch := c.pendingAccess
+	c.pendingAccess = nil
+	c.accessMu.Unlock()
+	if len(batch) == 0 {
+		return
+	}
+	if err := c.commitAccessBatchLocked(batch); err != nil {
+		scoped.Log(ctx).V(4).Info("DiskBlobCache: failed flushing last_access batch", "count", len(batch), "err", err)
+	}
+}
+
+func (c *DiskBlobCache) commitAccessBatchLocked(batch map[string]int64) (err error) {
+	tx, err := c.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if rollbackErr := tx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
+			err = errors.Join(err, rollbackErr)
 		}
 	}()
 
-	return data, nil
+	statement, err := tx.Prepare("UPDATE blobs SET last_access = ? WHERE sha256 = ? AND last_access < ?")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := statement.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
+
+	for sha, accessTime := range batch {
+		if _, execErr := statement.Exec(accessTime, sha, accessTime); execErr != nil {
+			return execErr
+		}
+	}
+	return tx.Commit()
 }
 
 // PutBlob stores data directly into the blob cache under its sha256 digest,
@@ -500,6 +612,8 @@ func (c *DiskBlobCache) evictIfNeededLocked(ctx context.Context) {
 		return
 	}
 
+	c.flushPendingAccessLocked(ctx)
+
 	target := c.maxBytes * 9 / 10 // target 90% of max capacity
 	for c.curBytes > target {
 		rows, err := c.db.Query(`
@@ -566,7 +680,7 @@ func (c *DiskBlobCache) MaxBytes() int64 {
 	return c.maxBytes
 }
 
-// Close drains pending async cache writes and closes the underlying SQLite database.
+// Close drains pending async cache writes and access updates, then closes the underlying SQLite database.
 func (c *DiskBlobCache) Close() error {
 	if c.closed.Swap(true) {
 		return nil
@@ -578,6 +692,15 @@ func (c *DiskBlobCache) Close() error {
 	}
 	c.asyncMu.Unlock()
 	c.asyncWorkers.Wait()
+
+	c.accessMu.Lock()
+	c.accessClosed = true
+	accessStop := c.accessStop
+	c.accessMu.Unlock()
+	if accessStop != nil {
+		close(accessStop)
+	}
+	c.accessWorkers.Wait()
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
