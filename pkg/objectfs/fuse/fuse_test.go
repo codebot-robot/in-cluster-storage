@@ -4607,8 +4607,8 @@ func TestSharedDiskBlobCacheAcrossMounts(t *testing.T) {
 	defer cleanup()
 
 	sharedDir := t.TempDir()
-	// Shared budget of 500 bytes
-	sharedCache, err := NewDiskBlobCache(ctx, sharedDir, 500)
+	// Shared budget of 40 KiB (5x the 8 KiB chunk payload below)
+	sharedCache, err := NewDiskBlobCache(ctx, sharedDir, 40*1024)
 	if err != nil {
 		t.Fatalf("NewDiskBlobCache failed: %v", err)
 	}
@@ -4619,14 +4619,14 @@ func TestSharedDiskBlobCacheAcrossMounts(t *testing.T) {
 
 	cache1 := NewNodeCache(1024 * 1024)
 	fs1 := NewObjectFS(client, vol1, cache1)
-	fs1.SetDiskBlobCache(sharedCache)
 
 	cache2 := NewNodeCache(1024 * 1024)
 	fs2 := NewObjectFS(client, vol2, cache2)
 	fs2.SetDiskBlobCache(sharedCache)
 
-	// Create and write file in vol1 with specific content (100 bytes)
-	data := bytes.Repeat([]byte("A"), 100)
+	// Create and write file in vol1 with content larger than the 4 KiB inline
+	// threshold (8 KiB, single chunk) so cold reads fetch the blob into sharedCache.
+	data := bytes.Repeat([]byte("A"), 8*1024)
 	sha := sha256.Sum256(data)
 
 	var create1 fuse.CreateOut
@@ -4650,6 +4650,12 @@ func TestSharedDiskBlobCacheAcrossMounts(t *testing.T) {
 		t.Fatalf("fs1 Fsync failed: %v", status)
 	}
 
+	// Attach sharedCache after write so vol1 performs a cold blob fetch into sharedCache.
+	fs1.SetDiskBlobCache(sharedCache)
+	if sharedCache.HasBlob(sha) {
+		t.Fatalf("Expected sharedCache to be cold before vol1 read")
+	}
+
 	// Cold read from vol1 puts the blob into sharedCache
 	cache1.Clear()
 	if _, status := fs1.Read(nil, &fuse.ReadIn{
@@ -4661,7 +4667,7 @@ func TestSharedDiskBlobCacheAcrossMounts(t *testing.T) {
 	}
 
 	if !sharedCache.HasBlob(sha) {
-		t.Fatalf("Expected sharedCache to have blob %s after vol1 read", sha)
+		t.Fatalf("Expected sharedCache to have blob %x after vol1 read", sha)
 	}
 
 	// Create identical file in vol2
@@ -4701,7 +4707,10 @@ func TestSharedDiskBlobCacheAcrossMounts(t *testing.T) {
 		t.Fatalf("fs2 read mismatch: got %q, want %q", string(d2), string(data))
 	}
 
-	// Both mounts share one budget (500 bytes)
+	// Both mounts share one budget (40 KiB) and deduplicate the identical blob.
+	if got := sharedCache.CurrentBytes(); got != int64(len(data)) {
+		t.Fatalf("Shared cache bytes = %d, want %d", got, len(data))
+	}
 	if sharedCache.CurrentBytes() > sharedCache.MaxBytes() {
 		t.Fatalf("Shared cache exceeded budget: %d > %d", sharedCache.CurrentBytes(), sharedCache.MaxBytes())
 	}

@@ -424,31 +424,50 @@ func (c *DiskBlobCache) putBlob(ctx context.Context, digest [32]byte, data []byt
 		return fmt.Errorf("failed writing tmp blob %s: %w", tmpPath, err)
 	}
 
-	finalPath := filepath.Join(c.blobsDir, sha)
-	if err := os.Rename(tmpPath, finalPath); err != nil {
-		if remErr := os.Remove(tmpPath); remErr != nil {
+	if err := c.commitBlob(ctx, tmpPath, sha, int64(len(data))); err != nil {
+		if remErr := os.Remove(tmpPath); remErr != nil && !os.IsNotExist(remErr) {
 			scoped.Log(ctx).V(4).Info("DiskBlobCache: failed removing tmp file", "path", tmpPath, "err", remErr)
 		}
-		return fmt.Errorf("failed renaming tmp blob to %s: %w", finalPath, err)
+		return err
 	}
+	return nil
+}
 
-	now := time.Now().UnixNano()
+func (c *DiskBlobCache) commitBlob(ctx context.Context, tempPath, sha string, size int64) error {
+	finalPath := filepath.Join(c.blobsDir, sha)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	_, err := c.db.Exec(`
+	if err := os.Rename(tempPath, finalPath); err != nil {
+		return fmt.Errorf("failed renaming tmp blob to %s: %w", finalPath, err)
+	}
+
+	var wasCached int
+	var previousSize int64
+	queryErr := c.db.QueryRow("SELECT is_cached, size FROM blobs WHERE sha256 = ?", sha).Scan(&wasCached, &previousSize)
+	if queryErr != nil && !errors.Is(queryErr, sql.ErrNoRows) {
+		scoped.Log(ctx).Info("DiskBlobCache: failed querying blob state in SQLite", "sha", sha, "err", queryErr)
+	}
+
+	now := time.Now().UnixNano()
+	if _, err := c.db.Exec(`
 		INSERT INTO blobs (sha256, size, is_cached, last_access)
 		VALUES (?, ?, 1, ?)
 		ON CONFLICT(sha256) DO UPDATE SET
 			is_cached = 1,
 			size = excluded.size,
 			last_access = excluded.last_access
-	`, sha, int64(len(data)), now)
-	if err != nil {
+	`, sha, size, now); err != nil {
 		scoped.Log(ctx).Info("DiskBlobCache: failed recording blob in SQLite", "sha", sha, "err", err)
+		return nil
 	}
 
-	c.curBytes += int64(len(data))
+	switch {
+	case queryErr == nil && wasCached == 1:
+		c.curBytes += size - previousSize
+	case queryErr == nil || errors.Is(queryErr, sql.ErrNoRows):
+		c.curBytes += size
+	}
 	c.evictIfNeededLocked(ctx)
 	return nil
 }
@@ -540,26 +559,9 @@ func (c *DiskBlobCache) FetchBlob(ctx context.Context, client pb.ObjectFSControl
 			return nil, fmt.Errorf("sha256 mismatch for blob %s: computed %x", sha, actualSum)
 		}
 
-		finalPath := filepath.Join(c.blobsDir, sha)
-		if err := os.Rename(tmpPath, finalPath); err != nil {
-			return nil, fmt.Errorf("failed renaming tmp blob to %s: %w", finalPath, err)
+		if err := c.commitBlob(ctx, tmpPath, sha, totalBytes); err != nil {
+			return nil, err
 		}
-
-		now := time.Now().UnixNano()
-		c.mu.Lock()
-		if _, err := c.db.Exec(`
-			INSERT INTO blobs (sha256, size, is_cached, last_access)
-			VALUES (?, ?, 1, ?)
-			ON CONFLICT(sha256) DO UPDATE SET
-				is_cached = 1,
-				size = excluded.size,
-				last_access = excluded.last_access
-		`, sha, totalBytes, now); err != nil {
-			scoped.Log(ctx).Info("DiskBlobCache: failed recording blob in SQLite", "sha", sha, "err", err)
-		}
-		c.curBytes += totalBytes
-		c.evictIfNeededLocked(ctx)
-		c.mu.Unlock()
 
 		success = true
 		return c.ReadBlob(ctx, digest)

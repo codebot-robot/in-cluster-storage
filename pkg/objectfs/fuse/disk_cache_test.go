@@ -525,6 +525,38 @@ func TestDiskBlobCachePutBlobAsync(t *testing.T) {
 	wg.Wait()
 }
 
+func TestDiskBlobCacheDuplicatePutDoesNotDoubleCountBytes(t *testing.T) {
+	ctx := t.Context()
+	cache, err := NewDiskBlobCache(ctx, t.TempDir(), 10*1024*1024)
+	if err != nil {
+		t.Fatalf("NewDiskBlobCache: %v", err)
+	}
+	data := bytes.Repeat([]byte("D"), 8*1024)
+	digest := sha256.Sum256(data)
+	cache.RecordKnownBlobs(ctx, [][32]byte{digest})
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 8 {
+				if err := cache.PutBlob(ctx, digest, data); err != nil {
+					t.Errorf("PutBlob: %v", err)
+				}
+				cache.PutBlobAsync(ctx, data)
+			}
+		}()
+	}
+	wg.Wait()
+	if err := cache.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got := cache.CurrentBytes(); got != int64(len(data)) {
+		t.Fatalf("CurrentBytes after duplicate/racing puts = %d, want %d", got, len(data))
+	}
+}
+
 func TestDiskBlobCacheCoalescedAccessUpdates(t *testing.T) {
 	ctx, dir := t.Context(), t.TempDir()
 	readLastAccess := func(cache *DiskBlobCache, digest [32]byte) int64 {
