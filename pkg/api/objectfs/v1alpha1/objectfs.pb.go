@@ -2819,8 +2819,11 @@ type WatchVolumeRequest struct {
 	VolumeId        string                 `protobuf:"bytes,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
 	NodeId          string                 `protobuf:"bytes,2,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
 	ConsistencyMode ConsistencyMode        `protobuf:"varint,3,opt,name=consistency_mode,json=consistencyMode,proto3,enum=objectfs.v1alpha1.ConsistencyMode" json:"consistency_mode,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Locally-open unlinked orphan inode IDs held by the watching client,
+	// preserved across controller startup orphan cleanup while the watch is open.
+	OpenOrphanInodes []uint64 `protobuf:"varint,4,rep,packed,name=open_orphan_inodes,json=openOrphanInodes,proto3" json:"open_orphan_inodes,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *WatchVolumeRequest) Reset() {
@@ -2872,6 +2875,13 @@ func (x *WatchVolumeRequest) GetConsistencyMode() ConsistencyMode {
 		return x.ConsistencyMode
 	}
 	return ConsistencyMode_CONSISTENCY_MODE_UNSPECIFIED
+}
+
+func (x *WatchVolumeRequest) GetOpenOrphanInodes() []uint64 {
+	if x != nil {
+		return x.OpenOrphanInodes
+	}
+	return nil
 }
 
 type WatchVolumeResponse struct {
@@ -7905,11 +7915,12 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x05error\x18\x02 \x01(\x05R\x05error\x12'\n" +
 	"\x0fstream_position\x18\x04 \x01(\x04R\x0estreamPosition\x12%\n" +
 	"\x0ewrite_verifier\x18\x05 \x01(\x04R\rwriteVerifier\x12.\n" +
-	"\x13durable_write_token\x18\x06 \x01(\x04R\x11durableWriteTokenJ\x04\b\x03\x10\x04R\rstaging_epoch\"\x99\x01\n" +
+	"\x13durable_write_token\x18\x06 \x01(\x04R\x11durableWriteTokenJ\x04\b\x03\x10\x04R\rstaging_epoch\"\xc7\x01\n" +
 	"\x12WatchVolumeRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x17\n" +
 	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x12M\n" +
-	"\x10consistency_mode\x18\x03 \x01(\x0e2\".objectfs.v1alpha1.ConsistencyModeR\x0fconsistencyMode\"\xf0\x03\n" +
+	"\x10consistency_mode\x18\x03 \x01(\x0e2\".objectfs.v1alpha1.ConsistencyModeR\x0fconsistencyMode\x12,\n" +
+	"\x12open_orphan_inodes\x18\x04 \x03(\x04R\x10openOrphanInodes\"\xf0\x03\n" +
 	"\x13WatchVolumeResponse\x12@\n" +
 	"\n" +
 	"event_type\x18\x01 \x01(\x0e2!.objectfs.v1alpha1.WatchEventTypeR\teventType\x120\n" +
