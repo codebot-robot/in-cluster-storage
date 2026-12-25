@@ -563,3 +563,65 @@ func TestStore_BoundedOpenFDsForSealedLocalPacks(t *testing.T) {
 	}
 	assertOpenFDsZero("after concurrent reads and evictions")
 }
+
+func TestIncrementalPack_AppendBlobRaw(t *testing.T) {
+	ctx := t.Context()
+	packPath := filepath.Join(t.TempDir(), "raw.pack")
+	pack, err := NewIncrementalPack(ctx, packPath, 4)
+	if err != nil {
+		t.Fatalf("NewIncrementalPack: %v", err)
+	}
+	defer func() {
+		if closeErr := pack.Close(); closeErr != nil {
+			t.Errorf("pack.Close: %v", closeErr)
+		}
+	}()
+
+	if _, err := pack.AppendBlob(nil); err == nil {
+		t.Fatal("expected AppendBlob(nil) to fail")
+	}
+
+	payload := bytes.Repeat([]byte("A"), 64*1024)
+	encoded, err := EncodeBlob(ctx, NewByteStreamFromBytes(payload), false)
+	if err != nil {
+		t.Fatalf("EncodeBlob: %v", err)
+	}
+	defer func() {
+		if closeErr := encoded.Close(); closeErr != nil {
+			t.Errorf("encoded.Close: %v", closeErr)
+		}
+	}()
+
+	entry, err := pack.AppendBlob(encoded)
+	if err != nil {
+		t.Fatalf("AppendBlob: %v", err)
+	}
+	wantLength := uint32(len(payload))
+	if entry.Encoding != EncodingRaw || entry.StoredLength != wantLength || entry.FinalLength != wantLength || entry.SHA256 != sha256.Sum256(payload) {
+		t.Fatalf("unexpected raw entry: encoding=%d stored=%d final=%d", entry.Encoding, entry.StoredLength, entry.FinalLength)
+	}
+	duplicateEntry, err := pack.AppendBlob(encoded)
+	if err != nil || duplicateEntry != entry || pack.Count() != 1 {
+		t.Fatalf("duplicate AppendBlob: entry=%v count=%d err=%v", duplicateEntry, pack.Count(), err)
+	}
+
+	if err := pack.Seal(ctx); err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	rawPackBytes, err := os.ReadFile(packPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	parsed, err := DecodePackTable(bytes.NewReader(rawPackBytes))
+	if err != nil || len(parsed.Entries) != 1 || parsed.Entries[0].Encoding != EncodingRaw {
+		t.Fatalf("DecodePackTable: entries=%d err=%v", len(parsed.Entries), err)
+	}
+	stream, err := parsed.DecodeBlob(ctx, bytes.NewReader(rawPackBytes[parsed.Entries[0].DataOffset:]), parsed.Entries[0])
+	if err != nil {
+		t.Fatalf("DecodeBlob: %v", err)
+	}
+	decoded, readErr := io.ReadAll(stream)
+	if closeErr := errors.Join(readErr, stream.Close()); closeErr != nil || !bytes.Equal(decoded, payload) {
+		t.Fatalf("decoded mismatch: len=%d err=%v", len(decoded), closeErr)
+	}
+}

@@ -107,28 +107,37 @@ func (p *IncrementalPack) verifyWritableLocked() error {
 }
 
 func (p *IncrementalPack) Append(ctx context.Context, data []byte) (BlobEntry, error) {
-	blob, err := EncodeBlob(ctx, NewByteStreamFromBytes(data), true)
+	encoded, err := EncodeBlob(ctx, NewByteStreamFromBytes(data), true)
 	if err != nil {
 		return BlobEntry{}, err
 	}
-	entry, err := p.appendBlob(blob)
-	return entry, errors.Join(err, blob.Close())
+	entry, err := p.AppendBlob(encoded)
+	return entry, errors.Join(err, encoded.Close())
 }
 
-func (p *IncrementalPack) appendBlob(blob *EncodedBlob) (BlobEntry, error) {
+// AppendBlob appends a pre-encoded blob to the packfile without re-hashing or
+// re-compressing it. The caller retains ownership of encoded and is responsible
+// for closing it.
+func (p *IncrementalPack) AppendBlob(encoded *EncodedBlob) (BlobEntry, error) {
+	if encoded == nil || encoded.Stream == nil {
+		return BlobEntry{}, errors.New("encoded blob and stream must not be nil")
+	}
+	if encoded.StoredLength > math.MaxUint32 || encoded.FinalLength > math.MaxUint32 {
+		return BlobEntry{}, errors.New("encoded blob exceeds uint32 length limit")
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err := p.verifyWritableLocked(); err != nil {
 		return BlobEntry{}, err
 	}
-	if existing, ok := p.lookupLocked(blob.SHA256); ok {
+	if existing, ok := p.lookupLocked(encoded.SHA256); ok {
 		return existing, nil
 	}
-	if err := blob.Stream.Rewind(); err != nil {
+	if err := encoded.Stream.Rewind(); err != nil {
 		return BlobEntry{}, err
 	}
-	return p.appendItemLocked(blob.SHA256, blob.Encoding, uint32(blob.StoredLength), uint32(blob.FinalLength), true, func(destination io.Writer) error {
-		_, err := io.Copy(destination, blob.Stream)
+	return p.appendItemLocked(encoded.SHA256, encoded.Encoding, uint32(encoded.StoredLength), uint32(encoded.FinalLength), true, func(destination io.Writer) error {
+		_, err := io.Copy(destination, encoded.Stream)
 		return err
 	})
 }

@@ -847,6 +847,11 @@ func TestStagingSlotSeals_RotationAndMetrics(t *testing.T) {
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
+	// Raise the byte cap above 1024 raw 64 KiB chunks + PackV2 framing so this
+	// test isolates the DefaultPackSlots (1024) slot-cap seal trigger.
+	vol.stagingMu.Lock()
+	vol.limits.maxPackBytes = 128 * 1024 * 1024
+	vol.stagingMu.Unlock()
 
 	cResp, err := testCreateFile(ctx, server, volumeID, "/slot_test.bin", 0644, nil, 0, 0)
 	if err != nil || cResp.GetError() != 0 {

@@ -125,6 +125,10 @@ func (m *memoryByteStream) Read(p []byte) (int, error) {
 	return m.r.Read(p)
 }
 
+func (m *memoryByteStream) WriteTo(w io.Writer) (int64, error) {
+	return m.r.WriteTo(w)
+}
+
 func (m *memoryByteStream) Seek(offset int64, whence int) (int64, error) {
 	return m.r.Seek(offset, whence)
 }
@@ -694,7 +698,7 @@ func WritePackfileWithSlots(ctx context.Context, destination *os.File, inputs []
 	}
 
 	for _, blob := range inputs {
-		if _, err := pack.appendBlob(blob); err != nil {
+		if _, err := pack.AppendBlob(blob); err != nil {
 			return nil, err
 		}
 	}

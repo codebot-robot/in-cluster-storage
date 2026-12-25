@@ -73,8 +73,11 @@ func fillAndSealPack(t *testing.T, vol *Volume, ctx context.Context, inodeID uin
 func fillAndSealPackWithSeed(t *testing.T, vol *Volume, ctx context.Context, inodeID uint64, seed uint64) {
 	t.Helper()
 	const chunkSize = 64 * 1024
-	payload := make([]byte, int(blob.DefaultPackSlots)*chunkSize)
-	for i := 0; i < int(blob.DefaultPackSlots); i++ {
+	// 1023 raw 64 KiB chunks plus PackV2 header/slots reach defaultMaxLocalPackBytes (64 MiB),
+	// sealing pack 1 cleanly without spilling a trailing chunk into pack 2.
+	const chunkCount = int(blob.DefaultPackSlots) - 1
+	payload := make([]byte, chunkCount*chunkSize)
+	for i := 0; i < chunkCount; i++ {
 		base := i * chunkSize
 		binary.BigEndian.PutUint64(payload[base:base+8], uint64(i)+seed)
 		binary.BigEndian.PutUint64(payload[base+8:base+16], uint64(i+1)+seed)

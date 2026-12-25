@@ -1154,3 +1154,58 @@ func TestDirectWrite_ObjectStore_LocalPackCacheSharedPathsAndRecovery(t *testing
 		t.Fatalf("backend pack GetObject count after restart recovery = %d, want 0", got)
 	}
 }
+
+func TestDirectWrite_LocalPackStoresRawChunks(t *testing.T) {
+	for _, durability := range []string{"local", "none"} {
+		t.Run(durability, func(t *testing.T) {
+			ctx := t.Context()
+			server := NewTestServer(t, NewMemoryBackend(), WithServerSyncCoalesceWindow(10*time.Minute))
+			defer closeTestServer(t, server)
+
+			volumeID := "vol-direct-raw-" + durability
+			volume := createDirectWriteVolume(t, ctx, server, volumeID, map[string]string{
+				"blob-durability": durability,
+			})
+			inodeID := mustCreateFile(t, ctx, server, volumeID, "compressible.bin")
+
+			const chunkSize = 64 * 1024
+			payload := append(bytes.Repeat([]byte("A"), chunkSize), bytes.Repeat([]byte("B"), chunkSize)...)
+			mustWriteFileDirect(t, ctx, server, volumeID, inodeID, 0, payload)
+
+			volume.stagingMu.Lock()
+			if volume.activePack == nil {
+				volume.stagingMu.Unlock()
+				t.Fatal("expected active open local pack after chunked WriteFile")
+			}
+			entries := volume.activePack.Entries()
+			volume.stagingMu.Unlock()
+
+			if len(entries) != 2 {
+				t.Fatalf("active pack entries = %d, want 2", len(entries))
+			}
+			for i, entry := range entries {
+				if entry.Encoding != blob.EncodingRaw {
+					t.Fatalf("entry %d encoding = %d, want EncodingRaw (%d)", i, entry.Encoding, blob.EncodingRaw)
+				}
+				if entry.StoredLength != chunkSize || entry.FinalLength != chunkSize {
+					t.Fatalf("entry %d lengths = (stored=%d final=%d), want (%d %d)",
+						i, entry.StoredLength, entry.FinalLength, chunkSize, chunkSize)
+				}
+			}
+
+			assertReadFileMatches(t, ctx, server, volumeID, inodeID, payload)
+			if durability == "local" {
+				if response, err := server.Fsync(ctx, &pb.FsyncRequest{
+					VolumeId: volumeID,
+					Inode:    inodeID,
+					Blocking: true,
+					Trigger:  pb.FsyncRequest_SYNC_TRIGGER_CLIENT_REQUEST,
+				}); err != nil || response.GetError() != 0 {
+					t.Fatalf("Fsync failed: err=%v code=%d", err, response.GetError())
+				}
+				volume.evictAllUploadedPacksForTest()
+				assertReadFileMatches(t, ctx, server, volumeID, inodeID, payload)
+			}
+		})
+	}
+}
