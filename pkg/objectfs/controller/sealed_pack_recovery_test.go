@@ -185,9 +185,7 @@ func TestSealedPackRecovery_SurvivesCloseAndServesLocally(t *testing.T) {
 	if _, err := os.Stat(sealedPath); err != nil {
 		t.Fatalf("expected sealed pack %s to remain after startup: %v", sealedPath, err)
 	}
-	if err := volume2.waitForPackRecovery(ctx); err != nil {
-		t.Fatalf("waitForPackRecovery: %v", err)
-	}
+	waitForPackRecovery(volume2)
 	if server2.Stats().LocalPackCacheBytes == 0 {
 		t.Fatal("expected recovered sealed pack bytes to be tracked in LocalPackCacheBytes")
 	}
@@ -320,9 +318,7 @@ func TestSealedPackRecovery_TamperedPackLoggedAndNotRegistered(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected volume open to succeed despite tampered sealed pack, got: %v", err)
 	}
-	if err := volume2.waitForPackRecovery(ctx); err != nil {
-		t.Fatalf("waitForPackRecovery: %v", err)
-	}
+	waitForPackRecovery(volume2)
 	klog.Flush()
 	if !strings.Contains(logBuffer.String(), "skipping corrupt or mismatched sealed pack on volume open") {
 		t.Fatalf("expected corrupt/mismatched sealed pack error to be logged, got logs: %q", logBuffer.String())
@@ -649,6 +645,10 @@ func TestOpenLocalPackPromotion_RecordsOpenedToSealedRange(t *testing.T) {
 	}
 }
 
+func waitForPackRecovery(volume *Volume) {
+	volume.uploadWaitGroup.Wait()
+}
+
 func TestSealedPackRecovery_AsyncSummaryLogAndCloseReset(t *testing.T) {
 	ctx, backend, metadataDirectory := t.Context(), NewMemoryBackend(), t.TempDir()
 	const volumeID = "vol-async-recovery-summary"
@@ -681,9 +681,7 @@ func TestSealedPackRecovery_AsyncSummaryLogAndCloseReset(t *testing.T) {
 	defer func() { klog.LogToStderr(true); klog.SetOutput(os.Stderr) }()
 
 	server2 := NewTestServer(t, backend, WithServerMetadataDir(metadataDirectory))
-	if err := openVolume(server2).waitForPackRecovery(ctx); err != nil {
-		t.Fatalf("waitForPackRecovery: %v", err)
-	}
+	waitForPackRecovery(openVolume(server2))
 	klog.Flush()
 	logs := logBuffer.String()
 	if got := strings.Count(logs, `"recovered sealed local packs"`); got != 1 {

@@ -265,7 +265,6 @@ type Volume struct {
 	syncCond                  *sync.Cond
 	stagingClosed             bool
 	stopping                  bool
-	packRecoveryDone          chan struct{}
 
 	// writeVerifier uniquely identifies this loaded Volume instance across restarts/reloads.
 	writeVerifier     uint64
@@ -4661,17 +4660,14 @@ func (v *Volume) recoverStagingDirLocked(ctx context.Context) error {
 		})
 	}
 	if len(candidates) > 0 {
-		done := make(chan struct{})
-		v.packRecoveryDone = done
 		v.uploadWaitGroup.Add(1)
-		go v.recoverSealedPacks(v.uploadContext, candidates, done)
+		go v.recoverSealedPacks(v.uploadContext, candidates)
 	}
 	return nil
 }
 
-func (v *Volume) recoverSealedPacks(recoveryContext context.Context, candidates []recoveredPackCandidate, done chan struct{}) {
+func (v *Volume) recoverSealedPacks(recoveryContext context.Context, candidates []recoveredPackCandidate) {
 	defer v.uploadWaitGroup.Done()
-	defer close(done)
 
 	startTime := time.Now()
 	var recoveredCount, skippedCount int
@@ -4708,18 +4704,6 @@ func (v *Volume) recoverSealedPacks(recoveryContext context.Context, candidates 
 	}
 	scoped.Log(recoveryContext).Info("recovered sealed local packs",
 		"volume", v.volumeID, "packs", recoveredCount, "bytes", recoveredBytes, "skipped", skippedCount, "duration", time.Since(startTime))
-}
-
-func (v *Volume) waitForPackRecovery(ctx context.Context) error {
-	if v.packRecoveryDone == nil {
-		return nil
-	}
-	select {
-	case <-v.packRecoveryDone:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
 }
 
 func (v *Volume) removeStagingDirLocked(ctx context.Context) error {
