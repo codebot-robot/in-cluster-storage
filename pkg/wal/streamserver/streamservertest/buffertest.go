@@ -29,11 +29,11 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/inmemorystorage"
+	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/test/bufconn"
-	"k8s.io/klog/v2"
 )
 
 // BufferTest wraps an in-process WAL buffer server running over bufconn.
@@ -246,7 +246,7 @@ func Start(ctx context.Context, t testing.TB, opts ...Option) (*BufferTest, func
 
 	go func() {
 		if err := grpcServer.Serve(lis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
-			klog.V(4).Infof("buffertest: grpcServer.Serve exited: %v", err)
+			scoped.Log(ctx).V(4).Info("buffertest: grpcServer.Serve exited", "err", err)
 		}
 	}()
 
@@ -292,7 +292,7 @@ func Start(ctx context.Context, t testing.TB, opts ...Option) (*BufferTest, func
 			if t != nil {
 				t.Fatalf("buffertest: close failed: %v", err)
 			} else {
-				klog.Warningf("buffertest: close failed: %v", err)
+				scoped.Log(ctx).Info("buffertest: close failed", "err", err)
 			}
 		}
 	}
