@@ -36,6 +36,7 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/internal/storeerrors"
+	"github.com/googleapis/gax-go/v2"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/iterator"
 	"google.golang.org/api/option"
@@ -50,6 +51,15 @@ const (
 	// operations while bounding total open sockets per host.
 	maxIdleConnectionsPerHost = 100
 	maxConnectionsPerHost     = 100
+
+	// Bounded retry policy for transient GCS errors (503, 429, 500, transport
+	// resets). RetryAlways covers unconditional DeleteObject and PutObject
+	// calls, while maxRetryAttempts ensures persistent outages surface
+	// storeerrors.ErrUnavailable promptly instead of retrying indefinitely.
+	maxRetryAttempts  = 5
+	retryInitialDelay = 200 * time.Millisecond
+	retryMaxDelay     = 5 * time.Second
+	retryMultiplier   = 2.0
 )
 
 var (
@@ -116,6 +126,15 @@ func New(ctx context.Context, cfg Config) (*Backend, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to create GCS client: %w", err)
 	}
+	client.SetRetry(
+		storage.WithPolicy(storage.RetryAlways),
+		storage.WithMaxAttempts(maxRetryAttempts),
+		storage.WithBackoff(gax.Backoff{
+			Initial:    retryInitialDelay,
+			Max:        retryMaxDelay,
+			Multiplier: retryMultiplier,
+		}),
+	)
 	return &Backend{
 		client: client,
 		bucket: cfg.Bucket,

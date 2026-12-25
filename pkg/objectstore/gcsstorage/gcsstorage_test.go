@@ -29,12 +29,15 @@ import (
 	"net/url"
 	"os"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"cloud.google.com/go/storage"
 	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/fakegcs"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/internal/storeerrors"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
@@ -293,4 +296,136 @@ func TestGetObjectRangedPastEOFReturnsEmpty(t *testing.T) {
 	if version.SHA256 != "" || version.ChangeTag != "" {
 		t.Fatalf("GetObject past EOF version = %+v, want zero ObjectVersion", version)
 	}
+}
+
+func TestRetryTransientErrors(t *testing.T) {
+	const bucket = "test-bucket"
+	delegate := fakegcs.New(fakegcs.WithBuckets(bucket))
+
+	var deleteFailuresLeft atomic.Int32
+	var deleteAttempts atomic.Int32
+	var deleteDelay atomic.Int64
+	var uploadFailuresLeft atomic.Int32
+	var uploadAttempts atomic.Int32
+
+	writeBackendError := func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		writer.WriteHeader(http.StatusServiceUnavailable)
+		if _, err := io.WriteString(writer, `{"error":{"code":503,"message":"We encountered an internal error. Please try again."}}`); err != nil && request.Context().Err() == nil {
+			t.Errorf("write error response: %v", err)
+		}
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.Method {
+		case http.MethodDelete:
+			deleteAttempts.Add(1)
+			if delay := time.Duration(deleteDelay.Load()); delay > 0 {
+				select {
+				case <-time.After(delay):
+				case <-request.Context().Done():
+					return
+				}
+			}
+			if deleteFailuresLeft.Add(-1) >= 0 {
+				writeBackendError(writer, request)
+				return
+			}
+		case http.MethodPost:
+			uploadAttempts.Add(1)
+			if uploadFailuresLeft.Add(-1) >= 0 {
+				writeBackendError(writer, request)
+				return
+			}
+		}
+		delegate.ServeHTTP(writer, request)
+	}))
+	defer server.Close()
+
+	t.Setenv("STORAGE_EMULATOR_HOST", server.URL)
+	backend, err := New(t.Context(), Config{Bucket: bucket})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer errutil.CloseAndLog(backend.client, "test storage client")
+
+	t.Run("DeleteObjectRetriesTransient503", func(t *testing.T) {
+		if _, err := backend.PutObject(t.Context(), "vol", "delete-me", blob.NewByteStreamFromBytes([]byte("data"))); err != nil {
+			t.Fatalf("PutObject setup: %v", err)
+		}
+		deleteAttempts.Store(0)
+		deleteDelay.Store(0)
+		deleteFailuresLeft.Store(1)
+
+		if err := backend.DeleteObject(t.Context(), "vol", "delete-me"); err != nil {
+			t.Fatalf("DeleteObject after transient 503 failed: %v", err)
+		}
+		if got := deleteAttempts.Load(); got != 2 {
+			t.Fatalf("delete attempts = %d, want 2", got)
+		}
+		var buffer bytes.Buffer
+		if _, err := backend.GetObject(t.Context(), "vol", "delete-me", 0, 0, &buffer); !errors.Is(err, storeerrors.ErrNotFound) {
+			t.Fatalf("GetObject after DeleteObject = %v, want ErrNotFound", err)
+		}
+	})
+
+	t.Run("PutObjectRetriesTransient503", func(t *testing.T) {
+		uploadAttempts.Store(0)
+		uploadFailuresLeft.Store(1)
+
+		if _, err := backend.PutObject(t.Context(), "vol", "put-me", blob.NewByteStreamFromBytes([]byte("payload"))); err != nil {
+			t.Fatalf("PutObject after transient 503 failed: %v", err)
+		}
+		if got := uploadAttempts.Load(); got != 2 {
+			t.Fatalf("upload attempts = %d, want 2", got)
+		}
+		var buffer bytes.Buffer
+		if _, err := backend.GetObject(t.Context(), "vol", "put-me", 0, 0, &buffer); err != nil {
+			t.Fatalf("GetObject after PutObject retry failed: %v", err)
+		}
+		if buffer.String() != "payload" {
+			t.Fatalf("GetObject body = %q, want %q", buffer.String(), "payload")
+		}
+	})
+
+	t.Run("PermanentOutageReturnsUnavailable", func(t *testing.T) {
+		deleteAttempts.Store(0)
+		deleteDelay.Store(0)
+		deleteFailuresLeft.Store(maxRetryAttempts + 5)
+
+		err := backend.DeleteObject(t.Context(), "vol", "outage")
+		if !errors.Is(err, storeerrors.ErrUnavailable) {
+			t.Fatalf("DeleteObject during outage = %v, want ErrUnavailable", err)
+		}
+		if got := deleteAttempts.Load(); got != maxRetryAttempts {
+			t.Fatalf("delete attempts = %d, want %d", got, maxRetryAttempts)
+		}
+	})
+
+	t.Run("CancelledContextStopsRetryingPromptly", func(t *testing.T) {
+		deleteAttempts.Store(0)
+		deleteDelay.Store(int64(30 * time.Millisecond))
+		deleteFailuresLeft.Store(maxRetryAttempts + 5)
+		defer deleteDelay.Store(0)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+
+		start := time.Now()
+		err := backend.DeleteObject(ctx, "vol", "cancelled")
+		elapsed := time.Since(start)
+
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("DeleteObject with expired context = %v, want context.DeadlineExceeded", err)
+		}
+		if errors.Is(err, storeerrors.ErrUnavailable) {
+			t.Fatalf("DeleteObject with expired context must not return ErrUnavailable: %v", err)
+		}
+		if elapsed >= time.Second {
+			t.Fatalf("DeleteObject with expired context took %v, want < 1s", elapsed)
+		}
+		if got := deleteAttempts.Load(); got >= maxRetryAttempts {
+			t.Fatalf("delete attempts = %d, want < %d", got, maxRetryAttempts)
+		}
+	})
 }
