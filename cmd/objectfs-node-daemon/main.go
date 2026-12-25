@@ -555,7 +555,7 @@ func (d *objectFSDriver) reattachHeldMounts(ctx context.Context) (err error) {
 		}
 		maxWrite := reattachMaxWrite(entry.MaxRead, reattach)
 		mountCtx := scoped.WithLog(ctx, mountLogger)
-		if err := d.serveFUSE(mountCtx, holder, entry.Target, entry.VolumeID, descriptor, maxWrite, consistencyMode, reattach); err != nil {
+		if err := d.serveFUSE(mountCtx, holder, entry.Target, entry.VolumeID, descriptor, maxWrite, consistencyMode, objectfuse.MountExtraCapabilities, reattach); err != nil {
 			mountLogger.Error(err, "failed to serve reattached mount")
 			continue
 		}
@@ -582,7 +582,7 @@ func (d *objectFSDriver) newObjectFS(ctx context.Context, volumeID string, consi
 }
 
 // serveFUSE creates and serves a go-fuse server for the volume mounted at targetPath.
-func (d *objectFSDriver) serveFUSE(ctx context.Context, holder fuseHolderClient, targetPath, volumeID string, descriptor int, maxWrite int, consistencyMode pb.ConsistencyMode, reattach *gofuse.ReattachConn) error {
+func (d *objectFSDriver) serveFUSE(ctx context.Context, holder fuseHolderClient, targetPath, volumeID string, descriptor int, maxWrite int, consistencyMode pb.ConsistencyMode, extraCapabilities uint64, reattach *gofuse.ReattachConn) error {
 	client, nodeCache, rawFS, err := d.newObjectFS(ctx, volumeID, consistencyMode)
 	if err != nil {
 		if closeErr := unix.Close(descriptor); closeErr != nil {
@@ -615,7 +615,7 @@ func (d *objectFSDriver) serveFUSE(ctx context.Context, holder fuseHolderClient,
 		MaxWrite:          maxWrite,
 		Debug:             d.debug,
 		ReattachConn:      reattach,
-		ExtraCapabilities: objectfuse.MountExtraCapabilities,
+		ExtraCapabilities: extraCapabilities,
 	}
 
 	mountLogger := scoped.Log(context.Background()).WithValues("volume", volumeID, "target", targetPath)
@@ -784,6 +784,15 @@ func isReadOnlyPublish(req *csi.NodePublishVolumeRequest) bool {
 		accessMode == csi.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY
 }
 
+func isSingleWriterPublish(req *csi.NodePublishVolumeRequest) bool {
+	if isReadOnlyPublish(req) {
+		return false
+	}
+	accessMode := req.GetVolumeCapability().GetAccessMode().GetMode()
+	return accessMode == csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER ||
+		accessMode == csi.VolumeCapability_AccessMode_SINGLE_NODE_SINGLE_WRITER
+}
+
 // applyFUSEMountGroup sets the root directory of volumeID on the controller to
 // groupID with the group-write and setgid permission bits set, matching
 // applyMountGroup for exclusive-local volumes. Each writable publish with an
@@ -947,7 +956,12 @@ func (d *objectFSDriver) NodePublishVolume(ctx context.Context, req *csi.NodePub
 		maxWrite = reattachMaxWrite(heldEntry.MaxRead, reattach)
 	}
 
-	if err := d.serveFUSE(scoped.WithLog(ctx, log), holder, targetPath, volumeID, descriptor, maxWrite, consistencyMode, reattach); err != nil {
+	extraCapabilities := objectfuse.MountExtraCapabilities
+	if isSingleWriterPublish(req) {
+		extraCapabilities |= gofuse.CAP_WRITEBACK_CACHE
+	}
+
+	if err := d.serveFUSE(scoped.WithLog(ctx, log), holder, targetPath, volumeID, descriptor, maxWrite, consistencyMode, extraCapabilities, reattach); err != nil {
 		if freshMount {
 			if unmountErr := holder.Unmount(targetPath, false); unmountErr != nil {
 				log.Info("failed to unmount via holder after serve error", "target", targetPath, "err", unmountErr)

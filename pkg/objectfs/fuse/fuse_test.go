@@ -8395,3 +8395,42 @@ func TestResendNegotiated(t *testing.T) {
 		t.Fatal("ResendNegotiated returned false with both In and Out flags")
 	}
 }
+
+func TestObjectFS_WritebackCacheAllowsExtendingWriteCache(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("skipping /dev/fd reattach test on non-linux OS")
+	}
+	client, cleanup := createTestClient(t)
+	defer cleanup()
+
+	ctx := t.Context()
+	const volID = "vol-wb-unit"
+	rawFS := NewObjectFS(client, volID, NewNodeCache(4*1024*1024))
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatalf("Socketpair: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = unix.Close(fds[1])
+		_ = unix.Close(fds[0])
+	})
+	wbInit := &fuse.ReattachConn{
+		In:  fuse.InitIn{Major: 7, Minor: 40, Flags: fuse.CAP_WRITEBACK_CACHE},
+		Out: fuse.InitOut{Major: 7, Minor: 40, Flags: fuse.CAP_WRITEBACK_CACHE},
+	}
+	if _, err := fuse.NewServer(rawFS, fmt.Sprintf("/dev/fd/%d", fds[0]), &fuse.MountOptions{ReattachConn: wbInit}); err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	var created fuse.CreateOut
+	if st := rawFS.Create(ctx, &fuse.CreateIn{InHeader: fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID}, Mode: 0644}, "wb.txt", &created); st != fuse.OK {
+		t.Fatalf("Create: %v", st)
+	}
+	payload := []byte("extended-via-writeback")
+	if n, st := rawFS.Write(ctx, &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: created.NodeId}, Fh: created.Fh, WriteFlags: fuse.WRITE_CACHE}, payload); st != fuse.OK || int(n) != len(payload) {
+		t.Fatalf("Write(WRITE_CACHE) = (%d, %v), want (%d, OK)", n, st, len(payload))
+	}
+	readResp, err := client.ReadFile(ctx, &pb.ReadFileRequest{VolumeId: volID, Inode: created.NodeId, Size: int64(len(payload))})
+	if err != nil || string(readResp.GetData()) != string(payload) {
+		t.Fatalf("ReadFile = (%q, %v), want %q", readResp.GetData(), err, payload)
+	}
+}

@@ -478,6 +478,15 @@ func (fs *ObjectFS) Conn() *fuse.Conn {
 	return fs.conn.Load()
 }
 
+func (fs *ObjectFS) writebackCacheEnabled() bool {
+	conn := fs.conn.Load()
+	if conn == nil {
+		return false
+	}
+	in, out := conn.In(), conn.Out()
+	return in.Flags64()&out.Flags64()&fuse.CAP_WRITEBACK_CACHE != 0
+}
+
 func (fs *ObjectFS) SetEntryTimeout(d time.Duration) {
 	fs.entryTimeout = d
 }
@@ -2473,7 +2482,11 @@ func (fs *ObjectFS) resolveWriteSizeAndClampLocked(ctx context.Context, input *f
 	if fs.cache != nil {
 		knownSize, hasSize = fs.cache.GetSize(input.NodeId)
 	}
-	needsSize := !hasSize && (input.WriteFlags&fuse.WRITE_CACHE != 0 || offset%chunkSize != 0 || dataLength%chunkSize != 0)
+	// Under FUSE_WRITEBACK_CACHE, the kernel buffers extending write(2) calls
+	// and flushes them with FUSE_WRITE_CACHE set, so only clamp/discard
+	// writeback writes to knownSize when writeback caching is not negotiated.
+	clampWriteCache := input.WriteFlags&fuse.WRITE_CACHE != 0 && !fs.writebackCacheEnabled()
+	needsSize := !hasSize && (clampWriteCache || offset%chunkSize != 0 || dataLength%chunkSize != 0)
 	if needsSize {
 		attrRequest := &pb.GetAttrRequest{
 			VolumeId: fs.volumeID,
@@ -2494,7 +2507,7 @@ func (fs *ObjectFS) resolveWriteSizeAndClampLocked(ctx context.Context, input *f
 		knownSize = attrResponse.GetAttr().GetInode().GetSize()
 	}
 
-	if input.WriteFlags&fuse.WRITE_CACHE != 0 {
+	if clampWriteCache {
 		if offset >= knownSize {
 			scoped.Log(ctx).V(4).Info("Write: discarding WRITE_CACHE write beyond EOF", "inode", input.NodeId, "offset", input.Offset, "length", len(data), "clientSize", knownSize)
 			return knownSize, nil, true, fuse.OK
