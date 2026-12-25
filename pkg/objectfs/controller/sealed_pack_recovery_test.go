@@ -170,7 +170,8 @@ func TestSealedPackRecovery_SurvivesCloseAndServesLocally(t *testing.T) {
 		}
 	}()
 
-	if _, err := server2.getOrCreateVolume(ctx, volumeID); err != nil {
+	volume2, err := server2.getOrCreateVolume(ctx, volumeID)
+	if err != nil {
 		t.Fatalf("getOrCreateVolume(server2): %v", err)
 	}
 
@@ -184,6 +185,7 @@ func TestSealedPackRecovery_SurvivesCloseAndServesLocally(t *testing.T) {
 	if _, err := os.Stat(sealedPath); err != nil {
 		t.Fatalf("expected sealed pack %s to remain after startup: %v", sealedPath, err)
 	}
+	waitForPackRecovery(volume2)
 	if server2.Stats().LocalPackCacheBytes == 0 {
 		t.Fatal("expected recovered sealed pack bytes to be tracked in LocalPackCacheBytes")
 	}
@@ -312,9 +314,11 @@ func TestSealedPackRecovery_TamperedPackLoggedAndNotRegistered(t *testing.T) {
 		}
 	}()
 
-	if _, err := server2.getOrCreateVolume(ctx, volumeID); err != nil {
+	volume2, err := server2.getOrCreateVolume(ctx, volumeID)
+	if err != nil {
 		t.Fatalf("expected volume open to succeed despite tampered sealed pack, got: %v", err)
 	}
+	waitForPackRecovery(volume2)
 	klog.Flush()
 	if !strings.Contains(logBuffer.String(), "skipping corrupt or mismatched sealed pack on volume open") {
 		t.Fatalf("expected corrupt/mismatched sealed pack error to be logged, got logs: %q", logBuffer.String())
@@ -638,5 +642,72 @@ func TestOpenLocalPackPromotion_RecordsOpenedToSealedRange(t *testing.T) {
 	got, readErr := io.ReadAll(coldStream)
 	if closeErr := coldStream.Close(); readErr != nil || closeErr != nil || !bytes.Equal(got, payload) {
 		t.Fatalf("coldStore read mismatch: read=%v close=%v", readErr, closeErr)
+	}
+}
+
+func waitForPackRecovery(volume *Volume) {
+	volume.uploadWaitGroup.Wait()
+}
+
+func TestSealedPackRecovery_AsyncSummaryLogAndCloseReset(t *testing.T) {
+	ctx, backend, metadataDirectory := t.Context(), NewMemoryBackend(), t.TempDir()
+	const volumeID = "vol-async-recovery-summary"
+	openVolume := func(server *Server) *Volume {
+		t.Helper()
+		volume, err := server.getOrCreateVolume(ctx, volumeID)
+		if err != nil {
+			t.Fatalf("getOrCreateVolume: %v", err)
+		}
+		return volume
+	}
+
+	server1 := NewTestServer(t, backend, WithServerMetadataDir(metadataDirectory),
+		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL), WithServerSyncCoalesceWindow(10*time.Minute))
+	stagingDirectory := openVolume(server1).stagingDir
+	for i := range 3 {
+		createWriteAndFsyncFile(t, ctx, server1, volumeID, fmt.Sprintf("/file-%d.bin", i), makeIncompressiblePayload(96*1024, uint64(i+1)))
+	}
+	if err := server1.Close(); err != nil {
+		t.Fatalf("server1.Close: %v", err)
+	}
+	corruptName := blob.PackFileName(time.Unix(0, 10), time.Unix(0, 20), strings.Repeat("a", 64))
+	if err := os.WriteFile(filepath.Join(stagingDirectory, corruptName), []byte("corrupt"), 0644); err != nil {
+		t.Fatalf("WriteFile(corrupt): %v", err)
+	}
+
+	var logBuffer syncBuffer
+	klog.LogToStderr(false)
+	klog.SetOutput(&logBuffer)
+	defer func() { klog.LogToStderr(true); klog.SetOutput(os.Stderr) }()
+
+	server2 := NewTestServer(t, backend, WithServerMetadataDir(metadataDirectory))
+	waitForPackRecovery(openVolume(server2))
+	klog.Flush()
+	logs := logBuffer.String()
+	if got := strings.Count(logs, `"recovered sealed local packs"`); got != 1 {
+		t.Fatalf("summary log count = %d, want 1; logs:\n%s", got, logs)
+	}
+	for _, want := range []string{"packs=3", "skipped=1", "bytes=", "duration="} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected summary log to contain %q; logs:\n%s", want, logs)
+		}
+	}
+	if err := server2.Close(); err != nil || server2.Stats().LocalPackCacheBytes != 0 {
+		t.Fatalf("server2.Close err=%v cacheBytes=%d, want nil/0", err, server2.Stats().LocalPackCacheBytes)
+	}
+
+	// Immediate Close and resetStagingDirLocked while async recovery may be in flight.
+	server3 := NewTestServer(t, backend, WithServerMetadataDir(metadataDirectory))
+	openVolume(server3)
+	if err := server3.Close(); err != nil || server3.Stats().LocalPackCacheBytes != 0 {
+		t.Fatalf("server3.Close err=%v cacheBytes=%d, want nil/0", err, server3.Stats().LocalPackCacheBytes)
+	}
+	server4 := NewTestServer(t, backend, WithServerMetadataDir(metadataDirectory))
+	volume4 := openVolume(server4)
+	volume4.stagingMu.Lock()
+	resetErr := volume4.resetStagingDirLocked(ctx)
+	volume4.stagingMu.Unlock()
+	if resetErr != nil || server4.Stats().LocalPackCacheBytes != 0 {
+		t.Fatalf("resetStagingDirLocked err=%v cacheBytes=%d, want nil/0", resetErr, server4.Stats().LocalPackCacheBytes)
 	}
 }

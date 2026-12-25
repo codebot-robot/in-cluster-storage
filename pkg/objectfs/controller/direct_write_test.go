@@ -1142,9 +1142,11 @@ func TestDirectWrite_ObjectStore_LocalPackCacheSharedPathsAndRecovery(t *testing
 	server2 := NewTestServer(t, blockingBackend, WithServerMetadataDir(metadataDir))
 	defer closeTestServer(t, server2)
 
-	if _, err := server2.getOrCreateVolume(ctx, volumeID); err != nil {
+	volume2, err := server2.getOrCreateVolume(ctx, volumeID)
+	if err != nil {
 		t.Fatalf("getOrCreateVolume(server2) failed: %v", err)
 	}
+	waitForPackRecovery(volume2)
 	if server2.Stats().LocalPackCacheBytes == 0 {
 		t.Fatal("expected recovered OBJECT_STORE packs to populate LocalPackCacheBytes after restart")
 	}
