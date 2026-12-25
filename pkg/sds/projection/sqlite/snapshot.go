@@ -147,16 +147,16 @@ func RestoreSnapshotKey(ctx context.Context, backend objectstore.Backend, stream
 	}()
 
 	if _, err := backend.GetObject(ctx, "", key, 0, 0, outFile); err != nil {
-		removeAndLog(targetPath, "incomplete restore file")
+		removeAndLog(ctx, targetPath, "incomplete restore file")
 		return nil, 0, fmt.Errorf("failed to download snapshot %q: %w", key, err)
 	}
 	if err := outFile.Sync(); err != nil {
-		removeAndLog(targetPath, "incomplete restore file")
+		removeAndLog(ctx, targetPath, "incomplete restore file")
 		return nil, 0, fmt.Errorf("failed to sync restored file %q: %w", targetPath, err)
 	}
 	if err := outFile.Close(); err != nil {
 		outFile = nil
-		removeAndLog(targetPath, "incomplete restore file")
+		removeAndLog(ctx, targetPath, "incomplete restore file")
 		return nil, 0, fmt.Errorf("failed to close restore file %q: %w", targetPath, err)
 	}
 	outFile = nil
