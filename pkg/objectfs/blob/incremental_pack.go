@@ -43,6 +43,8 @@ var ErrPackClosed = errors.New("incremental pack is closed")
 type IncrementalPack struct {
 	mu            sync.Mutex
 	file          *os.File
+	path          string
+	closeOnSeal   bool
 	slots         uint32
 	offset        int64
 	sealed        bool
@@ -86,11 +88,19 @@ func NewIncrementalPack(ctx context.Context, path string, slots uint32) (*Increm
 		removeTempFileAndLog(ctx, path, "packfile")
 		return nil, err
 	}
+	pack.path = path
+	pack.closeOnSeal = true
 	return pack, nil
 }
 
-func (p *IncrementalPack) verifyOpenLocked() error {
-	if p.file == nil || p.closed {
+func (p *IncrementalPack) verifyWritableLocked() error {
+	if p.closed {
+		return ErrPackClosed
+	}
+	if p.sealed {
+		return errors.New("incremental pack is sealed")
+	}
+	if p.file == nil {
 		return ErrPackClosed
 	}
 	return nil
@@ -108,11 +118,8 @@ func (p *IncrementalPack) Append(ctx context.Context, data []byte) (BlobEntry, e
 func (p *IncrementalPack) appendBlob(blob *EncodedBlob) (BlobEntry, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if err := p.verifyOpenLocked(); err != nil {
+	if err := p.verifyWritableLocked(); err != nil {
 		return BlobEntry{}, err
-	}
-	if p.sealed {
-		return BlobEntry{}, errors.New("incremental pack is sealed")
 	}
 	if existing, ok := p.lookupLocked(blob.SHA256); ok {
 		return existing, nil
@@ -129,11 +136,8 @@ func (p *IncrementalPack) appendBlob(blob *EncodedBlob) (BlobEntry, error) {
 func (p *IncrementalPack) appendStream(sha [32]byte, encoding, storedLength, finalLength uint32, writePayload func(io.Writer) error) (BlobEntry, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if err := p.verifyOpenLocked(); err != nil {
+	if err := p.verifyWritableLocked(); err != nil {
 		return BlobEntry{}, err
-	}
-	if p.sealed {
-		return BlobEntry{}, errors.New("incremental pack is sealed")
 	}
 	return p.appendItemLocked(sha, encoding, storedLength, finalLength, false, writePayload)
 }
@@ -190,13 +194,18 @@ func (p *IncrementalPack) Lookup(target [32]byte) (BlobEntry, bool) {
 
 // ReadBlob reads and decodes the blob payload corresponding to entry.
 func (p *IncrementalPack) ReadBlob(ctx context.Context, entry BlobEntry) (ByteStream, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if err := p.verifyOpenLocked(); err != nil {
+	file, _, _, release, err := p.acquireReadFile(false)
+	if err != nil {
 		return nil, err
 	}
-	sectionReader := io.NewSectionReader(p.file, int64(entry.DataOffset), int64(entry.StoredLength))
-	return decodePayloadToByteStream(ctx, sectionReader, entry.Encoding, int64(entry.FinalLength))
+	sectionReader := io.NewSectionReader(file, int64(entry.DataOffset), int64(entry.StoredLength))
+	stream, decodeErr := decodePayloadToByteStream(ctx, sectionReader, entry.Encoding, int64(entry.FinalLength))
+	releaseErr := release()
+	if err := errors.Join(decodeErr, releaseErr); err != nil {
+		errutil.CloseAndLog(stream, "decoded blob stream")
+		return nil, err
+	}
+	return stream, nil
 }
 
 func buildItemHeader(encoding uint32, finalLength uint32) []byte {
@@ -227,8 +236,8 @@ func (p *IncrementalPack) seal(ctx context.Context, recordSlotsFull bool) error 
 	if p.sealed {
 		return nil
 	}
-	if err := p.verifyOpenLocked(); err != nil {
-		return err
+	if p.closed || p.file == nil {
+		return ErrPackClosed
 	}
 	if recordSlotsFull && uint32(len(p.entries)) == p.slots {
 		packSlotsFullMu.Lock()
@@ -241,6 +250,13 @@ func (p *IncrementalPack) seal(ctx context.Context, recordSlotsFull bool) error 
 		return err
 	}
 	p.sealed = true
+	if p.closeOnSeal && p.activeReaders == 0 && p.file != nil {
+		file := p.file
+		p.file = nil
+		if err := file.Close(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -350,7 +366,8 @@ func readAndValidatePackV2Header(file *os.File, packPath string) (packV2Header, 
 
 // OpenSealedIncrementalPack opens an existing sealed v2 packfile read-only and
 // verifies its v2 sealed header, slot table bounds, entry bounds, and full-file
-// SHA-256 digest against expectedSHA256.
+// SHA-256 digest against expectedSHA256. The file descriptor is closed before
+// returning; subsequent reads open the pack on demand.
 func OpenSealedIncrementalPack(packPath, expectedSHA256 string) (*IncrementalPack, error) {
 	if expectedSHA256 == "" {
 		return nil, fmt.Errorf("expected SHA-256 hash is required to open sealed pack %s", packPath)
@@ -359,12 +376,7 @@ func OpenSealedIncrementalPack(packPath, expectedSHA256 string) (*IncrementalPac
 	if err != nil {
 		return nil, fmt.Errorf("failed to open sealed pack %s: %w", packPath, err)
 	}
-	keepOpen := false
-	defer func() {
-		if !keepOpen {
-			errutil.CloseAndLog(file, "sealed incremental pack")
-		}
-	}()
+	defer errutil.CloseAndLog(file, "sealed incremental pack")
 
 	header, err := readAndValidatePackV2Header(file, packPath)
 	if err != nil {
@@ -397,13 +409,13 @@ func OpenSealedIncrementalPack(packPath, expectedSHA256 string) (*IncrementalPac
 		return nil, fmt.Errorf("sealed pack %s SHA-256 mismatch: got %s, want %s", packPath, actualSHA256, expectedSHA256)
 	}
 
-	keepOpen = true
 	return &IncrementalPack{
-		file:    file,
-		slots:   packFile.Slots,
-		offset:  header.fileSize,
-		sealed:  true,
-		entries: packFile.Entries,
+		path:        packPath,
+		closeOnSeal: true,
+		slots:       packFile.Slots,
+		offset:      header.fileSize,
+		sealed:      true,
+		entries:     packFile.Entries,
 	}, nil
 }
 
@@ -506,9 +518,8 @@ func RecoverUnsealedIncrementalPack(ctx context.Context, packPath string) (*Incr
 	if err != nil {
 		return nil, fmt.Errorf("failed to open unsealed pack %s: %w", packPath, err)
 	}
-	keepOpen := false
 	defer func() {
-		if !keepOpen {
+		if file != nil {
 			errutil.CloseAndLog(file, "unsealed incremental pack")
 		}
 	}()
@@ -533,49 +544,108 @@ func RecoverUnsealedIncrementalPack(ctx context.Context, packPath string) (*Incr
 	if err := writeSealedTableAndHeader(file, header.slots, entries, true); err != nil {
 		return nil, fmt.Errorf("failed to seal recovered pack %s: %w", packPath, err)
 	}
+	closeErr := file.Close()
+	file = nil
+	if closeErr != nil {
+		return nil, fmt.Errorf("failed to close recovered pack %s: %w", packPath, closeErr)
+	}
 
-	keepOpen = true
 	return &IncrementalPack{
-		file:    file,
-		slots:   header.slots,
-		offset:  validEnd,
-		sealed:  true,
-		entries: entries,
+		path:        packPath,
+		closeOnSeal: true,
+		slots:       header.slots,
+		offset:      validEnd,
+		sealed:      true,
+		entries:     entries,
 	}, nil
 }
 
-func (p *IncrementalPack) retainSealedFile() (*os.File, uint32, int64, error) {
+// Rename atomically renames the pack's backing file to newPath and updates its
+// recorded path so subsequent on-demand reads open the renamed file.
+func (p *IncrementalPack) Rename(newPath string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if err := p.verifyOpenLocked(); err != nil {
-		return nil, 0, 0, err
+	if p.closed {
+		return ErrPackClosed
 	}
-	if !p.sealed {
-		return nil, 0, 0, errors.New("incremental pack is not sealed")
+	if p.path == "" {
+		return errors.New("incremental pack has no file path")
 	}
-	p.activeReaders++
-	return p.file, p.slots, p.offset, nil
+	if p.path == newPath {
+		return nil
+	}
+	if err := os.Rename(p.path, newPath); err != nil {
+		return err
+	}
+	p.path = newPath
+	return nil
 }
 
-func (p *IncrementalPack) releaseReader() error {
+func (p *IncrementalPack) acquireReadFile(requireSealed bool) (*os.File, uint32, int64, func() error, error) {
+	for {
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return nil, 0, 0, nil, ErrPackClosed
+		}
+		if requireSealed && !p.sealed {
+			p.mu.Unlock()
+			return nil, 0, 0, nil, errors.New("incremental pack is not sealed")
+		}
+		if p.file != nil {
+			file := p.file
+			slots := p.slots
+			size := p.offset
+			p.activeReaders++
+			p.mu.Unlock()
+			return file, slots, size, p.releaseActiveFile, nil
+		}
+		path := p.path
+		slots := p.slots
+		size := p.offset
+		p.mu.Unlock()
+
+		if path == "" {
+			return nil, 0, 0, nil, ErrPackClosed
+		}
+		file, err := os.Open(path)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				p.mu.Lock()
+				closed := p.closed
+				pathChanged := p.path != path
+				p.mu.Unlock()
+				if closed {
+					return nil, 0, 0, nil, ErrPackClosed
+				}
+				if pathChanged {
+					continue
+				}
+			}
+			return nil, 0, 0, nil, err
+		}
+		return file, slots, size, file.Close, nil
+	}
+}
+
+func (p *IncrementalPack) releaseActiveFile() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.activeReaders--
-	if p.closed && p.activeReaders == 0 && p.file != nil {
-		if err := p.file.Close(); err != nil {
-			return err
-		}
+	if p.activeReaders == 0 && p.file != nil && (p.closed || (p.sealed && p.closeOnSeal)) {
+		file := p.file
 		p.file = nil
+		return file.Close()
 	}
 	return nil
 }
 
 func (p *IncrementalPack) readTable() (packFile *PackFile, rawTable []byte, err error) {
-	file, slots, _, err := p.retainSealedFile()
+	file, slots, _, release, err := p.acquireReadFile(true)
 	if err != nil {
 		return nil, nil, err
 	}
-	defer func() { err = errors.Join(err, p.releaseReader()) }()
+	defer func() { err = errors.Join(err, release()) }()
 
 	rawTable = make([]byte, int64(PackV2HeaderSize)+int64(slots)*int64(PackV2SlotSize))
 	if _, err = file.ReadAt(rawTable, 0); err != nil {
@@ -591,20 +661,20 @@ func (p *IncrementalPack) openRange(firstOffset, rangeLength int64) (io.Reader, 
 	if rangeLength == 0 {
 		return bytes.NewReader(nil), func(err error) error { return err }, nil
 	}
-	file, _, fileSize, err := p.retainSealedFile()
+	file, _, fileSize, release, err := p.acquireReadFile(true)
 	if err != nil {
 		return nil, nil, err
 	}
 	if firstOffset < 0 || rangeLength < 0 || firstOffset+rangeLength > fileSize {
 		return nil, nil, errors.Join(
 			fmt.Errorf("local pack range [%d,%d) out of bounds for size %d", firstOffset, firstOffset+rangeLength, fileSize),
-			p.releaseReader(),
+			release(),
 		)
 	}
 	var releaseOnce sync.Once
 	finishStream := func(readErr error) error {
 		var releaseErr error
-		releaseOnce.Do(func() { releaseErr = p.releaseReader() })
+		releaseOnce.Do(func() { releaseErr = release() })
 		return errors.Join(readErr, releaseErr)
 	}
 	return io.NewSectionReader(file, firstOffset, rangeLength), finishStream, nil
@@ -612,12 +682,11 @@ func (p *IncrementalPack) openRange(firstOffset, rangeLength int64) (io.Reader, 
 
 // Sync flushes the pack file contents and metadata to stable storage.
 func (p *IncrementalPack) Sync() error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if err := p.verifyOpenLocked(); err != nil {
+	file, _, _, release, err := p.acquireReadFile(false)
+	if err != nil {
 		return err
 	}
-	return p.file.Sync()
+	return errors.Join(file.Sync(), release())
 }
 
 func (p *IncrementalPack) Close() error {

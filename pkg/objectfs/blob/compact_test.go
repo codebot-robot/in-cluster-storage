@@ -781,8 +781,8 @@ func TestCompactPacks_LocalPackCache(t *testing.T) {
 		}
 		packDigest := sha256.Sum256(packBytes)
 		packKey := PackKey(volumeID, packTime, packTime, hex.EncodeToString(packDigest[:]))
-		// Rename like controller staging to confirm local reads use the open descriptor.
-		if err := os.Rename(scratchPath, filepath.Join(stagingDirectory, name+".pack")); err != nil {
+		// Rename like controller staging to confirm local reads follow the renamed pack path.
+		if err := pack.Rename(filepath.Join(stagingDirectory, name+".pack")); err != nil {
 			t.Fatalf("Rename(%s): %v", name, err)
 		}
 		var retained *IncrementalPack

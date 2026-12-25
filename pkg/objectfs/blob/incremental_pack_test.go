@@ -21,9 +21,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -361,4 +365,201 @@ func TestRecoverUnsealedIncrementalPack(t *testing.T) {
 			}
 		}
 	})
+}
+
+func countOpenFDsInDir(directory string) (int, bool) {
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return 0, false
+	}
+	prefix := filepath.Clean(directory) + string(filepath.Separator)
+	openCount := 0
+	for _, entry := range entries {
+		if target, err := os.Readlink(filepath.Join("/proc/self/fd", entry.Name())); err == nil && strings.HasPrefix(target, prefix) {
+			openCount++
+		}
+	}
+	return openCount, true
+}
+
+func TestStore_BoundedOpenFDsForSealedLocalPacks(t *testing.T) {
+	const (
+		volumeID      = "vol-bounded-fds"
+		packCount     = 520
+		readerWorkers = 8
+		maxAllowedFDs = 64
+	)
+	ctx := t.Context()
+	packDirectory := t.TempDir()
+	backend := &packCallCountingBackend{ObjectStorageBackend: newTestMemoryBackend()}
+	store := NewStore(backend, DefaultLargeBlobThreshold)
+	baseTime := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	type registeredPack struct {
+		key, path string
+		pack      *IncrementalPack
+		digest    [32]byte
+		payload   []byte
+		packTime  time.Time
+	}
+
+	packs := make([]registeredPack, packCount)
+	for i := range packCount {
+		packTime := baseTime.Add(time.Duration(i) * time.Second)
+		scratchPath := filepath.Join(packDirectory, fmt.Sprintf("pack-%04d.scratch", i))
+		sealedPath := filepath.Join(packDirectory, fmt.Sprintf("pack-%04d.pack", i))
+		payload := []byte(fmt.Sprintf("bounded-fd-payload-%04d", i))
+
+		pack, err := NewIncrementalPack(ctx, scratchPath, 2)
+		if err != nil {
+			t.Fatalf("NewIncrementalPack(%d): %v", i, err)
+		}
+		entry, err := pack.Append(ctx, payload)
+		if err == nil {
+			err = pack.Seal(ctx)
+		}
+		if err == nil {
+			err = pack.Rename(sealedPath)
+		}
+		if err != nil {
+			t.Fatalf("prepare pack %d: %v", i, err)
+		}
+		packBytes, err := os.ReadFile(sealedPath)
+		if err != nil {
+			t.Fatalf("ReadFile(%d): %v", i, err)
+		}
+		packHash := sha256.Sum256(packBytes)
+		packHashHex := hex.EncodeToString(packHash[:])
+		packKey := PackKey(volumeID, packTime, packTime, packHashHex)
+		if i%2 == 1 {
+			// Exercise startup recovery path (OpenSealedIncrementalPack) for half the packs.
+			if err := pack.Close(); err != nil {
+				t.Fatalf("Close(%d): %v", i, err)
+			}
+			if pack, err = OpenSealedIncrementalPack(sealedPath, packHashHex); err != nil {
+				t.Fatalf("OpenSealedIncrementalPack(%d): %v", i, err)
+			}
+		}
+		if err := store.PutPackFile(ctx, packKey, NewByteStreamFromBytes(packBytes), pack.Entries(), pack); err != nil {
+			t.Fatalf("PutPackFile(%d): %v", i, err)
+		}
+		t.Cleanup(func() {
+			if closeErr := pack.Close(); closeErr != nil {
+				t.Errorf("pack.Close(%d): %v", i, closeErr)
+			}
+		})
+		packs[i] = registeredPack{key: packKey, path: sealedPath, pack: pack, digest: entry.SHA256, payload: payload, packTime: packTime}
+	}
+
+	assertOpenFDsZero := func(phase string) {
+		t.Helper()
+		if openFDs, supported := countOpenFDsInDir(packDirectory); supported && openFDs != 0 {
+			t.Fatalf("open pack FDs %s = %d, want 0", phase, openFDs)
+		}
+	}
+	for i, item := range packs {
+		item.pack.mu.Lock()
+		hasOpenFile := item.pack.file != nil
+		item.pack.mu.Unlock()
+		if hasOpenFile {
+			t.Fatalf("sealed pack %d still holds an open *os.File", i)
+		}
+	}
+	assertOpenFDsZero("after registering sealed packs")
+
+	for i, item := range packs {
+		stream, err := store.GetBlobByPackTime(ctx, volumeID, item.digest, item.packTime.UnixNano())
+		if err != nil {
+			t.Fatalf("GetBlobByPackTime(%d): %v", i, err)
+		}
+		data, readErr := io.ReadAll(stream)
+		if closeErr := stream.Close(); readErr != nil || closeErr != nil || !bytes.Equal(data, item.payload) {
+			t.Fatalf("read pack %d mismatch: readErr=%v closeErr=%v", i, readErr, closeErr)
+		}
+	}
+	if backendGets := backend.getCalls.Load(); backendGets != 0 {
+		t.Fatalf("backend GetObject calls during local reads = %d, want 0", backendGets)
+	}
+	assertOpenFDsZero("after sequential reads")
+
+	stopMonitor := make(chan struct{})
+	var peakOpenFDs atomic.Int64
+	var monitorGroup sync.WaitGroup
+	monitorGroup.Add(1)
+	go func() {
+		defer monitorGroup.Done()
+		for {
+			if openFDs, supported := countOpenFDsInDir(packDirectory); supported {
+				for current := peakOpenFDs.Load(); int64(openFDs) > current && !peakOpenFDs.CompareAndSwap(current, int64(openFDs)); current = peakOpenFDs.Load() {
+				}
+			}
+			select {
+			case <-stopMonitor:
+				return
+			case <-time.After(time.Millisecond):
+			}
+		}
+	}()
+
+	readerErrors := make(chan error, readerWorkers)
+	var readerGroup sync.WaitGroup
+	for worker := range readerWorkers {
+		readerGroup.Add(1)
+		go func(workerID int) {
+			defer readerGroup.Done()
+			for round := range 2 {
+				for offset := range packCount {
+					index := (offset + workerID*73 + round*31) % packCount
+					item := packs[index]
+					stream, err := store.GetBlob(ctx, item.digest)
+					if err != nil {
+						readerErrors <- fmt.Errorf("GetBlob(%d): %w", index, err)
+						return
+					}
+					data, readErr := io.ReadAll(stream)
+					if closeErr := stream.Close(); readErr != nil || closeErr != nil || !bytes.Equal(data, item.payload) {
+						readerErrors <- fmt.Errorf("GetBlob(%d) mismatch: read=%v close=%v", index, readErr, closeErr)
+						return
+					}
+					if offset%20 == 0 {
+						if _, _, ok := store.loadLocalPackTable(ctx, item.key); ok {
+							if reader, finishStream, streamOK := store.openLocalPackStream(ctx, item.key, 0, PackV2HeaderSize); streamOK {
+								_, copyErr := io.Copy(io.Discard, reader)
+								if finishErr := finishStream(copyErr); finishErr != nil {
+									readerErrors <- fmt.Errorf("openLocalPackStream(%d): %w", index, finishErr)
+									return
+								}
+							}
+						}
+					}
+				}
+			}
+		}(worker)
+	}
+
+	// Concurrently rename surviving even packs and evict odd packs.
+	for i, item := range packs {
+		if i%2 == 0 {
+			if err := item.pack.Rename(filepath.Join(packDirectory, fmt.Sprintf("pack-%04d-renamed.pack", i))); err != nil {
+				t.Errorf("concurrent Rename(%d): %v", i, err)
+			}
+			continue
+		}
+		store.UnregisterLocalPack(item.key)
+		if err := errors.Join(item.pack.Close(), os.Remove(item.path)); err != nil {
+			t.Errorf("concurrent evict(%d): %v", i, err)
+		}
+	}
+
+	readerGroup.Wait()
+	close(stopMonitor)
+	monitorGroup.Wait()
+	close(readerErrors)
+	for readerErr := range readerErrors {
+		t.Fatalf("concurrent reader failed: %v", readerErr)
+	}
+	if peak := peakOpenFDs.Load(); peak > maxAllowedFDs {
+		t.Fatalf("peak open pack FDs during concurrent reads = %d, want <= %d", peak, maxAllowedFDs)
+	}
+	assertOpenFDsZero("after concurrent reads and evictions")
 }
