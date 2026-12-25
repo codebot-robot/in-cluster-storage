@@ -180,3 +180,70 @@ func TestOrphanTable_CleanupOnVolumeReopen(t *testing.T) {
 		t.Fatalf("GetXAttr kept = (%q, %v), want %q", string(xattrVal), err, "yes")
 	}
 }
+
+func TestOrphanTable_KeepOrphanAndHandlelessRelease(t *testing.T) {
+	ctx := t.Context()
+	volume := MustNewVolume(t, "test-keep-orphan", NewMemoryBackend(), NewEventBroadcaster())
+	t.Cleanup(func() {
+		if err := volume.Close(); err != nil {
+			t.Errorf("volume.Close failed: %v", err)
+		}
+	})
+
+	// Unlink with keep_orphan=true and zero server handles keeps the orphan until Release(ino, 0).
+	created, err := volume.CreateFile(ctx, &pb.CreateFileRequest{
+		ParentInode: 1, Name: "client-open.txt", Mode: 0644, InitialContent: []byte("client-data"), NoHandle: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateFile failed: %v", err)
+	}
+	orphanIno := created.GetInode().GetIno()
+	if err := volume.SetXAttr(ctx, &pb.SetXAttrRequest{Inode: orphanIno, Name: "user.k", Value: []byte("v")}); err != nil {
+		t.Fatalf("SetXAttr failed: %v", err)
+	}
+	if _, err := volume.Unlink(ctx, &pb.UnlinkRequest{ParentInode: 1, Name: "client-open.txt", KeepOrphan: true}); err != nil {
+		t.Fatalf("Unlink(keep_orphan=true) failed: %v", err)
+	}
+	assertRowPresence(t, volume, OrphanTypeName, pb.OrphanKey(orphanIno), true)
+	assertRowPresence(t, volume, InodeTypeName, pb.InodeKey(orphanIno), true)
+
+	// Release(ino, 0) deletes the orphan and is idempotent on repeat.
+	if err := volume.Release(ctx, orphanIno, 0); err != nil {
+		t.Fatalf("Release(0) failed: %v", err)
+	}
+	assertRowPresence(t, volume, OrphanTypeName, pb.OrphanKey(orphanIno), false)
+	assertRowPresence(t, volume, InodeTypeName, pb.InodeKey(orphanIno), false)
+	assertRowPresence(t, volume, "objectfs.v1alpha1.XAttr", pb.XAttrKey(orphanIno, "user.k"), false)
+	if err := volume.Release(ctx, orphanIno, 0); err != nil {
+		t.Fatalf("idempotent repeat Release(0) failed: %v", err)
+	}
+
+	// Rename with keep_orphan=true keeps the overwritten target; Release(0) respects active server handles.
+	if _, err := volume.CreateFile(ctx, &pb.CreateFileRequest{ParentInode: 1, Name: "src.txt", Mode: 0644, NoHandle: true}); err != nil {
+		t.Fatalf("CreateFile src failed: %v", err)
+	}
+	target, err := volume.CreateFile(ctx, &pb.CreateFileRequest{ParentInode: 1, Name: "dst.txt", Mode: 0644, NoHandle: true})
+	if err != nil {
+		t.Fatalf("CreateFile dst failed: %v", err)
+	}
+	targetIno := target.GetInode().GetIno()
+	serverHandle, _, _, err := volume.Open(ctx, targetIno, 0)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	if _, err := volume.Rename(ctx, &pb.RenameRequest{
+		OldParentInode: 1, OldName: "src.txt", NewParentInode: 1, NewName: "dst.txt", KeepOrphan: true,
+	}); err != nil {
+		t.Fatalf("Rename(keep_orphan=true) failed: %v", err)
+	}
+	assertRowPresence(t, volume, OrphanTypeName, pb.OrphanKey(targetIno), true)
+	if err := volume.Release(ctx, targetIno, 0); err != nil {
+		t.Fatalf("Release(0) while server handle open failed: %v", err)
+	}
+	assertRowPresence(t, volume, InodeTypeName, pb.InodeKey(targetIno), true)
+	if err := volume.Release(ctx, targetIno, serverHandle); err != nil {
+		t.Fatalf("Release(serverHandle) failed: %v", err)
+	}
+	assertRowPresence(t, volume, OrphanTypeName, pb.OrphanKey(targetIno), false)
+	assertRowPresence(t, volume, InodeTypeName, pb.InodeKey(targetIno), false)
+}

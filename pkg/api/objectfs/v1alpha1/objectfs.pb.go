@@ -2217,8 +2217,11 @@ type UnlinkRequest struct {
 	ParentInode uint64                 `protobuf:"varint,2,opt,name=parent_inode,json=parentInode,proto3" json:"parent_inode,omitempty"`
 	Name        string                 `protobuf:"bytes,3,opt,name=name,proto3" json:"name,omitempty"`
 	// Idempotency key chosen by the caller; a repeat of the same request carries the same key; empty means none.
-	RequestId     []byte `protobuf:"bytes,4,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
-	LeaseId       string `protobuf:"bytes,5,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
+	RequestId []byte `protobuf:"bytes,4,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	LeaseId   string `protobuf:"bytes,5,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
+	// Keep the unlinked inode as an Orphan row when nlink reaches 0 even if the
+	// controller holds no server-side open handle for it.
+	KeepOrphan    bool `protobuf:"varint,6,opt,name=keep_orphan,json=keepOrphan,proto3" json:"keep_orphan,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2286,6 +2289,13 @@ func (x *UnlinkRequest) GetLeaseId() string {
 		return x.LeaseId
 	}
 	return ""
+}
+
+func (x *UnlinkRequest) GetKeepOrphan() bool {
+	if x != nil {
+		return x.KeepOrphan
+	}
+	return false
 }
 
 type UnlinkResponse struct {
@@ -2493,8 +2503,11 @@ type RenameRequest struct {
 	NewParentInode uint64                 `protobuf:"varint,4,opt,name=new_parent_inode,json=newParentInode,proto3" json:"new_parent_inode,omitempty"`
 	NewName        string                 `protobuf:"bytes,5,opt,name=new_name,json=newName,proto3" json:"new_name,omitempty"`
 	// Idempotency key chosen by the caller; a repeat of the same request carries the same key; empty means none.
-	RequestId     []byte `protobuf:"bytes,6,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
-	LeaseId       string `protobuf:"bytes,7,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
+	RequestId []byte `protobuf:"bytes,6,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	LeaseId   string `protobuf:"bytes,7,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
+	// Keep an overwritten target inode as an Orphan row when nlink reaches 0
+	// even if the controller holds no server-side open handle for it.
+	KeepOrphan    bool `protobuf:"varint,8,opt,name=keep_orphan,json=keepOrphan,proto3" json:"keep_orphan,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2576,6 +2589,13 @@ func (x *RenameRequest) GetLeaseId() string {
 		return x.LeaseId
 	}
 	return ""
+}
+
+func (x *RenameRequest) GetKeepOrphan() bool {
+	if x != nil {
+		return x.KeepOrphan
+	}
+	return false
 }
 
 type RenameResponse struct {
@@ -7828,14 +7848,16 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x11PunchHoleResponse\x120\n" +
 	"\x04attr\x18\x01 \x01(\v2\x1c.objectfs.v1alpha1.EntryAttrR\x04attr\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\x05R\x05error\x12'\n" +
-	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\"\x9d\x01\n" +
+	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\"\xbe\x01\n" +
 	"\rUnlinkRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12!\n" +
 	"\fparent_inode\x18\x02 \x01(\x04R\vparentInode\x12\x12\n" +
 	"\x04name\x18\x03 \x01(\tR\x04name\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x04 \x01(\fR\trequestId\x12\x19\n" +
-	"\blease_id\x18\x05 \x01(\tR\aleaseId\"i\n" +
+	"\blease_id\x18\x05 \x01(\tR\aleaseId\x12\x1f\n" +
+	"\vkeep_orphan\x18\x06 \x01(\bR\n" +
+	"keepOrphan\"i\n" +
 	"\x0eUnlinkResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\x05R\x05error\x12'\n" +
@@ -7850,7 +7872,7 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\rRmdirResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\x05R\x05error\x12'\n" +
-	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\"\xf0\x01\n" +
+	"\x0fstream_position\x18\x03 \x01(\x04R\x0estreamPosition\"\x91\x02\n" +
 	"\rRenameRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12(\n" +
 	"\x10old_parent_inode\x18\x02 \x01(\x04R\x0eoldParentInode\x12\x19\n" +
@@ -7859,7 +7881,9 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\bnew_name\x18\x05 \x01(\tR\anewName\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x06 \x01(\fR\trequestId\x12\x19\n" +
-	"\blease_id\x18\a \x01(\tR\aleaseId\"\x81\x01\n" +
+	"\blease_id\x18\a \x01(\tR\aleaseId\x12\x1f\n" +
+	"\vkeep_orphan\x18\b \x01(\bR\n" +
+	"keepOrphan\"\x81\x01\n" +
 	"\x0eRenameResponse\x120\n" +
 	"\x04attr\x18\x01 \x01(\v2\x1c.objectfs.v1alpha1.EntryAttrR\x04attr\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\x05R\x05error\x12'\n" +

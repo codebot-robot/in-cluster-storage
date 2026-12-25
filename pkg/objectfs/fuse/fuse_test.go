@@ -7760,10 +7760,23 @@ func TestFUSECreatePassesOpenFlags(t *testing.T) {
 			Mode:     0644,
 		}, tc.name, &createOut)
 		got := capture.createReqs[len(capture.createReqs)-1]
-		if got.GetExclusive() != tc.exclusive || got.GetTruncate() != tc.truncate || got.GetNoHandle() {
-			t.Fatalf("%s: got exclusive=%v truncate=%v no_handle=%v, want exclusive=%v truncate=%v no_handle=false",
+		if got.GetExclusive() != tc.exclusive || got.GetTruncate() != tc.truncate || !got.GetNoHandle() {
+			t.Fatalf("%s: got exclusive=%v truncate=%v no_handle=%v, want exclusive=%v truncate=%v no_handle=true",
 				tc.name, got.GetExclusive(), got.GetTruncate(), got.GetNoHandle(), tc.exclusive, tc.truncate)
 		}
+	}
+
+	ctoFS := NewObjectFS(capture, "vol-1", cache)
+	ctoFS.SetConsistencyMode(pb.ConsistencyMode_CLOSE_TO_OPEN)
+	var ctoCreateOut fuse.CreateOut
+	ctoFS.Create(nil, &fuse.CreateIn{
+		InHeader: fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID},
+		Flags:    syscall.O_CREAT | syscall.O_WRONLY,
+		Mode:     0644,
+	}, "cto-plain", &ctoCreateOut)
+	gotCTO := capture.createReqs[len(capture.createReqs)-1]
+	if gotCTO.GetNoHandle() {
+		t.Fatalf("close-to-open create: got no_handle=true, want false")
 	}
 
 	var mknodOut fuse.EntryOut

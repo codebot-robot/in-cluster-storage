@@ -2043,6 +2043,9 @@ func (s *Server) Release(ctx context.Context, req *pb.ReleaseRequest) (*pb.Relea
 	return withVolume(ctx, s, req.GetVolumeId(),
 		func(volume *Volume) (*pb.ReleaseResponse, error) {
 			if err := volume.Release(ctx, req.GetInode(), req.GetFh()); err != nil {
+				if rpcErr := checkRPCErr(err); rpcErr != nil {
+					return nil, rpcErr
+				}
 				return &pb.ReleaseResponse{Error: volErrToSyscall(err)}, nil
 			}
 			return &pb.ReleaseResponse{}, nil

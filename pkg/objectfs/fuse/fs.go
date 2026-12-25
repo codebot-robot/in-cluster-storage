@@ -147,6 +147,12 @@ type ObjectFS struct {
 	inodeAttrs     map[uint64]*pb.Inode
 	unlinkedInodes map[uint64]struct{}
 
+	handlesMu       sync.Mutex
+	nextLocalHandle uint64
+	localHandles    map[uint64]uint64
+	openInodes      map[uint64]int
+	localOrphans    map[uint64]struct{}
+
 	logger logr.Logger
 
 	notifyHook func(notifyEvent)
@@ -221,6 +227,9 @@ func NewObjectFSWithTimeouts(client pb.ObjectFSControllerClient, volumeID string
 		childDentries:          make(map[uint64]map[dentryKey]struct{}),
 		inodeAttrs:             make(map[uint64]*pb.Inode),
 		unlinkedInodes:         make(map[uint64]struct{}),
+		localHandles:           make(map[uint64]uint64),
+		openInodes:             make(map[uint64]int),
+		localOrphans:           make(map[uint64]struct{}),
 	}
 	fs.lookups[fuse.FUSE_ROOT_ID] = 1
 	fs.logger = scoped.Log(context.Background()).WithValues("volume", volumeID)
@@ -1480,6 +1489,7 @@ func (fs *ObjectFS) Create(ctx context.Context, input *fuse.CreateIn, name strin
 		RequestId:   nextRequestID(),
 		Exclusive:   input.Flags&syscall.O_EXCL != 0,
 		Truncate:    truncate,
+		NoHandle:    fs.consistencyMode != pb.ConsistencyMode_CLOSE_TO_OPEN,
 	}
 	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.CreateFileResponse, error) {
 		return fs.client.CreateFile(ctx, request)
@@ -1521,7 +1531,11 @@ func (fs *ObjectFS) Create(ctx context.Context, input *fuse.CreateIn, name strin
 		fs.cache.RecordPosition(input.NodeId, resp.GetStreamPosition())
 	}
 	fs.fillEntryOut(attr, &out.EntryOut, input.NodeId, name)
-	out.OpenOut.Fh = resp.GetFh()
+	if fs.consistencyMode == pb.ConsistencyMode_CLOSE_TO_OPEN {
+		out.OpenOut.Fh = resp.GetFh()
+	} else {
+		out.OpenOut.Fh = fs.allocateLocalHandle(inode)
+	}
 	if !truncate {
 		out.OpenOut.OpenFlags |= fuse.FOPEN_KEEP_CACHE
 	}
@@ -1574,11 +1588,15 @@ func (fs *ObjectFS) Unlink(ctx context.Context, header *fuse.InHeader, name stri
 	ctx, cancelFunc := fs.makeContext(ctx)
 	defer cancelFunc()
 
+	trackedChild := fs.lookupTrackedDentry(header.NodeId, name)
+	keepOrphan := fs.hasLocalOpenHandles(trackedChild)
+
 	request := &pb.UnlinkRequest{
 		VolumeId:    fs.volumeID,
 		ParentInode: header.NodeId,
 		Name:        name,
 		RequestId:   nextRequestID(),
+		KeepOrphan:  keepOrphan,
 	}
 	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.UnlinkResponse, error) {
 		return fs.client.Unlink(ctx, request)
@@ -1592,7 +1610,11 @@ func (fs *ObjectFS) Unlink(ctx context.Context, header *fuse.InHeader, name stri
 	if fs.cache != nil && resp.GetStreamPosition() > 0 {
 		fs.cache.RecordPosition(header.NodeId, resp.GetStreamPosition())
 	}
-	if childInode := fs.untrackDentry(header.NodeId, name); childInode != 0 {
+	childInode := fs.untrackDentry(header.NodeId, name)
+	if keepOrphan && fs.markLocalOrphan(trackedChild) {
+		fs.releaseControllerHandle(ctx, trackedChild, 0)
+	}
+	if childInode != 0 {
 		fs.pruneIfDeleted(ctx, childInode)
 	}
 	return fuse.OK
@@ -1634,6 +1656,8 @@ func (fs *ObjectFS) Rename(requestContext context.Context, input *fuse.RenameIn,
 	defer cancelFunc()
 
 	var resp *pb.RenameResponse
+	var trackedTarget uint64
+	var keepOrphan bool
 	status := func() fuse.Status {
 		if fs.cache != nil {
 			if trackedSource := fs.lookupTrackedDentry(input.NodeId, oldName); trackedSource != 0 && fs.cache.IsInodeDirty(trackedSource) {
@@ -1651,6 +1675,10 @@ func (fs *ObjectFS) Rename(requestContext context.Context, input *fuse.RenameIn,
 			}
 		}
 
+		trackedTarget = fs.lookupTrackedDentry(input.Newdir, newName)
+		trackedSource := fs.lookupTrackedDentry(input.NodeId, oldName)
+		keepOrphan = trackedTarget != 0 && trackedTarget != trackedSource && fs.hasLocalOpenHandles(trackedTarget)
+
 		request := &pb.RenameRequest{
 			VolumeId:       fs.volumeID,
 			OldParentInode: input.NodeId,
@@ -1658,6 +1686,7 @@ func (fs *ObjectFS) Rename(requestContext context.Context, input *fuse.RenameIn,
 			NewParentInode: input.Newdir,
 			NewName:        newName,
 			RequestId:      nextRequestID(),
+			KeepOrphan:     keepOrphan,
 		}
 		var err error
 		resp, err = grpcutil.Retry(ctx, func(ctx context.Context) (*pb.RenameResponse, error) {
@@ -1694,6 +1723,9 @@ func (fs *ObjectFS) Rename(requestContext context.Context, input *fuse.RenameIn,
 		}
 		fs.lookupMu.Unlock()
 	}
+	if keepOrphan && fs.markLocalOrphan(trackedTarget) {
+		fs.releaseControllerHandle(ctx, trackedTarget, 0)
+	}
 	if targetInode != 0 && targetInode != sourceInode {
 		fs.pruneIfDeleted(ctx, targetInode)
 	}
@@ -1701,6 +1733,17 @@ func (fs *ObjectFS) Rename(requestContext context.Context, input *fuse.RenameIn,
 }
 
 func (fs *ObjectFS) Open(ctx context.Context, input *fuse.OpenIn, out *fuse.OpenOut) fuse.Status {
+	if fs.consistencyMode != pb.ConsistencyMode_CLOSE_TO_OPEN {
+		out.Fh = fs.allocateLocalHandle(input.NodeId)
+		out.OpenFlags |= fuse.FOPEN_KEEP_CACHE
+		if fs.diskCache != nil {
+			ctx, cancelFunc := fs.makeContext(ctx)
+			defer cancelFunc()
+			fs.startPrefetchOnOpen(ctx, input.NodeId, out.Fh)
+		}
+		return fuse.OK
+	}
+
 	ctx, cancelFunc := fs.makeContext(ctx)
 	defer cancelFunc()
 
@@ -1720,36 +1763,32 @@ func (fs *ObjectFS) Open(ctx context.Context, input *fuse.OpenIn, out *fuse.Open
 	}
 	out.Fh = resp.GetFh()
 
-	if fs.consistencyMode == pb.ConsistencyMode_CLOSE_TO_OPEN {
-		pos := resp.GetStreamPosition()
-		streamPosMoved := false
-		if pos == 0 {
-			streamPosMoved = true
-		} else if fs.cache != nil {
-			knownPos := fs.cache.KnownPosition(input.NodeId)
-			if pos > knownPos {
-				streamPosMoved = true
-			}
-		} else {
+	pos := resp.GetStreamPosition()
+	streamPosMoved := false
+	if pos == 0 {
+		streamPosMoved = true
+	} else if fs.cache != nil {
+		knownPos := fs.cache.KnownPosition(input.NodeId)
+		if pos > knownPos {
 			streamPosMoved = true
 		}
+	} else {
+		streamPosMoved = true
+	}
 
-		if streamPosMoved {
-			if fs.cache != nil {
-				fs.cache.InvalidateIfNotDirty(input.NodeId)
-				if pos > 0 {
-					fs.cache.RecordPosition(input.NodeId, pos)
-				}
+	if streamPosMoved {
+		if fs.cache != nil {
+			fs.cache.InvalidateIfNotDirty(input.NodeId)
+			if pos > 0 {
+				fs.cache.RecordPosition(input.NodeId, pos)
 			}
-			fs.invalidateManifest(input.NodeId)
-			// notifyInode is called synchronously inside the OPEN handler for the same inode.
-			// This cannot deadlock because the Linux kernel does not hold inode or page locks
-			// across FUSE_OPEN operations while dispatching to user space.
-			fs.notifyInode(ctx, input.NodeId, 0, -1)
-			fs.notifyInode(ctx, input.NodeId, -1, 0)
-		} else {
-			out.OpenFlags |= fuse.FOPEN_KEEP_CACHE
 		}
+		fs.invalidateManifest(input.NodeId)
+		// notifyInode is called synchronously inside the OPEN handler for the same inode.
+		// This cannot deadlock because the Linux kernel does not hold inode or page locks
+		// across FUSE_OPEN operations while dispatching to user space.
+		fs.notifyInode(ctx, input.NodeId, 0, -1)
+		fs.notifyInode(ctx, input.NodeId, -1, 0)
 	} else {
 		out.OpenFlags |= fuse.FOPEN_KEEP_CACHE
 	}
@@ -3173,36 +3212,114 @@ func (fs *ObjectFS) FsyncDir(ctx context.Context, input *fuse.FsyncIn) fuse.Stat
 	return fuse.OK
 }
 
-func (fs *ObjectFS) Release(ctx context.Context, input *fuse.ReleaseIn) {
-	fh := input.Fh
-	fs.prefetchMu.Lock()
-	if handle, ok := fs.activePrefetches[fh]; ok {
-		handle.cancel()
-		delete(fs.activePrefetches, fh)
+func (fs *ObjectFS) allocateLocalHandle(inodeID uint64) uint64 {
+	fs.handlesMu.Lock()
+	defer fs.handlesMu.Unlock()
+	fs.nextLocalHandle++
+	fileHandle := fs.nextLocalHandle
+	if fs.localHandles == nil {
+		fs.localHandles = make(map[uint64]uint64)
 	}
-	delete(fs.lastReadChunk, fh)
-	delete(fs.furthestPrefetched, fh)
-	fs.prefetchMu.Unlock()
+	if fs.openInodes == nil {
+		fs.openInodes = make(map[uint64]int)
+	}
+	fs.localHandles[fileHandle] = inodeID
+	fs.openInodes[inodeID]++
+	return fileHandle
+}
 
+func (fs *ObjectFS) hasLocalOpenHandles(inodeID uint64) bool {
+	if inodeID == 0 {
+		return false
+	}
+	fs.handlesMu.Lock()
+	defer fs.handlesMu.Unlock()
+	return fs.openInodes != nil && fs.openInodes[inodeID] > 0
+}
+
+// markLocalOrphan marks inodeID as a local orphan when it still has local open
+// handles, or returns true if the last handle already closed while the unlink or
+// rename RPC was in flight so the caller must release the orphan immediately.
+func (fs *ObjectFS) markLocalOrphan(inodeID uint64) bool {
+	if inodeID == 0 {
+		return false
+	}
+	fs.handlesMu.Lock()
+	defer fs.handlesMu.Unlock()
+	if fs.openInodes == nil || fs.openInodes[inodeID] == 0 {
+		delete(fs.localOrphans, inodeID)
+		return true
+	}
+	if fs.localOrphans == nil {
+		fs.localOrphans = make(map[uint64]struct{})
+	}
+	fs.localOrphans[inodeID] = struct{}{}
+	return false
+}
+
+func (fs *ObjectFS) releaseLocalHandle(inodeID, fileHandle uint64) bool {
+	fs.handlesMu.Lock()
+	defer fs.handlesMu.Unlock()
+	if fs.localHandles == nil {
+		return false
+	}
+	trackedInode, ok := fs.localHandles[fileHandle]
+	if !ok || trackedInode != inodeID {
+		return false
+	}
+	delete(fs.localHandles, fileHandle)
+	if fs.openInodes[inodeID] > 1 {
+		fs.openInodes[inodeID]--
+		return false
+	}
+	delete(fs.openInodes, inodeID)
+	if _, orphan := fs.localOrphans[inodeID]; orphan {
+		delete(fs.localOrphans, inodeID)
+		return true
+	}
+	return false
+}
+
+func (fs *ObjectFS) releaseControllerHandle(ctx context.Context, inodeID, fileHandle uint64) {
 	ctx, cancelFunc := fs.makeContext(ctx)
 	defer cancelFunc()
 
 	request := &pb.ReleaseRequest{
 		VolumeId: fs.volumeID,
-		Inode:    input.NodeId,
-		Fh:       input.Fh,
+		Inode:    inodeID,
+		Fh:       fileHandle,
 	}
-	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.ReleaseResponse, error) {
+	response, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.ReleaseResponse, error) {
 		return fs.client.Release(ctx, request)
 	})
 	if err != nil {
 		fs.logRPCError(ctx, "Release", err)
-		scoped.Log(ctx).Info("Release RPC failed", "inode", input.NodeId, "fh", input.Fh, "err", err)
-	} else if resp.GetError() != 0 {
-		scoped.Log(ctx).Info("Release returned error", "errno", resp.GetError(), "inode", input.NodeId, "fh", input.Fh)
-	} else if fs.isUnlinkedInode(input.NodeId) {
-		fs.pruneIfDeleted(ctx, input.NodeId)
+		scoped.Log(ctx).Info("Release RPC failed", "inode", inodeID, "fh", fileHandle, "err", err)
+	} else if response.GetError() != 0 {
+		scoped.Log(ctx).Info("Release returned error", "errno", response.GetError(), "inode", inodeID, "fh", fileHandle)
+	} else if fs.isUnlinkedInode(inodeID) {
+		fs.pruneIfDeleted(ctx, inodeID)
 	}
+}
+
+func (fs *ObjectFS) Release(ctx context.Context, input *fuse.ReleaseIn) {
+	fileHandle := input.Fh
+	fs.prefetchMu.Lock()
+	if handle, ok := fs.activePrefetches[fileHandle]; ok {
+		handle.cancel()
+		delete(fs.activePrefetches, fileHandle)
+	}
+	delete(fs.lastReadChunk, fileHandle)
+	delete(fs.furthestPrefetched, fileHandle)
+	fs.prefetchMu.Unlock()
+
+	if fs.consistencyMode != pb.ConsistencyMode_CLOSE_TO_OPEN {
+		if fs.releaseLocalHandle(input.NodeId, fileHandle) {
+			fs.releaseControllerHandle(ctx, input.NodeId, 0)
+		}
+		return
+	}
+	fs.releaseControllerHandle(ctx, input.NodeId, fileHandle)
 }
 
 func (fs *ObjectFS) StatFs(ctx context.Context, input *fuse.InHeader, out *fuse.StatfsOut) fuse.Status {

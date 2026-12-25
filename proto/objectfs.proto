@@ -324,6 +324,9 @@ message UnlinkRequest {
   // Idempotency key chosen by the caller; a repeat of the same request carries the same key; empty means none.
   bytes request_id = 4;
   string lease_id = 5;
+  // Keep the unlinked inode as an Orphan row when nlink reaches 0 even if the
+  // controller holds no server-side open handle for it.
+  bool keep_orphan = 6;
 }
 
 message UnlinkResponse {
@@ -356,6 +359,9 @@ message RenameRequest {
   // Idempotency key chosen by the caller; a repeat of the same request carries the same key; empty means none.
   bytes request_id = 6;
   string lease_id = 7;
+  // Keep an overwritten target inode as an Orphan row when nlink reaches 0
+  // even if the controller holds no server-side open handle for it.
+  bool keep_orphan = 8;
 }
 
 message RenameResponse {
