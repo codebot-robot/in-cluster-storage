@@ -1045,7 +1045,7 @@ func (v *Volume) putBlobsObjectStore(ctx context.Context, packTime time.Time, bl
 		}
 	}
 	sealedPath := v.sealedPackPath(packKey)
-	if err := os.Rename(scratchPath, sealedPath); err != nil {
+	if err := pack.Rename(sealedPath); err != nil {
 		v.stagingMu.Unlock()
 		cleanupScratch()
 		return fmt.Errorf("failed renaming uploaded pack %s to %s: %w", scratchPath, sealedPath, err)
@@ -1185,7 +1185,7 @@ func (v *Volume) buildSealedLocalPackFile(ctx context.Context, packID uint64, pa
 			return nil, "", "", fmt.Errorf("failed syncing local pack %s: %w", packPath, err)
 		}
 	}
-	if err := os.Rename(packPath, sealedPath); err != nil {
+	if err := pack.Rename(sealedPath); err != nil {
 		cleanup()
 		return nil, "", "", fmt.Errorf("failed renaming local pack %s to %s: %w", packPath, sealedPath, err)
 	}
@@ -1311,7 +1311,7 @@ func (v *Volume) prepareSealedPack(packID uint64, blobDurability pb.BlobDurabili
 			return preparedSealedPack{}, fmt.Errorf("pack %d not found", packID)
 		}
 		if info.key == "" {
-			if err := os.Rename(scratchPath, sealedPath); err != nil {
+			if err := info.pack.Rename(sealedPath); err != nil {
 				v.stagingMu.Unlock()
 				errutil.CloseAndLog(file, "pack file")
 				return preparedSealedPack{}, fmt.Errorf("failed renaming sealed pack %s to %s: %w", scratchPath, sealedPath, err)
@@ -4696,7 +4696,7 @@ func (v *Volume) uploadPackFile(ctx context.Context, packID uint64, blobDurabili
 	if info.key == "" {
 		scratchPath := v.scratchPackPath(packID)
 		sealedPath := v.sealedPackPath(prepared.packKey)
-		if err := os.Rename(scratchPath, sealedPath); err != nil {
+		if err := info.pack.Rename(sealedPath); err != nil {
 			v.stagingMu.Unlock()
 			return prepared.packKey, fmt.Errorf("failed renaming uploaded pack %s to %s: %w", scratchPath, sealedPath, err)
 		}
