@@ -66,7 +66,7 @@ func mountFUSE(request MountRequest) (int, error) {
 
 	maxRead := request.MaxRead
 	if maxRead <= 0 {
-		maxRead = 128 * 1024
+		maxRead = DefaultMaxRead
 	}
 
 	mountOptions := []string{

@@ -449,7 +449,18 @@ func (d *objectFSDriver) unmountFUSEViaHolder(ctx context.Context, targetPath st
 const (
 	volumeAttributeConsistency = "consistency"
 	holderAttributeFUSEInit    = "fuse_init"
+	defaultFUSEMaxWrite        = fuseholder.DefaultMaxRead
 )
+
+func reattachMaxWrite(entryMaxRead int, reattach *gofuse.ReattachConn) int {
+	if reattach != nil && reattach.Out.MaxWrite > 0 {
+		return int(reattach.Out.MaxWrite)
+	}
+	if entryMaxRead > 0 {
+		return entryMaxRead
+	}
+	return defaultFUSEMaxWrite
+}
 
 func parseConsistencyMode(values map[string]string) (pb.ConsistencyMode, error) {
 	consistencyMode, err := consistency.Parse(values[volumeAttributeConsistency])
@@ -542,10 +553,7 @@ func (d *objectFSDriver) reattachHeldMounts(ctx context.Context) (err error) {
 			mountLogger.Error(err, "failed to get descriptor for held mount")
 			continue
 		}
-		maxWrite := entry.MaxRead
-		if maxWrite <= 0 {
-			maxWrite = 128 * 1024
-		}
+		maxWrite := reattachMaxWrite(entry.MaxRead, reattach)
 		mountCtx := scoped.WithLog(ctx, mountLogger)
 		if err := d.serveFUSE(mountCtx, holder, entry.Target, entry.VolumeID, descriptor, maxWrite, consistencyMode, reattach); err != nil {
 			mountLogger.Error(err, "failed to serve reattached mount")
@@ -882,7 +890,7 @@ func (d *objectFSDriver) NodePublishVolume(ctx context.Context, req *csi.NodePub
 	}
 	d.mu.Unlock()
 
-	maxWrite := 128 * 1024
+	maxWrite := defaultFUSEMaxWrite
 	holder, err := d.dialHolder(d.fuseHolderSocket)
 	if err != nil {
 		return nil, err
@@ -936,9 +944,7 @@ func (d *objectFSDriver) NodePublishVolume(ctx context.Context, req *csi.NodePub
 			log.Error(err, "refusing to reattach held mount: invalid FUSE_INIT state", "target", targetPath)
 			return nil, fmt.Errorf("cannot reattach held mount for %s: %w", targetPath, err)
 		}
-		if heldEntry.MaxRead > 0 {
-			maxWrite = heldEntry.MaxRead
-		}
+		maxWrite = reattachMaxWrite(heldEntry.MaxRead, reattach)
 	}
 
 	if err := d.serveFUSE(scoped.WithLog(ctx, log), holder, targetPath, volumeID, descriptor, maxWrite, consistencyMode, reattach); err != nil {

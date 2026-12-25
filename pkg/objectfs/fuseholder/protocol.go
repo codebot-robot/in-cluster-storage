@@ -46,6 +46,9 @@ func rootLogger() logr.Logger {
 // ErrNotFound is returned when a requested mount target is not found in the holder.
 var ErrNotFound = errors.New("target not found")
 
+// DefaultMaxRead is the default FUSE max_read mount option (1 MiB).
+const DefaultMaxRead = 1024 * 1024
+
 // Entry holds the metadata of an active FUSE mount.
 type Entry struct {
 	Target     string            `json:"target"`
