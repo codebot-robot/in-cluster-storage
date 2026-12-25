@@ -87,6 +87,7 @@ type NodeCache struct {
 	entries          map[uint64]*CachedEntry
 	generations      map[uint64]Generation
 	knownPositions   map[uint64]uint64
+	knownWriteTokens map[uint64]uint64
 	maxBytes         int64
 	curBytes         int64
 	dirtyBytes       int64
@@ -101,10 +102,11 @@ func NewNodeCache(maxBytes int64) *NodeCache {
 		maxBytes = 128 * 1024 * 1024 // 128MB default cache
 	}
 	return &NodeCache{
-		entries:        make(map[uint64]*CachedEntry),
-		generations:    make(map[uint64]Generation),
-		knownPositions: make(map[uint64]uint64),
-		maxBytes:       maxBytes,
+		entries:          make(map[uint64]*CachedEntry),
+		generations:      make(map[uint64]Generation),
+		knownPositions:   make(map[uint64]uint64),
+		knownWriteTokens: make(map[uint64]uint64),
+		maxBytes:         maxBytes,
 	}
 }
 
@@ -138,7 +140,44 @@ func (c *NodeCache) RecordPosition(inode uint64, pos uint64) {
 	}
 }
 
-// ResetKnownPositions clears all tracked known positions.
+// KnownWriteToken returns the highest known unstable write_token for inode
+// under verifier, or 0 if verifier does not match the active controller verifier.
+func (c *NodeCache) KnownWriteToken(inode, verifier uint64) uint64 {
+	if c == nil || inode == 0 || verifier == 0 {
+		return 0
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.lastVerifier != verifier {
+		return 0
+	}
+	return c.knownWriteTokens[inode]
+}
+
+// RecordWriteToken records the highest known unstable write_token for inode
+// under the active controller verifier, ignoring stale verifiers.
+func (c *NodeCache) RecordWriteToken(inode, verifier, token uint64) {
+	if c == nil || inode == 0 || verifier == 0 || token == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.recordWriteTokenLocked(inode, verifier, token)
+}
+
+func (c *NodeCache) recordWriteTokenLocked(inode, verifier, token uint64) {
+	if inode == 0 || verifier == 0 || token == 0 || verifier != c.lastVerifier {
+		return
+	}
+	if c.knownWriteTokens == nil {
+		c.knownWriteTokens = make(map[uint64]uint64)
+	}
+	if token > c.knownWriteTokens[inode] {
+		c.knownWriteTokens[inode] = token
+	}
+}
+
+// ResetKnownPositions clears all tracked known positions and unstable write tokens.
 func (c *NodeCache) ResetKnownPositions() {
 	if c == nil {
 		return
@@ -146,6 +185,7 @@ func (c *NodeCache) ResetKnownPositions() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.knownPositions = make(map[uint64]uint64)
+	c.knownWriteTokens = make(map[uint64]uint64)
 }
 
 func (c *NodeCache) Get(inode uint64) (*CachedEntry, bool) {
@@ -469,6 +509,7 @@ func (c *NodeCache) CompleteFlushRun(
 
 	if len(run) == 0 {
 		position = 0
+		writeToken = 0
 	}
 	promoted, confirmedInodes, staleUnstable := c.reconcileWriteResultLocked(
 		inode, position, observedEpoch, verifier, writeToken, durableToken,
@@ -536,6 +577,9 @@ func (c *NodeCache) reconcileWriteResultLocked(
 		return false, nil, false
 	}
 	promoted, confirmedInodes := c.observeWriteVerifierLocked(verifier, durableToken)
+	if inode != 0 && writeToken > 0 {
+		c.recordWriteTokenLocked(inode, verifier, writeToken)
+	}
 	return promoted, confirmedInodes, false
 }
 
@@ -730,6 +774,7 @@ func (c *NodeCache) observeWriteVerifierLocked(verifier, durableToken uint64) (b
 		c.lastVerifier = verifier
 		c.lastDurableToken = durableToken
 		c.verifierEpoch++
+		c.knownWriteTokens = make(map[uint64]uint64)
 	}
 
 	var promoted bool
@@ -1374,6 +1419,7 @@ func (c *NodeCache) InvalidateAllOnRestore() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	c.knownWriteTokens = make(map[uint64]uint64)
 	for inode, entry := range c.entries {
 		for chunkIndex := range entry.UnstableChunks {
 			if chunk, ok := entry.Chunks[chunkIndex]; ok {
@@ -1409,4 +1455,5 @@ func (c *NodeCache) Clear() {
 	c.lastVerifier = 0
 	c.lastDurableToken = 0
 	c.verifierEpoch = 0
+	c.knownWriteTokens = make(map[uint64]uint64)
 }
