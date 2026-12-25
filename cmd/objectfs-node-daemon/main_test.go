@@ -1020,6 +1020,49 @@ func TestFUSEResend_InitAndReattach(t *testing.T) {
 	}
 }
 
+func TestFUSERequestIDPrefix_PersistAndReattach(t *testing.T) {
+	ctx := t.Context()
+	driver := setupTestDriver(t)
+	mountDescriptor, peerDescriptor := newFakeMountSocketPair(t)
+	targetDirectory := t.TempDir()
+	fakeHolder := &fakeHolderClient{mountDescriptor: mountDescriptor, peerDescriptor: peerDescriptor, heldMounts: make(map[string]*fakeHeldMount)}
+	driver.dialHolder = func(string) (fuseHolderClient, error) { return fakeHolder, nil }
+
+	publishRequest := &csi.NodePublishVolumeRequest{VolumeId: "vol-req-prefix", TargetPath: targetDirectory, VolumeContext: map[string]string{"mode": "fuse"}}
+	if _, err := driver.NodePublishVolume(ctx, publishRequest); err != nil {
+		t.Fatalf("NodePublishVolume: %v", err)
+	}
+	recorded, err := parseRequestIDPrefixAttribute(fakeHolder.heldMounts[targetDirectory].entry.Attributes)
+	if err != nil || recorded == ([8]byte{}) {
+		t.Fatalf("recorded request_id_prefix = (%x, %v), want non-zero", recorded, err)
+	}
+	detach := func() [8]byte {
+		driver.mu.Lock()
+		mount := driver.mounts[targetDirectory]
+		delete(driver.mounts, targetDirectory)
+		driver.mu.Unlock()
+		mount.cancelFunc()
+		fakeHolder.heldMounts[targetDirectory].mountDescriptor, fakeHolder.heldMounts[targetDirectory].peerDescriptor = newFakeMountSocketPair(t)
+		return mount.rawFS.RequestIDPrefix()
+	}
+	if got := detach(); got != recorded {
+		t.Fatalf("initial prefix = %x, want %x", got, recorded)
+	}
+	if err := driver.reattachHeldMounts(ctx); err != nil || detach() != recorded {
+		t.Fatalf("reattachHeldMounts failed or prefix mismatch: %v", err)
+	}
+	if _, err := driver.NodePublishVolume(ctx, publishRequest); err != nil || detach() != recorded {
+		t.Fatalf("NodePublishVolume reattach failed or prefix mismatch: %v", err)
+	}
+	delete(fakeHolder.heldMounts[targetDirectory].entry.Attributes, holderAttributeRequestIDPrefix)
+	if err := driver.reattachHeldMounts(ctx); err != nil {
+		t.Fatalf("reattachHeldMounts (legacy): %v", err)
+	}
+	if got := detach(); got == ([8]byte{}) || got == recorded {
+		t.Fatalf("legacy prefix = %x, want fresh non-zero fallback", got)
+	}
+}
+
 type unpublishTraceClient struct {
 	pb.ObjectFSControllerClient
 	writeCount int

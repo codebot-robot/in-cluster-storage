@@ -7864,6 +7864,57 @@ func TestFUSEXAttrOperationsSetDistinctRequestIDs(t *testing.T) {
 	}
 }
 
+func TestFUSEResentMutationIdempotentAcrossRestart(t *testing.T) {
+	client, cleanup := createTestClient(t)
+	defer cleanup()
+
+	prefix := [8]byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}
+	firstFS := NewObjectFS(client, "vol-resend-idempotent", NewNodeCache(1024*1024))
+	reattachedFS := NewObjectFS(client, "vol-resend-idempotent", NewNodeCache(1024*1024))
+	firstFS.SetRequestIDPrefix(prefix)
+	reattachedFS.SetRequestIDPrefix(prefix)
+
+	if !bytes.Equal(firstFS.requestID(20), reattachedFS.requestID(20|fuseUniqueResend)) {
+		t.Fatalf("requestID mismatch across resend bit: %x vs %x", firstFS.requestID(20), reattachedFS.requestID(20|fuseUniqueResend))
+	}
+	var createOut, resendCreateOut fuse.CreateOut
+	createIn := fuse.CreateIn{InHeader: fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID, Unique: 10}, Flags: syscall.O_CREAT | syscall.O_EXCL | syscall.O_WRONLY, Mode: 0644}
+	if status := firstFS.Create(nil, &createIn, "src", &createOut); status != fuse.OK {
+		t.Fatalf("first Create: %v", status)
+	}
+	createIn.Unique |= fuseUniqueResend
+	if status := reattachedFS.Create(nil, &createIn, "src", &resendCreateOut); status != fuse.OK || resendCreateOut.NodeId != createOut.NodeId {
+		t.Fatalf("resent Create: status=%v inode=%d, want OK inode=%d", status, resendCreateOut.NodeId, createOut.NodeId)
+	}
+	renameIn := fuse.RenameIn{InHeader: fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID, Unique: 20}, Newdir: fuse.FUSE_ROOT_ID}
+	if status := firstFS.Rename(nil, &renameIn, "src", "dst"); status != fuse.OK {
+		t.Fatalf("first Rename: %v", status)
+	}
+	for _, unique := range []uint64{20, 20 | fuseUniqueResend} {
+		renameIn.Unique = unique
+		if status := reattachedFS.Rename(nil, &renameIn, "src", "dst"); status != fuse.OK {
+			t.Fatalf("resent Rename (unique=%#x): %v", unique, status)
+		}
+	}
+	renameIn.Unique = 22
+	if status := reattachedFS.Rename(nil, &renameIn, "src", "dst"); status != fuse.ENOENT {
+		t.Fatalf("fresh Rename with new Unique: got %v, want ENOENT", status)
+	}
+	var dirOut fuse.EntryOut
+	if status := firstFS.Mkdir(nil, &fuse.MkdirIn{InHeader: fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID, Unique: 30}, Mode: 0755}, "dir", &dirOut); status != fuse.OK {
+		t.Fatalf("first Mkdir: %v", status)
+	}
+	if status := reattachedFS.Mkdir(nil, &fuse.MkdirIn{InHeader: fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID, Unique: 30 | fuseUniqueResend}, Mode: 0755}, "dir", &dirOut); status != fuse.OK {
+		t.Fatalf("resent Mkdir: %v", status)
+	}
+	if status := firstFS.Unlink(nil, &fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID, Unique: 40}, "dst"); status != fuse.OK {
+		t.Fatalf("first Unlink: %v", status)
+	}
+	if status := reattachedFS.Unlink(nil, &fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID, Unique: 40 | fuseUniqueResend}, "dst"); status != fuse.OK {
+		t.Fatalf("resent Unlink: %v", status)
+	}
+}
+
 func TestWriteInsideSyncedFilePreservesSize(t *testing.T) {
 	client, cleanup := createTestClient(t)
 	defer cleanup()
