@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -520,6 +521,102 @@ func TestDiskBlobCachePutBlobAsync(t *testing.T) {
 	}
 	if err := raceCache.Close(); err != nil {
 		t.Fatalf("raceCache.Close: %v", err)
+	}
+	wg.Wait()
+}
+
+func TestDiskBlobCacheCoalescedAccessUpdates(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	readLastAccess := func(cache *DiskBlobCache, digest [32]byte) int64 {
+		t.Helper()
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		var lastAccess int64
+		if err := cache.db.QueryRow("SELECT last_access FROM blobs WHERE sha256 = ?", hex.EncodeToString(digest[:])).Scan(&lastAccess); err != nil {
+			t.Fatalf("query last_access: %v", err)
+		}
+		return lastAccess
+	}
+
+	// Non-blocking ReadBlob while cache.mu is held, bounded pending map, and batched flush on Close.
+	cache, err := NewDiskBlobCache(ctx, dir, 10*1024*1024)
+	if err != nil {
+		t.Fatalf("NewDiskBlobCache: %v", err)
+	}
+	cache.accessFlushInterval, cache.accessMaxPending = time.Hour, 2
+
+	var digests [3][32]byte
+	for i := range digests {
+		data := []byte(fmt.Sprintf("coalesced-access-blob-%d", i))
+		digests[i] = sha256.Sum256(data)
+		if err := cache.PutBlob(ctx, digests[i], data); err != nil {
+			t.Fatalf("PutBlob %d: %v", i, err)
+		}
+	}
+	beforeAccess := readLastAccess(cache, digests[0])
+	time.Sleep(10 * time.Millisecond)
+
+	cache.mu.Lock()
+	var readErr error
+	for _, digest := range [][32]byte{digests[0], digests[0], digests[1], digests[2]} {
+		if _, err := cache.ReadBlob(ctx, digest); err != nil {
+			readErr = err
+			break
+		}
+	}
+	cache.accessMu.Lock()
+	pendingCount := len(cache.pendingAccess)
+	cache.accessMu.Unlock()
+	cache.mu.Unlock()
+	if readErr != nil {
+		t.Fatalf("ReadBlob: %v", readErr)
+	}
+	if pendingCount != 2 {
+		t.Fatalf("pendingAccess count = %d, want 2", pendingCount)
+	}
+	if err := cache.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Verify persisted updates, periodic flush without Close, and race-free concurrent ReadBlob/Close.
+	reopened, err := NewDiskBlobCache(ctx, dir, 10*1024*1024)
+	if err != nil {
+		t.Fatalf("reopen NewDiskBlobCache: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := reopened.Close(); err != nil {
+			t.Errorf("reopened.Close: %v", err)
+		}
+	})
+	afterClose := readLastAccess(reopened, digests[0])
+	if afterClose <= beforeAccess || readLastAccess(reopened, digests[1]) <= beforeAccess {
+		t.Fatalf("expected batched last_access updates > %d after Close", beforeAccess)
+	}
+
+	reopened.accessFlushInterval = 20 * time.Millisecond
+	time.Sleep(10 * time.Millisecond)
+	if _, err := reopened.ReadBlob(ctx, digests[0]); err != nil {
+		t.Fatalf("reopened.ReadBlob: %v", err)
+	}
+	for deadline := time.Now().Add(2 * time.Second); readLastAccess(reopened, digests[0]) <= afterClose; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for periodic last_access flush")
+		}
+	}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 32 {
+				if _, err := reopened.ReadBlob(ctx, digests[0]); err != nil {
+					t.Errorf("ReadBlob: %v", err)
+				}
+			}
+		}()
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("reopened.Close: %v", err)
 	}
 	wg.Wait()
 }
