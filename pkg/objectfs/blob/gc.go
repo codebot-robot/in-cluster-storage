@@ -32,7 +32,6 @@ import (
 
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"go.opentelemetry.io/otel/attribute"
-	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -160,12 +159,6 @@ func (s *Store) listSortedVolumePacks(ctx context.Context, volumeID string) ([]c
 	return packs, nil
 }
 
-type pendingGarbageCollectDelete struct {
-	key   string
-	bytes int64
-	kind  string
-}
-
 type packCoverWindow struct {
 	packs  []compactCandidate
 	active []int
@@ -281,7 +274,7 @@ func (s *Store) garbageCollectPacks(ctx context.Context, options GarbageCollectP
 		now = s.now()
 	}
 	cutoffUnixNano := now.Add(-options.GracePeriod).UnixNano()
-	var pendingDeletes []pendingGarbageCollectDelete
+	var pendingDeletes []packDeleteTarget
 	var result GarbageCollectPacksResult
 	for packIndex, pack := range packs {
 		if err := ctx.Err(); err != nil {
@@ -333,22 +326,26 @@ func (s *Store) garbageCollectPacks(ctx context.Context, options GarbageCollectP
 		}
 	}
 	covers = nil
-	if err := s.deleteGarbageCollectedPacks(ctx, pendingDeletes, &result); err != nil {
-		return result, err
+	deleted, err := s.deletePackTargets(ctx, pendingDeletes)
+	for index, target := range pendingDeletes {
+		if deleted[index] {
+			result.DeletedPackKeys = append(result.DeletedPackKeys, target.key)
+			result.DeletedBytes += target.bytes
+		}
 	}
-	return result, nil
+	return result, err
 }
 
 func recordUnreferencedPack(
 	pack compactCandidate,
 	dryRun bool,
-	pendingDeletes *[]pendingGarbageCollectDelete,
+	pendingDeletes *[]packDeleteTarget,
 	result *GarbageCollectPacksResult,
 ) {
 	result.CandidatePackKeys = append(result.CandidatePackKeys, pack.key)
 	result.ReclaimableBytes += pack.size
 	if !dryRun {
-		*pendingDeletes = append(*pendingDeletes, pendingGarbageCollectDelete{key: pack.key, bytes: pack.size, kind: "unreferenced"})
+		*pendingDeletes = append(*pendingDeletes, packDeleteTarget{key: pack.key, bytes: pack.size, kind: "unreferenced"})
 	}
 }
 
@@ -360,7 +357,7 @@ func (s *Store) handleSupersededPack(
 	options GarbageCollectPacksOptions,
 	now time.Time,
 	covers *packCoverWindow,
-	pendingDeletes *[]pendingGarbageCollectDelete,
+	pendingDeletes *[]packDeleteTarget,
 	result *GarbageCollectPacksResult,
 ) (bool, error) {
 	coverKey, coverFile, readyToDelete, covered, err := findCoveringPackForGC(
@@ -384,7 +381,7 @@ func (s *Store) handleSupersededPack(
 		return true, nil
 	}
 	s.replacePacksInMemory(coverKey, coverFile, []string{pack.key})
-	*pendingDeletes = append(*pendingDeletes, pendingGarbageCollectDelete{key: pack.key, bytes: pack.size, kind: "superseded"})
+	*pendingDeletes = append(*pendingDeletes, packDeleteTarget{key: pack.key, bytes: pack.size, kind: "superseded"})
 	return true, nil
 }
 
@@ -396,7 +393,7 @@ func (s *Store) rewritePartiallyDeadPack(
 	liveEntries []BlobEntry,
 	options GarbageCollectPacksOptions,
 	covers *packCoverWindow,
-	pendingDeletes *[]pendingGarbageCollectDelete,
+	pendingDeletes *[]packDeleteTarget,
 	result *GarbageCollectPacksResult,
 ) error {
 	packLogicalSize := s.logicalPackSize(ctx, pack.key, pack.size)
@@ -421,61 +418,11 @@ func (s *Store) rewritePartiallyDeadPack(
 
 	s.replacePacksInMemory(writtenPack.key, writtenPack.packFile, []string{pack.key})
 	if options.DeleteGracePeriod == 0 && pack.key != writtenPack.key {
-		*pendingDeletes = append(*pendingDeletes, pendingGarbageCollectDelete{key: pack.key, bytes: netReclaimed, kind: "rewritten"})
+		*pendingDeletes = append(*pendingDeletes, packDeleteTarget{key: pack.key, bytes: netReclaimed, kind: "rewritten"})
 	} else {
 		covers.add(packIndex, packFile)
 	}
 	return nil
-}
-
-func (s *Store) deleteGarbageCollectedPacks(
-	ctx context.Context,
-	pending []pendingGarbageCollectDelete,
-	result *GarbageCollectPacksResult,
-) error {
-	if len(pending) == 0 {
-		return nil
-	}
-	var group errgroup.Group
-	group.SetLimit(compactDeleteConcurrency)
-	deleted := make([]bool, len(pending))
-	deleteErrors := make([]error, len(pending))
-	var cancelErr error
-
-	for index, item := range pending {
-		if err := ctx.Err(); err != nil {
-			cancelErr = err
-			break
-		}
-		group.Go(func() error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if err := s.backend.DeleteObject(ctx, "", item.key); err != nil {
-				deleteErrors[index] = fmt.Errorf("delete %s pack %s: %w", item.kind, item.key, err)
-				return nil
-			}
-			s.evictDeletedPack(ctx, item.key)
-			deleted[index] = true
-			return nil
-		})
-	}
-	waitErr := group.Wait()
-
-	for index, item := range pending {
-		if deleted[index] {
-			result.DeletedPackKeys = append(result.DeletedPackKeys, item.key)
-			result.DeletedBytes += item.bytes
-		}
-	}
-
-	joined := errors.Join(deleteErrors...)
-	for _, extraErr := range []error{waitErr, cancelErr} {
-		if extraErr != nil && !errors.Is(joined, extraErr) {
-			joined = errors.Join(joined, extraErr)
-		}
-	}
-	return joined
 }
 
 func partitionLiveEntries(entries []BlobEntry, liveBlobs map[[32]byte]struct{}) ([]BlobEntry, float64) {

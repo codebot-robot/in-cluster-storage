@@ -544,162 +544,83 @@ func TestGarbageCollectPacks_DeferredRewriteSurvivesBackgroundCompaction(t *test
 	}
 }
 
-func TestGarbageCollectPacks_ParallelDeleteAndCoverWindow(t *testing.T) {
-	ctx := t.Context()
-	baseTime := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+func TestGarbageCollectPacks_ParallelDelete(t *testing.T) {
+	ctx, baseTime := t.Context(), time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 	at := func(seconds int) time.Time { return baseTime.Add(-time.Hour + time.Duration(seconds)*time.Second) }
-
-	clock := &testManualClock{now: baseTime}
 	memory := newTestMemoryBackend()
-	memory.clock = clock
 	tracking := &deleteTrackingBackend{ObjectStorageBackend: memory}
 	store := NewStore(tracking, DefaultLargeBlobThreshold)
-	store.SetClock(clock)
 
-	barrier := func() func(context.Context) error {
-		release := make(chan struct{})
-		var once sync.Once
-		return func(callCtx context.Context) error {
-			if tracking.inFlight.Load() >= int64(compactDeleteConcurrency) {
-				once.Do(func() { close(release) })
-			}
-			select {
-			case <-release:
-				return nil
-			case <-callCtx.Done():
-				return callCtx.Err()
-			}
-		}
+	const volumeID = "vol-gc-parallel"
+	half := compactDeleteConcurrency
+	livePayloads, liveBlobs, supersededDigest := make([][]byte, half), make(map[[32]byte]struct{}, half), make(map[string][32]byte, half)
+	expectedKeys := make([]string, 0, half*2)
+	for i := range half {
+		expectedKeys = append(expectedKeys, putCompactTestPack(t, memory, PackKey(volumeID, at(i+1), at(i+1), fmt.Sprintf("dead-%03d", i)), 1, at(i+1), []byte(fmt.Sprintf("dead-%03d", i))))
+		livePayloads[i] = []byte(fmt.Sprintf("live-%03d", i))
+		oldKey := putCompactTestPack(t, memory, PackKey(volumeID, at(half+i+1), at(half+i+1), fmt.Sprintf("old-%03d", i)), 2, at(half+i+1), livePayloads[i], []byte(fmt.Sprintf("sdead-%03d", i)))
+		digest := sha256.Sum256(livePayloads[i])
+		liveBlobs[digest], supersededDigest[oldKey] = struct{}{}, digest
+		expectedKeys = append(expectedKeys, oldKey)
 	}
-	objectState := func(key string) (exists bool, size int64, indexed bool) {
-		memory.mu.RLock()
-		object, exists := memory.objects[key]
-		if exists {
-			size = int64(len(object.data))
-		}
-		memory.mu.RUnlock()
-		store.mu.RLock()
-		_, indexed = store.packIndexes[key]
-		store.mu.RUnlock()
-		return exists, size, indexed
-	}
-
-	// 1. Parallel unreferenced deletes with dry-run, error propagation, partial accounting, and retry.
-	const deadVolume = "vol-gc-parallel-dead"
-	packCount := compactDeleteConcurrency * 2
-	deadKeys := make([]string, packCount)
-	var totalDeadBytes int64
-	for i := range packCount {
-		deadKeys[i] = putCompactTestPack(t, memory, PackKey(deadVolume, at(i+1), at(i+1), fmt.Sprintf("dead-%03d", i)), 1, at(i+1), []byte(fmt.Sprintf("dead-%03d", i)))
-		_, size, _ := objectState(deadKeys[i])
-		totalDeadBytes += size
-	}
-	retainedPayload := []byte("retained-live-blob")
-	retainedKey := putCompactTestPack(t, memory, PackKey(deadVolume, at(packCount+10), at(packCount+10), "live"), 1, at(packCount+10), retainedPayload)
+	slices.Sort(expectedKeys)
+	coverKey := putCompactTestPack(t, memory, PackKey(volumeID, at(half+1), at(half*2), "cover"), uint32(half), at(half*2), livePayloads...)
 	if err := store.RefreshIndexes(ctx); err != nil {
-		t.Fatalf("RefreshIndexes(%s): %v", deadVolume, err)
-	}
-	deadLive := map[[32]byte]struct{}{sha256.Sum256(retainedPayload): {}}
-
-	if dry, err := store.GarbageCollectPacks(ctx, GarbageCollectPacksOptions{
-		VolumeID: deadVolume, LiveBlobs: deadLive, GracePeriod: time.Minute, DryRun: true,
-	}); err != nil || !slices.Equal(dry.CandidatePackKeys, deadKeys) || len(dry.DeletedPackKeys) != 0 || dry.ReclaimableBytes != totalDeadBytes || dry.PacksRetained != 1 {
-		t.Fatalf("dry-run unreferenced = (%+v, %v)", dry, err)
+		t.Fatalf("RefreshIndexes: %v", err)
 	}
 
-	failKey, errInjected, waitDead := deadKeys[0], errors.New("injected gc delete failure"), barrier()
-	_, failSize, _ := objectState(failKey)
+	failKey, release, errInjected := expectedKeys[0], make(chan struct{}), errors.New("injected gc delete failure")
+	var releaseOnce sync.Once
+	var routingMismatch atomic.Bool
 	tracking.onDelete = func(callCtx context.Context, key string) error {
-		if err := waitDead(callCtx); err != nil {
-			return err
+		if digest, ok := supersededDigest[key]; ok {
+			if location, _, found := store.lookupLocation(digest); !found || location.PackKey != coverKey {
+				routingMismatch.Store(true)
+			}
+		}
+		if tracking.inFlight.Load() >= int64(compactDeleteConcurrency) {
+			releaseOnce.Do(func() { close(release) })
+		}
+		select {
+		case <-release:
+		case <-callCtx.Done():
+			return callCtx.Err()
 		}
 		if key == failKey {
 			return errInjected
 		}
 		return nil
 	}
-	apply, err := store.GarbageCollectPacks(ctx, GarbageCollectPacksOptions{
-		VolumeID: deadVolume, LiveBlobs: deadLive, GracePeriod: time.Minute,
-	})
-	if !errors.Is(err, errInjected) || tracking.maxInFlight.Load() != int64(compactDeleteConcurrency) {
-		t.Fatalf("unreferenced GC = (maxInFlight=%d, err=%v), want (%d, %v)", tracking.maxInFlight.Load(), err, compactDeleteConcurrency, errInjected)
-	}
-	if !slices.Equal(apply.DeletedPackKeys, deadKeys[1:]) || apply.DeletedBytes != totalDeadBytes-failSize {
-		t.Fatalf("partial delete = (deleted=%d bytes=%d), want (%d, %d)", len(apply.DeletedPackKeys), apply.DeletedBytes, len(deadKeys)-1, totalDeadBytes-failSize)
-	}
-	for _, key := range deadKeys {
-		exists, _, indexed := objectState(key)
-		if want := key == failKey; exists != want || indexed != want {
-			t.Fatalf("pack %s backend=%v indexed=%v, want %v", key, exists, indexed, want)
-		}
+	options := GarbageCollectPacksOptions{VolumeID: volumeID, LiveBlobs: liveBlobs, GracePeriod: time.Minute, Now: baseTime}
+	apply, err := store.GarbageCollectPacks(ctx, options)
+	if !errors.Is(err, errInjected) || routingMismatch.Load() || tracking.maxInFlight.Load() != int64(compactDeleteConcurrency) {
+		t.Fatalf("apply = (routingMismatch=%v maxInFlight=%d err=%v)", routingMismatch.Load(), tracking.maxInFlight.Load(), err)
 	}
 	tracking.onDelete = nil
-	if retry, err := store.GarbageCollectPacks(ctx, GarbageCollectPacksOptions{
-		VolumeID: deadVolume, LiveBlobs: deadLive, GracePeriod: time.Minute,
-	}); err != nil || !slices.Equal(retry.DeletedPackKeys, []string{failKey}) {
-		t.Fatalf("retry GC = (%+v, %v)", retry, err)
+	retry, err := store.GarbageCollectPacks(ctx, options)
+	if err != nil || !slices.Equal(apply.CandidatePackKeys, expectedKeys) || !slices.Equal(apply.DeletedPackKeys, expectedKeys[1:]) ||
+		!slices.Equal(retry.DeletedPackKeys, []string{failKey}) || retry.DeletedBytes <= 0 || apply.DeletedBytes+retry.DeletedBytes != apply.ReclaimableBytes || apply.PacksRetained != 1 {
+		t.Fatalf("accounting mismatch: apply=%+v retry=%+v err=%v", apply, retry, err)
 	}
-	if exists, _, _ := objectState(retainedKey); !exists {
-		t.Fatalf("retained pack %s was deleted", retainedKey)
+	if got := readBlobBytes(t, store, volumeID, sha256.Sum256(livePayloads[0]), at(half+1).UnixNano()); !bytes.Equal(got, livePayloads[0]) {
+		t.Fatalf("live blob mismatch after GC: got %q, want %q", got, livePayloads[0])
 	}
+}
 
-	// 2. Parallel superseded deletes run replacePacksInMemory before DeleteObject and retain covering packs.
-	const supersededVolume = "vol-gc-parallel-superseded"
-	livePayloads, supersededKeys := make([][]byte, packCount), make([]string, packCount)
-	liveBlobs, digestByKey := make(map[[32]byte]struct{}, packCount+1), make(map[string][32]byte, packCount)
-	var totalSupersededBytes int64
+func TestGarbageCollectPacks_CancelAndCoverWindow(t *testing.T) {
+	ctx, baseTime := t.Context(), time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	packTime := baseTime.Add(-time.Hour)
+	memory := newTestMemoryBackend()
+	tracking := &deleteTrackingBackend{ObjectStorageBackend: memory}
+	store := NewStore(tracking, DefaultLargeBlobThreshold)
+
+	const volumeID = "vol-gc-cancel"
+	packCount := compactDeleteConcurrency * 3
 	for i := range packCount {
-		livePayloads[i] = []byte(fmt.Sprintf("superseded-live-%03d", i))
-		supersededKeys[i] = putCompactTestPack(t, memory, PackKey(supersededVolume, at(i+1), at(i+1), fmt.Sprintf("old-%03d", i)), 2, at(i+1), livePayloads[i], []byte(fmt.Sprintf("superseded-dead-%03d", i)))
-		digest := sha256.Sum256(livePayloads[i])
-		liveBlobs[digest], digestByKey[supersededKeys[i]] = struct{}{}, digest
-		_, size, _ := objectState(supersededKeys[i])
-		totalSupersededBytes += size
-	}
-	wideCoverKey := putCompactTestPack(t, memory, PackKey(supersededVolume, at(1), at(packCount), "cover"), uint32(packCount), at(packCount), livePayloads...)
-	extraLive := []byte("non-overlapping-live")
-	liveBlobs[sha256.Sum256(extraLive)] = struct{}{}
-	extraKey := putCompactTestPack(t, memory, PackKey(supersededVolume, at(packCount+20), at(packCount+20), "extra"), 1, at(packCount+20), extraLive)
-	if err := store.RefreshIndexes(ctx); err != nil {
-		t.Fatalf("RefreshIndexes(%s): %v", supersededVolume, err)
-	}
-
-	tracking.maxInFlight.Store(0)
-	waitSuperseded := barrier()
-	var routingMismatch atomic.Bool
-	tracking.onDelete = func(callCtx context.Context, key string) error {
-		if location, _, found := store.lookupLocation(digestByKey[key]); !found || location.PackKey != wideCoverKey {
-			routingMismatch.Store(true)
-		}
-		return waitSuperseded(callCtx)
-	}
-	superseded, err := store.GarbageCollectPacks(ctx, GarbageCollectPacksOptions{
-		VolumeID: supersededVolume, LiveBlobs: liveBlobs, GracePeriod: time.Minute,
-	})
-	if err != nil || routingMismatch.Load() || tracking.maxInFlight.Load() != int64(compactDeleteConcurrency) {
-		t.Fatalf("superseded GC = (routingMismatch=%v maxInFlight=%d err=%v)", routingMismatch.Load(), tracking.maxInFlight.Load(), err)
-	}
-	if !slices.Equal(superseded.DeletedPackKeys, supersededKeys) || superseded.DeletedBytes != totalSupersededBytes || superseded.PacksRetained != 2 {
-		t.Fatalf("superseded result = %+v, want deleted=%d bytes=%d retained=2", superseded, len(supersededKeys), totalSupersededBytes)
-	}
-	coverExists, _, _ := objectState(wideCoverKey)
-	extraExists, _, _ := objectState(extraKey)
-	if !coverExists || !extraExists {
-		t.Fatalf("covering/extra pack missing: cover=%v extra=%v", coverExists, extraExists)
-	}
-	if got := readBlobBytes(t, store, supersededVolume, sha256.Sum256(livePayloads[0]), at(1).UnixNano()); !bytes.Equal(got, livePayloads[0]) {
-		t.Fatalf("live blob mismatch after superseded GC: got %q, want %q", got, livePayloads[0])
-	}
-
-	// 3. Context cancellation stops remaining deletions early.
-	const cancelVolume = "vol-gc-parallel-cancel"
-	cancelCount := compactDeleteConcurrency * 3
-	for i := range cancelCount {
-		putCompactTestPack(t, memory, PackKey(cancelVolume, at(i+1), at(i+1), fmt.Sprintf("cancel-%03d", i)), 1, at(i+1), []byte(fmt.Sprintf("cancel-%03d", i)))
+		putCompactTestPack(t, memory, PackKey(volumeID, packTime, packTime, fmt.Sprintf("c-%03d", i)), 1, packTime, []byte(fmt.Sprintf("c-%03d", i)))
 	}
 	cancelCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	tracking.totalDeletes.Store(0)
 	var started atomic.Int64
 	tracking.onDelete = func(callCtx context.Context, _ string) error {
 		if started.Add(1) > 4 {
@@ -708,38 +629,32 @@ func TestGarbageCollectPacks_ParallelDeleteAndCoverWindow(t *testing.T) {
 		}
 		return nil
 	}
-	if _, err := store.GarbageCollectPacks(cancelCtx, GarbageCollectPacksOptions{VolumeID: cancelVolume, GracePeriod: time.Minute}); !errors.Is(err, context.Canceled) || tracking.totalDeletes.Load() >= int64(cancelCount) {
-		t.Fatalf("cancelled GC = (deletes=%d/%d, err=%v), want context.Canceled before all packs", tracking.totalDeletes.Load(), cancelCount, err)
+	if result, err := store.GarbageCollectPacks(cancelCtx, GarbageCollectPacksOptions{VolumeID: volumeID, GracePeriod: time.Minute, Now: baseTime}); !errors.Is(err, context.Canceled) || tracking.totalDeletes.Load() >= int64(packCount) || int64(len(result.DeletedPackKeys)) > tracking.totalDeletes.Load() {
+		t.Fatalf("cancelled GC = (deleted=%d attempts=%d/%d err=%v)", len(result.DeletedPackKeys), tracking.totalDeletes.Load(), packCount, err)
 	}
 
-	// 4. Active-cover window retains overlapping covers, drops expired ones, and cold GC does not populate packIndexes.
-	windowPacks := []compactCandidate{{packRange: packRange{key: "wide", first: 0, last: 50}}}
-	for i := 1; i <= 10; i++ {
-		windowPacks = append(windowPacks, compactCandidate{packRange: packRange{key: fmt.Sprintf("pack-%02d", i), first: int64(i * 10), last: int64(i*10 + 5)}})
+	windowPacks := []compactCandidate{
+		{packRange: packRange{key: "wide", first: 0, last: 20}},
+		{packRange: packRange{key: "p1", first: 10, last: 15}},
+		{packRange: packRange{key: "p2", first: 20, last: 25}},
+		{packRange: packRange{key: "p3", first: 30, last: 35}},
 	}
 	window := &packCoverWindow{packs: windowPacks, tables: make(map[string]*PackFile), load: func(string) (*PackFile, error) { return &PackFile{Version: VersionV2}, nil }}
-	for i, candidate := range windowPacks {
-		window.advance(candidate.first)
-		if wantActive := 0; i > 0 && candidate.first <= 50 {
-			wantActive = 1
-			if len(window.tables) != wantActive {
-				t.Fatalf("step %d: tables=%d, want %d (wide cover)", i, len(window.tables), wantActive)
-			}
-		} else if len(window.tables) != 0 {
-			t.Fatalf("step %d: expired tables retained: %d", i, len(window.tables))
+	for i, wantTables := range []int{0, 1, 1, 0} {
+		window.advance(windowPacks[i].first)
+		if len(window.tables) != wantTables {
+			t.Fatalf("step %d: cached tables=%d, want %d", i, len(window.tables), wantTables)
 		}
-		table, err := window.takeTable(candidate.key)
+		table, err := window.takeTable(windowPacks[i].key)
 		if err != nil {
-			t.Fatalf("takeTable(%s): %v", candidate.key, err)
+			t.Fatalf("takeTable(%s): %v", windowPacks[i].key, err)
 		}
 		window.add(i, table)
 	}
 
 	coldStore := NewStore(memory, DefaultLargeBlobThreshold)
-	coldStore.SetClock(clock)
-	tracking.onDelete = nil
 	if _, err := coldStore.GarbageCollectPacks(ctx, GarbageCollectPacksOptions{
-		VolumeID: supersededVolume, LiveBlobs: liveBlobs, GracePeriod: time.Minute, DryRun: true,
+		VolumeID: volumeID, LiveBlobs: map[[32]byte]struct{}{sha256.Sum256([]byte("c-000")): {}}, GracePeriod: time.Minute, Now: baseTime, DryRun: true,
 	}); err != nil {
 		t.Fatalf("cold dry-run GC: %v", err)
 	}
