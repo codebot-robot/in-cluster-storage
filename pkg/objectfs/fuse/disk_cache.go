@@ -27,6 +27,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,6 +37,16 @@ import (
 	"golang.org/x/sync/singleflight"
 	_ "modernc.org/sqlite"
 )
+
+const (
+	defaultAsyncPutMaxItems = 512
+	defaultAsyncPutMaxBytes = 32 * 1024 * 1024 // 32 MiB
+)
+
+type asyncPutItem struct {
+	ctx  context.Context
+	data []byte
+}
 
 // DiskBlobCache implements a persistent on-disk blob cache backed by a local
 // SQLite index. Blobs are content-addressed by their SHA256 hex string and verified
@@ -51,6 +62,15 @@ type DiskBlobCache struct {
 	mu         sync.Mutex
 	closed     atomic.Bool
 	wrapWriter func(io.WriteCloser) io.WriteCloser
+
+	tempSequence  atomic.Uint64
+	asyncMu       sync.Mutex
+	asyncQueue    chan asyncPutItem
+	asyncBytes    int64
+	asyncMaxItems int
+	asyncMaxBytes int64
+	asyncClosed   bool
+	asyncWorkers  sync.WaitGroup
 }
 
 const spanDiskCacheOpen = "objectfs.fuse.disk_cache.open"
@@ -118,6 +138,9 @@ func NewDiskBlobCache(ctx context.Context, dir string, maxBytes int64) (diskCach
 		tmpDir:   tmpDir,
 		db:       db,
 		maxBytes: maxBytes,
+
+		asyncMaxItems: defaultAsyncPutMaxItems,
+		asyncMaxBytes: defaultAsyncPutMaxBytes,
 	}
 
 	if err := cache.reconcileDiskState(ctx); err != nil {
@@ -228,8 +251,63 @@ func (c *DiskBlobCache) PutBlob(ctx context.Context, digest [32]byte, data []byt
 		return fmt.Errorf("sha256 mismatch: got %x, want %x", sum, digest)
 	}
 
+	return c.putBlob(ctx, digest, data)
+}
+
+// PutBlobAsync enqueues a copy of data for best-effort background caching.
+// It never blocks on disk or SQLite I/O and returns false if the cache is
+// closed, data is empty, or the pending item/byte cap would be exceeded.
+func (c *DiskBlobCache) PutBlobAsync(ctx context.Context, data []byte) bool {
+	if len(data) == 0 || c.closed.Load() {
+		return false
+	}
+	itemBytes := int64(len(data))
+	itemContext := context.Background()
+	if ctx != nil {
+		itemContext = context.WithoutCancel(ctx)
+	}
+
+	c.asyncMu.Lock()
+	defer c.asyncMu.Unlock()
+
+	if c.asyncClosed || c.asyncMaxItems <= 0 || c.asyncMaxBytes <= 0 || c.asyncBytes+itemBytes > c.asyncMaxBytes {
+		return false
+	}
+	if c.asyncQueue == nil {
+		c.asyncQueue = make(chan asyncPutItem, c.asyncMaxItems)
+		c.asyncWorkers.Add(1)
+		go c.runAsyncPutWorker(c.asyncQueue)
+	}
+	if len(c.asyncQueue) >= cap(c.asyncQueue) {
+		return false
+	}
+
+	copied := slices.Clone(data)
+	c.asyncBytes += itemBytes
+	c.asyncQueue <- asyncPutItem{ctx: itemContext, data: copied}
+	return true
+}
+
+func (c *DiskBlobCache) runAsyncPutWorker(queue <-chan asyncPutItem) {
+	defer c.asyncWorkers.Done()
+	for item := range queue {
+		c.asyncMu.Lock()
+		c.asyncBytes -= int64(len(item.data))
+		c.asyncMu.Unlock()
+
+		digest := sha256.Sum256(item.data)
+		if c.HasBlob(digest) {
+			continue
+		}
+		if err := c.putBlob(item.ctx, digest, item.data); err != nil {
+			scoped.Log(item.ctx).V(4).Info("DiskBlobCache: async PutBlob failed", "err", err)
+		}
+	}
+}
+
+func (c *DiskBlobCache) putBlob(ctx context.Context, digest [32]byte, data []byte) error {
 	sha := hex.EncodeToString(digest[:])
-	tmpPath := filepath.Join(c.tmpDir, fmt.Sprintf("%s-%d.tmp", sha, time.Now().UnixNano()))
+	tmpPath := filepath.Join(c.tmpDir, fmt.Sprintf("%s-%d-%d.tmp", sha, time.Now().UnixNano(), c.tempSequence.Add(1)))
 	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
 		return fmt.Errorf("failed writing tmp blob %s: %w", tmpPath, err)
 	}
@@ -488,11 +566,19 @@ func (c *DiskBlobCache) MaxBytes() int64 {
 	return c.maxBytes
 }
 
-// Close closes the underlying SQLite database.
+// Close drains pending async cache writes and closes the underlying SQLite database.
 func (c *DiskBlobCache) Close() error {
 	if c.closed.Swap(true) {
 		return nil
 	}
+	c.asyncMu.Lock()
+	c.asyncClosed = true
+	if c.asyncQueue != nil {
+		close(c.asyncQueue)
+	}
+	c.asyncMu.Unlock()
+	c.asyncWorkers.Wait()
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.db != nil {

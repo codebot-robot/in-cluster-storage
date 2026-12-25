@@ -190,6 +190,11 @@ func TestFlushInvalidatesManifestBeforeEvictionAndServesFreshRead(t *testing.T) 
 	if err != nil {
 		t.Fatalf("NewDiskBlobCache failed: %v", err)
 	}
+	defer func() {
+		if err := diskCache.Close(); err != nil {
+			t.Errorf("diskCache.Close failed: %v", err)
+		}
+	}()
 	rawFS.SetDiskBlobCache(diskCache)
 
 	// Write a multi-chunk file v1, flush (evicting RAM), then Read to populate fs.manifests + diskCache.

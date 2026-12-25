@@ -448,3 +448,78 @@ func TestDiskBlobCacheFetchCloseError(t *testing.T) {
 		t.Fatalf("subsequent FetchBlob returned unexpected data")
 	}
 }
+
+func TestDiskBlobCachePutBlobAsync(t *testing.T) {
+	ctx := t.Context()
+	openCache := func(dir string, maxItems int, maxBytes int64) *DiskBlobCache {
+		t.Helper()
+		cache, err := NewDiskBlobCache(ctx, dir, 10*1024*1024)
+		if err != nil {
+			t.Fatalf("NewDiskBlobCache: %v", err)
+		}
+		cache.asyncMaxItems, cache.asyncMaxBytes = maxItems, maxBytes
+		return cache
+	}
+
+	// Drain on Close + copy isolation under -race + drop after Close.
+	cacheDir := t.TempDir()
+	cache := openCache(cacheDir, defaultAsyncPutMaxItems, defaultAsyncPutMaxBytes)
+	original := []byte("async-disk-cache-original-payload")
+	mutable := append([]byte(nil), original...)
+	if !cache.PutBlobAsync(ctx, mutable) {
+		t.Fatalf("expected PutBlobAsync to enqueue payload")
+	}
+	clear(mutable)
+	if err := cache.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if cache.PutBlobAsync(ctx, []byte("after-close")) {
+		t.Fatalf("expected PutBlobAsync after Close to drop")
+	}
+	reopened := openCache(cacheDir, defaultAsyncPutMaxItems, defaultAsyncPutMaxBytes)
+	defer func() {
+		if err := reopened.Close(); err != nil {
+			t.Errorf("reopened.Close: %v", err)
+		}
+	}()
+	if got, err := reopened.ReadBlob(ctx, sha256.Sum256(original)); err != nil || !bytes.Equal(got, original) {
+		t.Fatalf("ReadBlob after async drain = (%q, %v), want (%q, nil)", got, err, original)
+	}
+
+	// Item cap and byte cap drop cleanly without blocking while worker is stalled on cache.mu.
+	bounded := openCache(t.TempDir(), 2, 100)
+	if bounded.PutBlobAsync(ctx, bytes.Repeat([]byte("A"), 120)) {
+		t.Fatalf("expected oversized item to drop")
+	}
+	bounded.mu.Lock()
+	dropped := 0
+	for i := range 4 {
+		if !bounded.PutBlobAsync(ctx, bytes.Repeat([]byte{byte('a' + i)}, 40)) {
+			dropped++
+		}
+	}
+	bounded.mu.Unlock()
+	if dropped == 0 {
+		t.Fatalf("expected drop when exceeding async queue bounds")
+	}
+	if err := bounded.Close(); err != nil {
+		t.Fatalf("bounded.Close: %v", err)
+	}
+
+	// Concurrent PutBlobAsync racing with Close must not panic or race.
+	raceCache := openCache(t.TempDir(), defaultAsyncPutMaxItems, defaultAsyncPutMaxBytes)
+	var wg sync.WaitGroup
+	for worker := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 32 {
+				raceCache.PutBlobAsync(ctx, []byte(fmt.Sprintf("worker-%d-item-%d", id, i)))
+			}
+		}(worker)
+	}
+	if err := raceCache.Close(); err != nil {
+		t.Fatalf("raceCache.Close: %v", err)
+	}
+	wg.Wait()
+}

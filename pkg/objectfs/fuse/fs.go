@@ -2647,8 +2647,8 @@ func (fs *ObjectFS) writeThroughRunLocked(
 
 	if fs.diskCache != nil {
 		for _, chunkData := range runChunks {
-			if putErr := fs.diskCache.PutBlob(ctx, sha256.Sum256(chunkData), chunkData); putErr != nil {
-				scoped.Log(ctx).V(4).Info("write PutBlob failed", "err", putErr)
+			if !fs.diskCache.PutBlobAsync(ctx, chunkData) {
+				scoped.Log(ctx).V(4).Info("write PutBlobAsync dropped")
 			}
 		}
 	}
