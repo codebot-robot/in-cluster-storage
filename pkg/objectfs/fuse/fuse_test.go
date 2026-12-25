@@ -8383,3 +8383,87 @@ func TestResendNegotiated(t *testing.T) {
 		t.Fatal("ResendNegotiated returned false with both In and Out flags")
 	}
 }
+
+func TestWrite_WritebackCacheExtendsFile(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("reattach socketpair mount test requires linux /dev/fd")
+	}
+
+	client, cleanup := createTestClient(t)
+	defer cleanup()
+
+	cache := NewNodeCache(4 * 1024 * 1024)
+	rawFS := NewObjectFS(client, "vol-writeback-extend", cache)
+
+	descriptors, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatalf("unix.Socketpair failed: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := unix.Close(descriptors[1]); closeErr != nil && closeErr != unix.EBADF {
+			t.Errorf("close peer descriptor: %v", closeErr)
+		}
+		if closeErr := unix.Close(descriptors[0]); closeErr != nil && closeErr != unix.EBADF {
+			t.Errorf("close mount descriptor: %v", closeErr)
+		}
+	})
+
+	_, err = fuse.NewServer(rawFS, fmt.Sprintf("/dev/fd/%d", descriptors[0]), &fuse.MountOptions{
+		ReattachConn: &fuse.ReattachConn{
+			In:  fuse.InitIn{Major: 7, Minor: 31, Flags: fuse.CAP_WRITEBACK_CACHE, MaxReadAhead: 131072},
+			Out: fuse.InitOut{Major: 7, Minor: 31, Flags: fuse.CAP_WRITEBACK_CACHE, MaxWrite: 131072},
+		},
+	})
+	if err != nil {
+		t.Fatalf("fuse.NewServer with writeback ReattachConn failed: %v", err)
+	}
+
+	var createOut fuse.CreateOut
+	if status := rawFS.Create(t.Context(), &fuse.CreateIn{
+		InHeader: fuse.InHeader{NodeId: 1},
+		Mode:     0644,
+	}, "wb.bin", &createOut); status != fuse.OK {
+		t.Fatalf("Create failed: %v", status)
+	}
+	inode := createOut.NodeId
+
+	payload := []byte("hello writeback cache")
+	written, status := rawFS.Write(t.Context(), &fuse.WriteIn{
+		InHeader:   fuse.InHeader{NodeId: inode},
+		Offset:     0,
+		WriteFlags: fuse.WRITE_CACHE,
+	}, payload)
+	if status != fuse.OK || int(written) != len(payload) {
+		t.Fatalf("Write(WRITE_CACHE) at 0 = (%d, %v), want (%d, OK)", written, status, len(payload))
+	}
+
+	tailOffset := uint64(DefaultChunkSize)
+	tailPayload := []byte("second chunk")
+	written, status = rawFS.Write(t.Context(), &fuse.WriteIn{
+		InHeader:   fuse.InHeader{NodeId: inode},
+		Offset:     tailOffset,
+		WriteFlags: fuse.WRITE_CACHE,
+	}, tailPayload)
+	if status != fuse.OK || int(written) != len(tailPayload) {
+		t.Fatalf("Write(WRITE_CACHE) at %d = (%d, %v), want (%d, OK)", tailOffset, written, status, len(tailPayload))
+	}
+
+	readResponse, err := client.ReadFile(t.Context(), &pb.ReadFileRequest{
+		VolumeId: "vol-writeback-extend",
+		Inode:    inode,
+		Offset:   0,
+		Size:     int64(tailOffset) + int64(len(tailPayload)),
+	})
+	if err != nil || readResponse.GetError() != 0 {
+		t.Fatalf("ReadFile failed: err=%v fuseErr=%d", err, readResponse.GetError())
+	}
+	if wantSize := int64(tailOffset) + int64(len(tailPayload)); readResponse.GetTotalSize() != wantSize {
+		t.Fatalf("TotalSize = %d, want %d", readResponse.GetTotalSize(), wantSize)
+	}
+	if !bytes.Equal(readResponse.GetData()[:len(payload)], payload) {
+		t.Fatalf("prefix mismatch: got %q, want %q", readResponse.GetData()[:len(payload)], payload)
+	}
+	if !bytes.Equal(readResponse.GetData()[tailOffset:], tailPayload) {
+		t.Fatalf("tail mismatch: got %q, want %q", readResponse.GetData()[tailOffset:], tailPayload)
+	}
+}
