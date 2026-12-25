@@ -2867,14 +2867,19 @@ type WatchVolumeResponse struct {
 	CheckpointRequestId string                 `protobuf:"bytes,9,opt,name=checkpoint_request_id,json=checkpointRequestId,proto3" json:"checkpoint_request_id,omitempty"`
 	// Identifies the loaded controller volume instance; carried on initial
 	// EVENT_BOOKMARK reconnects so clients immediately detect a restart or
-	// reload, and on broadcasts advancing durable_write_token.
+	// reload, on broadcasts advancing durable_write_token, and on unstable
+	// EVENT_MODIFIED notifications carrying write_token.
 	WriteVerifier uint64 `protobuf:"varint,10,opt,name=write_verifier,json=writeVerifier,proto3" json:"write_verifier,omitempty"`
 	// Highest write_token durable in object storage and the WAL on this
 	// write_verifier, broadcast as background pack uploads and WAL commits
 	// advance.
 	DurableWriteToken uint64 `protobuf:"varint,11,opt,name=durable_write_token,json=durableWriteToken,proto3" json:"durable_write_token,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Monotonic per-verifier token for an unstable BLOB_DURABILITY_LOCAL write
+	// broadcast via EVENT_MODIFIED, allowing the writing node to suppress
+	// self-echoed invalidations when no stream_position exists yet.
+	WriteToken    uint64 `protobuf:"varint,12,opt,name=write_token,json=writeToken,proto3" json:"write_token,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *WatchVolumeResponse) Reset() {
@@ -2980,6 +2985,13 @@ func (x *WatchVolumeResponse) GetWriteVerifier() uint64 {
 func (x *WatchVolumeResponse) GetDurableWriteToken() uint64 {
 	if x != nil {
 		return x.DurableWriteToken
+	}
+	return 0
+}
+
+func (x *WatchVolumeResponse) GetWriteToken() uint64 {
+	if x != nil {
+		return x.WriteToken
 	}
 	return 0
 }
@@ -7828,7 +7840,7 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x12WatchVolumeRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x17\n" +
 	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x12M\n" +
-	"\x10consistency_mode\x18\x03 \x01(\x0e2\".objectfs.v1alpha1.ConsistencyModeR\x0fconsistencyMode\"\xcf\x03\n" +
+	"\x10consistency_mode\x18\x03 \x01(\x0e2\".objectfs.v1alpha1.ConsistencyModeR\x0fconsistencyMode\"\xf0\x03\n" +
 	"\x13WatchVolumeResponse\x12@\n" +
 	"\n" +
 	"event_type\x18\x01 \x01(\x0e2!.objectfs.v1alpha1.WatchEventTypeR\teventType\x120\n" +
@@ -7842,7 +7854,9 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x15checkpoint_request_id\x18\t \x01(\tR\x13checkpointRequestId\x12%\n" +
 	"\x0ewrite_verifier\x18\n" +
 	" \x01(\x04R\rwriteVerifier\x12.\n" +
-	"\x13durable_write_token\x18\v \x01(\x04R\x11durableWriteToken\"\xda\x01\n" +
+	"\x13durable_write_token\x18\v \x01(\x04R\x11durableWriteToken\x12\x1f\n" +
+	"\vwrite_token\x18\f \x01(\x04R\n" +
+	"writeToken\"\xda\x01\n" +
 	"\x0eSymlinkRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12!\n" +
 	"\fparent_inode\x18\x02 \x01(\x04R\vparentInode\x12\x12\n" +

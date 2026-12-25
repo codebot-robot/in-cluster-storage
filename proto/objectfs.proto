@@ -439,12 +439,17 @@ message WatchVolumeResponse {
   string checkpoint_request_id = 9;
   // Identifies the loaded controller volume instance; carried on initial
   // EVENT_BOOKMARK reconnects so clients immediately detect a restart or
-  // reload, and on broadcasts advancing durable_write_token.
+  // reload, on broadcasts advancing durable_write_token, and on unstable
+  // EVENT_MODIFIED notifications carrying write_token.
   uint64 write_verifier = 10;
   // Highest write_token durable in object storage and the WAL on this
   // write_verifier, broadcast as background pack uploads and WAL commits
   // advance.
   uint64 durable_write_token = 11;
+  // Monotonic per-verifier token for an unstable BLOB_DURABILITY_LOCAL write
+  // broadcast via EVENT_MODIFIED, allowing the writing node to suppress
+  // self-echoed invalidations when no stream_position exists yet.
+  uint64 write_token = 12;
 }
 
 message SymlinkRequest {
