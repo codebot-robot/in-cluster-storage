@@ -194,6 +194,9 @@ func TestNodeDaemon_FuseMountContext_LoggerHasVolumeAndTarget(t *testing.T) {
 		if closeErr := unix.Close(socketDescriptors[1]); closeErr != nil {
 			t.Errorf("failed to close peer descriptor: %v", closeErr)
 		}
+		if closeErr := unix.Close(socketDescriptors[0]); closeErr != nil {
+			t.Errorf("failed to close mount descriptor: %v", closeErr)
+		}
 	}()
 
 	fakeHolder := &fakeHolderClient{
@@ -607,6 +610,9 @@ func TestNodeDaemon_FUSELogging(t *testing.T) {
 	defer func() {
 		if closeErr := unix.Close(socketDescriptors[1]); closeErr != nil {
 			t.Errorf("failed to close peer descriptor: %v", closeErr)
+		}
+		if closeErr := unix.Close(socketDescriptors[0]); closeErr != nil {
+			t.Errorf("failed to close mount descriptor: %v", closeErr)
 		}
 	}()
 
