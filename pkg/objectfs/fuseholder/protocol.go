@@ -26,6 +26,7 @@ limitations under the License.
 package fuseholder
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,9 +34,14 @@ import (
 	"net"
 	"slices"
 
+	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
+	"github.com/go-logr/logr"
 	"golang.org/x/sys/unix"
-	"k8s.io/klog/v2"
 )
+
+func rootLogger() logr.Logger {
+	return scoped.Log(context.Background())
+}
 
 // ErrNotFound is returned when a requested mount target is not found in the holder.
 var ErrNotFound = errors.New("target not found")
@@ -144,7 +150,7 @@ func sendResponse(connection *net.UnixConn, response Response, fd int) error {
 func discardDescriptor(fd int) {
 	if fd >= 0 {
 		if err := unix.Close(fd); err != nil {
-			klog.Warningf("failed to close discarded descriptor %d: %v", fd, err)
+			rootLogger().Info("failed to close discarded descriptor", "fd", fd, "err", err)
 		}
 	}
 }

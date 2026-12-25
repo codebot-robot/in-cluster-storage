@@ -17,6 +17,7 @@ limitations under the License.
 package fuseholder
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -29,8 +30,8 @@ import (
 	"sort"
 	"sync"
 
+	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"golang.org/x/sys/unix"
-	"k8s.io/klog/v2"
 )
 
 type heldMount struct {
@@ -45,7 +46,7 @@ type heldMount struct {
 // publishing so an unprivileged daemon in that group can connect.
 // A temporary socket left behind by a process crash between listen and rename is never
 // swept; this is harmless because each listener uses a unique filename.
-func Listen(socketPath string, socketGroupID int) (net.Listener, error) {
+func Listen(ctx context.Context, socketPath string, socketGroupID int) (net.Listener, error) {
 	directory := filepath.Dir(socketPath)
 	if err := os.MkdirAll(directory, 0755); err != nil {
 		return nil, fmt.Errorf("create socket directory: %w", err)
@@ -64,10 +65,10 @@ func Listen(socketPath string, socketGroupID int) (net.Listener, error) {
 
 	cleanupTemporary := func(closer net.Listener) {
 		if closeErr := closer.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
-			klog.Warningf("failed to close listener: %v", closeErr)
+			scoped.Log(ctx).Info("failed to close listener", "err", closeErr)
 		}
 		if removeErr := os.Remove(temporaryPath); removeErr != nil && !os.IsNotExist(removeErr) {
-			klog.Warningf("failed to remove temporary socket %s: %v", temporaryPath, removeErr)
+			scoped.Log(ctx).Info("failed to remove temporary socket", "path", temporaryPath, "err", removeErr)
 		}
 	}
 
@@ -204,7 +205,7 @@ func (h *Holder) Unmount(target string, detach bool) error {
 }
 
 // Serve accepts connections on listener and serves holder requests.
-func (h *Holder) Serve(listener net.Listener) error {
+func (h *Holder) Serve(ctx context.Context, listener net.Listener) error {
 	h.mu.Lock()
 	h.listener = listener
 	h.mu.Unlock()
@@ -223,7 +224,7 @@ func (h *Holder) Serve(listener net.Listener) error {
 			}
 			continue
 		}
-		go h.handleConnection(unixConnection)
+		go h.handleConnection(ctx, unixConnection)
 	}
 }
 
@@ -246,10 +247,10 @@ func (h *Holder) Close() error {
 	return errors.Join(errs...)
 }
 
-func (h *Holder) handleConnection(connection *net.UnixConn) {
+func (h *Holder) handleConnection(ctx context.Context, connection *net.UnixConn) {
 	defer func() {
 		if closeErr := connection.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
-			klog.Warningf("failed to close client connection: %v", closeErr)
+			scoped.Log(ctx).Info("failed to close client connection", "err", closeErr)
 		}
 	}()
 	decoder := json.NewDecoder(connection)
@@ -257,14 +258,14 @@ func (h *Holder) handleConnection(connection *net.UnixConn) {
 		var request Request
 		if err := decoder.Decode(&request); err != nil {
 			if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
-				klog.Warningf("failed to decode client request: %v", err)
+				scoped.Log(ctx).Info("failed to decode client request", "err", err)
 			}
 			return
 		}
 		response, responseFd := h.dispatch(request)
 		if err := sendResponse(connection, response, responseFd); err != nil {
 			if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
-				klog.Warningf("failed to send response to client: %v", err)
+				scoped.Log(ctx).Info("failed to send response to client", "err", err)
 			}
 			return
 		}

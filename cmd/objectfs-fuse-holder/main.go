@@ -73,7 +73,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	listener, err := fuseholder.Listen(parsed.SocketPath, parsed.SocketGID)
+	listener, err := fuseholder.Listen(ctx, parsed.SocketPath, parsed.SocketGID)
 	if err != nil {
 		scoped.Log(ctx).Error(err, "failed to listen on socket", "path", parsed.SocketPath)
 		klog.Flush()
@@ -105,7 +105,7 @@ func main() {
 	}()
 
 	scoped.Log(ctx).Info("FUSE holder listening", "path", parsed.SocketPath)
-	if err := holder.Serve(listener); err != nil && !errors.Is(err, net.ErrClosed) {
+	if err := holder.Serve(ctx, listener); err != nil && !errors.Is(err, net.ErrClosed) {
 		scoped.Log(ctx).Error(err, "holder serve error")
 		klog.Flush()
 		os.Exit(1)

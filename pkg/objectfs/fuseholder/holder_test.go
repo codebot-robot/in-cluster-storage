@@ -75,7 +75,7 @@ func TestProtocolRoundTrip(t *testing.T) {
 		return nil
 	}
 
-	go holderServer.handleConnection(serverUnixConnection)
+	go holderServer.handleConnection(t.Context(), serverUnixConnection)
 	client := NewClient(clientUnixConnection)
 
 	mountRequest := MountRequest{
@@ -177,7 +177,7 @@ func TestHolderUnmountFailureRetainsEntry(t *testing.T) {
 		return nil
 	}
 
-	go holderServer.handleConnection(serverUnixConnection)
+	go holderServer.handleConnection(t.Context(), serverUnixConnection)
 	client := NewClient(clientUnixConnection)
 
 	mountRequest := MountRequest{
@@ -273,7 +273,7 @@ func TestHolderMountFUSE(t *testing.T) {
 		}
 	}()
 	go func() {
-		if err := holderServer.Serve(listener); err != nil && !errors.Is(err, net.ErrClosed) {
+		if err := holderServer.Serve(t.Context(), listener); err != nil && !errors.Is(err, net.ErrClosed) {
 			t.Errorf("holder Serve failed: %v", err)
 		}
 	}()
@@ -333,13 +333,13 @@ func TestHolderReplacementSurvivesPredecessorStop(t *testing.T) {
 	socketPath := filepath.Join(temporaryDirectory, "fuse-holder.sock")
 
 	// 1. Start holder A
-	listenerA, err := Listen(socketPath, -1)
+	listenerA, err := Listen(t.Context(), socketPath, -1)
 	if err != nil {
 		t.Fatalf("failed to listen for holder A: %v", err)
 	}
 	holderA := New()
 	go func() {
-		if serveErr := holderA.Serve(listenerA); serveErr != nil && !errors.Is(serveErr, net.ErrClosed) {
+		if serveErr := holderA.Serve(t.Context(), listenerA); serveErr != nil && !errors.Is(serveErr, net.ErrClosed) {
 			t.Errorf("holder A Serve failed: %v", serveErr)
 		}
 	}()
@@ -361,7 +361,7 @@ func TestHolderReplacementSurvivesPredecessorStop(t *testing.T) {
 	}
 
 	// 2. Start holder B on the same final socket path
-	listenerB, err := Listen(socketPath, -1)
+	listenerB, err := Listen(t.Context(), socketPath, -1)
 	if err != nil {
 		t.Fatalf("failed to listen for holder B: %v", err)
 	}
@@ -387,7 +387,7 @@ func TestHolderReplacementSurvivesPredecessorStop(t *testing.T) {
 		t.Fatalf("failed to mount on holder B: %v", err)
 	}
 	go func() {
-		if serveErr := holderB.Serve(listenerB); serveErr != nil && !errors.Is(serveErr, net.ErrClosed) {
+		if serveErr := holderB.Serve(t.Context(), listenerB); serveErr != nil && !errors.Is(serveErr, net.ErrClosed) {
 			t.Errorf("holder B Serve failed: %v", serveErr)
 		}
 	}()
@@ -457,7 +457,7 @@ func TestDialRetryDelayedListener(t *testing.T) {
 		// Wait until the initial dial attempt has failed with ENOENT before starting the listener
 		<-dialAttempted
 
-		listener, err := Listen(socketPath, -1)
+		listener, err := Listen(t.Context(), socketPath, -1)
 		if err != nil {
 			t.Errorf("failed to listen on socket %s: %v", socketPath, err)
 			return
@@ -476,7 +476,7 @@ func TestDialRetryDelayedListener(t *testing.T) {
 			return
 		}
 		go func() {
-			if serveErr := holder.Serve(listener); serveErr != nil && !errors.Is(serveErr, net.ErrClosed) {
+			if serveErr := holder.Serve(t.Context(), listener); serveErr != nil && !errors.Is(serveErr, net.ErrClosed) {
 				t.Errorf("delayed holder Serve failed: %v", serveErr)
 			}
 		}()
@@ -523,7 +523,7 @@ func TestDialRetryConnectionRefused(t *testing.T) {
 
 	// Create and immediately close a listener so the socket file exists on disk
 	// but nothing is listening, causing dial to return ECONNREFUSED.
-	initialListener, err := Listen(socketPath, -1)
+	initialListener, err := Listen(t.Context(), socketPath, -1)
 	if err != nil {
 		t.Fatalf("failed to create initial listener: %v", err)
 	}
@@ -556,7 +556,7 @@ func TestDialRetryConnectionRefused(t *testing.T) {
 		// Wait until the initial dial attempt has failed with ECONNREFUSED before replacing the socket
 		<-dialAttempted
 
-		replacementListener, err := Listen(socketPath, -1)
+		replacementListener, err := Listen(t.Context(), socketPath, -1)
 		if err != nil {
 			t.Errorf("failed to listen on replacement socket %s: %v", socketPath, err)
 			return
@@ -575,7 +575,7 @@ func TestDialRetryConnectionRefused(t *testing.T) {
 			return
 		}
 		go func() {
-			if serveErr := holder.Serve(replacementListener); serveErr != nil && !errors.Is(serveErr, net.ErrClosed) {
+			if serveErr := holder.Serve(t.Context(), replacementListener); serveErr != nil && !errors.Is(serveErr, net.ErrClosed) {
 				t.Errorf("replacement holder Serve failed: %v", serveErr)
 			}
 		}()
@@ -654,7 +654,7 @@ func newTestHolder(t *testing.T) *Holder {
 func TestSetAttributes(t *testing.T) {
 	serverConnection, clientConnection := createSocketpair(t)
 	holder := newTestHolder(t)
-	go holder.handleConnection(serverConnection)
+	go holder.handleConnection(t.Context(), serverConnection)
 	client := NewClient(clientConnection)
 	t.Cleanup(func() {
 		if closeErr := client.Close(); closeErr != nil {
@@ -759,7 +759,7 @@ func TestListenSocketGroupID(t *testing.T) {
 	socketPath := filepath.Join(t.TempDir(), "fuse-holder.sock")
 	groupID := os.Getgid()
 
-	listener, err := Listen(socketPath, groupID)
+	listener, err := Listen(t.Context(), socketPath, groupID)
 	if err != nil {
 		t.Fatalf("Listen(%s, %d) failed: %v", socketPath, groupID, err)
 	}

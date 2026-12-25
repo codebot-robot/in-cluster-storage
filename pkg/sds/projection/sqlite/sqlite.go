@@ -34,11 +34,11 @@ import (
 	sdsv1 "github.com/gke-labs/in-cluster-storage/pkg/api/sds/v1"
 	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
+	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds/record"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/descriptorpb"
-	"k8s.io/klog/v2"
 	sqlite "modernc.org/sqlite" // Pure-Go SQLite driver
 )
 
@@ -111,9 +111,9 @@ func removeDatabaseFiles(dbPath string) error {
 }
 
 // removeAndLog removes a file and logs a warning with technical context if removal fails (ignoring os.ErrNotExist).
-func removeAndLog(path, what string) {
+func removeAndLog(ctx context.Context, path, what string) {
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		klog.Warningf("failed to remove %s %s: %v", what, path, err)
+		scoped.Log(ctx).Info("failed to remove", "what", what, "path", path, "err", err)
 	}
 }
 
@@ -686,7 +686,7 @@ func (d *DB) loadState(ctx context.Context) error {
 			if !d.acceptUnversioned {
 				return ErrUnversionedSnapshot
 			}
-			klog.Warning("accepting unversioned SQLite snapshot (--accept-unversioned-segments)")
+			scoped.Log(ctx).Info("accepting unversioned SQLite snapshot (--accept-unversioned-segments)")
 			if d.streamID == "" && sID != "" {
 				d.streamID = sID
 			}
@@ -738,7 +738,7 @@ func (d *DB) Feed(ctx context.Context, seq uint64, payload []byte) ([]sds.Change
 	}
 	defer func() {
 		if rollbackErr := tx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
-			klog.Warningf("failed to rollback transaction: %v", rollbackErr)
+			scoped.Log(ctx).Info("failed to rollback transaction", "err", rollbackErr)
 		}
 	}()
 
@@ -799,7 +799,7 @@ func (d *DB) ApplyBatch(ctx context.Context, changes []sds.Change) error {
 	}
 	defer func() {
 		if rollbackErr := tx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
-			klog.Warningf("failed to rollback transaction: %v", rollbackErr)
+			scoped.Log(ctx).Info("failed to rollback transaction", "err", rollbackErr)
 		}
 	}()
 
