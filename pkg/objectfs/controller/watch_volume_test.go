@@ -30,6 +30,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 )
@@ -476,4 +477,166 @@ func TestCheckpoint_DeliveredToLateWatcher(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatalf("timed out waiting for Checkpoint to complete after AckCheckpoint")
 	}
+}
+
+func TestEventBroadcaster_ClientIDSuppression(t *testing.T) {
+	const volumeID = "vol-broadcaster-client-id"
+	broadcaster := NewEventBroadcaster()
+
+	originCh := broadcaster.SubscribeWithClientID(volumeID, "mount-a")
+	defer broadcaster.Unsubscribe(volumeID, originCh)
+	peerCh := broadcaster.SubscribeWithClientID(volumeID, "mount-b")
+	defer broadcaster.Unsubscribe(volumeID, peerCh)
+	legacyCh := broadcaster.Subscribe(volumeID)
+	defer broadcaster.Unsubscribe(volumeID, legacyCh)
+
+	expectRecv := func(name string, ch chan *pb.WatchVolumeResponse, want pb.WatchEventType) {
+		t.Helper()
+		select {
+		case ev := <-ch:
+			if ev.GetEventType() != want {
+				t.Fatalf("%s received %v, want %v", name, ev.GetEventType(), want)
+			}
+		default:
+			t.Fatalf("%s did not receive expected %v", name, want)
+		}
+	}
+
+	// Mutation events from mount-a are suppressed for mount-a, delivered to peer and legacy subscribers.
+	for _, eventType := range []pb.WatchEventType{
+		pb.WatchEventType_EVENT_CREATED,
+		pb.WatchEventType_EVENT_MODIFIED,
+		pb.WatchEventType_EVENT_DELETED,
+		pb.WatchEventType_EVENT_RENAMED,
+	} {
+		broadcaster.BroadcastFrom(volumeID, "mount-a", &pb.WatchVolumeResponse{EventType: eventType})
+		select {
+		case ev := <-originCh:
+			t.Fatalf("origin unexpectedly received %v", ev.GetEventType())
+		default:
+		}
+		expectRecv("peer", peerCh, eventType)
+		expectRecv("legacy", legacyCh, eventType)
+	}
+
+	// Empty originator client ID broadcasts to all subscribers.
+	broadcaster.Broadcast(volumeID, &pb.WatchVolumeResponse{EventType: pb.WatchEventType_EVENT_MODIFIED})
+	for _, tc := range []struct {
+		name string
+		ch   chan *pb.WatchVolumeResponse
+	}{{"origin", originCh}, {"peer", peerCh}, {"legacy", legacyCh}} {
+		expectRecv(tc.name, tc.ch, pb.WatchEventType_EVENT_MODIFIED)
+	}
+
+	// Control/lifecycle events are never suppressed, even when originator matches subscriber.
+	for _, eventType := range []pb.WatchEventType{
+		pb.WatchEventType_EVENT_BOOKMARK,
+		pb.WatchEventType_EVENT_RESTORED,
+		pb.WatchEventType_EVENT_CHECKPOINT_REQUEST,
+	} {
+		broadcaster.BroadcastFrom(volumeID, "mount-a", &pb.WatchVolumeResponse{EventType: eventType})
+		expectRecv("origin", originCh, eventType)
+		expectRecv("peer", peerCh, eventType)
+		expectRecv("legacy", legacyCh, eventType)
+	}
+}
+
+func TestWatchVolume_SuppressesSelfEchoByClientID(t *testing.T) {
+	ctx := t.Context()
+	server := NewTestServer(t, NewMemoryBackend())
+	defer closeTestServer(t, server)
+	client := newWatchTestClient(t, server)
+
+	openWatch := func(watchCtx context.Context, volumeID, clientID string) pb.ObjectFSController_WatchVolumeClient {
+		t.Helper()
+		if clientID != "" {
+			watchCtx = metadata.AppendToOutgoingContext(watchCtx, ClientIDMetadataKey, clientID)
+		}
+		stream, err := client.WatchVolume(watchCtx, &pb.WatchVolumeRequest{VolumeId: volumeID, NodeId: "same-node"})
+		if err != nil {
+			t.Fatalf("WatchVolume(%s) failed: %v", volumeID, err)
+		}
+		if bm, err := stream.Recv(); err != nil || bm.GetEventType() != pb.WatchEventType_EVENT_BOOKMARK {
+			t.Fatalf("initial bookmark = (%v, %v), want EVENT_BOOKMARK", bm, err)
+		}
+		return stream
+	}
+	recvEvent := func(name string, stream pb.ObjectFSController_WatchVolumeClient, want pb.WatchEventType) *pb.WatchVolumeResponse {
+		t.Helper()
+		ev, err := stream.Recv()
+		if err != nil || ev.GetEventType() != want {
+			t.Fatalf("%s Recv = (%v, %v), want %v", name, ev.GetEventType(), err, want)
+		}
+		return ev
+	}
+
+	t.Run("object-store durability and namespace mutations", func(t *testing.T) {
+		const volumeID = "vol-watch-self-echo-objstore"
+		watchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+
+		streamA := openWatch(watchCtx, volumeID, "mount-a")
+		streamB := openWatch(watchCtx, volumeID, "mount-b")
+		streamLegacy := openWatch(watchCtx, volumeID, "")
+		ctxA := metadata.AppendToOutgoingContext(ctx, ClientIDMetadataKey, "mount-a")
+
+		created, err := client.CreateFile(ctxA, &pb.CreateFileRequest{VolumeId: volumeID, ParentInode: 1, Name: "a.txt", Mode: 0644})
+		if err != nil || created.GetError() != 0 {
+			t.Fatalf("CreateFile failed: %v (code %d)", err, created.GetError())
+		}
+		if resp, err := client.WriteFile(ctxA, &pb.WriteFileRequest{VolumeId: volumeID, Inode: created.GetAttr().GetInode().GetIno(), Offset: 0, Data: []byte("hello")}); err != nil || resp.GetError() != 0 {
+			t.Fatalf("WriteFile failed: %v (code %d)", err, resp.GetError())
+		}
+		if resp, err := client.Rename(ctxA, &pb.RenameRequest{VolumeId: volumeID, OldParentInode: 1, OldName: "a.txt", NewParentInode: 1, NewName: "b.txt"}); err != nil || resp.GetError() != 0 {
+			t.Fatalf("Rename failed: %v (code %d)", err, resp.GetError())
+		}
+		if resp, err := client.Unlink(ctxA, &pb.UnlinkRequest{VolumeId: volumeID, ParentInode: 1, Name: "b.txt"}); err != nil || resp.GetError() != 0 {
+			t.Fatalf("Unlink failed: %v (code %d)", err, resp.GetError())
+		}
+
+		for _, want := range []pb.WatchEventType{pb.WatchEventType_EVENT_CREATED, pb.WatchEventType_EVENT_MODIFIED, pb.WatchEventType_EVENT_RENAMED, pb.WatchEventType_EVENT_DELETED} {
+			recvEvent("mount-b", streamB, want)
+			recvEvent("legacy", streamLegacy, want)
+		}
+
+		// Anonymous mutation must be the first event on streamA, proving mount-a's 4 own mutations were suppressed.
+		if other, err := client.CreateFile(ctx, &pb.CreateFileRequest{VolumeId: volumeID, ParentInode: 1, Name: "from-anon.txt", Mode: 0644}); err != nil || other.GetError() != 0 {
+			t.Fatalf("anonymous CreateFile failed: %v (code %d)", err, other.GetError())
+		}
+		if evA := recvEvent("mount-a", streamA, pb.WatchEventType_EVENT_CREATED); evA.GetName() != "from-anon.txt" {
+			t.Fatalf("mount-a first event name = %q, want %q", evA.GetName(), "from-anon.txt")
+		}
+	})
+
+	t.Run("local durability unstable write and bookmark delivery", func(t *testing.T) {
+		const volumeID = "vol-watch-self-echo-local"
+		createLocalDurabilityVolume(t, ctx, server, volumeID)
+		watchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+
+		streamA := openWatch(watchCtx, volumeID, "mount-a")
+		streamB := openWatch(watchCtx, volumeID, "mount-b")
+		ctxA := metadata.AppendToOutgoingContext(ctx, ClientIDMetadataKey, "mount-a")
+
+		created, err := client.CreateFile(ctxA, &pb.CreateFileRequest{VolumeId: volumeID, ParentInode: 1, Name: "local.bin", Mode: 0644})
+		if err != nil || created.GetError() != 0 {
+			t.Fatalf("CreateFile failed: %v (code %d)", err, created.GetError())
+		}
+		inode := created.GetAttr().GetInode().GetIno()
+		written, err := client.WriteFile(ctxA, &pb.WriteFileRequest{VolumeId: volumeID, Inode: inode, Offset: 0, Data: makeIncompressiblePayload(64*1024, 7)})
+		if err != nil || written.GetError() != 0 || written.GetWriteToken() == 0 {
+			t.Fatalf("local WriteFile = (token=%d code=%d err=%v), want token>0", written.GetWriteToken(), written.GetError(), err)
+		}
+		recvEvent("mount-b", streamB, pb.WatchEventType_EVENT_CREATED)
+		recvEvent("mount-b", streamB, pb.WatchEventType_EVENT_MODIFIED)
+
+		// Blocking Fsync broadcasts EVENT_BOOKMARK; mount-a receives it directly with no echoed mutations.
+		if resp, err := client.Fsync(ctxA, &pb.FsyncRequest{VolumeId: volumeID, Inode: inode, Blocking: true}); err != nil || resp.GetError() != 0 {
+			t.Fatalf("Fsync failed: %v (code %d)", err, resp.GetError())
+		}
+		if bmA := recvEvent("mount-a", streamA, pb.WatchEventType_EVENT_BOOKMARK); bmA.GetDurableWriteToken() < written.GetWriteToken() {
+			t.Fatalf("mount-a bookmark durable token = %d, want >= %d", bmA.GetDurableWriteToken(), written.GetWriteToken())
+		}
+		recvEvent("mount-b", streamB, pb.WatchEventType_EVENT_BOOKMARK)
+	})
 }

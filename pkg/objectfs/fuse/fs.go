@@ -33,13 +33,18 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/go-logr/logr"
+	"github.com/google/uuid"
 	"github.com/hanwen/go-fuse/v2/fuse"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+// clientIDMetadataKey must match controller.ClientIDMetadataKey.
+const clientIDMetadataKey = "x-objectfs-client-id"
 
 // MaxNameLength is the maximum allowed byte length for a path component name
 // (matching the POSIX NAME_MAX limit of 255 bytes advertised by statfs).
@@ -103,6 +108,7 @@ type prefetchHandle struct {
 type ObjectFS struct {
 	client                 pb.ObjectFSControllerClient
 	volumeID               string
+	clientID               string
 	consistencyMode        pb.ConsistencyMode
 	cache                  *NodeCache
 	diskCache              *DiskBlobCache
@@ -197,6 +203,7 @@ func NewObjectFSWithTimeouts(client pb.ObjectFSControllerClient, volumeID string
 	fs := &ObjectFS{
 		client:                 client,
 		volumeID:               volumeID,
+		clientID:               uuid.NewString(),
 		cache:                  cache,
 		rpcTimeout:             rpcTimeout,
 		syncTimeout:            syncTimeout,
@@ -422,7 +429,7 @@ func (fs *ObjectFS) StartBackgroundSync(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				syncCtx, cancel := context.WithTimeout(ctx, fs.syncTimeout)
+				syncCtx, cancel := fs.makeSyncContext(ctx)
 				if err := fs.FlushDirty(syncCtx); err != nil {
 					scoped.Log(syncCtx).Info("ObjectFS background flush failed", "err", err)
 				}
@@ -703,6 +710,43 @@ func (fs *ObjectFS) SweepInvalidateAll(ctx context.Context) {
 	}
 }
 
+// ClientID returns the unique per-mount client identifier sent on controller
+// RPCs and WatchVolume streams to suppress self-echoed mutation watch events.
+func (fs *ObjectFS) ClientID() string {
+	return fs.clientID
+}
+
+func withClientID(ctx context.Context, clientID string) context.Context {
+	if clientID == "" {
+		return ctx
+	}
+	if md, ok := metadata.FromOutgoingContext(ctx); ok {
+		if existing := md.Get(clientIDMetadataKey); len(existing) == 1 && existing[0] == clientID {
+			return ctx
+		}
+		mdCopy := md.Copy()
+		mdCopy.Set(clientIDMetadataKey, clientID)
+		return metadata.NewOutgoingContext(ctx, mdCopy)
+	}
+	return metadata.AppendToOutgoingContext(ctx, clientIDMetadataKey, clientID)
+}
+
+func watcherClientID(filesystems []*ObjectFS) string {
+	var clientID string
+	for _, filesystem := range filesystems {
+		if filesystem == nil || filesystem.clientID == "" {
+			continue
+		}
+		if clientID == "" {
+			clientID = filesystem.clientID
+		} else if clientID != filesystem.clientID {
+			// Multiple distinct mounts share this watcher; keep all events so peer mounts stay coherent.
+			return ""
+		}
+	}
+	return clientID
+}
+
 func (fs *ObjectFS) makeContext(parent context.Context) (context.Context, context.CancelFunc) {
 	return fs.makeContextWithTimeout(parent, fs.rpcTimeout, DefaultRPCTimeout)
 }
@@ -718,7 +762,7 @@ func (fs *ObjectFS) makeContextWithTimeout(parent context.Context, timeout, defa
 	if parent == nil {
 		parent = context.Background()
 	}
-	return context.WithTimeout(scoped.WithLog(parent, fs.Logger()), timeout)
+	return context.WithTimeout(withClientID(scoped.WithLog(parent, fs.Logger()), fs.clientID), timeout)
 }
 
 func (fs *ObjectFS) logRPCError(ctx context.Context, op string, err error) {
@@ -3007,6 +3051,7 @@ func (fs *ObjectFS) FlushDirty(ctx context.Context) error {
 	if fs.cache == nil {
 		return nil
 	}
+	ctx = withClientID(ctx, fs.clientID)
 	entries := fs.cache.GetDirtyEntries()
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
@@ -3487,6 +3532,7 @@ func StartWatcher(ctx context.Context, client pb.ObjectFSControllerClient, volum
 		hasDisconnected := false
 		var disconnectTime time.Time
 		loggedLongGap := false
+		watchClientID := watcherClientID(fs)
 
 		for {
 			select {
@@ -3495,7 +3541,8 @@ func StartWatcher(ctx context.Context, client pb.ObjectFSControllerClient, volum
 			default:
 			}
 
-			stream, err := client.WatchVolume(ctx, &pb.WatchVolumeRequest{
+			watchCtx := withClientID(ctx, watchClientID)
+			stream, err := client.WatchVolume(watchCtx, &pb.WatchVolumeRequest{
 				VolumeId:        volumeID,
 				NodeId:          nodeID,
 				ConsistencyMode: consistency,

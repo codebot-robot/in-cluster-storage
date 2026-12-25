@@ -694,7 +694,7 @@ func (v *Volume) commitDirectWrite(
 		}
 	}
 	if v.broadcaster != nil && attr != nil {
-		v.broadcaster.Broadcast(v.volumeID, &pb.WatchVolumeResponse{
+		v.broadcaster.BroadcastFromContext(ctx, v.volumeID, &pb.WatchVolumeResponse{
 			EventType:      pb.WatchEventType_EVENT_MODIFIED,
 			Attr:           attr,
 			Inode:          attr.GetInode().GetIno(),
