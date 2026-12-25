@@ -1946,13 +1946,13 @@ echo "$h1 $h2"
 	const (
 		// 15s is long enough to outlast short transient retries and exercise
 		// sustained object store unavailability across concurrent workloads,
-		// while staying below DefaultRPCTimeout (30s) so in-flight RPCs pause
+		// while staying below DefaultRPCTimeout (90s) so in-flight RPCs pause
 		// and recover instead of returning EIO to fsx by design.
 		objectStoreOutageDuration = 15 * time.Second
 		objectStoreOutageInterval = 240 * time.Second
-		// 10s scaled to 0 plus controller pod startup (~5-10s) stays below
-		// DefaultRPCTimeout (30s) so fsx survives the outage as a pause
-		// (outages exceeding 30s are covered by TestObjectFSControllerOutageE2E).
+		// 10s scaled to 0 plus controller pod startup (~5-30s) stays below
+		// DefaultRPCTimeout (90s) so fsx survives the outage as a pause
+		// (outages exceeding DefaultRPCTimeout are covered by TestObjectFSControllerOutageE2E).
 		controllerOutageDuration        = 10 * time.Second
 		packCompactionMaxInputBytes     = 1 << 20
 		packCompactionTargetBytes       = 64 << 20

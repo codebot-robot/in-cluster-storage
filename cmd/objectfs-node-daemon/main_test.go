@@ -1315,7 +1315,7 @@ func TestOptionsParseAndValidate(t *testing.T) {
 		CacheSizeMB:            128,
 		DiskCacheSizeMB:        10240,
 		CacheDir:               "/var/cache/objectfs",
-		ControllerRPCTimeout:   30 * time.Second,
+		ControllerRPCTimeout:   90 * time.Second,
 		ControllerSyncTimeout:  10 * time.Minute,
 		BackgroundSyncInterval: 30 * time.Second,
 	}

@@ -51,7 +51,7 @@ const clientIDMetadataKey = "x-objectfs-client-id"
 const MaxNameLength = 255
 
 // DefaultRPCTimeout is the default deadline applied to ObjectFS controller RPCs (metadata, reads).
-const DefaultRPCTimeout = 30 * time.Second
+const DefaultRPCTimeout = 90 * time.Second
 
 // DefaultSyncTimeout is the default deadline applied to sync operations (Fsync, Flush, Write).
 const DefaultSyncTimeout = 10 * time.Minute
