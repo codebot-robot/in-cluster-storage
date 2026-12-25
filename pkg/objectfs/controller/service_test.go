@@ -45,6 +45,7 @@ import (
 	walpb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
+	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds"
 	"github.com/gke-labs/in-cluster-storage/pkg/sds/record"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal"
@@ -351,7 +352,7 @@ func MustNewVolume(t testing.TB, volumeID string, backend ObjectStorageBackend, 
 		}
 		opts = append([]VolumeOption{WithStream(stream)}, opts...)
 	}
-	v, err := NewVolume(volumeID, backend, broadcaster, opts...)
+	v, err := NewVolume(t.Context(), volumeID, backend, broadcaster, opts...)
 	if err != nil {
 		t.Fatalf("failed to create volume %s: %v", volumeID, err)
 	}
@@ -6409,13 +6410,13 @@ type faultInjectingStream struct {
 	degraded atomic.Pointer[walclient.DegradedError]
 }
 
-func (f *faultInjectingStream) degrade(cause error) {
+func (f *faultInjectingStream) degrade(ctx context.Context, cause error) {
 	deg := &walclient.DegradedError{
 		Cause: cause,
 		At:    time.Now(),
 	}
 	if f.degraded.CompareAndSwap(nil, deg) {
-		klog.Errorf("WAL client stream %s degraded: %v", f.streamID, deg)
+		scoped.Log(ctx).Error(deg, "WAL client stream degraded", "stream", f.streamID)
 	}
 }
 
@@ -6589,7 +6590,7 @@ func TestControllerWALStreamDegraded(t *testing.T) {
 	beforeErrorLines := klog.Stats.Error.Lines()
 
 	// Degrade the stream on vol1
-	faultStream1.degrade(errors.New("read-only file system"))
+	faultStream1.degrade(ctx, errors.New("read-only file system"))
 
 	// Drive every mutating RPC through the server in a table
 	mutatingOps := []struct {
@@ -6875,9 +6876,8 @@ func TestControllerWALStreamDegraded(t *testing.T) {
 	closeAll()
 
 	klog.Flush()
-	expectedLog := fmt.Sprintf("WAL client stream %s degraded", streamID1)
-	if !strings.Contains(logBuffer.String(), expectedLog) {
-		t.Fatalf("expected log %q to appear in log output:\n%s", expectedLog, logBuffer.String())
+	if !strings.Contains(logBuffer.String(), "WAL client stream degraded") || !strings.Contains(logBuffer.String(), streamID1.String()) {
+		t.Fatalf("expected degraded log for stream %s to appear in log output:\n%s", streamID1, logBuffer.String())
 	}
 	if diff := klog.Stats.Error.Lines() - beforeErrorLines; diff != 1 {
 		t.Fatalf("expected exactly 1 error log line in total, got %d", diff)
@@ -7411,7 +7411,7 @@ func TestControllerRepairVolume(t *testing.T) {
 	if err := vol1.ResetStream(faultStream1); err != nil {
 		t.Fatalf("ResetStream failed: %v", err)
 	}
-	faultStream1.degrade(fmt.Errorf("injected disk failure on vol1"))
+	faultStream1.degrade(ctx, fmt.Errorf("injected disk failure on vol1"))
 
 	vol1Stats, err := server.GetVolumeStats(ctx, &pb.GetVolumeStatsRequest{VolumeId: vol1ID})
 	if err != nil {
@@ -8093,7 +8093,7 @@ func TestDeleteVolume_RPCAndCSI(t *testing.T) {
 			WithServerMetadataDir(t.TempDir()),
 			WithServerWithoutFsync(),
 		}
-		server, err := NewServer(backend, append(opts, extraOpts...)...)
+		server, err := NewServer(ctx, backend, append(opts, extraOpts...)...)
 		if err != nil {
 			t.Fatalf("NewServer failed: %v", err)
 		}

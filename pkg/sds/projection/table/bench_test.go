@@ -261,7 +261,7 @@ func TestBenchmarkMeasurements(t *testing.T) {
 	t.Logf("\n>>> Scale: %d Entries (Volume Layer) <<<", numVolEntries)
 	for _, mode := range []string{"sqlite", "table"} {
 		volID := fmt.Sprintf("bench-read-%s-%d", mode, numVolEntries)
-		vol, err := controller.NewVolume(volID, inmemorystorage.New(), controller.NewEventBroadcaster(),
+		vol, err := controller.NewVolume(ctx, volID, inmemorystorage.New(), controller.NewEventBroadcaster(),
 			controller.WithMetadataIndex(mode),
 			controller.WithMetadataCacheDisabled(true), // Cache miss
 			controller.WithLocalStorageDir(t.TempDir()),
@@ -592,7 +592,7 @@ func TestBenchmarkMeasurements(t *testing.T) {
 	}
 	for _, mode := range []string{"sqlite", "table"} {
 		volID := "bench-wa-" + mode
-		vol, err := controller.NewVolume(volID, inmemorystorage.New(), controller.NewEventBroadcaster(),
+		vol, err := controller.NewVolume(ctx, volID, inmemorystorage.New(), controller.NewEventBroadcaster(),
 			controller.WithMetadataIndex(mode),
 			controller.WithLocalStorageDir(t.TempDir()),
 			controller.WithApplierBatchSize(10),
@@ -738,7 +738,7 @@ func TestBenchmarkMeasurements(t *testing.T) {
 		var vols []*controller.Volume
 		for i := 0; i < numVols; i++ {
 			volID := fmt.Sprintf("vol-%s-%d", mode, i)
-			v, err := controller.NewVolume(volID, inmemorystorage.New(), controller.NewEventBroadcaster(),
+			v, err := controller.NewVolume(ctx, volID, inmemorystorage.New(), controller.NewEventBroadcaster(),
 				controller.WithMetadataIndex(mode),
 				controller.WithLocalStorageDir(t.TempDir()),
 				controller.WithStream(testStream(t, volID)),

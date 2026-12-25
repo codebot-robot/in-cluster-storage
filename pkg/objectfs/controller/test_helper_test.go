@@ -57,7 +57,7 @@ func newTestServerWithoutCleanup(t testing.TB, backend ObjectStorageBackend, opt
 			WithServerWithoutFsync(),
 			WithServerMetadataDir(metadataDir),
 		}, opts...)
-		server, err = NewServer(backend, opts...)
+		server, err = NewServer(t.Context(), backend, opts...)
 	} else {
 		ctx := t.Context()
 		bt, cleanup := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
@@ -82,7 +82,7 @@ func newTestServerWithoutCleanup(t testing.TB, backend ObjectStorageBackend, opt
 			WithServerTestCleanup(cleanup),
 		}
 		testOpts = append(testOpts, opts...)
-		server, err = NewServer(backend, testOpts...)
+		server, err = NewServer(ctx, backend, testOpts...)
 	}
 	if err != nil {
 		t.Fatalf("NewServer failed: %v", err)
