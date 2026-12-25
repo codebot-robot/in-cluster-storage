@@ -36,7 +36,6 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/wal"
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
-	"k8s.io/klog/v2"
 )
 
 const (
@@ -284,7 +283,7 @@ func (w *streamWriter) sealLocked(ctx context.Context, backend objectstore.Backe
 
 	// Upload is an idempotent follow-up; if it fails, meta remains in w.sealed to retry.
 	if err := w.uploadSealedMetaLocked(ctx, backend, meta); err != nil {
-		klog.Warningf("Failed to upload sealed stream file %s: %v", sealedPath, err)
+		scoped.Log(ctx).Info("failed to upload sealed stream file", "path", sealedPath, "err", err)
 		return meta, err
 	}
 
@@ -441,7 +440,7 @@ func (w *streamWriter) recoverStream(ctx context.Context, store *StreamStore, ag
 	if err := w.loadSealedLocked(ctx, store); err != nil {
 		scoped.Log(ctx).Error(err, "failed to load sealed files during recovery", "stream", w.streamID)
 	} else if err := w.uploadPendingSealedLocked(ctx, store.backend); err != nil {
-		klog.Warningf("Failed to upload pending sealed files during recovery for stream %s: %v", w.streamID, err)
+		scoped.Log(ctx).Info("failed to upload pending sealed files during recovery", "stream", w.streamID, "err", err)
 	}
 
 	// 4. Catch up missing records from aggregated log, keeping the first
@@ -598,9 +597,9 @@ func (s *StreamStore) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-s.writeNotify:
-			s.flushAllPending()
+			s.flushAllPending(ctx)
 		case <-flushTicker.C:
-			s.flushAllPending()
+			s.flushAllPending(ctx)
 		case <-sealTicker.C:
 			sealCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 			s.checkSealsAndGC(sealCtx)
@@ -619,12 +618,12 @@ func (s *StreamStore) allWriters() []*streamWriter {
 	return res
 }
 
-func (s *StreamStore) flushAllPending() {
+func (s *StreamStore) flushAllPending(ctx context.Context) {
 	for _, w := range s.allWriters() {
 		w.mu.Lock()
 		if len(w.pending) > 0 {
 			if err := w.flushPendingLocked(); err != nil {
-				klog.Warningf("Failed to flush pending records for stream %s: %v", w.streamID, err)
+				scoped.Log(ctx).Info("failed to flush pending records", "stream", w.streamID, "err", err)
 			}
 		}
 		w.mu.Unlock()
@@ -642,21 +641,21 @@ func (s *StreamStore) checkSealsAndGC(ctx context.Context) {
 			}
 		}
 		if err := w.flushPendingLocked(); err != nil {
-			klog.Warningf("Failed to flush pending records for stream %s: %v", w.streamID, err)
+			scoped.Log(ctx).Info("failed to flush pending records", "stream", w.streamID, "err", err)
 		}
 		if err := w.uploadPendingSealedLocked(ctx, s.backend); err != nil {
-			klog.Warningf("Failed to upload pending sealed files for stream %s: %v", w.streamID, err)
+			scoped.Log(ctx).Info("failed to upload pending sealed files", "stream", w.streamID, "err", err)
 		}
 		if (w.recCount > 0) && (w.fileSize >= s.sealBytes || (!w.openTime.IsZero() && time.Since(w.openTime) >= s.sealInterval)) {
 			if _, err := w.sealLocked(ctx, s.backend); err != nil {
-				klog.Warningf("Failed to seal stream %s: %v", w.streamID, err)
+				scoped.Log(ctx).Info("failed to seal stream", "stream", w.streamID, "err", err)
 			}
 		}
 		w.mu.Unlock()
 	}
 
 	if _, err := s.CheckSegmentGC(ctx); err != nil {
-		klog.Warningf("Failed to run aggregated segment GC: %v", err)
+		scoped.Log(ctx).Info("failed to run aggregated segment GC", "err", err)
 	}
 
 	s.mu.Lock()
@@ -671,7 +670,7 @@ func (s *StreamStore) checkSealsAndGC(ctx context.Context) {
 	s.evictIdleWritersLocked()
 	s.mu.Unlock()
 
-	s.saveCoverage()
+	s.saveCoverage(ctx)
 }
 
 func (s *StreamStore) canEvictStream(streamID uuid.UUID, witnessSeq, s3Seq uint64) bool {
@@ -813,11 +812,11 @@ func (s *StreamStore) SealStream(ctx context.Context, streamID uuid.UUID) (*Stre
 		}
 	}
 	if err := w.uploadPendingSealedLocked(ctx, s.backend); err != nil {
-		klog.Warningf("Failed to upload pending sealed files for stream %s: %v", streamID, err)
+		scoped.Log(ctx).Info("failed to upload pending sealed files", "stream", streamID, "err", err)
 	}
 	meta, err := w.sealLocked(ctx, s.backend)
 	w.mu.Unlock()
-	s.saveCoverage()
+	s.saveCoverage(ctx)
 	return meta, err
 }
 
@@ -847,7 +846,7 @@ func (s *StreamStore) SealAll(ctx context.Context) ([]*StreamMeta, error) {
 			sealed = append(sealed, meta)
 		}
 	}
-	s.saveCoverage()
+	s.saveCoverage(ctx)
 	return sealed, errors.Join(errs...)
 }
 
@@ -868,7 +867,7 @@ func (s *StreamStore) writeCoverageFile(cov StreamCoverage) error {
 	return nil
 }
 
-func (s *StreamStore) saveCoverage() {
+func (s *StreamStore) saveCoverage(ctx context.Context) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var minPos uint64
@@ -898,7 +897,7 @@ func (s *StreamStore) saveCoverage() {
 			CoveredPos: minPos,
 		}
 		if err := s.writeCoverageFile(cov); err != nil {
-			klog.Warningf("Failed to persist stream coverage: %v", err)
+			scoped.Log(ctx).Info("failed to persist stream coverage", "err", err)
 		}
 	}
 }
@@ -1052,7 +1051,7 @@ func (s *StreamStore) Recover(ctx context.Context, aggRecords []*wal.LogRecord) 
 		if e.IsDir() {
 			id, err := uuid.Parse(e.Name())
 			if err != nil {
-				klog.Warningf("ignoring non-UUID directory in %s: %s: %v", streamsDir, e.Name(), err)
+				scoped.Log(ctx).Info("ignoring non-UUID directory", "directory", streamsDir, "name", e.Name(), "err", err)
 				continue
 			}
 			streamIDs[id] = struct{}{}

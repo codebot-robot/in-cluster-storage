@@ -43,7 +43,6 @@ import (
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"k8s.io/klog/v2"
 )
 
 const (
@@ -1786,15 +1785,21 @@ func (s *Server) applyBatchLocked(ctx context.Context, plan *batchPlan) {
 		streamState.inFlight -= stream.count
 		if streamState.inFlight < 0 {
 			// A negative inFlight count indicates counter imbalance.
-			klog.Errorf("WAL buffer stream %s: negative inFlight count %d after committing %d items", streamID, streamState.inFlight, stream.count)
+			scoped.Log(ctx).Error(nil, "WAL buffer: negative inFlight count after committing items",
+				"stream", streamID, "inFlight", streamState.inFlight, "items", stream.count)
 		}
 		streamState.cond.Broadcast()
 		witnessSeq := streamState.witnessSeq
 		streamState.mu.Unlock()
 
 		if stream.written {
-			klog.Infof("WAL buffer stream %s: accepted %d records (%d..%d, witness watermark=%d)",
-				streamID, stream.count, stream.firstSeq, stream.lastSeq, witnessSeq)
+			scoped.Log(ctx).Info("WAL buffer: accepted records",
+				"stream", streamID,
+				"records", stream.count,
+				"firstSeq", stream.firstSeq,
+				"lastSeq", stream.lastSeq,
+				"witnessWatermark", witnessSeq,
+			)
 		}
 	}
 }
@@ -2084,7 +2089,11 @@ func (s *Server) doFlush(ctx context.Context, seg wal.SegmentMeta, trigger flush
 		st.cond.Broadcast()
 	}
 
-	klog.Infof("Flushed WAL segment %s (%d records, %d bytes) to permanent storage", segPath, len(records), len(data))
+	scoped.Log(ctx).Info("flushed WAL segment to permanent storage",
+		"segment", segPath,
+		"records", len(records),
+		"bytes", len(data),
+	)
 	return nil
 }
 
@@ -2400,7 +2409,7 @@ func (s *Server) tailPerStream(ctx context.Context, streamID uuid.UUID, req *pb.
 				if recs, _, err := ReadRecordsFromOffset(sm.Path, 0, wal.WithAcceptUnversioned(s.cfg.AcceptUnversionedSegments)); err == nil && len(recs) > 0 {
 					records = recs
 				} else if err != nil {
-					klog.Warningf("failed to read local sealed file %s: %v, falling back to backend", sm.Path, err)
+					scoped.Log(ctx).Info("failed to read local sealed file, falling back to backend", "path", sm.Path, "err", err)
 				}
 			}
 			if records == nil && sm.Key != "" && s.backend != nil {
