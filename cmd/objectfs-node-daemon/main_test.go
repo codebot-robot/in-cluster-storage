@@ -119,10 +119,10 @@ func newFakeMountSocketPair(t *testing.T) (int, int) {
 		t.Fatalf("unix.Socketpair failed: %v", err)
 	}
 	t.Cleanup(func() {
-		if closeErr := unix.Close(descriptors[1]); closeErr != nil && !errors.Is(closeErr, unix.EBADF) {
+		if closeErr := unix.Close(descriptors[1]); closeErr != nil {
 			t.Errorf("close peer descriptor: %v", closeErr)
 		}
-		if closeErr := unix.Close(descriptors[0]); closeErr != nil && !errors.Is(closeErr, unix.EBADF) {
+		if closeErr := unix.Close(descriptors[0]); closeErr != nil {
 			t.Errorf("close mount descriptor: %v", closeErr)
 		}
 	})
@@ -299,6 +299,17 @@ func sendFakeInit(peerDescriptor int, minor uint32, flags uint64) error {
 	return nil
 }
 
+func duplicateMountDescriptor(descriptor int) (int, error) {
+	if descriptor <= 0 {
+		return descriptor, nil
+	}
+	duplicated, err := unix.FcntlInt(uintptr(descriptor), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		return -1, fmt.Errorf("duplicate mount descriptor %d: %w", descriptor, err)
+	}
+	return duplicated, nil
+}
+
 func (f *fakeHolderClient) Mount(request fuseholder.MountRequest) (int, error) {
 	f.mountRequest = request
 	f.mountCalled = true
@@ -312,6 +323,10 @@ func (f *fakeHolderClient) Mount(request fuseholder.MountRequest) (int, error) {
 			return -1, err
 		}
 	}
+	descriptor, err := duplicateMountDescriptor(f.mountDescriptor)
+	if err != nil {
+		return -1, err
+	}
 	if f.heldMounts != nil {
 		entry := request.Entry
 		entry.Attributes = maps.Clone(request.Entry.Attributes)
@@ -321,13 +336,17 @@ func (f *fakeHolderClient) Mount(request fuseholder.MountRequest) (int, error) {
 			peerDescriptor:  f.peerDescriptor,
 		}
 	}
-	return f.mountDescriptor, nil
+	return descriptor, nil
 }
 
 func (f *fakeHolderClient) Get(target string) (int, fuseholder.Entry, error) {
 	if f.heldMounts != nil {
 		if held, ok := f.heldMounts[target]; ok {
-			return held.mountDescriptor, held.entry, nil
+			descriptor, err := duplicateMountDescriptor(held.mountDescriptor)
+			if err != nil {
+				return -1, fuseholder.Entry{}, err
+			}
+			return descriptor, held.entry, nil
 		}
 	}
 	return -1, fuseholder.Entry{}, fuseholder.ErrNotFound
@@ -661,7 +680,7 @@ func TestStartupReattach_CloseToOpen(t *testing.T) {
 		t.Fatal("expected non-nil NodePublishVolumeResponse")
 	}
 
-	// Simulate daemon stop: cancel old watcher and close peer descriptor to disconnect old server.
+	// Simulate daemon stop: cancel old watcher and shut down peer descriptor to disconnect old server.
 	driver.mu.Lock()
 	oldMount := driver.mounts[targetDirectory]
 	driver.mounts = make(map[string]*activeMount)
@@ -669,8 +688,8 @@ func TestStartupReattach_CloseToOpen(t *testing.T) {
 	if oldMount != nil && oldMount.cancelFunc != nil {
 		oldMount.cancelFunc()
 	}
-	if closeErr := unix.Close(peerDescriptor); closeErr != nil {
-		t.Fatalf("failed to close old peer descriptor: %v", closeErr)
+	if shutdownErr := unix.Shutdown(peerDescriptor, unix.SHUT_RDWR); shutdownErr != nil {
+		t.Fatalf("failed to shut down old peer descriptor: %v", shutdownErr)
 	}
 	time.Sleep(20 * time.Millisecond)
 
