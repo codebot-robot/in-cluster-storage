@@ -195,7 +195,7 @@ func (h *writerLockHarness) startServer(extraOptions ...ServerOption) *Server {
 		WithServerMetadataDir(h.t.TempDir()),
 		WithServerWithoutFsync(),
 	}, extraOptions...)
-	server, err := NewServer(h.backend, options...)
+	server, err := NewServer(h.t.Context(), h.backend, options...)
 	if err != nil {
 		h.t.Fatalf("NewServer failed: %v", err)
 	}

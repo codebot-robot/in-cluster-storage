@@ -21,14 +21,22 @@ import (
 	"os"
 
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller"
+	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
-	"k8s.io/klog/v2"
+	"github.com/go-logr/logr"
 )
+
+// processLogger returns the process logger for test server cleanup callbacks
+// invoked from Server.Close, which takes no context.
+func processLogger() logr.Logger {
+	return scoped.Log(context.Background())
+}
 
 // NewTestServer constructs a controller.Server backed by an in-process WAL buffer over bufconn,
 // skipping per-record WAL fsync.
 func NewTestServer(backend controller.ObjectStorageBackend, opts ...controller.ServerOption) *controller.Server {
+	ctx := context.Background()
 	if target := controller.InspectServerTarget(opts...); target != "" {
 		metadataDir, err := os.MkdirTemp("", "controllertest-meta-*")
 		if err != nil {
@@ -39,21 +47,20 @@ func NewTestServer(backend controller.ObjectStorageBackend, opts ...controller.S
 			controller.WithServerMetadataDir(metadataDir),
 			controller.WithServerTestCleanup(func() {
 				if err := os.RemoveAll(metadataDir); err != nil {
-					klog.V(4).Infof("controllertest: remove metadataDir %s: %v", metadataDir, err)
+					processLogger().V(4).Info("controllertest: failed to remove metadata directory", "path", metadataDir, "err", err)
 				}
 			}),
 		}, opts...)
-		server, err := controller.NewServer(backend, opts...)
+		server, err := controller.NewServer(ctx, backend, opts...)
 		if err != nil {
 			panic(err)
 		}
-		if err := server.Start(context.Background()); err != nil {
+		if err := server.Start(ctx); err != nil {
 			panic(err)
 		}
 		return server
 	}
 
-	ctx := context.Background()
 	bt, cleanup := streamservertest.Start(ctx, nil, streamservertest.WithBackend(backend))
 	walDir, err := os.MkdirTemp("", "controllertest-wal-*")
 	if err != nil {
@@ -66,10 +73,10 @@ func NewTestServer(backend controller.ObjectStorageBackend, opts ...controller.S
 	combinedCleanup := func() {
 		cleanup()
 		if err := os.RemoveAll(walDir); err != nil {
-			klog.V(4).Infof("controllertest: remove walDir %s: %v", walDir, err)
+			processLogger().V(4).Info("controllertest: failed to remove WAL directory", "path", walDir, "err", err)
 		}
 		if err := os.RemoveAll(metadataDir); err != nil {
-			klog.V(4).Infof("controllertest: remove metadataDir %s: %v", metadataDir, err)
+			processLogger().V(4).Info("controllertest: failed to remove metadata directory", "path", metadataDir, "err", err)
 		}
 	}
 
@@ -82,7 +89,7 @@ func NewTestServer(backend controller.ObjectStorageBackend, opts ...controller.S
 		controller.WithServerTestCleanup(combinedCleanup),
 	}
 	testOpts = append(testOpts, opts...)
-	server, err := controller.NewServer(backend, testOpts...)
+	server, err := controller.NewServer(ctx, backend, testOpts...)
 	if err != nil {
 		panic(err)
 	}

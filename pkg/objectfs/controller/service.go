@@ -55,7 +55,6 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
-	"k8s.io/klog/v2"
 )
 
 func volErrToSyscall(err error) int32 {
@@ -680,7 +679,7 @@ func WithServerTempWALDir(dir string) ServerOption {
 }
 
 // NewServer creates a new Server. Callers must call Server.Start(ctx) to start background loops.
-func NewServer(backend ObjectStorageBackend, opts ...ServerOption) (*Server, error) {
+func NewServer(ctx context.Context, backend ObjectStorageBackend, opts ...ServerOption) (*Server, error) {
 	if backend == nil {
 		return nil, errors.New("server requires an object storage backend")
 	}
@@ -755,7 +754,7 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) (*Server, err
 		dialOptions := append(grpcutil.DialOptions(grpc.WithTransportCredentials(transportCredentials)), s.wal.dialOpts...)
 		conn, err := grpc.NewClient(s.wal.target, dialOptions...)
 		if err != nil {
-			klog.Errorf("failed to dial WAL buffer target %s: %v", s.wal.target, err)
+			scoped.Log(ctx).Error(err, "failed to dial WAL buffer target", "target", s.wal.target)
 			s.wal.err = err
 		} else {
 			s.wal.conn = conn
@@ -924,7 +923,7 @@ func (s *Server) createVolumeInstance(ctx context.Context, volumeID string, volu
 	volumeOptions = append(volumeOptions, WithTrimWALHistory(s.wal.trimHistory))
 	volumeOptions = append(volumeOptions, WithBlobStore(s.blobStore), WithServer(s))
 
-	return NewVolume(volumeID, s.backend, s.broadcaster, volumeOptions...)
+	return NewVolume(ctx, volumeID, s.backend, s.broadcaster, volumeOptions...)
 }
 
 func (s *Server) openVolume(ctx context.Context, volumeID string) (volume *Volume, err error) {
@@ -2132,11 +2131,11 @@ func (s *Server) WatchVolume(req *pb.WatchVolumeRequest, stream pb.ObjectFSContr
 		if currentMode == pb.ConsistencyMode_CONSISTENCY_MODE_UNSPECIFIED {
 			if clientMode == pb.ConsistencyMode_CLOSE_TO_OPEN {
 				if err := volume.PersistConsistencyMode(stream.Context(), clientMode); err != nil {
-					klog.Warningf("WatchVolume %s: failed to persist consistency mode: %v", req.GetVolumeId(), err)
+					scoped.Log(stream.Context()).Info("failed to persist consistency mode", "volume", req.GetVolumeId(), "err", err)
 				}
 			}
 		} else if clientMode != currentMode {
-			klog.Warningf("WatchVolume %s: client requested consistency mode %v but volume has %v; rejecting connection", req.GetVolumeId(), clientMode, currentMode)
+			scoped.Log(stream.Context()).Info("consistency mode mismatch; rejecting connection", "volume", req.GetVolumeId(), "clientMode", clientMode, "volumeMode", currentMode)
 			return status.Errorf(codes.InvalidArgument, "consistency mode mismatch: volume is %v, client requested %v", currentMode, clientMode)
 		}
 	}

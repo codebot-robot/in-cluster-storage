@@ -48,7 +48,7 @@ func TestVolumeOpenTracing(t *testing.T) {
 	bufferTest, cleanup := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
 	t.Cleanup(cleanup)
 
-	server, err := NewServer(backend,
+	server, err := NewServer(ctx, backend,
 		WithServerWAL(t.TempDir(), bufferTest.Target, walclient.Witness),
 		WithServerWALDialOptions(bufferTest.DialOpts...),
 		WithServerMetadataDir(t.TempDir()),

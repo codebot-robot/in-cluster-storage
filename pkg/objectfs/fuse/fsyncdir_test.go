@@ -127,7 +127,7 @@ func (stream *gatedAppendStream) Send(request *walpb.AppendRequest) error {
 
 func newDurabilityController(t *testing.T, backend *controller.MemoryBackend, bufferTest *streamservertest.BufferTest, walClient walpb.StreamServerClient, durability pb.MetadataDurability) (*controller.Server, func()) {
 	t.Helper()
-	server, err := controller.NewServer(backend,
+	server, err := controller.NewServer(t.Context(), backend,
 		controller.WithServerWAL(t.TempDir(), bufferTest.Target, walclient.Witness),
 		controller.WithServerWALClient(walClient),
 		controller.WithServerWALDialOptions(bufferTest.DialOpts...),

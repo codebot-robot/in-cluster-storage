@@ -57,7 +57,6 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
-	"k8s.io/klog/v2"
 )
 
 var (
@@ -632,10 +631,10 @@ func (v *Volume) initMetadataViewLocked(ctx context.Context, customIndex sds.Loc
 		}
 		localIdx, found, openErr := v.indexFactory.OpenLocal(ctx, v.streamID.String(), v.localStorageDir)
 		if openErr != nil {
-			klog.Errorf("Volume %s: corrupt or unreadable local index at %s: %v; moving aside and initializing empty index", v.volumeID, v.localStorageDir, openErr)
+			scoped.Log(ctx).Error(openErr, "corrupt or unreadable local index; moving aside and initializing empty index", "volume", v.volumeID, "path", v.localStorageDir)
 			corruptDir := fmt.Sprintf("%s.corrupt-%d", v.localStorageDir, time.Now().UnixNano())
 			if renErr := os.Rename(v.localStorageDir, corruptDir); renErr != nil {
-				klog.Warningf("Volume %s: failed to rename corrupt directory %s to %s: %v", v.volumeID, v.localStorageDir, corruptDir, renErr)
+				scoped.Log(ctx).Info("failed to rename corrupt directory", "volume", v.volumeID, "from", v.localStorageDir, "to", corruptDir, "err", renErr)
 			}
 		} else if found && localIdx != nil {
 			index = localIdx
@@ -679,7 +678,7 @@ func (v *Volume) initMetadataViewLocked(ctx context.Context, customIndex sds.Loc
 	return nil
 }
 
-func NewVolume(volumeID string, backend ObjectStorageBackend, broadcaster *EventBroadcaster, opts ...VolumeOption) (*Volume, error) {
+func NewVolume(ctx context.Context, volumeID string, backend ObjectStorageBackend, broadcaster *EventBroadcaster, opts ...VolumeOption) (*Volume, error) {
 	if backend == nil {
 		return nil, errors.New("volume requires an object storage backend")
 	}
@@ -749,12 +748,12 @@ func NewVolume(volumeID string, backend ObjectStorageBackend, broadcaster *Event
 		return nil, fmt.Errorf("failed to init metadata stream: %w", err)
 	}
 
-	if err := v.initMetadataViewLocked(context.Background(), nil); err != nil {
+	if err := v.initMetadataViewLocked(ctx, nil); err != nil {
 		return nil, fmt.Errorf("failed to init metadata view: %w", err)
 	}
 
 	v.stagingMu.Lock()
-	if err := v.recoverStagingDirLocked(context.Background()); err != nil {
+	if err := v.recoverStagingDirLocked(ctx); err != nil {
 		v.stagingMu.Unlock()
 		errutil.CloseAndLog(v.metadataView, "metadata view")
 		return nil, err
@@ -5767,7 +5766,7 @@ func (v *Volume) Unlink(ctx context.Context, request *pb.UnlinkRequest) (uint64,
 
 		if childInode.Data != nil {
 			if err := childInode.Data.Close(); err != nil {
-				klog.Warningf("Failed to close child inode %d data during unlink: %v", childInodeID, err)
+				scoped.Log(ctx).Info("failed to close child inode data during unlink", "inode", childInodeID, "err", err)
 			}
 			childInode.Data = nil
 		}
@@ -6146,7 +6145,7 @@ func (v *Volume) Rename(ctx context.Context, request *pb.RenameRequest) (*pb.Ent
 		if targetExists && targetInode != nil {
 			if targetInode.Data != nil {
 				if err := targetInode.Data.Close(); err != nil {
-					klog.Warningf("Failed to close target inode %d data during rename: %v", targetInodeID, err)
+					scoped.Log(ctx).Info("failed to close target inode data during rename", "inode", targetInodeID, "err", err)
 				}
 				targetInode.Data = nil
 			}
@@ -7109,7 +7108,7 @@ func (v *Volume) restoreSnapshotLocked(ctx context.Context) (initialized bool, e
 						source = "local"
 					}
 				} else {
-					klog.Infof("Volume %s: local SQLite metadata index on disk is stale (local pos %d < remote snapshot pos %d); restoring snapshot %s", v.volumeID, localIdx.Position(), remoteSnapPos, remoteSnapKey)
+					scoped.Log(ctx).Info("local SQLite metadata index on disk is stale; restoring snapshot", "volume", v.volumeID, "localPosition", localIdx.Position(), "remoteSnapshotPosition", remoteSnapPos, "snapshot", remoteSnapKey)
 					errutil.CloseAndLog(localIdx, "stale local index")
 				}
 			}
@@ -7229,7 +7228,7 @@ func (v *Volume) replayStreamLocked(ctx context.Context, snapPos uint64) (highes
 			replayedRecords++
 			rec, decErr := dec.Decode(payload)
 			if decErr != nil {
-				klog.Warningf("volume %s: failed to decode authoritative record at seq %d: %v", v.volumeID, seq, decErr)
+				scoped.Log(ctx).Info("failed to decode authoritative record", "volume", v.volumeID, "seq", seq, "err", decErr)
 			} else if rec.TypeID == record.TypeIDTypeDefinition {
 				if v.metadataView != nil && v.metadataStream != nil {
 					if err := v.metadataView.SyncRegistry(ctx, v.metadataStream.Registry()); err != nil {
@@ -7281,7 +7280,7 @@ func (v *Volume) replayStreamLocked(ctx context.Context, snapPos uint64) (highes
 		replayedRecords++
 		r, decErr := dec.Decode(rec.Payload)
 		if decErr != nil {
-			klog.Warningf("volume %s: failed to decode local recovered record at seq %d: %v", v.volumeID, rec.StreamSeq, decErr)
+			scoped.Log(ctx).Info("failed to decode local recovered record", "volume", v.volumeID, "seq", rec.StreamSeq, "err", decErr)
 		} else if r.TypeID == record.TypeIDTypeDefinition {
 			if v.metadataView != nil && v.metadataStream != nil {
 				if err := v.metadataView.SyncRegistry(ctx, v.metadataStream.Registry()); err != nil {
@@ -7374,7 +7373,7 @@ func (v *Volume) loadFromBackendMetadataLocked(ctx context.Context) error {
 
 	cleanedCount, err := v.cleanOrphanInodesLocked(ctx)
 	if err != nil {
-		klog.Warningf("Failed to clean orphan inodes during volume load: %v", err)
+		scoped.Log(ctx).Info("failed to clean orphan inodes during volume load", "err", err)
 	}
 	if cleanedCount > 0 {
 		if err := v.flushOverlayLocked(ctx); err != nil {

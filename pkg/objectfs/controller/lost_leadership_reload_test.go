@@ -100,7 +100,7 @@ func startLeadershipTestController(
 		}),
 	}
 	opts = append(opts, extraOpts...)
-	server, err := NewServer(backend, opts...)
+	server, err := NewServer(t.Context(), backend, opts...)
 	if err != nil {
 		t.Fatalf("NewServer(%s) failed: %v", clientID, err)
 	}
@@ -294,7 +294,7 @@ func TestServer_LostLeadershipVolumeRetriesDropWhenMoveSegmentsAsideFails(t *tes
 	walDirectoryA := t.TempDir()
 	clientA := &partitionableWalBufferClient{StreamServerClient: bufferTest.Client}
 	var openCount atomic.Int32
-	controllerA, err := NewServer(backend,
+	controllerA, err := NewServer(ctx, backend,
 		WithServerWAL(walDirectoryA, bufferTest.Target, walclient.Witness),
 		WithServerWALClient(clientA),
 		WithServerWALDialOptions(bufferTest.DialOpts...),

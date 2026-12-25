@@ -103,7 +103,7 @@ func TestRegression_RootInodeInitFailure(t *testing.T) {
 	factory := &faultyRootApplyFactory{IndexFactory: baseFactory, idx: faultyIdx}
 
 	// 1. Root inode initialization fails during load.
-	vol, err := NewVolume("test-vol-root-fail", NewMemoryBackend(), NewEventBroadcaster(),
+	vol, err := NewVolume(t.Context(), "test-vol-root-fail", NewMemoryBackend(), NewEventBroadcaster(),
 		WithStream(openTestStream(t, "test-vol-root-fail")),
 		WithIndexFactory(factory),
 		WithLocalStorageDir(t.TempDir()),
@@ -120,7 +120,7 @@ func TestRegression_RootInodeInitFailure(t *testing.T) {
 
 	// 2. loadFromBackendMetadataLocked should also fail when root inode initialization fails.
 	faultyIdx.failApply.Store(false)
-	volSuccess, err := NewVolume("test-vol-root-reload", NewMemoryBackend(), NewEventBroadcaster(),
+	volSuccess, err := NewVolume(t.Context(), "test-vol-root-reload", NewMemoryBackend(), NewEventBroadcaster(),
 		WithStream(openTestStream(t, "test-vol-root-reload")),
 		WithIndexFactory(factory),
 		WithLocalStorageDir(t.TempDir()),
@@ -378,7 +378,7 @@ func TestRegression_CorruptLocalIndexRecovery(t *testing.T) {
 		t.Fatalf("failed to write corrupt db: %v", err)
 	}
 
-	vol, err := NewVolume("test-vol-corrupt-idx", backend, NewEventBroadcaster(),
+	vol, err := NewVolume(ctx, "test-vol-corrupt-idx", backend, NewEventBroadcaster(),
 		WithLocalStorageDir(localDir),
 		WithStream(openTestStream(t, "test-vol-corrupt-idx")),
 	)
