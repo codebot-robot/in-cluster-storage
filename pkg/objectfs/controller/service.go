@@ -2141,7 +2141,7 @@ func (s *Server) WatchVolume(req *pb.WatchVolumeRequest, stream pb.ObjectFSContr
 	}
 
 	volumeID := req.GetVolumeId()
-	ch := s.broadcaster.Subscribe(volumeID)
+	ch := s.broadcaster.SubscribeWithClientID(volumeID, ClientIDFromContext(stream.Context()))
 	defer s.broadcaster.Unsubscribe(volumeID, ch)
 
 	// Read the position after subscribing so that any change committed in between

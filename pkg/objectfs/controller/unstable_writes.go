@@ -388,7 +388,7 @@ func (v *Volume) recordUnstableChunkedWrite(ctx context.Context, inodeID uint64,
 	v.mu.Unlock()
 
 	if v.broadcaster != nil && attr != nil {
-		v.broadcaster.Broadcast(v.volumeID, &pb.WatchVolumeResponse{
+		v.broadcaster.BroadcastFromContext(ctx, v.volumeID, &pb.WatchVolumeResponse{
 			EventType:     pb.WatchEventType_EVENT_MODIFIED,
 			Inode:         inodeID,
 			Attr:          attr,

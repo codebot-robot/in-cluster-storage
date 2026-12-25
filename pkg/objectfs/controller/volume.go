@@ -2887,7 +2887,7 @@ func (v *Volume) SetAttr(ctx context.Context, inodeID uint64, mode *uint32, uid 
 		}
 	}
 	if v.broadcaster != nil {
-		v.broadcaster.Broadcast(v.volumeID, &pb.WatchVolumeResponse{
+		v.broadcaster.BroadcastFromContext(ctx, v.volumeID, &pb.WatchVolumeResponse{
 			EventType:      pb.WatchEventType_EVENT_MODIFIED,
 			Attr:           attr,
 			Inode:          attr.GetInode().GetIno(),
@@ -3110,7 +3110,7 @@ func (v *Volume) SetXAttr(ctx context.Context, request *pb.SetXAttrRequest) erro
 		}
 	}
 	if attr != nil && v.broadcaster != nil {
-		v.broadcaster.Broadcast(v.volumeID, &pb.WatchVolumeResponse{
+		v.broadcaster.BroadcastFromContext(ctx, v.volumeID, &pb.WatchVolumeResponse{
 			EventType:      pb.WatchEventType_EVENT_MODIFIED,
 			Attr:           attr,
 			Inode:          attr.GetInode().GetIno(),
@@ -3239,7 +3239,7 @@ func (v *Volume) RemoveXAttr(ctx context.Context, request *pb.RemoveXAttrRequest
 		}
 	}
 	if attr != nil && v.broadcaster != nil {
-		v.broadcaster.Broadcast(v.volumeID, &pb.WatchVolumeResponse{
+		v.broadcaster.BroadcastFromContext(ctx, v.volumeID, &pb.WatchVolumeResponse{
 			EventType:      pb.WatchEventType_EVENT_MODIFIED,
 			Attr:           attr,
 			Inode:          attr.GetInode().GetIno(),
@@ -3529,7 +3529,7 @@ func (v *Volume) Mkdir(ctx context.Context, request *pb.MkdirRequest) (*pb.Entry
 		waitFn := v.makeMetadataWaitFn(commitSeq)
 
 		attr := v.toEntryAttr(childInodeMsg, name, "")
-		v.broadcaster.Broadcast(v.volumeID, &pb.WatchVolumeResponse{
+		v.broadcaster.BroadcastFromContext(ctx, v.volumeID, &pb.WatchVolumeResponse{
 			EventType:      pb.WatchEventType_EVENT_CREATED,
 			Attr:           attr,
 			Inode:          childInodeID,
@@ -3807,7 +3807,7 @@ func (v *Volume) createFileAttempt(ctx context.Context, request *pb.CreateFileRe
 		waitFn := v.makeMetadataWaitFn(commitSeq)
 
 		attr := v.toEntryAttr(childInode.Row, name, childInode.RedirectURL)
-		v.broadcaster.Broadcast(v.volumeID, &pb.WatchVolumeResponse{
+		v.broadcaster.BroadcastFromContext(ctx, v.volumeID, &pb.WatchVolumeResponse{
 			EventType:      pb.WatchEventType_EVENT_MODIFIED,
 			Attr:           attr,
 			Inode:          childInode.Row.GetIno(),
@@ -3922,7 +3922,7 @@ func (v *Volume) createFileAttempt(ctx context.Context, request *pb.CreateFileRe
 	waitFn := v.makeMetadataWaitFn(commitSeq)
 
 	attr := v.toEntryAttr(childInode.Row, name, "")
-	v.broadcaster.Broadcast(v.volumeID, &pb.WatchVolumeResponse{
+	v.broadcaster.BroadcastFromContext(ctx, v.volumeID, &pb.WatchVolumeResponse{
 		EventType:      pb.WatchEventType_EVENT_CREATED,
 		Attr:           attr,
 		Inode:          childInodeID,
@@ -4041,7 +4041,7 @@ func (v *Volume) Symlink(ctx context.Context, request *pb.SymlinkRequest) (*pb.E
 		waitFn := v.makeMetadataWaitFn(commitSeq)
 
 		attr := v.toEntryAttr(childInode.Row, name, "")
-		v.broadcaster.Broadcast(v.volumeID, &pb.WatchVolumeResponse{
+		v.broadcaster.BroadcastFromContext(ctx, v.volumeID, &pb.WatchVolumeResponse{
 			EventType:      pb.WatchEventType_EVENT_CREATED,
 			Attr:           attr,
 			Inode:          childInodeID,
@@ -4176,7 +4176,7 @@ func (v *Volume) Link(ctx context.Context, request *pb.LinkRequest) (*pb.EntryAt
 		waitFn := v.makeMetadataWaitFn(commitSeq)
 
 		attr := v.toEntryAttr(oldNode.Row, newName, "")
-		v.broadcaster.Broadcast(v.volumeID, &pb.WatchVolumeResponse{
+		v.broadcaster.BroadcastFromContext(ctx, v.volumeID, &pb.WatchVolumeResponse{
 			EventType:      pb.WatchEventType_EVENT_CREATED,
 			Attr:           attr,
 			Inode:          oldNode.Row.GetIno(),
@@ -5398,7 +5398,7 @@ func (v *Volume) truncateFileAttempt(ctx context.Context, inodeID uint64, size i
 		waitFn := v.makeMetadataWaitFn(commitSeq)
 
 		attr := v.toEntryAttr(node.Row, "", node.RedirectURL)
-		v.broadcaster.Broadcast(v.volumeID, &pb.WatchVolumeResponse{
+		v.broadcaster.BroadcastFromContext(ctx, v.volumeID, &pb.WatchVolumeResponse{
 			EventType:      pb.WatchEventType_EVENT_MODIFIED,
 			Attr:           attr,
 			Inode:          node.Row.GetIno(),
@@ -5694,7 +5694,7 @@ func (v *Volume) punchHoleAttempt(ctx context.Context, inodeID uint64, offset, l
 		waitFn := v.makeMetadataWaitFn(commitSeq)
 
 		attr := v.toEntryAttr(node.Row, "", node.RedirectURL)
-		v.broadcaster.Broadcast(v.volumeID, &pb.WatchVolumeResponse{
+		v.broadcaster.BroadcastFromContext(ctx, v.volumeID, &pb.WatchVolumeResponse{
 			EventType:      pb.WatchEventType_EVENT_MODIFIED,
 			Attr:           attr,
 			Inode:          node.Row.GetIno(),
@@ -5824,7 +5824,7 @@ func (v *Volume) Unlink(ctx context.Context, request *pb.UnlinkRequest) (uint64,
 
 		waitFn := v.makeMetadataWaitFn(commitSeq)
 
-		v.broadcaster.Broadcast(v.volumeID, &pb.WatchVolumeResponse{
+		v.broadcaster.BroadcastFromContext(ctx, v.volumeID, &pb.WatchVolumeResponse{
 			EventType:      pb.WatchEventType_EVENT_DELETED,
 			Inode:          childInode.Row.GetIno(),
 			ParentInode:    parentInodeID,
@@ -5944,7 +5944,7 @@ func (v *Volume) Rmdir(ctx context.Context, request *pb.RmdirRequest) (uint64, e
 
 		waitFn := v.makeMetadataWaitFn(commitSeq)
 
-		v.broadcaster.Broadcast(v.volumeID, &pb.WatchVolumeResponse{
+		v.broadcaster.BroadcastFromContext(ctx, v.volumeID, &pb.WatchVolumeResponse{
 			EventType:      pb.WatchEventType_EVENT_DELETED,
 			Inode:          childInodeID,
 			ParentInode:    parentInodeID,
@@ -6250,7 +6250,7 @@ func (v *Volume) Rename(ctx context.Context, request *pb.RenameRequest) (*pb.Ent
 		waitFn := v.makeMetadataWaitFn(commitSeq)
 
 		attr := v.toEntryAttr(childInode.Row, newName, childInode.RedirectURL)
-		v.broadcaster.Broadcast(v.volumeID, &pb.WatchVolumeResponse{
+		v.broadcaster.BroadcastFromContext(ctx, v.volumeID, &pb.WatchVolumeResponse{
 			EventType:      pb.WatchEventType_EVENT_RENAMED,
 			Attr:           attr,
 			Inode:          childInode.Row.GetIno(),

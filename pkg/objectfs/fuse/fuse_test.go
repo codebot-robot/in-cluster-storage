@@ -6367,6 +6367,12 @@ func TestTwoClientNoSelfInvalidation(t *testing.T) {
 
 	cacheB := NewNodeCache(1024 * 1024)
 	fsB := NewObjectFS(clientB, volumeID, cacheB)
+	if clientIDMetadataKey != controller.ClientIDMetadataKey {
+		t.Fatalf("clientIDMetadataKey = %q, want %q", clientIDMetadataKey, controller.ClientIDMetadataKey)
+	}
+	if fsA.ClientID() == "" || fsB.ClientID() == "" || fsA.ClientID() == fsB.ClientID() {
+		t.Fatalf("expected distinct non-empty per-mount client IDs, got %q and %q", fsA.ClientID(), fsB.ClientID())
+	}
 
 	var notifyEventsA []notifyEvent
 	var notifyMuA sync.Mutex
@@ -6436,6 +6442,12 @@ func TestTwoClientNoSelfInvalidation(t *testing.T) {
 	}
 	if !foundModifiedB {
 		t.Fatalf("Client B did not receive InodeNotify for modified file")
+	}
+	notifyMuA.Lock()
+	selfEvents := len(notifyEventsA)
+	notifyMuA.Unlock()
+	if selfEvents != 0 {
+		t.Fatalf("Client A unexpectedly received %d self-echoed notify events", selfEvents)
 	}
 
 	writtenPos := cacheA.KnownPosition(fileInode)
