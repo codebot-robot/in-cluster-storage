@@ -480,16 +480,23 @@ func (s *Store) deleteCoveredPacks(
 	return surviving, nil
 }
 
-func (s *Store) deletePacks(ctx context.Context, packKeys []string, kind string) error {
-	if len(packKeys) == 0 {
-		return nil
+type packDeleteTarget struct {
+	key   string
+	bytes int64
+	kind  string
+}
+
+func (s *Store) deletePackTargets(ctx context.Context, targets []packDeleteTarget) ([]bool, error) {
+	if len(targets) == 0 {
+		return nil, nil
 	}
 	var group errgroup.Group
 	group.SetLimit(compactDeleteConcurrency)
-	deleteErrors := make([]error, len(packKeys))
+	deleted := make([]bool, len(targets))
+	deleteErrors := make([]error, len(targets))
 	var cancelErr error
 
-	for index, packKey := range packKeys {
+	for index, target := range targets {
 		if err := ctx.Err(); err != nil {
 			cancelErr = err
 			break
@@ -498,11 +505,12 @@ func (s *Store) deletePacks(ctx context.Context, packKeys []string, kind string)
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if err := s.backend.DeleteObject(ctx, "", packKey); err != nil {
-				deleteErrors[index] = fmt.Errorf("delete %s pack %s: %w", kind, packKey, err)
+			if err := s.backend.DeleteObject(ctx, "", target.key); err != nil {
+				deleteErrors[index] = fmt.Errorf("delete %s pack %s: %w", target.kind, target.key, err)
 				return nil
 			}
-			s.evictDeletedPack(ctx, packKey)
+			s.evictDeletedPack(ctx, target.key)
+			deleted[index] = true
 			return nil
 		})
 	}
@@ -514,7 +522,16 @@ func (s *Store) deletePacks(ctx context.Context, packKeys []string, kind string)
 			joined = errors.Join(joined, extraErr)
 		}
 	}
-	return joined
+	return deleted, joined
+}
+
+func (s *Store) deletePacks(ctx context.Context, packKeys []string, kind string) error {
+	targets := make([]packDeleteTarget, len(packKeys))
+	for index, packKey := range packKeys {
+		targets[index] = packDeleteTarget{key: packKey, kind: kind}
+	}
+	_, err := s.deletePackTargets(ctx, targets)
+	return err
 }
 
 func collectContainingCovers(packs []compactCandidate, active []activeCover, packIndex int) ([]activeCover, []activeCover) {
