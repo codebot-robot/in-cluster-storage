@@ -5828,7 +5828,8 @@ func (v *Volume) Unlink(ctx context.Context, request *pb.UnlinkRequest) (uint64,
 		})
 
 		var commitSeq uint64
-		deletingChild := childInode.Row.GetNlink() == 0 && !v.hasOpenHandlesLocked(childInodeID)
+		keepOrphan := request.GetKeepOrphan() || v.hasOpenHandlesLocked(childInodeID)
+		deletingChild := childInode.Row.GetNlink() == 0 && !keepOrphan
 		becomingOrphan := childInode.Row.GetNlink() == 0 && !deletingChild
 		if becomingOrphan {
 			v.recordReadLocked(tx, OrphanTypeName, pb.OrphanKey(childInodeID), nil)
@@ -6089,14 +6090,14 @@ func (v *Volume) Rename(ctx context.Context, request *pb.RenameRequest) (*pb.Ent
 
 		var targetInode *CachedInode
 		var targetChunkMsgs []proto.Message
-		var targetHasOpenHandles bool
+		var targetKeepOrphan bool
 		if targetExists {
 			targetInode, err = v.getOrLoadInodeLocked(ctx, tx, targetInodeID)
 			if err != nil {
 				return nil, nil, err
 			}
-			targetHasOpenHandles = v.hasOpenHandlesLocked(targetInodeID)
-			if !targetInode.Row.GetIsDir() && targetInode.Row.GetNlink() <= 1 && !targetHasOpenHandles {
+			targetKeepOrphan = request.GetKeepOrphan() || v.hasOpenHandlesLocked(targetInodeID)
+			if !targetInode.Row.GetIsDir() && targetInode.Row.GetNlink() <= 1 && !targetKeepOrphan {
 				chunkPrefix, pErr := sds.EncodeKeyPrefix(&pb.FileChunk{Ino: proto.Uint64(targetInodeID)}, 1)
 				if pErr != nil {
 					return nil, nil, pErr
@@ -6223,7 +6224,7 @@ func (v *Volume) Rename(ctx context.Context, request *pb.RenameRequest) (*pb.Ent
 			})
 		}
 
-		targetBecomingOrphan := targetExists && targetInode != nil && !targetInode.Row.GetIsDir() && targetInode.Row.GetNlink() == 0 && targetHasOpenHandles
+		targetBecomingOrphan := targetExists && targetInode != nil && !targetInode.Row.GetIsDir() && targetInode.Row.GetNlink() == 0 && targetKeepOrphan
 		if targetBecomingOrphan {
 			v.recordReadLocked(tx, OrphanTypeName, pb.OrphanKey(targetInodeID), nil)
 		}
@@ -6296,7 +6297,7 @@ func (v *Volume) Rename(ctx context.Context, request *pb.RenameRequest) (*pb.Ent
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to commit rename transaction: %w", err)
 		}
-		if targetInode != nil && !targetInode.Row.GetIsDir() && targetInode.Row.GetNlink() == 0 && !targetHasOpenHandles {
+		if targetInode != nil && !targetInode.Row.GetIsDir() && targetInode.Row.GetNlink() == 0 && !targetKeepOrphan {
 			v.dropUnstableForInodeLocked(targetInodeID)
 		}
 
@@ -6407,19 +6408,29 @@ func (v *Volume) Release(ctx context.Context, inodeID uint64, fh uint64) error {
 				return nil, nil
 			}
 			delete(v.handles, fh)
-		}
-		if v.openInodes != nil {
-			if v.openInodes[inodeID] > 1 {
-				v.openInodes[inodeID]--
-				v.handlesMu.Unlock()
-				return nil, nil
+			if v.openInodes != nil {
+				if v.openInodes[inodeID] > 1 {
+					v.openInodes[inodeID]--
+					v.handlesMu.Unlock()
+					return nil, nil
+				}
+				delete(v.openInodes, inodeID)
 			}
-			delete(v.openInodes, inodeID)
+		} else if v.openInodes != nil && v.openInodes[inodeID] > 0 {
+			// Server-side handles remain open for this inode; defer orphan deletion until they close.
+			v.handlesMu.Unlock()
+			return nil, nil
 		}
 		v.handlesMu.Unlock()
 
 		node, err := v.getOrLoadInodeLocked(ctx, tx, inodeID)
-		if err != nil || node == nil {
+		if err != nil {
+			if errors.Is(err, syscall.ENOENT) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		if node == nil {
 			return nil, nil
 		}
 
