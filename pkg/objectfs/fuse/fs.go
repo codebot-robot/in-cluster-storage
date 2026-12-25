@@ -134,6 +134,9 @@ type ObjectFS struct {
 	dentries      map[uint64]map[string]uint64
 	childDentries map[uint64]map[dentryKey]struct{}
 
+	writeHandlesMu sync.Mutex
+	writeHandles   map[uint64]uint64
+
 	inodeSyncMu    sync.Mutex
 	inodeSyncLocks map[uint64]*inodeSyncLock
 
@@ -471,6 +474,16 @@ func (fs *ObjectFS) Conn() *fuse.Conn {
 	return fs.conn.Load()
 }
 
+func (fs *ObjectFS) writebackCacheEnabled() bool {
+	conn := fs.conn.Load()
+	if conn == nil {
+		return false
+	}
+	in := conn.In()
+	out := conn.Out()
+	return in.Flags64()&out.Flags64()&fuse.CAP_WRITEBACK_CACHE != 0
+}
+
 func (fs *ObjectFS) SetEntryTimeout(d time.Duration) {
 	fs.entryTimeout = d
 }
@@ -605,6 +618,74 @@ func (fs *ObjectFS) TrackedDentries() []TrackedDentry {
 		return res[i].Name < res[j].Name
 	})
 	return res
+}
+
+func (fs *ObjectFS) trackedDentriesForInode(inode uint64) []TrackedDentry {
+	fs.lookupMu.Lock()
+	defer fs.lookupMu.Unlock()
+	keys, ok := fs.childDentries[inode]
+	if !ok || len(keys) == 0 {
+		return nil
+	}
+	res := make([]TrackedDentry, 0, len(keys))
+	for key := range keys {
+		res = append(res, TrackedDentry{Parent: key.parent, Name: key.name})
+	}
+	return res
+}
+
+func (fs *ObjectFS) trackWriteHandle(fh, inode uint64) {
+	if fh == 0 || inode == 0 {
+		return
+	}
+	fs.writeHandlesMu.Lock()
+	if fs.writeHandles == nil {
+		fs.writeHandles = make(map[uint64]uint64)
+	}
+	fs.writeHandles[fh] = inode
+	fs.writeHandlesMu.Unlock()
+}
+
+func (fs *ObjectFS) untrackWriteHandle(fh uint64) {
+	if fh == 0 {
+		return
+	}
+	fs.writeHandlesMu.Lock()
+	delete(fs.writeHandles, fh)
+	fs.writeHandlesMu.Unlock()
+}
+
+func (fs *ObjectFS) hasOpenWriteHandle(inode uint64) bool {
+	if inode == 0 {
+		return false
+	}
+	fs.writeHandlesMu.Lock()
+	defer fs.writeHandlesMu.Unlock()
+	for _, ino := range fs.writeHandles {
+		if ino == inode {
+			return true
+		}
+	}
+	return false
+}
+
+func (fs *ObjectFS) openWritableInodes() []uint64 {
+	fs.writeHandlesMu.Lock()
+	defer fs.writeHandlesMu.Unlock()
+	if len(fs.writeHandles) == 0 {
+		return nil
+	}
+	seen := make(map[uint64]struct{}, len(fs.writeHandles))
+	inodes := make([]uint64, 0, len(fs.writeHandles))
+	for _, ino := range fs.writeHandles {
+		if _, ok := seen[ino]; ok {
+			continue
+		}
+		seen[ino] = struct{}{}
+		inodes = append(inodes, ino)
+	}
+	sort.Slice(inodes, func(i, j int) bool { return inodes[i] < inodes[j] })
+	return inodes
 }
 
 // Forget is called by the kernel when discarding an entry from its dentry/inode cache.
@@ -1469,6 +1550,9 @@ func (fs *ObjectFS) Create(ctx context.Context, input *fuse.CreateIn, name strin
 	}
 	fs.fillEntryOut(attr, &out.EntryOut, input.NodeId, name)
 	out.OpenOut.Fh = resp.GetFh()
+	if input.Flags&(syscall.O_WRONLY|syscall.O_RDWR) != 0 {
+		fs.trackWriteHandle(out.OpenOut.Fh, inode)
+	}
 	if !truncate {
 		out.OpenOut.OpenFlags |= fuse.FOPEN_KEEP_CACHE
 	}
@@ -1689,16 +1773,19 @@ func (fs *ObjectFS) Open(ctx context.Context, input *fuse.OpenIn, out *fuse.Open
 				}
 			}
 			fs.invalidateManifest(input.NodeId)
-			// notifyInode is called synchronously inside the OPEN handler for the same inode.
+			// invalidateRemoteInode is called synchronously inside the OPEN handler for the same inode.
 			// This cannot deadlock because the Linux kernel does not hold inode or page locks
 			// across FUSE_OPEN operations while dispatching to user space.
-			fs.notifyInode(ctx, input.NodeId, 0, -1)
+			fs.invalidateRemoteInode(ctx, input.NodeId, false)
 			fs.notifyInode(ctx, input.NodeId, -1, 0)
 		} else {
 			out.OpenFlags |= fuse.FOPEN_KEEP_CACHE
 		}
 	} else {
 		out.OpenFlags |= fuse.FOPEN_KEEP_CACHE
+	}
+	if input.Flags&(syscall.O_WRONLY|syscall.O_RDWR) != 0 {
+		fs.trackWriteHandle(out.Fh, input.NodeId)
 	}
 
 	if fs.diskCache != nil {
@@ -2429,7 +2516,8 @@ func (fs *ObjectFS) resolveWriteSizeAndClampLocked(ctx context.Context, input *f
 	if fs.cache != nil {
 		knownSize, hasSize = fs.cache.GetSize(input.NodeId)
 	}
-	needsSize := !hasSize && (input.WriteFlags&fuse.WRITE_CACHE != 0 || offset%chunkSize != 0 || dataLength%chunkSize != 0)
+	clampWriteCache := !fs.writebackCacheEnabled() && input.WriteFlags&fuse.WRITE_CACHE != 0
+	needsSize := !hasSize && (clampWriteCache || offset%chunkSize != 0 || dataLength%chunkSize != 0)
 	if needsSize {
 		attrRequest := &pb.GetAttrRequest{
 			VolumeId: fs.volumeID,
@@ -2450,7 +2538,7 @@ func (fs *ObjectFS) resolveWriteSizeAndClampLocked(ctx context.Context, input *f
 		knownSize = attrResponse.GetAttr().GetInode().GetSize()
 	}
 
-	if input.WriteFlags&fuse.WRITE_CACHE != 0 {
+	if clampWriteCache {
 		if offset >= knownSize {
 			scoped.Log(ctx).V(4).Info("Write: discarding WRITE_CACHE write beyond EOF", "inode", input.NodeId, "offset", input.Offset, "length", len(data), "clientSize", knownSize)
 			return knownSize, nil, true, fuse.OK
@@ -3004,6 +3092,11 @@ func (fs *ObjectFS) drainCacheForWrite(ctx context.Context, inode uint64, addedB
 // FlushDirty flushes all locally-buffered dirty inodes in NodeCache to the
 // controller via WriteFile without issuing a durability Fsync RPC.
 func (fs *ObjectFS) FlushDirty(ctx context.Context) error {
+	if fs.writebackCacheEnabled() {
+		if err := fs.flushKernelWriteback(ctx); err != nil {
+			return err
+		}
+	}
 	if fs.cache == nil {
 		return nil
 	}
@@ -3022,6 +3115,29 @@ func (fs *ObjectFS) FlushDirty(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+func (fs *ObjectFS) flushKernelWriteback(ctx context.Context) error {
+	inodes := fs.openWritableInodes()
+	if len(inodes) == 0 {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for _, ino := range inodes {
+			if ctx.Err() != nil {
+				return
+			}
+			fs.notifyInode(ctx, ino, 0, -1)
+		}
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (fs *ObjectFS) Flush(ctx context.Context, input *fuse.FlushIn) fuse.Status {
@@ -3117,6 +3233,7 @@ func (fs *ObjectFS) FsyncDir(ctx context.Context, input *fuse.FsyncIn) fuse.Stat
 
 func (fs *ObjectFS) Release(ctx context.Context, input *fuse.ReleaseIn) {
 	fh := input.Fh
+	fs.untrackWriteHandle(fh)
 	fs.prefetchMu.Lock()
 	if handle, ok := fs.activePrefetches[fh]; ok {
 		handle.cancel()
@@ -3230,19 +3347,94 @@ type notifyEvent struct {
 	Length int64
 }
 
-func (fs *ObjectFS) notifyInode(ctx context.Context, ino uint64, off, length int64) {
+func (fs *ObjectFS) notifyInode(ctx context.Context, ino uint64, off, length int64) fuse.Status {
 	if fs.notifyHook != nil {
 		fs.notifyHook(notifyEvent{Op: "inode", Inode: ino, Off: off, Length: length})
 	}
 	if conn := fs.conn.Load(); conn != nil && conn.Notify() != nil {
-		if st := conn.Notify().InvalInode(ino, off, length); !st.Ok() {
+		st := conn.Notify().InvalInode(ino, off, length)
+		if !st.Ok() {
 			if st == fuse.ENOENT {
 				scoped.Log(ctx).V(4).Info("InodeNotify returned ENOENT (kernel does not cache inode)", "inode", ino, "offset", off, "length", length)
 			} else {
 				scoped.Log(ctx).V(2).Info("InodeNotify returned status", "inode", ino, "offset", off, "length", length, "status", st)
 			}
 		}
+		return st
 	}
+	return fuse.OK
+}
+
+// invalidateRemoteInode invalidates kernel page cache and attributes for a
+// remotely modified inode. Under FUSE_WRITEBACK_CACHE, Linux's
+// fuse_change_attributes ignores server-supplied size/mtime/ctime on existing
+// regular-file inodes, so we also drop tracked dentries (evicting closed inodes
+// so the next Lookup refreshes all attributes, including shrinks) and extend
+// i_size via FUSE_NOTIFY_STORE when the inode remains live (e.g. open FDs or
+// pre-reattach dentries).
+func (fs *ObjectFS) invalidateRemoteInode(ctx context.Context, ino uint64, invalidateDentries bool) {
+	st := fs.notifyInode(ctx, ino, 0, -1)
+	if !fs.writebackCacheEnabled() || st == fuse.ENOENT || fs.hasOpenWriteHandle(ino) {
+		return
+	}
+	if invalidateDentries {
+		for _, dentry := range fs.trackedDentriesForInode(ino) {
+			fs.notifyEntry(ctx, dentry.Parent, dentry.Name)
+		}
+		if conn := fs.conn.Load(); conn != nil && conn.Notify() != nil {
+			if conn.Notify().InvalInode(ino, -1, 0) == fuse.ENOENT {
+				return
+			}
+		}
+	}
+	fs.syncKernelInodeSize(ctx, ino)
+}
+
+func (fs *ObjectFS) syncKernelInodeSize(ctx context.Context, ino uint64) {
+	conn := fs.conn.Load()
+	if conn == nil || conn.Notify() == nil || fs.client == nil {
+		return
+	}
+	rpcCtx, cancel := fs.makeContext(ctx)
+	defer cancel()
+	attrReq := &pb.GetAttrRequest{VolumeId: fs.volumeID, Inode: ino}
+	resp, err := grpcutil.Retry(rpcCtx, func(ctx context.Context) (*pb.GetAttrResponse, error) {
+		return fs.client.GetAttr(ctx, attrReq)
+	})
+	if err != nil || resp.GetError() != 0 || resp.GetAttr() == nil || resp.GetAttr().GetInode() == nil {
+		return
+	}
+	inoRow := resp.GetAttr().GetInode()
+	if inoRow.GetIsDir() || (inoRow.GetMode()&syscall.S_IFMT) == syscall.S_IFDIR {
+		return
+	}
+	size := inoRow.GetSize()
+	if size <= 0 {
+		return
+	}
+	lastOffset := size - 1
+	readReq := &pb.ReadFileRequest{
+		VolumeId: fs.volumeID,
+		Inode:    ino,
+		Offset:   lastOffset,
+		Size:     1,
+	}
+	readResp, readErr := grpcutil.Retry(rpcCtx, func(ctx context.Context) (*pb.ReadFileResponse, error) {
+		return fs.client.ReadFile(ctx, readReq)
+	})
+	if readErr != nil || readResp.GetError() != 0 || len(readResp.GetData()) == 0 {
+		return
+	}
+	if fs.hasOpenWriteHandle(ino) {
+		return
+	}
+	if st := conn.Notify().Store(ino, lastOffset, readResp.GetData()[:1]); !st.Ok() {
+		if st != fuse.ENOENT {
+			scoped.Log(ctx).V(2).Info("StoreNotify returned status", "inode", ino, "offset", lastOffset, "status", st)
+		}
+		return
+	}
+	conn.Notify().InvalInode(ino, 0, -1)
 }
 
 func (fs *ObjectFS) notifyEntry(ctx context.Context, parent uint64, name string) {
@@ -3429,7 +3621,7 @@ func handleWatchEvent(ctx context.Context, ev *pb.WatchVolumeResponse, cache *No
 		switch ev.GetEventType() {
 		case pb.WatchEventType_EVENT_MODIFIED:
 			if ino != 0 {
-				f.notifyInode(ctx, ino, 0, -1)
+				f.invalidateRemoteInode(ctx, ino, true)
 			}
 		case pb.WatchEventType_EVENT_CREATED:
 			if parent := ev.GetParentInode(); parent != 0 && ev.GetName() != "" {

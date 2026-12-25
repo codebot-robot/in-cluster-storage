@@ -877,7 +877,7 @@ func TestFUSEResend_InitAndReattach(t *testing.T) {
 		mountDescriptor: freshMountDescriptor,
 		peerDescriptor:  freshPeerDescriptor,
 		initMinor:       40,
-		initFlags:       gofuse.CAP_INIT_EXT | gofuse.CAP_HAS_RESEND,
+		initFlags:       gofuse.CAP_INIT_EXT | gofuse.CAP_HAS_RESEND | gofuse.CAP_WRITEBACK_CACHE,
 		heldMounts:      make(map[string]*fakeHeldMount),
 	}
 	driver.dialHolder = func(string) (fuseHolderClient, error) { return fakeHolder, nil }
@@ -892,14 +892,17 @@ func TestFUSEResend_InitAndReattach(t *testing.T) {
 
 	replyBuffer := make([]byte, 128)
 	replyBytes, _, err := unix.Recvfrom(freshPeerDescriptor, replyBuffer, unix.MSG_DONTWAIT)
-	if err != nil || replyBytes < 52 || uint64(binary.NativeEndian.Uint32(replyBuffer[48:52]))<<32&gofuse.CAP_HAS_RESEND == 0 {
-		t.Fatalf("FUSE_INIT reply bytes=%d err=%v, want CAP_HAS_RESEND in Flags2", replyBytes, err)
+	if err != nil || replyBytes < 52 ||
+		uint64(binary.NativeEndian.Uint32(replyBuffer[48:52]))<<32&gofuse.CAP_HAS_RESEND == 0 ||
+		uint64(binary.NativeEndian.Uint32(replyBuffer[28:32]))&gofuse.CAP_WRITEBACK_CACHE == 0 {
+		t.Fatalf("FUSE_INIT reply bytes=%d err=%v, want CAP_HAS_RESEND and CAP_WRITEBACK_CACHE", replyBytes, err)
 	}
 	if _, _, extraErr := unix.Recvfrom(freshPeerDescriptor, replyBuffer, unix.MSG_DONTWAIT); !errors.Is(extraErr, unix.EAGAIN) {
 		t.Fatalf("fresh mount wrote unexpected extra frame: err=%v", extraErr)
 	}
-	if recorded, parseErr := parseFUSEInitAttribute(fakeHolder.heldMounts[targetDirectory].entry.Attributes); parseErr != nil || !objectfuse.ResendNegotiated(recorded) {
-		t.Fatalf("recorded FUSE_INIT = %+v (err=%v), want CAP_HAS_RESEND negotiated", recorded, parseErr)
+	recorded, parseErr := parseFUSEInitAttribute(fakeHolder.heldMounts[targetDirectory].entry.Attributes)
+	if parseErr != nil || !objectfuse.ResendNegotiated(recorded) || recorded.In.Flags64()&recorded.Out.Flags64()&gofuse.CAP_WRITEBACK_CACHE == 0 {
+		t.Fatalf("recorded FUSE_INIT = %+v (err=%v), want CAP_HAS_RESEND and CAP_WRITEBACK_CACHE negotiated", recorded, parseErr)
 	}
 
 	// Re-attach on a negotiated connection: expect exactly one FUSE_NOTIFY_RESEND frame.
@@ -914,6 +917,12 @@ func TestFUSEResend_InitAndReattach(t *testing.T) {
 	fakeHolder.heldMounts[targetDirectory].peerDescriptor = reattachPeerDescriptor
 	if err := driver.reattachHeldMounts(ctx); err != nil {
 		t.Fatalf("reattachHeldMounts (negotiated) failed: %v", err)
+	}
+	driver.mu.Lock()
+	reattachedConn := driver.mounts[targetDirectory].rawFS.Conn()
+	driver.mu.Unlock()
+	if out := reattachedConn.Out(); out.Flags64()&gofuse.CAP_WRITEBACK_CACHE == 0 {
+		t.Fatalf("reattached FUSE_INIT out flags = %#x, want CAP_WRITEBACK_CACHE preserved", out.Flags64())
 	}
 	notifyBytes, _, err := unix.Recvfrom(reattachPeerDescriptor, replyBuffer, unix.MSG_DONTWAIT)
 	if err != nil || notifyBytes != 16 ||

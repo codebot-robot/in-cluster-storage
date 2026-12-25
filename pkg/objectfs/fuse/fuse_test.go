@@ -8383,3 +8383,75 @@ func TestResendNegotiated(t *testing.T) {
 		t.Fatal("ResendNegotiated returned false with both In and Out flags")
 	}
 }
+
+func TestWritebackCache_WriteInvalidateAndShutdownFlush(t *testing.T) {
+	ctx := t.Context()
+	client, cleanup := createTestClient(t)
+	defer cleanup()
+
+	rawFS := NewObjectFS(client, "vol-writeback-test", NewNodeCache(4*1024*1024))
+	descriptors, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatalf("unix.Socketpair: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = unix.Close(descriptors[1])
+		_ = unix.Close(descriptors[0])
+	})
+	wbFlags := uint32(fuse.CAP_WRITEBACK_CACHE)
+	if _, err := fuse.NewServer(rawFS, fmt.Sprintf("/dev/fd/%d", descriptors[0]), &fuse.MountOptions{
+		ReattachConn: &fuse.ReattachConn{
+			In:  fuse.InitIn{Major: 7, Minor: 36, Flags: wbFlags},
+			Out: fuse.InitOut{Major: 7, Minor: 36, Flags: wbFlags, MaxWrite: 131072},
+		},
+	}); err != nil {
+		t.Fatalf("fuse.NewServer: %v", err)
+	}
+
+	var createOut fuse.CreateOut
+	if st := rawFS.Create(ctx, &fuse.CreateIn{InHeader: fuse.InHeader{NodeId: 1}, Mode: 0644, Flags: syscall.O_RDWR}, "wb.txt", &createOut); st != fuse.OK {
+		t.Fatalf("Create failed: %v", st)
+	}
+	ino := createOut.NodeId
+	payload := []byte("hello-writeback!")
+	if n, st := rawFS.Write(ctx, &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: ino}, WriteFlags: fuse.WRITE_CACHE}, payload); st != fuse.OK || int(n) != len(payload) {
+		t.Fatalf("WRITE_CACHE extend = (%d, %v), want (%d, OK)", n, st, len(payload))
+	}
+
+	var stored []byte
+	var storedOff int64
+	var invalCalls []string
+	notify := rawFS.Conn().Notify()
+	notify.InvalInode = func(node uint64, off, length int64) fuse.Status {
+		invalCalls = append(invalCalls, fmt.Sprintf("%d:%d:%d", node, off, length))
+		return fuse.OK
+	}
+	notify.InvalEntry = func(uint64, string) fuse.Status { return fuse.OK }
+	notify.Store = func(_ uint64, offset int64, data []byte) fuse.Status {
+		storedOff = offset
+		stored = append([]byte(nil), data...)
+		return fuse.OK
+	}
+
+	// Open write handle must suppress FUSE_NOTIFY_STORE so dirty kernel pages cannot be clobbered.
+	rawFS.invalidateRemoteInode(ctx, ino, true)
+	if stored != nil {
+		t.Fatalf("unexpected Store while write handle open: off=%d data=%q", storedOff, stored)
+	}
+
+	// FlushDirty must launder open writable inodes via InvalInode.
+	invalCalls = nil
+	if err := rawFS.FlushDirty(ctx); err != nil {
+		t.Fatalf("FlushDirty: %v", err)
+	}
+	if len(invalCalls) != 1 || invalCalls[0] != fmt.Sprintf("%d:0:-1", ino) {
+		t.Fatalf("FlushDirty InvalInode calls = %v, want [%d:0:-1]", invalCalls, ino)
+	}
+
+	// After Release, live inode receives Store with genuine tail byte and trailing InvalInode.
+	rawFS.Release(ctx, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: ino}, Fh: createOut.Fh})
+	rawFS.invalidateRemoteInode(ctx, ino, false)
+	if storedOff != int64(len(payload)-1) || string(stored) != "!" {
+		t.Fatalf("Store = (off=%d, data=%q), want (off=%d, data=\"!\")", storedOff, stored, len(payload)-1)
+	}
+}

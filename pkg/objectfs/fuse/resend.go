@@ -28,7 +28,7 @@ import (
 
 // MountExtraCapabilities lists the extra FUSE_INIT capabilities ObjectFS
 // requests from the kernel on fresh mounts.
-const MountExtraCapabilities uint64 = fuse.CAP_HAS_RESEND
+const MountExtraCapabilities uint64 = fuse.CAP_HAS_RESEND | fuse.CAP_WRITEBACK_CACHE
 
 // ResendNegotiated reports whether the kernel and daemon both negotiated
 // FUSE_HAS_RESEND during the FUSE_INIT exchange.
