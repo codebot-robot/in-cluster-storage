@@ -27,6 +27,7 @@ import (
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/hanwen/go-fuse/v2/fuse"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 )
 
 type fakeUnstableController struct {
@@ -438,4 +439,85 @@ func TestObjectFSUnstableReplay(t *testing.T) {
 			t.Fatalf("controller durable bytes mismatch after fallback Fsync")
 		}
 	})
+}
+
+func TestHandleWatchEventUnstableWriteTokenSuppression(t *testing.T) {
+	ctx := t.Context()
+	const inode uint64 = 55
+	controller := newFakeUnstableController(1)
+
+	seedCaches := func(filesystem *ObjectFS, cache *NodeCache) {
+		filesystem.manifests[inode] = &fileManifest{inode: inode}
+		filesystem.recordInodeAttr(&pb.Inode{Ino: proto.Uint64(inode), XattrCount: proto.Uint32(0)})
+		cache.PutChunk(inode, 1, DefaultChunkSize, 2*int64(DefaultChunkSize), bytes.Repeat([]byte("S"), int(DefaultChunkSize)), time.Now(), cache.GetGeneration(inode))
+	}
+
+	writerCache := NewNodeCache(4 * 1024 * 1024)
+	writerFS := NewObjectFS(controller, "vol-token-suppress", writerCache)
+	var writerNotifications []notifyEvent
+	writerFS.notifyHook = func(event notifyEvent) { writerNotifications = append(writerNotifications, event) }
+
+	if _, status := writerFS.Write(ctx, &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: inode}}, bytes.Repeat([]byte("W"), int(DefaultChunkSize))); status != fuse.OK {
+		t.Fatalf("Write failed: %v", status)
+	}
+	seedCaches(writerFS, writerCache)
+
+	// 1. Single-node self-echo skips notifyInode, InvalidateIfNotDirty, invalidateManifest, and removeInodeAttr
+	// both while unstable and after durability confirmation converts the chunk to clean.
+	echoEvent := &pb.WatchVolumeResponse{
+		EventType:     pb.WatchEventType_EVENT_MODIFIED,
+		Inode:         inode,
+		WriteVerifier: 1,
+		WriteToken:    1,
+	}
+	handleWatchEvent(ctx, echoEvent, writerCache, []*ObjectFS{writerFS})
+	handleWatchEvent(ctx, &pb.WatchVolumeResponse{EventType: pb.WatchEventType_EVENT_BOOKMARK, WriteVerifier: 1, DurableWriteToken: 1}, writerCache, []*ObjectFS{writerFS})
+	handleWatchEvent(ctx, echoEvent, writerCache, []*ObjectFS{writerFS})
+
+	if len(writerNotifications) != 0 {
+		t.Fatalf("expected 0 notifications for self-echoed write_token, got %+v", writerNotifications)
+	}
+	if _, ok := writerCache.GetChunk(inode, 1); !ok || writerFS.manifests[inode] == nil || !writerFS.isXattrCountZero(inode) {
+		t.Fatal("expected clean chunk, manifest, and inodeAttrs to survive self-echoed EVENT_MODIFIED")
+	}
+
+	// 2. Another node watching the same volume invalidates immediately on token 1 and subsequent token 2.
+	peerCache := NewNodeCache(4 * 1024 * 1024)
+	peerFS := NewObjectFS(controller, "vol-token-suppress", peerCache)
+	var peerNotifications []notifyEvent
+	peerFS.notifyHook = func(event notifyEvent) { peerNotifications = append(peerNotifications, event) }
+	handleWatchEvent(ctx, &pb.WatchVolumeResponse{EventType: pb.WatchEventType_EVENT_BOOKMARK, WriteVerifier: 1}, peerCache, []*ObjectFS{peerFS})
+	seedCaches(peerFS, peerCache)
+
+	handleWatchEvent(ctx, echoEvent, peerCache, []*ObjectFS{peerFS})
+	if len(peerNotifications) != 1 || peerNotifications[0].Op != "inode" || peerNotifications[0].Inode != inode ||
+		peerNotifications[0].Off != 0 || peerNotifications[0].Length != -1 {
+		t.Fatalf("peer notifications = %+v, want single inode(0,-1) invalidation", peerNotifications)
+	}
+	if _, ok := peerCache.GetChunk(inode, 1); ok || peerFS.manifests[inode] != nil || peerFS.isXattrCountZero(inode) {
+		t.Fatal("expected peer chunk, manifest, and inodeAttrs to be invalidated")
+	}
+
+	peerNotifications = nil
+	handleWatchEvent(ctx, &pb.WatchVolumeResponse{EventType: pb.WatchEventType_EVENT_MODIFIED, Inode: inode, WriteVerifier: 1, WriteToken: 2}, peerCache, []*ObjectFS{peerFS})
+	if len(peerNotifications) != 1 {
+		t.Fatalf("expected peer invalidation on newer write_token=2, got %+v", peerNotifications)
+	}
+
+	// 3. Controller restart (new write_verifier via EVENT_MODIFIED or EVENT_BOOKMARK) resets token tracking.
+	handleWatchEvent(ctx, &pb.WatchVolumeResponse{EventType: pb.WatchEventType_EVENT_MODIFIED, Inode: inode, WriteVerifier: 2, WriteToken: 1}, writerCache, []*ObjectFS{writerFS})
+	if writerCache.KnownWriteToken(inode, 1) != 0 || len(writerNotifications) != 1 {
+		t.Fatalf("verifier change on EVENT_MODIFIED did not invalidate: oldToken=%d notifications=%+v", writerCache.KnownWriteToken(inode, 1), writerNotifications)
+	}
+	if _, ok := writerCache.GetChunk(inode, 0); ok || writerFS.manifests[inode] != nil || writerFS.isXattrCountZero(inode) {
+		t.Fatal("expected writer cache, manifest, and inodeAttrs to be invalidated on new write_verifier")
+	}
+
+	writerNotifications = nil
+	seedCaches(writerFS, writerCache)
+	handleWatchEvent(ctx, &pb.WatchVolumeResponse{EventType: pb.WatchEventType_EVENT_BOOKMARK, WriteVerifier: 3}, writerCache, []*ObjectFS{writerFS})
+	handleWatchEvent(ctx, &pb.WatchVolumeResponse{EventType: pb.WatchEventType_EVENT_MODIFIED, Inode: inode, WriteVerifier: 3, WriteToken: 1}, writerCache, []*ObjectFS{writerFS})
+	if writerCache.KnownWriteToken(inode, 2) != 0 || len(writerNotifications) != 1 {
+		t.Fatalf("verifier change on EVENT_BOOKMARK did not reset token tracking: oldToken=%d notifications=%+v", writerCache.KnownWriteToken(inode, 2), writerNotifications)
+	}
 }

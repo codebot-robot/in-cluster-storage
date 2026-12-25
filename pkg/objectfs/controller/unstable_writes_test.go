@@ -191,6 +191,10 @@ func TestUnstableWrites_BlobBeforeMetadataVisibilityAndDurableBroadcast(t *testi
 	if modifiedEvent.GetAttr().GetInode().GetSize() != int64(len(payload1)) {
 		t.Fatalf("EVENT_MODIFIED size = %d, want %d", modifiedEvent.GetAttr().GetInode().GetSize(), len(payload1))
 	}
+	if modifiedEvent.GetWriteVerifier() != verifier || modifiedEvent.GetWriteToken() != write1.GetWriteToken() {
+		t.Fatalf("EVENT_MODIFIED tokens = (verifier=%d token=%d), want (%d %d)",
+			modifiedEvent.GetWriteVerifier(), modifiedEvent.GetWriteToken(), verifier, write1.GetWriteToken())
+	}
 
 	// Immediate ReadFile/GetAttr/Lookup/ReadDir/GetManifest visibility before upload.
 	assertReadFileMatches(t, ctx, server, volumeID, inodeID, payload1)

@@ -3344,6 +3344,11 @@ func handleWatchEvent(ctx context.Context, ev *pb.WatchVolumeResponse, cache *No
 		}
 		skip = allKnown
 	}
+	eventWriteVerifier := ev.GetWriteVerifier()
+	eventWriteToken := ev.GetWriteToken()
+	if !skip && cache != nil && eventPos == 0 && ev.GetEventType() == pb.WatchEventType_EVENT_MODIFIED && ino != 0 && eventWriteVerifier != 0 && eventWriteToken > 0 {
+		skip = eventWriteToken <= cache.KnownWriteToken(ino, eventWriteVerifier)
+	}
 
 	scoped.Log(ctx).V(4).Info("handleWatchEvent",
 		"eventType", ev.GetEventType(),
@@ -3353,9 +3358,17 @@ func handleWatchEvent(ctx context.Context, ev *pb.WatchVolumeResponse, cache *No
 		"oldParent", ev.GetOldParentInode(),
 		"oldName", ev.GetOldName(),
 		"position", eventPos,
+		"writeVerifier", eventWriteVerifier,
+		"writeToken", eventWriteToken,
 		"dirtySkip", isDirty,
 		"posSkip", skip,
 	)
+
+	// Skip self-echoed notifications already reflected locally (via stream_position
+	// or unstable write_token) before clearing cached attributes, manifests, or pages.
+	if skip {
+		return
+	}
 
 	for _, f := range fs {
 		if f == nil {
@@ -3374,16 +3387,15 @@ func handleWatchEvent(ctx context.Context, ev *pb.WatchVolumeResponse, cache *No
 		}
 	}
 
-	// Skip notifications for inodes the local cache holds dirty (the local writer wins locally; the #222/#263 rules)
-	// or when event.position <= KnownPosition(ino) for every inode the event targets.
-	if isDirty && ev.GetEventType() == pb.WatchEventType_EVENT_DELETED {
-		for _, f := range fs {
-			if f != nil {
-				f.markUnlinkedInode(ino)
+	// Skip notifications for inodes the local cache holds dirty (the local writer wins locally; the #222/#263 rules).
+	if isDirty {
+		if ev.GetEventType() == pb.WatchEventType_EVENT_DELETED {
+			for _, f := range fs {
+				if f != nil {
+					f.markUnlinkedInode(ino)
+				}
 			}
 		}
-	}
-	if isDirty || skip {
 		return
 	}
 
@@ -3454,6 +3466,9 @@ func handleWatchEvent(ctx context.Context, ev *pb.WatchVolumeResponse, cache *No
 		for _, target := range targets {
 			cache.RecordPosition(target, eventPos)
 		}
+	}
+	if cache != nil && eventPos == 0 && ev.GetEventType() == pb.WatchEventType_EVENT_MODIFIED && ino != 0 && eventWriteVerifier != 0 && eventWriteToken > 0 {
+		cache.RecordWriteToken(ino, eventWriteVerifier, eventWriteToken)
 	}
 }
 
