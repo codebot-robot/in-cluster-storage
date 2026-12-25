@@ -355,15 +355,15 @@ func (v *Volume) appendChunksToOpenLocalPack(ctx context.Context, payloads []dir
 	}
 
 	written := make([]directWrittenChunk, 0, len(payloads))
-	for i, payload := range payloads {
+	for start := 0; start < len(payloads); {
 		info, err := v.ensureOpenLocalPackLocked(ctx, isLocalDurability)
 		if err != nil {
 			return nil, false, err
 		}
 		packID := v.activePackID
-		entry, err := v.activePack.AppendBlob(encodedBlobs[i])
+		entries, err := v.activePack.AppendBlobs(encodedBlobs[start:], v.limits.maxPackBytes)
 		if err != nil {
-			return nil, false, fmt.Errorf("failed appending chunk %d to open local pack: %w", payload.index, err)
+			return nil, false, fmt.Errorf("failed appending chunk %d to open local pack: %w", payloads[start].index, err)
 		}
 
 		appendTime := v.now()
@@ -373,22 +373,30 @@ func (v *Volume) appendChunksToOpenLocalPack(ctx context.Context, payloads []dir
 		if appendTime.After(info.lastAppendAt) {
 			info.lastAppendAt = appendTime
 		}
-		if info.openKey != "" {
-			v.blobStore.RegisterOpenPackEntry(info.openKey, entry)
+		appendTimeUnixNano := appendTime.UnixNano()
+
+		var batchPayloadBytes int64
+		for i, entry := range entries {
+			payload := payloads[start+i]
+			if info.openKey != "" {
+				v.blobStore.RegisterOpenPackEntry(info.openKey, entry)
+			}
+			batchPayloadBytes += int64(len(payload.data))
+			written = append(written, directWrittenChunk{
+				index:            payload.index,
+				sha256:           entry.SHA256,
+				packTimeUnixNano: appendTimeUnixNano,
+				packID:           packID,
+			})
 		}
 		if isLocalDurability {
-			info.openPayloadBytes += int64(len(payload.data))
+			info.openPayloadBytes += batchPayloadBytes
 			v.reconcilePackUnuploadedBytesLocked(info)
 			v.armOpenPackSealTimerLocked()
 		}
 
-		written = append(written, directWrittenChunk{
-			index:            payload.index,
-			sha256:           entry.SHA256,
-			packTimeUnixNano: appendTime.UnixNano(),
-			packID:           packID,
-		})
-		v.sealActivePackIfFullLocked(isLocalDurability)
+		start += len(entries)
+		v.sealActivePackIfFullLocked(isLocalDurability, start < len(payloads))
 	}
 	if isLocalDurability {
 		v.inFlightLocalWrites++
@@ -396,8 +404,8 @@ func (v *Volume) appendChunksToOpenLocalPack(ctx context.Context, payloads []dir
 	return written, isLocalDurability, nil
 }
 
-func (v *Volume) sealActivePackIfFullLocked(isLocalDurability bool) {
-	if v.activePack.Count() < int(blob.DefaultPackSlots) &&
+func (v *Volume) sealActivePackIfFullLocked(isLocalDurability, forceSeal bool) {
+	if !forceSeal && v.activePack.Count() < int(blob.DefaultPackSlots) &&
 		(v.limits.maxPackBytes <= 0 || v.activePack.ByteSize() < v.limits.maxPackBytes) {
 		return
 	}
