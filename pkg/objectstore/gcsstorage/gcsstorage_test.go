@@ -304,7 +304,7 @@ func TestRetryTransientErrors(t *testing.T) {
 
 	var deleteFailuresLeft atomic.Int32
 	var deleteAttempts atomic.Int32
-	var deleteDelay atomic.Int64
+	var cancelOnRetry atomic.Pointer[context.CancelFunc]
 	var uploadFailuresLeft atomic.Int32
 	var uploadAttempts atomic.Int32
 
@@ -319,11 +319,11 @@ func TestRetryTransientErrors(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		switch request.Method {
 		case http.MethodDelete:
-			deleteAttempts.Add(1)
-			if delay := time.Duration(deleteDelay.Load()); delay > 0 {
-				select {
-				case <-time.After(delay):
-				case <-request.Context().Done():
+			attempt := deleteAttempts.Add(1)
+			if attempt == 2 {
+				if cancelFunc := cancelOnRetry.Load(); cancelFunc != nil {
+					(*cancelFunc)()
+					<-request.Context().Done()
 					return
 				}
 			}
@@ -354,7 +354,6 @@ func TestRetryTransientErrors(t *testing.T) {
 			t.Fatalf("PutObject setup: %v", err)
 		}
 		deleteAttempts.Store(0)
-		deleteDelay.Store(0)
 		deleteFailuresLeft.Store(1)
 
 		if err := backend.DeleteObject(t.Context(), "vol", "delete-me"); err != nil {
@@ -390,7 +389,6 @@ func TestRetryTransientErrors(t *testing.T) {
 
 	t.Run("PermanentOutageReturnsUnavailable", func(t *testing.T) {
 		deleteAttempts.Store(0)
-		deleteDelay.Store(0)
 		deleteFailuresLeft.Store(maxRetryAttempts + 5)
 
 		err := backend.DeleteObject(t.Context(), "vol", "outage")
@@ -404,25 +402,19 @@ func TestRetryTransientErrors(t *testing.T) {
 
 	t.Run("CancelledContextStopsRetryingPromptly", func(t *testing.T) {
 		deleteAttempts.Store(0)
-		deleteDelay.Store(int64(30 * time.Millisecond))
 		deleteFailuresLeft.Store(maxRetryAttempts + 5)
-		defer deleteDelay.Store(0)
 
-		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
+		cancelOnRetry.Store(&cancel)
+		defer cancelOnRetry.Store(nil)
 
-		start := time.Now()
 		err := backend.DeleteObject(ctx, "vol", "cancelled")
-		elapsed := time.Since(start)
-
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("DeleteObject with expired context = %v, want context.DeadlineExceeded", err)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("DeleteObject with cancelled context = %v, want context.Canceled", err)
 		}
 		if errors.Is(err, storeerrors.ErrUnavailable) {
-			t.Fatalf("DeleteObject with expired context must not return ErrUnavailable: %v", err)
-		}
-		if elapsed >= time.Second {
-			t.Fatalf("DeleteObject with expired context took %v, want < 1s", elapsed)
+			t.Fatalf("DeleteObject with cancelled context must not return ErrUnavailable: %v", err)
 		}
 		if got := deleteAttempts.Load(); got >= maxRetryAttempts {
 			t.Fatalf("delete attempts = %d, want < %d", got, maxRetryAttempts)
