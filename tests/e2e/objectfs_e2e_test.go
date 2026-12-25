@@ -31,6 +31,7 @@ import (
 	"testing"
 	"time"
 
+	objectfuse "github.com/gke-labs/in-cluster-storage/pkg/objectfs/fuse"
 	"sigs.k8s.io/yaml"
 )
 
@@ -3408,7 +3409,8 @@ spec:
 		t.Fatalf("Failed to create and cache watched_node2.txt on Pod 2: %v", err)
 	}
 
-	t.Logf("Scaling ObjectFS Controller to 0 to simulate outage longer than 30s metadata timeout")
+	rpcTimeout := objectfuse.DefaultRPCTimeout
+	t.Logf("Scaling ObjectFS Controller to 0 to simulate outage longer than %v metadata timeout", rpcTimeout)
 	h.RunCommand("kubectl", "scale", "statefulset", "objectfs-controller", "-n", "default", "--replicas=0")
 
 	deadline := time.Now().Add(1 * time.Minute)
@@ -3420,7 +3422,7 @@ spec:
 		time.Sleep(500 * time.Millisecond)
 	}
 
-	t.Logf("Executing operation on Pod 1 during controller outage (expecting EIO within ~30s)")
+	t.Logf("Executing operation on Pod 1 during controller outage (expecting EIO within ~%v)", rpcTimeout)
 	start := time.Now()
 	out, err := h.RunInPod(pod1Name, "default", "/bin/sh", "-c", "cat /data/nonexistent_file.txt")
 	duration := time.Since(start)
@@ -3429,10 +3431,10 @@ spec:
 	if err == nil {
 		t.Fatalf("Expected operation to fail while controller is down, but it succeeded: %s", out)
 	}
-	if duration < 20*time.Second {
-		t.Fatalf("Operation failed too quickly (%v), expected ~30s metadata timeout", duration)
+	if duration < rpcTimeout-10*time.Second {
+		t.Fatalf("Operation failed too quickly (%v), expected ~%v metadata timeout", duration, rpcTimeout)
 	}
-	if duration > 50*time.Second {
+	if duration > rpcTimeout+20*time.Second {
 		t.Fatalf("Operation took too long (%v), mount hung instead of returning bounded EIO", duration)
 	}
 	combinedOut := strings.ToLower(out + " " + fmt.Sprintf("%v", err))

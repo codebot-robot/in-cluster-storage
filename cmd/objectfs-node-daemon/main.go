@@ -86,7 +86,7 @@ func (o *Options) InitDefaults() {
 	o.CacheSizeMB = 128
 	o.DiskCacheSizeMB = 10240
 	o.CacheDir = "/var/cache/objectfs"
-	o.ControllerRPCTimeout = 30 * time.Second
+	o.ControllerRPCTimeout = objectfuse.DefaultRPCTimeout
 	o.ControllerSyncTimeout = 10 * time.Minute
 	o.BackgroundSyncInterval = 30 * time.Second
 }
@@ -331,7 +331,7 @@ func dialFuseHolder(socketPath string) (fuseHolderClient, error) {
 
 func newDriver(ctx context.Context, nodeID, controllerAddress, cacheDir string, cacheBytes, diskCacheBytes int64, rpcTimeout, syncTimeout time.Duration, backgroundSyncInterval time.Duration, clientCertDir string, insecure bool, fuseHolderSocket string) (*objectFSDriver, error) {
 	if rpcTimeout <= 0 {
-		rpcTimeout = 30 * time.Second
+		rpcTimeout = objectfuse.DefaultRPCTimeout
 	}
 	if syncTimeout <= 0 {
 		syncTimeout = 10 * time.Minute

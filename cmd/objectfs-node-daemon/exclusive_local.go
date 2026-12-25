@@ -33,6 +33,7 @@ import (
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
+	objectfuse "github.com/gke-labs/in-cluster-storage/pkg/objectfs/fuse"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/volumemode"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/tempfile"
@@ -623,7 +624,7 @@ func (d *objectFSDriver) establishReadoptedLease(
 	mountLogger := scoped.Log(ctx)
 	rpcTimeout := d.rpcTimeout
 	if rpcTimeout <= 0 {
-		rpcTimeout = 30 * time.Second
+		rpcTimeout = objectfuse.DefaultRPCTimeout
 	}
 	rpcCtx, rpcCancel := context.WithTimeout(ctx, rpcTimeout)
 	defer rpcCancel()
