@@ -317,6 +317,9 @@ func TestBlobDurabilityLocal_RecoverAndUploadAfterRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("getOrCreateVolume(server2) failed: %v", err)
 	}
+	if err := volume2.waitForPackRecovery(ctx); err != nil {
+		t.Fatalf("waitForPackRecovery failed: %v", err)
+	}
 	if volume2.WriteVerifier() == 0 || volume2.WriteVerifier() == verifier1 {
 		t.Fatalf("reopened write_verifier = %d, want fresh non-zero != %d", volume2.WriteVerifier(), verifier1)
 	}

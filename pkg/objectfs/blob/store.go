@@ -381,6 +381,14 @@ func (s *Store) PromoteOpenLocalPack(openPackKey, sealedPackKey string, entries 
 	}
 }
 
+// HasLocalPack reports whether key is currently retained as a local pack.
+func (s *Store) HasLocalPack(key string) bool {
+	s.mu.RLock()
+	_, ok := s.localPacks[key]
+	s.mu.RUnlock()
+	return ok
+}
+
 // UnregisterLocalPack removes local pack retention for the given key.
 func (s *Store) UnregisterLocalPack(key string) {
 	s.mu.Lock()
