@@ -296,7 +296,7 @@ func TestHolderMountFUSE(t *testing.T) {
 			Mode:     "fsync",
 			FsName:   "objectfs",
 			Name:     "objectfs",
-			MaxRead:  128 * 1024,
+			MaxRead:  DefaultMaxRead,
 			Options:  []string{"default_permissions", "allow_other"},
 		},
 	})

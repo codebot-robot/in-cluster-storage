@@ -114,6 +114,7 @@ func runMount(ctx context.Context, opts *mountOptions, mountpoint string) error 
 		FsName:     "objectfs",
 		Name:       "objectfs",
 		AllowOther: true,
+		MaxWrite:   1024 * 1024,
 		Debug:      opts.debug,
 		Options:    []string{"default_permissions", "allow_other"},
 	}

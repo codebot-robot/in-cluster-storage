@@ -750,6 +750,7 @@ func TestFUSEInit_RecordAndReattach(t *testing.T) {
 	fakeHolder := &fakeHolderClient{
 		mountDescriptor: mountDescriptor,
 		peerDescriptor:  peerDescriptor,
+		initFlags:       gofuse.CAP_MAX_PAGES,
 		heldMounts:      make(map[string]*fakeHeldMount),
 	}
 	driver.dialHolder = func(string) (fuseHolderClient, error) { return fakeHolder, nil }
@@ -765,9 +766,16 @@ func TestFUSEInit_RecordAndReattach(t *testing.T) {
 	if err := publish("vol-fuse-init", targetDirectory); err != nil {
 		t.Fatalf("NodePublishVolume failed: %v", err)
 	}
+	if fakeHolder.mountRequest.MaxRead != defaultFUSEMaxWrite {
+		t.Fatalf("mount request MaxRead = %d, want %d", fakeHolder.mountRequest.MaxRead, defaultFUSEMaxWrite)
+	}
+	wantMaxPages := uint16((defaultFUSEMaxWrite-1)/os.Getpagesize() + 1)
 	recorded, err := parseFUSEInitAttribute(fakeHolder.heldMounts[targetDirectory].entry.Attributes)
 	if err != nil || recorded.In.Major != 7 || recorded.In.Minor != 36 || recorded.Out.Major != 7 {
 		t.Fatalf("recorded FUSE_INIT = %+v (err=%v), want major 7 minor 36", recorded, err)
+	}
+	if recorded.Out.MaxWrite != defaultFUSEMaxWrite || recorded.Out.MaxPages != wantMaxPages || recorded.Out.Flags64()&gofuse.CAP_MAX_PAGES == 0 {
+		t.Fatalf("recorded FUSE_INIT Out = %+v, want MaxWrite=%d MaxPages=%d CAP_MAX_PAGES set", recorded.Out, defaultFUSEMaxWrite, wantMaxPages)
 	}
 
 	// Simulate daemon restart on a fresh socket pair with no second FUSE_INIT sent.
@@ -786,6 +794,9 @@ func TestFUSEInit_RecordAndReattach(t *testing.T) {
 	driver.mu.Unlock()
 	if reattached == nil || !reattached.server.KernelSettings().SupportsNotify(gofuse.NOTIFY_INVAL_INODE) {
 		t.Fatalf("expected reattached server with SupportsNotify(NOTIFY_INVAL_INODE) == true, got %v", reattached)
+	}
+	if gotOut := reattached.rawFS.Conn().Out(); gotOut.MaxWrite != defaultFUSEMaxWrite || gotOut.MaxPages != wantMaxPages {
+		t.Fatalf("reattached FUSE_INIT Out = %+v, want MaxWrite=%d MaxPages=%d", gotOut, defaultFUSEMaxWrite, wantMaxPages)
 	}
 
 	// Fresh mount must tear down via holder.Unmount when recording fuse_init fails.
@@ -809,6 +820,49 @@ func TestFUSEInit_RecordAndReattach(t *testing.T) {
 	driver.mu.Unlock()
 	if activeAfterFail {
 		t.Errorf("expected no active mount for %s after SetAttributes failure", failTarget)
+	}
+}
+
+func TestReattachMaxWrite(t *testing.T) {
+	cases := []struct {
+		name         string
+		entryMaxRead int
+		reattach     *gofuse.ReattachConn
+		want         int
+	}{
+		{
+			name:         "negotiated 1 MiB",
+			entryMaxRead: 1024 * 1024,
+			reattach:     &gofuse.ReattachConn{Out: gofuse.InitOut{MaxWrite: 1024 * 1024}},
+			want:         1024 * 1024,
+		},
+		{
+			name:         "legacy 128 KiB held mount",
+			entryMaxRead: 128 * 1024,
+			reattach:     &gofuse.ReattachConn{Out: gofuse.InitOut{MaxWrite: 128 * 1024}},
+			want:         128 * 1024,
+		},
+		{
+			name:         "kernel clamped below entry MaxRead",
+			entryMaxRead: 1024 * 1024,
+			reattach:     &gofuse.ReattachConn{Out: gofuse.InitOut{MaxWrite: 128 * 1024}},
+			want:         128 * 1024,
+		},
+		{
+			name:         "legacy entry MaxRead fallback when Out.MaxWrite unset",
+			entryMaxRead: 128 * 1024,
+			reattach:     &gofuse.ReattachConn{},
+			want:         128 * 1024,
+		},
+		{
+			name: "default fallback when both unset",
+			want: defaultFUSEMaxWrite,
+		},
+	}
+	for _, tc := range cases {
+		if got := reattachMaxWrite(tc.entryMaxRead, tc.reattach); got != tc.want {
+			t.Errorf("%s: reattachMaxWrite(%d, %+v) = %d, want %d", tc.name, tc.entryMaxRead, tc.reattach, got, tc.want)
+		}
 	}
 }
 
