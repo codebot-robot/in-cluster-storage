@@ -26,6 +26,7 @@ import (
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
@@ -315,14 +316,33 @@ func (v *Volume) ensureOpenLocalPackLocked(ctx context.Context, isLocalDurabilit
 	return info, nil
 }
 
-// appendChunksToOpenLocalPack appends chunk payloads to the volume's readable open
-// local IncrementalPack, registers entries in blobStore, accounts unuploaded bytes
-// on LOCAL volumes, arms the seal timer, and triggers eager sealing at slot/byte cap.
+// appendChunksToOpenLocalPack pre-encodes chunk payloads as raw blobs (hashing
+// SHA-256 outside v.stagingMu), appends them to the volume's readable open
+// local IncrementalPack, registers entries in blobStore, accounts unuploaded
+// bytes on LOCAL volumes, arms the seal timer, and triggers eager sealing at
+// slot/byte cap.
 // For LOCAL volumes it increments v.inFlightLocalWrites under v.stagingMu and
 // returns inFlightTracked == true; the caller must ensure it is decremented once
 // the write is recorded or abandoned.
 // Requires no locks held; acquires v.stagingMu.
 func (v *Volume) appendChunksToOpenLocalPack(ctx context.Context, payloads []directChunkPayload, writeDataBytes int64, blobDurability pb.BlobDurability) ([]directWrittenChunk, bool, error) {
+	if err := v.rejectMutation(); err != nil {
+		return nil, false, err
+	}
+	encodedBlobs := make([]*blob.EncodedBlob, 0, len(payloads))
+	defer func() {
+		for _, encoded := range encodedBlobs {
+			errutil.CloseAndLog(encoded, "encoded chunk blob")
+		}
+	}()
+	for _, payload := range payloads {
+		encoded, err := blob.EncodeBlob(ctx, blob.NewByteStreamFromBytes(payload.data), false)
+		if err != nil {
+			return nil, false, fmt.Errorf("failed encoding chunk %d: %w", payload.index, err)
+		}
+		encodedBlobs = append(encodedBlobs, encoded)
+	}
+
 	v.stagingMu.Lock()
 	defer v.stagingMu.Unlock()
 
@@ -335,13 +355,13 @@ func (v *Volume) appendChunksToOpenLocalPack(ctx context.Context, payloads []dir
 	}
 
 	written := make([]directWrittenChunk, 0, len(payloads))
-	for _, payload := range payloads {
+	for i, payload := range payloads {
 		info, err := v.ensureOpenLocalPackLocked(ctx, isLocalDurability)
 		if err != nil {
 			return nil, false, err
 		}
 		packID := v.activePackID
-		entry, err := v.activePack.Append(ctx, payload.data)
+		entry, err := v.activePack.AppendBlob(encodedBlobs[i])
 		if err != nil {
 			return nil, false, fmt.Errorf("failed appending chunk %d to open local pack: %w", payload.index, err)
 		}

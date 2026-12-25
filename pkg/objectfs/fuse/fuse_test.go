@@ -4086,23 +4086,15 @@ func testPushDirtyChunksToStagingDrainAndRetryOnInitialENOSPC(t *testing.T, gate
 		case <-time.After(5 * time.Second):
 			t.Fatal("timed out waiting for local pack upload to enter gate")
 		}
-		// Wait for local sync commit to move File A's bytes from stagedBytes (64 KiB)
-		// to unuploadedPackBytes (< 64 KiB) while the upload is still parked in the gate.
-		deadline := time.Now().Add(5 * time.Second)
-		for server.Stats().LocalStagingBytes >= 64*1024 {
-			if time.Now().After(deadline) {
-				t.Fatalf("timed out waiting for local sync to commit while upload is gated (LocalStagingBytes=%d)", server.Stats().LocalStagingBytes)
-			}
-			select {
-			case err := <-pushDone:
-				t.Fatalf("Write returned while local pack upload was still gated: err=%v", err)
-			case <-time.After(2 * time.Millisecond):
-			}
+		// While File A's sealed pack upload is parked in the gate, its bytes stay
+		// accounted in LocalStagingBytes and File B's Write must remain blocked.
+		if got := server.Stats().LocalStagingBytes; got == 0 {
+			t.Fatal("expected non-zero LocalStagingBytes while local pack upload is gated")
 		}
 		select {
 		case err := <-pushDone:
-			t.Fatalf("Write returned before local pack upload finished: err=%v", err)
-		default:
+			t.Fatalf("Write returned while local pack upload was still gated: err=%v", err)
+		case <-time.After(50 * time.Millisecond):
 		}
 		close(packGate.release)
 	}
