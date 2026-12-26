@@ -55,6 +55,11 @@ const (
 	// unreferenced-pack garbage collection passes across served volumes (0 disables).
 	DefaultGarbageCollectInterval = 1 * time.Hour
 
+	// maxGarbageCollectResponsePackKeys bounds the number of pack keys included
+	// in each repeated key slice of GarbageCollectVolumeResponse so large GC
+	// passes stay well below gRPC's default 4 MiB max message size.
+	maxGarbageCollectResponsePackKeys = 1000
+
 	spanGarbageCollectVolume = "controller.GarbageCollectVolume"
 	spanGarbageCollectPacks  = "objectfs.controller.garbage_collect_packs"
 
@@ -100,8 +105,8 @@ func (s *Server) GarbageCollectVolume(ctx context.Context, request *pb.GarbageCo
 			attribute.Int64(attributeGarbageCollectPacksSkippedGrace, response.GetPacksSkippedGrace()),
 			attribute.Int64(attributeGarbageCollectPacksRetained, response.GetPacksRetained()),
 			attribute.Int64(attributeGarbageCollectRewrittenPacks, response.GetRewrittenPacks()),
-			attribute.Int64(attributeGarbageCollectCandidatePacks, int64(len(response.GetCandidatePackKeys()))),
-			attribute.Int64(attributeGarbageCollectDeletedPacks, int64(len(response.GetDeletedPackKeys()))),
+			attribute.Int64(attributeGarbageCollectCandidatePacks, response.GetCandidatePackCount()),
+			attribute.Int64(attributeGarbageCollectDeletedPacks, response.GetDeletedPackCount()),
 			attribute.Int64(attributeGarbageCollectReclaimableBytes, response.GetReclaimableBytes()),
 			attribute.Int64(attributeGarbageCollectDeletedBytes, response.GetDeletedBytes()),
 		)
@@ -240,16 +245,25 @@ func (s *Server) garbageCollectVolume(ctx context.Context, volumeID string, appl
 	)
 
 	return &pb.GarbageCollectVolumeResponse{
-		Applied:           apply,
-		PacksScanned:      result.PacksScanned,
-		PacksSkippedGrace: result.PacksSkippedGrace,
-		PacksRetained:     result.PacksRetained,
-		RewrittenPacks:    result.RewrittenPacks,
-		CandidatePackKeys: result.CandidatePackKeys,
-		DeletedPackKeys:   result.DeletedPackKeys,
-		ReclaimableBytes:  result.ReclaimableBytes,
-		DeletedBytes:      result.DeletedBytes,
+		Applied:            apply,
+		PacksScanned:       result.PacksScanned,
+		PacksSkippedGrace:  result.PacksSkippedGrace,
+		PacksRetained:      result.PacksRetained,
+		RewrittenPacks:     result.RewrittenPacks,
+		CandidatePackKeys:  boundPackKeys(result.CandidatePackKeys, maxGarbageCollectResponsePackKeys),
+		DeletedPackKeys:    boundPackKeys(result.DeletedPackKeys, maxGarbageCollectResponsePackKeys),
+		CandidatePackCount: int64(len(result.CandidatePackKeys)),
+		DeletedPackCount:   int64(len(result.DeletedPackKeys)),
+		ReclaimableBytes:   result.ReclaimableBytes,
+		DeletedBytes:       result.DeletedBytes,
 	}, len(liveBlobs), nil
+}
+
+func boundPackKeys(packKeys []string, limit int) []string {
+	if len(packKeys) <= limit {
+		return packKeys
+	}
+	return slices.Clone(packKeys[:limit])
 }
 
 func (s *Server) collectVolumeLiveBlobs(ctx context.Context, volumeID string, volumeInfo *pb.VolumeInfo, streamID uuid.UUID, gracePeriod time.Duration, scanStart time.Time) (context.Context, map[[32]byte]struct{}, func(), error) {

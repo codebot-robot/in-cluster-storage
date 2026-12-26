@@ -19,6 +19,7 @@ package controller
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"runtime"
 	"slices"
@@ -31,6 +32,7 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
+	"go.opentelemetry.io/otel/attribute"
 	otelcodes "go.opentelemetry.io/otel/codes"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -410,6 +412,63 @@ func TestGarbageCollectVolume_RewritesCompactedPartiallyDeadPack(t *testing.T) {
 	readResponse, err := server.ReadFile(ctx, &pb.ReadFileRequest{VolumeId: volumeID, Inode: keepInode, Size: int64(len(keepData))})
 	if err != nil || readResponse.GetError() != 0 || !bytes.Equal(readResponse.GetData(), keepData) {
 		t.Fatalf("ReadFile(/file-a.bin) after rewrite failed: err=%v errno=%d len=%d", err, readResponse.GetError(), len(readResponse.GetData()))
+	}
+}
+
+func TestGarbageCollectVolume_BoundsPackKeyLists(t *testing.T) {
+	watcher := watchSpans(t)
+	ctx := t.Context()
+	backend := NewMemoryBackend()
+	clock := &testClock{now: time.Date(2026, 12, 21, 20, 0, 0, 0, time.UTC), step: time.Second}
+	server := NewTestServer(t, backend, WithServerClock(clock), WithServerCompactInterval(0))
+
+	const volumeID = "vol-gc-bounded"
+	if _, err := server.getOrCreateVolume(ctx, volumeID); err != nil {
+		t.Fatalf("getOrCreateVolume(%s) failed: %v", volumeID, err)
+	}
+
+	totalPacks := maxGarbageCollectResponsePackKeys + 5
+	for i := range totalPacks {
+		packKey := fmt.Sprintf("packs/%s/1-1-%06d.pack", volumeID, i)
+		if _, err := backend.PutObject(ctx, "", packKey, blob.NewByteStreamFromBytes([]byte("pack"))); err != nil {
+			t.Fatalf("PutObject(%s) failed: %v", packKey, err)
+		}
+	}
+
+	dryResponse, err := server.GarbageCollectVolume(ctx, &pb.GarbageCollectVolumeRequest{VolumeId: volumeID})
+	if err != nil {
+		t.Fatalf("GarbageCollectVolume dry-run failed: %v", err)
+	}
+	if dryResponse.GetCandidatePackCount() != int64(totalPacks) || len(dryResponse.GetCandidatePackKeys()) != maxGarbageCollectResponsePackKeys ||
+		dryResponse.GetDeletedPackCount() != 0 || len(dryResponse.GetDeletedPackKeys()) != 0 {
+		t.Fatalf("dry-run = (candidates=%d/%d deleted=%d/%d), want (%d/%d 0/0)",
+			len(dryResponse.GetCandidatePackKeys()), dryResponse.GetCandidatePackCount(),
+			len(dryResponse.GetDeletedPackKeys()), dryResponse.GetDeletedPackCount(),
+			maxGarbageCollectResponsePackKeys, totalPacks)
+	}
+
+	applyResponse, err := server.GarbageCollectVolume(ctx, &pb.GarbageCollectVolumeRequest{VolumeId: volumeID, Apply: true})
+	if err != nil {
+		t.Fatalf("GarbageCollectVolume apply failed: %v", err)
+	}
+	if applyResponse.GetCandidatePackCount() != int64(totalPacks) || len(applyResponse.GetCandidatePackKeys()) != maxGarbageCollectResponsePackKeys ||
+		applyResponse.GetDeletedPackCount() != int64(totalPacks) || len(applyResponse.GetDeletedPackKeys()) != maxGarbageCollectResponsePackKeys {
+		t.Fatalf("apply = (candidates=%d/%d deleted=%d/%d), want (%d/%d %d/%d)",
+			len(applyResponse.GetCandidatePackKeys()), applyResponse.GetCandidatePackCount(),
+			len(applyResponse.GetDeletedPackKeys()), applyResponse.GetDeletedPackCount(),
+			maxGarbageCollectResponsePackKeys, totalPacks, maxGarbageCollectResponsePackKeys, totalPacks)
+	}
+	if remaining := listVolumePackKeysForTest(t, ctx, backend, volumeID); len(remaining) != 0 {
+		t.Fatalf("expected all %d packs deleted, %d remain", totalPacks, len(remaining))
+	}
+
+	gcSpans := watcher.spansNamed(spanGarbageCollectVolume)
+	lastSpan := gcSpans[len(gcSpans)-1]
+	for _, key := range []attribute.Key{attributeGarbageCollectCandidatePacks, attributeGarbageCollectDeletedPacks} {
+		value, ok := findSpanAttribute(lastSpan.Attributes(), key)
+		if !ok || value.AsInt64() != int64(totalPacks) {
+			t.Fatalf("span attribute %s = (%v, %v), want %d", key, value, ok, totalPacks)
+		}
 	}
 }
 

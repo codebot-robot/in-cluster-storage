@@ -7365,14 +7365,20 @@ type GarbageCollectVolumeResponse struct {
 	PacksScanned      int64                  `protobuf:"varint,2,opt,name=packs_scanned,json=packsScanned,proto3" json:"packs_scanned,omitempty"`
 	PacksSkippedGrace int64                  `protobuf:"varint,3,opt,name=packs_skipped_grace,json=packsSkippedGrace,proto3" json:"packs_skipped_grace,omitempty"`
 	PacksRetained     int64                  `protobuf:"varint,4,opt,name=packs_retained,json=packsRetained,proto3" json:"packs_retained,omitempty"`
-	CandidatePackKeys []string               `protobuf:"bytes,5,rep,name=candidate_pack_keys,json=candidatePackKeys,proto3" json:"candidate_pack_keys,omitempty"`
-	DeletedPackKeys   []string               `protobuf:"bytes,6,rep,name=deleted_pack_keys,json=deletedPackKeys,proto3" json:"deleted_pack_keys,omitempty"`
-	ReclaimableBytes  int64                  `protobuf:"varint,7,opt,name=reclaimable_bytes,json=reclaimableBytes,proto3" json:"reclaimable_bytes,omitempty"`
-	DeletedBytes      int64                  `protobuf:"varint,8,opt,name=deleted_bytes,json=deletedBytes,proto3" json:"deleted_bytes,omitempty"`
+	// Bounded sample of candidate pack keys (see candidate_pack_count for the total).
+	CandidatePackKeys []string `protobuf:"bytes,5,rep,name=candidate_pack_keys,json=candidatePackKeys,proto3" json:"candidate_pack_keys,omitempty"`
+	// Bounded sample of deleted pack keys (see deleted_pack_count for the total).
+	DeletedPackKeys  []string `protobuf:"bytes,6,rep,name=deleted_pack_keys,json=deletedPackKeys,proto3" json:"deleted_pack_keys,omitempty"`
+	ReclaimableBytes int64    `protobuf:"varint,7,opt,name=reclaimable_bytes,json=reclaimableBytes,proto3" json:"reclaimable_bytes,omitempty"`
+	DeletedBytes     int64    `protobuf:"varint,8,opt,name=deleted_bytes,json=deletedBytes,proto3" json:"deleted_bytes,omitempty"`
 	// Number of partially-dead packs rewritten (or eligible for rewrite in dry-run).
 	RewrittenPacks int64 `protobuf:"varint,9,opt,name=rewritten_packs,json=rewrittenPacks,proto3" json:"rewritten_packs,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Total number of candidate packs identified (may exceed len(candidate_pack_keys)).
+	CandidatePackCount int64 `protobuf:"varint,10,opt,name=candidate_pack_count,json=candidatePackCount,proto3" json:"candidate_pack_count,omitempty"`
+	// Total number of packs deleted (may exceed len(deleted_pack_keys)).
+	DeletedPackCount int64 `protobuf:"varint,11,opt,name=deleted_pack_count,json=deletedPackCount,proto3" json:"deleted_pack_count,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *GarbageCollectVolumeResponse) Reset() {
@@ -7464,6 +7470,20 @@ func (x *GarbageCollectVolumeResponse) GetDeletedBytes() int64 {
 func (x *GarbageCollectVolumeResponse) GetRewrittenPacks() int64 {
 	if x != nil {
 		return x.RewrittenPacks
+	}
+	return 0
+}
+
+func (x *GarbageCollectVolumeResponse) GetCandidatePackCount() int64 {
+	if x != nil {
+		return x.CandidatePackCount
+	}
+	return 0
+}
+
+func (x *GarbageCollectVolumeResponse) GetDeletedPackCount() int64 {
+	if x != nil {
+		return x.DeletedPackCount
 	}
 	return 0
 }
@@ -8292,7 +8312,7 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x14\n" +
 	"\x05apply\x18\x02 \x01(\bR\x05apply\x125\n" +
 	"\x14grace_period_seconds\x18\x03 \x01(\x03H\x00R\x12gracePeriodSeconds\x88\x01\x01B\x17\n" +
-	"\x15_grace_period_seconds\"\x8b\x03\n" +
+	"\x15_grace_period_seconds\"\xeb\x03\n" +
 	"\x1cGarbageCollectVolumeResponse\x12\x18\n" +
 	"\aapplied\x18\x01 \x01(\bR\aapplied\x12#\n" +
 	"\rpacks_scanned\x18\x02 \x01(\x03R\fpacksScanned\x12.\n" +
@@ -8302,7 +8322,10 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x11deleted_pack_keys\x18\x06 \x03(\tR\x0fdeletedPackKeys\x12+\n" +
 	"\x11reclaimable_bytes\x18\a \x01(\x03R\x10reclaimableBytes\x12#\n" +
 	"\rdeleted_bytes\x18\b \x01(\x03R\fdeletedBytes\x12'\n" +
-	"\x0frewritten_packs\x18\t \x01(\x03R\x0erewrittenPacks\"\x86\x01\n" +
+	"\x0frewritten_packs\x18\t \x01(\x03R\x0erewrittenPacks\x120\n" +
+	"\x14candidate_pack_count\x18\n" +
+	" \x01(\x03R\x12candidatePackCount\x12,\n" +
+	"\x12deleted_pack_count\x18\v \x01(\x03R\x10deletedPackCount\"\x86\x01\n" +
 	"\x13VerifyVolumeRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12+\n" +
 	"\x11include_snapshots\x18\x02 \x01(\bR\x10includeSnapshots\x12%\n" +

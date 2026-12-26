@@ -1236,8 +1236,41 @@ func TestVolumesGCCommand(t *testing.T) {
 	if !applyRequest.GetApply() || applyRequest.GetGracePeriodSeconds() != 300 {
 		t.Fatalf("unexpected apply request: %+v", applyRequest)
 	}
-	if !strings.Contains(applyOutput, "Mode:              apply") || !strings.Contains(applyOutput, "Rewritten packs:   1") || !strings.Contains(applyOutput, "Deleted packs:     1") || !strings.Contains(applyOutput, "Deleted bytes:     4096") {
+	if !strings.Contains(applyOutput, "Mode:              apply") || !strings.Contains(applyOutput, "Rewritten packs:   1") || !strings.Contains(applyOutput, "Deleted packs:     1") || !strings.Contains(applyOutput, "Deleted bytes:     4096") || strings.Contains(applyOutput, "omitted") {
 		t.Fatalf("unexpected apply output:\n%s", applyOutput)
+	}
+
+	// Truncated pack key list displays the true total count and an omission notice.
+	server.setGCResponse(&pb.GarbageCollectVolumeResponse{
+		Applied:            false,
+		PacksScanned:       1500,
+		CandidatePackCount: 1500,
+		CandidatePackKeys:  []string{"packs/cli-gc-vol/1-1-a.pack", "packs/cli-gc-vol/2-2-b.pack"},
+		ReclaimableBytes:   102400,
+	})
+	truncatedDryOutput, err := executeCommand("--server", serverAddress, "volumes", "gc", volumeID)
+	if err != nil {
+		t.Fatalf("volumes gc truncated dry-run failed: %v", err)
+	}
+	if !strings.Contains(truncatedDryOutput, "Candidate packs:   1500") || !strings.Contains(truncatedDryOutput, "  ... (1498 more omitted)\n") {
+		t.Fatalf("unexpected truncated dry-run output:\n%s", truncatedDryOutput)
+	}
+
+	server.setGCResponse(&pb.GarbageCollectVolumeResponse{
+		Applied:            true,
+		PacksScanned:       1500,
+		CandidatePackCount: 1500,
+		DeletedPackCount:   1500,
+		DeletedPackKeys:    []string{"packs/cli-gc-vol/1-1-a.pack", "packs/cli-gc-vol/2-2-b.pack"},
+		ReclaimableBytes:   102400,
+		DeletedBytes:       102400,
+	})
+	truncatedApplyOutput, err := executeCommand("--server", serverAddress, "volumes", "gc", volumeID, "--apply")
+	if err != nil {
+		t.Fatalf("volumes gc truncated --apply failed: %v", err)
+	}
+	if !strings.Contains(truncatedApplyOutput, "Deleted packs:     1500") || !strings.Contains(truncatedApplyOutput, "  ... (1498 more omitted)\n") {
+		t.Fatalf("unexpected truncated apply output:\n%s", truncatedApplyOutput)
 	}
 
 	// Invalid grace period is rejected before dialing.

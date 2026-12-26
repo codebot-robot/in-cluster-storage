@@ -998,12 +998,18 @@ message GarbageCollectVolumeResponse {
   int64 packs_scanned = 2;
   int64 packs_skipped_grace = 3;
   int64 packs_retained = 4;
+  // Bounded sample of candidate pack keys (see candidate_pack_count for the total).
   repeated string candidate_pack_keys = 5;
+  // Bounded sample of deleted pack keys (see deleted_pack_count for the total).
   repeated string deleted_pack_keys = 6;
   int64 reclaimable_bytes = 7;
   int64 deleted_bytes = 8;
   // Number of partially-dead packs rewritten (or eligible for rewrite in dry-run).
   int64 rewritten_packs = 9;
+  // Total number of candidate packs identified (may exceed len(candidate_pack_keys)).
+  int64 candidate_pack_count = 10;
+  // Total number of packs deleted (may exceed len(deleted_pack_keys)).
+  int64 deleted_pack_count = 11;
 }
 
 message VerifyVolumeRequest {
