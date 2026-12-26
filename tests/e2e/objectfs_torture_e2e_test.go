@@ -1651,15 +1651,18 @@ spec:
 
 	tracker := &outageTracker{}
 
-	// Watchdog goroutine (Invariant 1: Nothing hangs)
+	// Watchdog goroutine (Invariant 1: Nothing hangs). Allow enough headroom
+	// past the active workload duration for post-run Blob GC, durability and
+	// snapshot-clone verification, and final compaction over real GCS/S3.
+	watchdogTimeout := duration + 25*time.Minute
 	watchdogDone := make(chan struct{})
 	defer close(watchdogDone)
 	go func() {
 		select {
 		case <-watchdogDone:
 			return
-		case <-time.After(duration + 10*time.Minute):
-			t.Errorf("WATCHDOG TIMEOUT: Total torture test duration exceeded")
+		case <-time.After(watchdogTimeout):
+			t.Errorf("WATCHDOG TIMEOUT: Total torture test duration exceeded (%v)", watchdogTimeout)
 			dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
 			captureGoroutineDumpsOnHang(t, h)
 		}
