@@ -109,6 +109,7 @@ type ObjectFS struct {
 	client                 pb.ObjectFSControllerClient
 	volumeID               string
 	clientID               string
+	requestIDPrefix        [8]byte
 	consistencyMode        pb.ConsistencyMode
 	cache                  *NodeCache
 	diskCache              *DiskBlobCache
@@ -210,6 +211,7 @@ func NewObjectFSWithTimeouts(client pb.ObjectFSControllerClient, volumeID string
 		client:                 client,
 		volumeID:               volumeID,
 		clientID:               uuid.NewString(),
+		requestIDPrefix:        randomRequestIDPrefix(),
 		cache:                  cache,
 		rpcTimeout:             rpcTimeout,
 		syncTimeout:            syncTimeout,
@@ -245,6 +247,12 @@ func (fs *ObjectFS) SetLogger(logger logr.Logger) {
 func (fs *ObjectFS) Logger() logr.Logger {
 	return fs.logger
 }
+
+// SetRequestIDPrefix configures the per-mount 8-byte RequestId prefix.
+func (fs *ObjectFS) SetRequestIDPrefix(prefix [8]byte) { fs.requestIDPrefix = prefix }
+
+// RequestIDPrefix returns the per-mount 8-byte RequestId prefix.
+func (fs *ObjectFS) RequestIDPrefix() [8]byte { return fs.requestIDPrefix }
 
 func (fs *ObjectFS) SetDiskBlobCache(dc *DiskBlobCache) {
 	fs.diskCache = dc
@@ -1403,21 +1411,41 @@ func (fs *ObjectFS) Fallocate(requestContext context.Context, input *fuse.Falloc
 	return fuse.Status(syscall.EOPNOTSUPP)
 }
 
+// fuseUniqueResend is FUSE_UNIQUE_RESEND (1 << 63) set on kernel-resent requests.
+const fuseUniqueResend uint64 = 1 << 63
+
 var (
 	requestIDPrefixOnce sync.Once
 	requestIDPrefix     [8]byte
 	requestIDCounter    atomic.Uint64
 )
 
+func randomRequestIDPrefix() [8]byte {
+	var prefix [8]byte
+	if _, err := rand.Read(prefix[:]); err != nil {
+		panic(fmt.Sprintf("objectfs/fuse: failed to read random bytes for request ID prefix: %v", err))
+	}
+	return prefix
+}
+
 func nextRequestID() []byte {
 	requestIDPrefixOnce.Do(func() {
-		if _, err := rand.Read(requestIDPrefix[:]); err != nil {
-			panic(fmt.Sprintf("objectfs/fuse: failed to read random bytes for request ID prefix: %v", err))
-		}
+		requestIDPrefix = randomRequestIDPrefix()
 	})
 	var key [16]byte
 	copy(key[:8], requestIDPrefix[:])
 	binary.BigEndian.PutUint64(key[8:], requestIDCounter.Add(1))
+	return key[:]
+}
+
+func (fs *ObjectFS) requestID(unique uint64) []byte {
+	baseUnique := unique &^ fuseUniqueResend
+	if baseUnique == 0 || fs.requestIDPrefix == ([8]byte{}) {
+		return nextRequestID()
+	}
+	var key [16]byte
+	copy(key[:8], fs.requestIDPrefix[:])
+	binary.BigEndian.PutUint64(key[8:], baseUnique)
 	return key[:]
 }
 
@@ -1435,7 +1463,7 @@ func (fs *ObjectFS) Mkdir(ctx context.Context, input *fuse.MkdirIn, name string,
 		Mode:        input.Mode,
 		Uid:         input.Uid,
 		Gid:         input.Gid,
-		RequestId:   nextRequestID(),
+		RequestId:   fs.requestID(input.Unique),
 	}
 	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.MkdirResponse, error) {
 		return fs.client.Mkdir(ctx, request)
@@ -1486,7 +1514,7 @@ func (fs *ObjectFS) Create(ctx context.Context, input *fuse.CreateIn, name strin
 		Mode:        input.Mode,
 		Uid:         input.Uid,
 		Gid:         input.Gid,
-		RequestId:   nextRequestID(),
+		RequestId:   fs.requestID(input.Unique),
 		Exclusive:   input.Flags&syscall.O_EXCL != 0,
 		Truncate:    truncate,
 		NoHandle:    fs.consistencyMode != pb.ConsistencyMode_CLOSE_TO_OPEN,
@@ -1557,7 +1585,7 @@ func (fs *ObjectFS) Mknod(ctx context.Context, input *fuse.MknodIn, name string,
 		Rdev:        input.Rdev,
 		Uid:         input.Uid,
 		Gid:         input.Gid,
-		RequestId:   nextRequestID(),
+		RequestId:   fs.requestID(input.Unique),
 		Exclusive:   true,
 		NoHandle:    true,
 	}
@@ -1595,7 +1623,7 @@ func (fs *ObjectFS) Unlink(ctx context.Context, header *fuse.InHeader, name stri
 		VolumeId:    fs.volumeID,
 		ParentInode: header.NodeId,
 		Name:        name,
-		RequestId:   nextRequestID(),
+		RequestId:   fs.requestID(header.Unique),
 		KeepOrphan:  keepOrphan,
 	}
 	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.UnlinkResponse, error) {
@@ -1631,7 +1659,7 @@ func (fs *ObjectFS) Rmdir(ctx context.Context, header *fuse.InHeader, name strin
 		VolumeId:    fs.volumeID,
 		ParentInode: header.NodeId,
 		Name:        name,
-		RequestId:   nextRequestID(),
+		RequestId:   fs.requestID(header.Unique),
 	}
 	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.RmdirResponse, error) {
 		return fs.client.Rmdir(ctx, request)
@@ -1685,7 +1713,7 @@ func (fs *ObjectFS) Rename(requestContext context.Context, input *fuse.RenameIn,
 			OldName:        oldName,
 			NewParentInode: input.Newdir,
 			NewName:        newName,
-			RequestId:      nextRequestID(),
+			RequestId:      fs.requestID(input.Unique),
 			KeepOrphan:     keepOrphan,
 		}
 		var err error
@@ -1901,7 +1929,7 @@ func (fs *ObjectFS) Symlink(ctx context.Context, header *fuse.InHeader, pointedT
 		Target:      pointedTo,
 		Uid:         header.Uid,
 		Gid:         header.Gid,
-		RequestId:   nextRequestID(),
+		RequestId:   fs.requestID(header.Unique),
 	}
 	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.SymlinkResponse, error) {
 		return fs.client.Symlink(ctx, request)
@@ -1967,7 +1995,7 @@ func (fs *ObjectFS) Link(requestContext context.Context, input *fuse.LinkIn, fil
 		OldInode:       input.Oldnodeid,
 		NewParentInode: input.NodeId,
 		NewName:        filename,
-		RequestId:      nextRequestID(),
+		RequestId:      fs.requestID(input.Unique),
 	}
 	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.LinkResponse, error) {
 		return fs.client.Link(ctx, request)
@@ -2099,7 +2127,7 @@ func (fs *ObjectFS) SetXAttr(requestContext context.Context, input *fuse.SetXAtt
 		Name:      attr,
 		Value:     data,
 		Flags:     flags,
-		RequestId: nextRequestID(),
+		RequestId: fs.requestID(input.Unique),
 	}
 	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.SetXAttrResponse, error) {
 		return fs.client.SetXAttr(ctx, request)
@@ -2134,7 +2162,7 @@ func (fs *ObjectFS) RemoveXAttr(requestContext context.Context, header *fuse.InH
 		VolumeId:  fs.volumeID,
 		Inode:     header.NodeId,
 		Name:      attr,
-		RequestId: nextRequestID(),
+		RequestId: fs.requestID(header.Unique),
 	}
 	resp, err := grpcutil.Retry(ctx, func(ctx context.Context) (*pb.RemoveXAttrResponse, error) {
 		return fs.client.RemoveXAttr(ctx, request)

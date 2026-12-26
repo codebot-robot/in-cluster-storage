@@ -18,6 +18,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -447,10 +449,28 @@ func (d *objectFSDriver) unmountFUSEViaHolder(ctx context.Context, targetPath st
 }
 
 const (
-	volumeAttributeConsistency = "consistency"
-	holderAttributeFUSEInit    = "fuse_init"
-	defaultFUSEMaxWrite        = fuseholder.DefaultMaxRead
+	volumeAttributeConsistency     = "consistency"
+	holderAttributeFUSEInit        = "fuse_init"
+	holderAttributeRequestIDPrefix = "request_id_prefix"
+	defaultFUSEMaxWrite            = fuseholder.DefaultMaxRead
 )
+
+func parseRequestIDPrefixAttribute(attributes map[string]string) ([8]byte, error) {
+	encoded := attributes[holderAttributeRequestIDPrefix]
+	if encoded == "" {
+		return [8]byte{}, nil
+	}
+	decoded, err := hex.DecodeString(encoded)
+	if err != nil {
+		return [8]byte{}, fmt.Errorf("decode %q attribute: %w", holderAttributeRequestIDPrefix, err)
+	}
+	if len(decoded) != 8 {
+		return [8]byte{}, fmt.Errorf("invalid %q attribute length %d, want 8", holderAttributeRequestIDPrefix, len(decoded))
+	}
+	var prefix [8]byte
+	copy(prefix[:], decoded)
+	return prefix, nil
+}
 
 func reattachMaxWrite(entryMaxRead int, reattach *gofuse.ReattachConn) int {
 	if reattach != nil && reattach.Out.MaxWrite > 0 {
@@ -547,6 +567,10 @@ func (d *objectFSDriver) reattachHeldMounts(ctx context.Context) (err error) {
 			mountLogger.Error(err, "skipping held mount: invalid FUSE_INIT state")
 			continue
 		}
+		requestIDPrefix, prefixErr := parseRequestIDPrefixAttribute(entry.Attributes)
+		if prefixErr != nil {
+			mountLogger.Error(prefixErr, "ignoring invalid request_id_prefix attribute; falling back to ephemeral prefix")
+		}
 
 		descriptor, _, err := holder.Get(entry.Target)
 		if err != nil {
@@ -555,7 +579,7 @@ func (d *objectFSDriver) reattachHeldMounts(ctx context.Context) (err error) {
 		}
 		maxWrite := reattachMaxWrite(entry.MaxRead, reattach)
 		mountCtx := scoped.WithLog(ctx, mountLogger)
-		if err := d.serveFUSE(mountCtx, holder, entry.Target, entry.VolumeID, descriptor, maxWrite, consistencyMode, objectfuse.MountExtraCapabilities, reattach); err != nil {
+		if err := d.serveFUSE(mountCtx, holder, entry.Target, entry.VolumeID, descriptor, maxWrite, consistencyMode, objectfuse.MountExtraCapabilities, reattach, requestIDPrefix); err != nil {
 			mountLogger.Error(err, "failed to serve reattached mount")
 			continue
 		}
@@ -582,13 +606,16 @@ func (d *objectFSDriver) newObjectFS(ctx context.Context, volumeID string, consi
 }
 
 // serveFUSE creates and serves a go-fuse server for the volume mounted at targetPath.
-func (d *objectFSDriver) serveFUSE(ctx context.Context, holder fuseHolderClient, targetPath, volumeID string, descriptor int, maxWrite int, consistencyMode pb.ConsistencyMode, extraCapabilities uint64, reattach *gofuse.ReattachConn) error {
+func (d *objectFSDriver) serveFUSE(ctx context.Context, holder fuseHolderClient, targetPath, volumeID string, descriptor int, maxWrite int, consistencyMode pb.ConsistencyMode, extraCapabilities uint64, reattach *gofuse.ReattachConn, requestIDPrefix [8]byte) error {
 	client, nodeCache, rawFS, err := d.newObjectFS(ctx, volumeID, consistencyMode)
 	if err != nil {
 		if closeErr := unix.Close(descriptor); closeErr != nil {
 			scoped.Log(ctx).Info("failed to close descriptor", "descriptor", descriptor, "err", closeErr)
 		}
 		return err
+	}
+	if requestIDPrefix != ([8]byte{}) {
+		rawFS.SetRequestIDPrefix(requestIDPrefix)
 	}
 
 	resendDescriptor := -1
@@ -919,7 +946,11 @@ func (d *objectFSDriver) NodePublishVolume(ctx context.Context, req *csi.NodePub
 	descriptor, heldEntry, err := holder.Get(targetPath)
 	freshMount := errors.Is(err, fuseholder.ErrNotFound)
 	var reattach *gofuse.ReattachConn
+	var requestIDPrefix [8]byte
 	if freshMount {
+		if _, err = rand.Read(requestIDPrefix[:]); err != nil {
+			return nil, fmt.Errorf("generate %q attribute: %w", holderAttributeRequestIDPrefix, err)
+		}
 		descriptor, err = holder.Mount(fuseholder.MountRequest{
 			Entry: fuseholder.Entry{
 				Target:   targetPath,
@@ -930,7 +961,8 @@ func (d *objectFSDriver) NodePublishVolume(ctx context.Context, req *csi.NodePub
 				MaxRead:  maxWrite,
 				Options:  []string{"default_permissions", "allow_other"},
 				Attributes: map[string]string{
-					volumeAttributeConsistency: consistency.String(consistencyMode),
+					volumeAttributeConsistency:     consistency.String(consistencyMode),
+					holderAttributeRequestIDPrefix: hex.EncodeToString(requestIDPrefix[:]),
 				},
 			},
 		})
@@ -953,6 +985,11 @@ func (d *objectFSDriver) NodePublishVolume(ctx context.Context, req *csi.NodePub
 			log.Error(err, "refusing to reattach held mount: invalid FUSE_INIT state", "target", targetPath)
 			return nil, fmt.Errorf("cannot reattach held mount for %s: %w", targetPath, err)
 		}
+		var prefixErr error
+		requestIDPrefix, prefixErr = parseRequestIDPrefixAttribute(heldEntry.Attributes)
+		if prefixErr != nil {
+			log.Error(prefixErr, "ignoring invalid request_id_prefix attribute; falling back to ephemeral prefix", "target", targetPath)
+		}
 		maxWrite = reattachMaxWrite(heldEntry.MaxRead, reattach)
 	}
 
@@ -961,7 +998,7 @@ func (d *objectFSDriver) NodePublishVolume(ctx context.Context, req *csi.NodePub
 		extraCapabilities |= gofuse.CAP_WRITEBACK_CACHE
 	}
 
-	if err := d.serveFUSE(scoped.WithLog(ctx, log), holder, targetPath, volumeID, descriptor, maxWrite, consistencyMode, extraCapabilities, reattach); err != nil {
+	if err := d.serveFUSE(scoped.WithLog(ctx, log), holder, targetPath, volumeID, descriptor, maxWrite, consistencyMode, extraCapabilities, reattach, requestIDPrefix); err != nil {
 		if freshMount {
 			if unmountErr := holder.Unmount(targetPath, false); unmountErr != nil {
 				log.Info("failed to unmount via holder after serve error", "target", targetPath, "err", unmountErr)
