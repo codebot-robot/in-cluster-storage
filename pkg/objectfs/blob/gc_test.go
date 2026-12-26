@@ -649,7 +649,7 @@ func TestGarbageCollectPacks_CancelAndCoverWindow(t *testing.T) {
 		if err != nil {
 			t.Fatalf("takeTable(%s): %v", windowPacks[i].key, err)
 		}
-		window.add(i, table)
+		window.add(windowPacks[i], table)
 	}
 
 	coldStore := NewStore(memory, DefaultLargeBlobThreshold)
@@ -663,5 +663,79 @@ func TestGarbageCollectPacks_CancelAndCoverWindow(t *testing.T) {
 	coldStore.mu.RUnlock()
 	if coldIndexed != 0 {
 		t.Fatalf("cold GC populated %d packIndexes entries, want 0", coldIndexed)
+	}
+}
+
+func TestGarbageCollectPacks_SupersededInputsAcrossRewrite(t *testing.T) {
+	ctx, baseTime := t.Context(), time.Date(2026, 12, 26, 11, 0, 0, 0, time.UTC)
+	const compactGrace = 15 * time.Minute
+
+	for _, deleteGrace := range []time.Duration{compactGrace, 0} {
+		t.Run(fmt.Sprintf("deleteGrace=%s", deleteGrace), func(t *testing.T) {
+			clock := &testManualClock{now: baseTime}
+			backend := newTestMemoryBackend()
+			backend.clock = clock
+			volumeID := fmt.Sprintf("vol-gc-superseded-%d", deleteGrace)
+			oldTime := func(seconds int) time.Time { return baseTime.Add(-30*time.Minute + time.Duration(seconds)*time.Second) }
+			newColdStore := func() *Store {
+				store := NewStore(backend, DefaultLargeBlobThreshold)
+				store.SetClock(clock)
+				return store
+			}
+
+			liveOnlyPayload, mixedLivePayload := deterministicBytes(701, 2048), deterministicBytes(702, 2048)
+			liveOnlyInput := putCompactTestPack(t, backend, PackKey(volumeID, oldTime(1), oldTime(1), "live-only"), DefaultPackSlots, baseTime, liveOnlyPayload)
+			mixedInput := putCompactTestPack(t, backend, PackKey(volumeID, oldTime(2), oldTime(2), "mixed"), DefaultPackSlots, baseTime, mixedLivePayload, deterministicBytes(703, 1024))
+			for i := range 4 {
+				putCompactTestPack(t, backend, PackKey(volumeID, oldTime(i+3), oldTime(i+3), fmt.Sprintf("dead-%d", i)), DefaultPackSlots, baseTime, deterministicBytes(uint64(710+i), 4096))
+			}
+
+			writerStore := newColdStore()
+			if err := writerStore.RefreshIndexes(ctx); err != nil {
+				t.Fatalf("RefreshIndexes: %v", err)
+			}
+			compacted, err := writerStore.CompactPacks(ctx, CompactPacksOptions{
+				VolumeID: volumeID, MaxInputPackBytes: 100 * 1024, TargetPackBytes: 1024 * 1024, DeleteGracePeriod: compactGrace,
+			})
+			if err != nil || compacted.OutputPackKey == "" {
+				t.Fatalf("CompactPacks = (%+v, %v), want output pack", compacted, err)
+			}
+			gcOptions := GarbageCollectPacksOptions{
+				VolumeID:          volumeID,
+				LiveBlobs:         map[[32]byte]struct{}{sha256.Sum256(liveOnlyPayload): {}, sha256.Sum256(mixedLivePayload): {}},
+				GracePeriod:       time.Minute,
+				RewriteThreshold:  DefaultGarbageCollectRewriteThreshold,
+				DeleteGracePeriod: deleteGrace,
+			}
+
+			// Simulate controller restart (empty index) while compacted inputs still exist.
+			clock.now = baseTime.Add(5 * time.Minute)
+			if pass1, err := newColdStore().GarbageCollectPacks(ctx, gcOptions); err != nil || pass1.RewrittenPacks != 1 {
+				t.Fatalf("GC pass 1 = (%+v, %v), want 1 rewritten pack", pass1, err)
+			}
+			if deleteGrace > 0 {
+				clock.now = clock.now.Add(deleteGrace)
+				pass2, err := newColdStore().GarbageCollectPacks(ctx, gcOptions)
+				if err != nil || !slices.Contains(pass2.DeletedPackKeys, compacted.OutputPackKey) ||
+					!slices.Contains(pass2.DeletedPackKeys, liveOnlyInput) || !slices.Contains(pass2.DeletedPackKeys, mixedInput) {
+					t.Fatalf("GC pass 2 = (%+v, %v), want compacted+inputs deleted", pass2, err)
+				}
+			}
+
+			backend.mu.RLock()
+			remaining := make([]string, 0, len(backend.objects))
+			for key := range backend.objects {
+				remaining = append(remaining, key)
+			}
+			backend.mu.RUnlock()
+			if len(remaining) != 1 || remaining[0] == compacted.OutputPackKey || remaining[0] == liveOnlyInput || remaining[0] == mixedInput {
+				t.Fatalf("remaining packs = %v, want only rewritten covering pack", remaining)
+			}
+			verifyStore := newColdStore()
+			if !bytes.Equal(readBlobBytes(t, verifyStore, volumeID, sha256.Sum256(liveOnlyPayload), oldTime(1).UnixNano()), liveOnlyPayload) ||
+				!bytes.Equal(readBlobBytes(t, verifyStore, volumeID, sha256.Sum256(mixedLivePayload), oldTime(2).UnixNano()), mixedLivePayload) {
+				t.Fatalf("live blob mismatch after GC")
+			}
+		})
 	}
 }
