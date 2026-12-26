@@ -161,28 +161,27 @@ func (s *Store) listSortedVolumePacks(ctx context.Context, volumeID string) ([]c
 
 type packCoverWindow struct {
 	packs  []compactCandidate
-	active []int
+	active []compactCandidate
 	tables map[string]*PackFile
 	load   func(string) (*PackFile, error)
 }
 
 func (w *packCoverWindow) advance(packFirst int64) {
 	kept := w.active[:0]
-	for _, coverIndex := range w.active {
-		cover := w.packs[coverIndex]
+	for _, cover := range w.active {
 		if cover.last < packFirst {
 			delete(w.tables, cover.key)
 			continue
 		}
-		kept = append(kept, coverIndex)
+		kept = append(kept, cover)
 	}
 	w.active = kept
 }
 
-func (w *packCoverWindow) add(packIndex int, packFile *PackFile) {
-	w.active = append(w.active, packIndex)
+func (w *packCoverWindow) add(pack compactCandidate, packFile *PackFile) {
+	w.active = append(w.active, pack)
 	if packFile != nil {
-		w.tables[w.packs[packIndex].key] = packFile
+		w.tables[pack.key] = packFile
 	}
 }
 
@@ -206,18 +205,18 @@ func (w *packCoverWindow) tableFor(packKey string) (*PackFile, error) {
 	return packFile, nil
 }
 
-func (w *packCoverWindow) containing(packIndex int) []int {
+func (w *packCoverWindow) containing(packIndex int) []compactCandidate {
 	pack := w.packs[packIndex]
-	var candidates []int
-	for _, coverIndex := range w.active {
-		if w.packs[coverIndex].last >= pack.last {
-			candidates = append(candidates, coverIndex)
+	var candidates []compactCandidate
+	for _, cover := range w.active {
+		if cover.last >= pack.last {
+			candidates = append(candidates, cover)
 		}
 	}
 	for successorIndex := packIndex + 1; successorIndex < len(w.packs) &&
 		w.packs[successorIndex].first == pack.first &&
 		w.packs[successorIndex].last == pack.last; successorIndex++ {
-		candidates = append(candidates, successorIndex)
+		candidates = append(candidates, w.packs[successorIndex])
 	}
 	return candidates
 }
@@ -285,7 +284,7 @@ func (s *Store) garbageCollectPacks(ctx context.Context, options GarbageCollectP
 		if pack.last > cutoffUnixNano {
 			result.PacksSkippedGrace++
 			if len(options.LiveBlobs) > 0 {
-				covers.add(packIndex, nil)
+				covers.add(pack, nil)
 			}
 			continue
 		}
@@ -304,7 +303,7 @@ func (s *Store) garbageCollectPacks(ctx context.Context, options GarbageCollectP
 			continue
 		}
 
-		if packFile.Version == VersionV2 && len(liveEntries) < len(packFile.Entries) {
+		if packFile.Version == VersionV2 {
 			handled, err := s.handleSupersededPack(packs, packIndex, packFile, liveEntries, options, now, covers, &pendingDeletes, &result)
 			if err != nil {
 				return result, err
@@ -317,11 +316,11 @@ func (s *Store) garbageCollectPacks(ctx context.Context, options GarbageCollectP
 		if options.RewriteThreshold <= 0 || packFile.Version != VersionV2 || len(liveEntries) == len(packFile.Entries) || liveRatio >= options.RewriteThreshold {
 			result.PacksRetained++
 			if packFile.Version == VersionV2 {
-				covers.add(packIndex, packFile)
+				covers.add(pack, packFile)
 			}
 			continue
 		}
-		if err := s.rewritePartiallyDeadPack(ctx, packIndex, pack, packFile, liveEntries, options, covers, &pendingDeletes, &result); err != nil {
+		if err := s.rewritePartiallyDeadPack(ctx, pack, packFile, liveEntries, options, now, covers, &pendingDeletes, &result); err != nil {
 			return result, err
 		}
 	}
@@ -372,7 +371,7 @@ func (s *Store) handleSupersededPack(
 			s.replacePacksInMemory(coverKey, coverFile, []string{pack.key})
 		}
 		result.PacksSkippedGrace++
-		covers.add(packIndex, packFile)
+		covers.add(pack, packFile)
 		return true, nil
 	}
 	result.CandidatePackKeys = append(result.CandidatePackKeys, pack.key)
@@ -387,11 +386,11 @@ func (s *Store) handleSupersededPack(
 
 func (s *Store) rewritePartiallyDeadPack(
 	ctx context.Context,
-	packIndex int,
 	pack compactCandidate,
 	packFile *PackFile,
 	liveEntries []BlobEntry,
 	options GarbageCollectPacksOptions,
+	now time.Time,
 	covers *packCoverWindow,
 	pendingDeletes *[]packDeleteTarget,
 	result *GarbageCollectPacksResult,
@@ -402,7 +401,7 @@ func (s *Store) rewritePartiallyDeadPack(
 		result.RewrittenPacks++
 		result.CandidatePackKeys = append(result.CandidatePackKeys, pack.key)
 		result.ReclaimableBytes += estimatedReclaimed
-		covers.add(packIndex, packFile)
+		covers.add(pack, packFile)
 		return nil
 	}
 
@@ -417,10 +416,17 @@ func (s *Store) rewritePartiallyDeadPack(
 	result.ReclaimableBytes += netReclaimed
 
 	s.replacePacksInMemory(writtenPack.key, writtenPack.packFile, []string{pack.key})
+	if pack.key != writtenPack.key {
+		covers.add(compactCandidate{
+			packRange:    packRange{key: writtenPack.key, first: pack.first, last: pack.last},
+			size:         writtenPack.bytesWritten,
+			lastModified: now,
+		}, writtenPack.packFile)
+	}
 	if options.DeleteGracePeriod == 0 && pack.key != writtenPack.key {
 		*pendingDeletes = append(*pendingDeletes, packDeleteTarget{key: pack.key, bytes: netReclaimed, kind: "rewritten"})
 	} else {
-		covers.add(packIndex, packFile)
+		covers.add(pack, packFile)
 	}
 	return nil
 }
@@ -477,8 +483,7 @@ func findCoveringPackForGC(
 	covered := false
 	readyToDelete := false
 
-	for _, candidateIndex := range covers.containing(packIndex) {
-		candidate := packs[candidateIndex]
+	for _, candidate := range covers.containing(packIndex) {
 		candidateFile, err := covers.tableFor(candidate.key)
 		if err != nil {
 			return "", nil, false, false, err
@@ -501,8 +506,6 @@ func findCoveringPackForGC(
 			coverFile = candidateFile
 		}
 		if coverReadyForDelete(now, candidate.lastModified, deleteGracePeriod) {
-			coverKey = candidate.key
-			coverFile = candidateFile
 			readyToDelete = true
 			break
 		}

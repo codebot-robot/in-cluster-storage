@@ -1028,3 +1028,59 @@ func TestCompactPacks_ParallelDelete(t *testing.T) {
 		t.Fatalf("cancelled CompactPacks = (deletes=%d/%d, err=%v), want context.Canceled before all packs", tracking.totalDeletes.Load(), cancelCount, err)
 	}
 }
+
+func TestCompactPacks_ColdRestartDeletesMaturedUnindexedInputs(t *testing.T) {
+	ctx, baseTime := t.Context(), time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	clock := &testManualClock{now: baseTime}
+	backend := newTestMemoryBackend()
+	backend.clock = clock
+	const volumeID, gracePeriod = "vol-cold-restart", 15 * time.Minute
+	at := func(seconds int) time.Time { return baseTime.Add(time.Duration(seconds) * time.Second) }
+	options := CompactPacksOptions{
+		VolumeID: volumeID, MaxInputPackBytes: 100 * 1024, TargetPackBytes: 1024 * 1024, DeleteGracePeriod: gracePeriod,
+	}
+	payloadAlpha, payloadBravo := []byte("cold-restart-alpha"), []byte("cold-restart-bravo")
+	firstInput := putCompactTestPack(t, backend, PackKey(volumeID, at(1), at(1), "in1"), DefaultPackSlots, baseTime, payloadAlpha)
+	secondInput := putCompactTestPack(t, backend, PackKey(volumeID, at(2), at(2), "in2"), DefaultPackSlots, baseTime, payloadBravo)
+
+	newColdStore := func() *Store {
+		store := NewStore(backend, DefaultLargeBlobThreshold)
+		store.SetClock(clock)
+		return store
+	}
+	initialStore := newColdStore()
+	if err := initialStore.RefreshIndexes(ctx); err != nil {
+		t.Fatalf("RefreshIndexes: %v", err)
+	}
+	compacted, err := initialStore.CompactPacks(ctx, options)
+	if err != nil || compacted.OutputPackKey == "" {
+		t.Fatalf("initial CompactPacks = (%+v, %v), want output pack", compacted, err)
+	}
+	hasObject := func(key string) bool {
+		backend.mu.RLock()
+		defer backend.mu.RUnlock()
+		_, exists := backend.objects[key]
+		return exists
+	}
+
+	// Before grace period elapses, a cold store (empty index) leaves all packs untouched.
+	clock.now = baseTime.Add(gracePeriod - time.Second)
+	if early, err := newColdStore().CompactPacks(ctx, options); err != nil || early.OutputPackKey != "" ||
+		!hasObject(firstInput) || !hasObject(secondInput) || !hasObject(compacted.OutputPackKey) {
+		t.Fatalf("early cold CompactPacks = (%+v, %v)", early, err)
+	}
+
+	// Once matured, a cold store deletes aged unindexed inputs while sparing a fresh upload.
+	clock.now = baseTime.Add(gracePeriod)
+	freshUpload := putCompactTestPack(t, backend, PackKey(volumeID, at(1), at(1), "fresh"), DefaultPackSlots, clock.now, payloadAlpha)
+	if cleanup, err := newColdStore().CompactPacks(ctx, options); err != nil || cleanup.OutputPackKey != "" ||
+		hasObject(firstInput) || hasObject(secondInput) || !hasObject(compacted.OutputPackKey) || !hasObject(freshUpload) {
+		t.Fatalf("matured cold CompactPacks = (%+v, %v); packs first=%v second=%v out=%v fresh=%v",
+			cleanup, err, hasObject(firstInput), hasObject(secondInput), hasObject(compacted.OutputPackKey), hasObject(freshUpload))
+	}
+	verifyStore := newColdStore()
+	if !bytes.Equal(readBlobBytes(t, verifyStore, volumeID, sha256.Sum256(payloadAlpha), at(1).UnixNano()), payloadAlpha) ||
+		!bytes.Equal(readBlobBytes(t, verifyStore, volumeID, sha256.Sum256(payloadBravo), at(2).UnixNano()), payloadBravo) {
+		t.Fatalf("cold blob read mismatch after cleanup")
+	}
+}

@@ -105,9 +105,10 @@ type compactInputPack struct {
 // pack-time ranges with as many slots as unique entries. All valid listed packs
 // under packs/<volume>/ are considered as potential covering packs (even if not
 // yet present in the store's in-memory tables, such as after a controller
-// restart), while only already-indexed packs are eligible for covered-pack
-// deletion or merging so a pass never races with an upload whose index entry
-// has not been recorded yet. After verifying the uploaded output table from the
+// restart). Covered-pack deletion also evaluates unindexed packs aged past a
+// positive DeleteGracePeriod, while merging only considers already-indexed
+// packs so a pass never races with a fresh upload whose index entry has not
+// been recorded yet. After verifying the uploaded output table from the
 // store, it updates the store's in-memory index and either deletes input packs
 // immediately (when DeleteGracePeriod is zero) or leaves them for deletion on a
 // later pass once the grace period elapses. Legacy packs under blobs/ are left
@@ -447,7 +448,8 @@ func (s *Store) deleteCoveredPacks(
 		active, containing = collectContainingCovers(packs, active, packIndex)
 
 		var decision packCoverageDecision
-		if pack.indexed && len(containing) > 0 {
+		eligibleForCoveredDelete := pack.indexed || (deleteGracePeriod > 0 && coverReadyForDelete(now, pack.lastModified, deleteGracePeriod))
+		if eligibleForCoveredDelete && len(containing) > 0 {
 			packFile, err := loadTable(pack.key)
 			if err != nil {
 				return nil, err
