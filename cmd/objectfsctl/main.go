@@ -488,24 +488,34 @@ func writeGarbageCollectSummary(output io.Writer, response *pb.GarbageCollectVol
 	label := "Candidate packs"
 	bytesLabel := "Reclaimable bytes"
 	packKeys := response.GetCandidatePackKeys()
+	totalCount := response.GetCandidatePackCount()
 	totalBytes := response.GetReclaimableBytes()
 	if response.GetApplied() {
 		mode = "apply"
 		label = "Deleted packs"
 		bytesLabel = "Deleted bytes"
 		packKeys = response.GetDeletedPackKeys()
+		totalCount = response.GetDeletedPackCount()
 		totalBytes = response.GetDeletedBytes()
+	}
+	if totalCount < int64(len(packKeys)) {
+		totalCount = int64(len(packKeys))
 	}
 	if _, err := fmt.Fprintf(output,
 		"Mode:              %s\nPacks scanned:     %d\nPacks skipped:     %d (grace period)\nPacks retained:    %d\nRewritten packs:   %d\n%-18s %d\n%-18s %d\n",
 		mode, response.GetPacksScanned(), response.GetPacksSkippedGrace(), response.GetPacksRetained(),
 		response.GetRewrittenPacks(),
-		label+":", len(packKeys), bytesLabel+":", totalBytes,
+		label+":", totalCount, bytesLabel+":", totalBytes,
 	); err != nil {
 		return fmt.Errorf("failed writing to output: %w", err)
 	}
 	for _, packKey := range packKeys {
 		if _, err := fmt.Fprintf(output, "  %s\n", packKey); err != nil {
+			return fmt.Errorf("failed writing to output: %w", err)
+		}
+	}
+	if omitted := totalCount - int64(len(packKeys)); omitted > 0 {
+		if _, err := fmt.Fprintf(output, "  ... (%d more omitted)\n", omitted); err != nil {
 			return fmt.Errorf("failed writing to output: %w", err)
 		}
 	}
