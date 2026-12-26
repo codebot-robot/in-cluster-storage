@@ -1414,3 +1414,48 @@ Reclaimable bytes: 4096
 		t.Fatalf("expected 0 deleted packs in dry-run output, got %v", deletedPacks)
 	}
 }
+
+func TestTransientKubectlExecRetry(t *testing.T) {
+	transientErr := errors.New("exit status 1: Error from server: etcdserver: request timed out")
+	for _, message := range []string{
+		transientErr.Error(),
+		"exit status 1: Error from server (ServiceUnavailable): the server is currently unable to handle the request",
+		"exit status 1: Unable to connect to the server: net/http: TLS handshake timeout",
+		"exit status 1: error: unable to upgrade connection: timeout",
+	} {
+		if !isTransientKubectlExecError("", errors.New(message)) {
+			t.Fatalf("expected transient error for %q", message)
+		}
+	}
+	realErr := errors.New("exit status 1: dd: /data/ckpt/f_1.bin: I/O error\ncommand terminated with exit code 1")
+	if isTransientKubectlExecError("", nil) || isTransientKubectlExecError("", realErr) ||
+		isTransientKubectlExecError("", errors.New("exit status 1: etcdserver: request timed out\ncommand terminated with exit code 1")) ||
+		isTransientKubectlExecError("partial-stdout", transientErr) {
+		t.Fatal("real container error or non-empty stdout must not be classified as transient")
+	}
+
+	run := func(timeout, backoff time.Duration, logf func(string, ...any), execute func() (string, error)) (string, error) {
+		return runWithDeadlineAndTransientRetry(context.Background(), "step", timeout, nil, 3, backoff, logf, func(context.Context) (string, error) { return execute() })
+	}
+	attempts, logged := 0, 0
+	output, err := run(time.Second, time.Millisecond, func(string, ...any) { logged++ }, func() (string, error) {
+		if attempts++; attempts < 3 {
+			return "", transientErr
+		}
+		return "ok\n", nil
+	})
+	if err != nil || output != "ok\n" || attempts != 3 || logged != 2 {
+		t.Fatalf("transient retry = (%q, %v, attempts=%d, logged=%d), want (\"ok\\n\", nil, 3, 2)", output, err, attempts, logged)
+	}
+	attempts = 0
+	if _, err := run(time.Second, time.Millisecond, nil, func() (string, error) { attempts++; return "", realErr }); err == nil || attempts != 1 {
+		t.Fatalf("real error attempts=%d err=%v, want 1 and non-nil", attempts, err)
+	}
+	attempts = 0
+	if _, err := run(time.Second, time.Millisecond, nil, func() (string, error) { attempts++; return "", transientErr }); err == nil || attempts != 3 {
+		t.Fatalf("exhausted attempts=%d err=%v, want 3 and non-nil", attempts, err)
+	}
+	if _, err := run(20*time.Millisecond, 50*time.Millisecond, nil, func() (string, error) { return "", transientErr }); err == nil || !strings.Contains(err.Error(), "HANG_DETECTED") {
+		t.Fatalf("expected HANG_DETECTED, got %v", err)
+	}
+}

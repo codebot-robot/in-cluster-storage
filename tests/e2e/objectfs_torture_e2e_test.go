@@ -172,7 +172,38 @@ func (ot *outageTracker) recordResultAt(now time.Time, stepName, out string, err
 	return detail
 }
 
+var transientKubectlExecErrors = []string{
+	"etcdserver: request timed out",
+	"etcdserver: leader changed",
+	"the server is currently unable to handle the request",
+	"the server was unable to return a response in the time allotted",
+	"TLS handshake timeout",
+	"unable to upgrade connection",
+	"Unable to connect to the server",
+	"apiserver not ready",
+	"Internal error occurred: error dialing backend",
+}
+
+func isTransientKubectlExecError(output string, err error) bool {
+	if err == nil || strings.TrimSpace(output) != "" || strings.Contains(err.Error(), "command terminated with exit code") {
+		return false
+	}
+	return slices.ContainsFunc(transientKubectlExecErrors, func(substring string) bool {
+		return strings.Contains(err.Error(), substring)
+	})
+}
+
 func runInPodWithDeadline(ctx context.Context, h *Harness, pod, stepName string, timeout time.Duration, tracker *outageTracker, cmd ...string) (string, error) {
+	var logf func(string, ...any)
+	if h != nil && h.t != nil {
+		logf = h.t.Logf
+	}
+	return runWithDeadlineAndTransientRetry(ctx, stepName, timeout, tracker, 4, 500*time.Millisecond, logf, func(stepCtx context.Context) (string, error) {
+		return h.RunInPodContext(stepCtx, pod, "default", cmd...)
+	})
+}
+
+func runWithDeadlineAndTransientRetry(ctx context.Context, stepName string, timeout time.Duration, tracker *outageTracker, maxAttempts int, initialBackoff time.Duration, logf func(string, ...any), run func(context.Context) (string, error)) (string, error) {
 	stepStart := time.Now()
 	stepCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -212,7 +243,29 @@ func runInPodWithDeadline(ctx context.Context, h *Harness, pod, stepName string,
 		}
 	}()
 
-	outputString, err := h.RunInPodContext(stepCtx, pod, "default", cmd...)
+	attempts := max(1, maxAttempts)
+	backoff := initialBackoff
+	var outputString string
+	var err error
+retryLoop:
+	for attempt := 1; attempt <= attempts; attempt++ {
+		outputString, err = run(stepCtx)
+		if err == nil || stepCtx.Err() != nil || attempt == attempts || !isTransientKubectlExecError(outputString, err) {
+			break
+		}
+		if logf != nil {
+			logf("[%s] Transient kubectl exec error in step %q (attempt %d/%d), retrying in %v: %v",
+				time.Now().Format("15:04:05"), stepName, attempt, attempts, backoff, err)
+		}
+		retryTimer := time.NewTimer(backoff)
+		select {
+		case <-stepCtx.Done():
+			retryTimer.Stop()
+			break retryLoop
+		case <-retryTimer.C:
+		}
+		backoff *= 2
+	}
 	close(done)
 	<-watcherDone
 
