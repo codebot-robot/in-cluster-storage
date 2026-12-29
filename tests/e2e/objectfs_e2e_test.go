@@ -4087,6 +4087,168 @@ EOF`)
 	runChecked(writerPod, 15*time.Second, "/bin/sh", "-c", "kill $(cat /tmp/holder.pid)")
 }
 
+func TestObjectFSReadWriteOncePodFsxChaosE2E(t *testing.T) {
+	requireE2EGroup(t, "chaos")
+
+	h, node1, node2 := setupObjectFSMultiNodeCluster(t)
+	ctx := t.Context()
+
+	const (
+		pvcName     = "rwop-fsx-chaos-pvc"
+		writerPod   = "rwop-fsx-writer"
+		verifierPod = "rwop-fsx-verifier"
+		fsxDuration = 60 * time.Second
+		fsxSeed     = 2026
+	)
+	t.Cleanup(func() {
+		deletePodBounded(t, h, writerPod, "default", 2*time.Minute)
+		deletePodBounded(t, h, verifierPod, "default", 2*time.Minute)
+		_ = exec.Command("kubectl", "delete", "pvc", pvcName, "-n", "default", "--ignore-not-found").Run()
+	})
+
+	pvcYAML := fmt.Sprintf(`
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: %s
+  namespace: default
+spec:
+  accessModes:
+    - ReadWriteOncePod
+  storageClassName: objectfs-standard
+  resources:
+    requests:
+      storage: 10Gi
+`, pvcName)
+	h.KubectlApplyContent(pvcName, pvcYAML)
+	h.KubectlApplyContent(writerPod, torturePVCPodYAML(writerPod, node1, pvcName, 3600))
+	if err := h.WaitForPodReady(writerPod, "default", 2*time.Minute); err != nil {
+		t.Fatalf("Writer pod %s failed to start on %s: %v", writerPod, node1, err)
+	}
+
+	copyFsxToPod(t, h, writerPod)
+
+	mountDeviceBefore, err := runInPodWithTimeout(t, h, writerPod, "default", 30*time.Second, "stat", "-c", "%d", "/data")
+	if err != nil {
+		t.Fatalf("Failed to read /data mount device on %s: %v (%s)", writerPod, err, mountDeviceBefore)
+	}
+	mountDeviceBefore = strings.TrimSpace(mountDeviceBefore)
+
+	holderPodBefore, holderRestartsBefore, err := daemonPodOnNode(node1, "objectfs-fuse-holder")
+	if err != nil {
+		t.Fatalf("Failed to inspect objectfs-fuse-holder on %s: %v", node1, err)
+	}
+
+	instance := fsxInstance{
+		name:     "rwop_fsx",
+		pod:      writerPod,
+		instance: 0,
+		seed:     fsxSeed,
+		fileName: "/data/rwop_fsx.bin",
+	}
+	t.Logf("Starting fsx on %s (ReadWriteOncePod, duration=%v, seed=%d, file=%s, mountDevice=%s)",
+		writerPod, fsxDuration, instance.seed, instance.fileName, mountDeviceBefore)
+	if err := startFsxInstance(ctx, h, instance, int(fsxDuration/time.Second), 2*time.Minute); err != nil {
+		t.Fatalf("Failed to start fsx on %s: %v", writerPod, err)
+	}
+
+	// Let fsx accumulate dirty writeback pages and mutations before injecting faults.
+	time.Sleep(4 * time.Second)
+
+	forceKillStatefulSet := func(step, statefulSet, podName string) {
+		t.Helper()
+		oldUID := getPodUID(podName, "default")
+		t.Logf("%s: force-killing %s (UID=%s)", step, podName, oldUID)
+		h.RunCommand("kubectl", "delete", "pod", podName, "-n", "default", "--force", "--grace-period=0")
+		if err := waitForNewPodReady(t, h, podName, "default", oldUID, 2*time.Minute); err != nil {
+			t.Fatalf("%s failed to recover: %v", podName, err)
+		}
+		if err := h.WaitForStatefulSet(statefulSet, "default", 2*time.Minute); err != nil {
+			t.Fatalf("%s StatefulSet failed to recover: %v", statefulSet, err)
+		}
+		if _, err := waitForFsyncRecovery(ctx, t, h, writerPod, 2*time.Minute); err != nil {
+			t.Fatalf("Fsync recovery failed after %s kill: %v", podName, err)
+		}
+	}
+
+	forceKillStatefulSet("Disruption 1/3", "objectfs-controller", "objectfs-controller-0")
+	forceKillStatefulSet("Disruption 2/3", "streamserver", "streamserver-0")
+
+	// Disruption 3: kill -9 objectfs-node-daemon on node1 for FUSE fd handoff.
+	daemonPod, restartsBefore, err := daemonPodOnNode(node1, "objectfs-node-daemon")
+	if err != nil {
+		t.Fatalf("Failed to inspect objectfs-node-daemon on %s: %v", node1, err)
+	}
+	t.Logf("Disruption 3/3: kill -9 objectfs-node-daemon on %s (pod=%s, restarts=%d)", node1, daemonPod, restartsBefore)
+	killScript := `killed=0; for process in /proc/[0-9]*; do case "$(tr '\0' ' ' < "$process/cmdline" 2>/dev/null)" in /usr/local/bin/objectfs-node-daemon*) kill -9 "${process#/proc/}" && killed=1 ;; esac; done; [ "$killed" = "1" ]`
+	if killOut, killErr := exec.Command("docker", "exec", node1, "sh", "-c", killScript).CombinedOutput(); killErr != nil {
+		t.Fatalf("Failed to kill -9 objectfs-node-daemon on %s: %v (%s)", node1, killErr, strings.TrimSpace(string(killOut)))
+	}
+	for deadline, restarted := time.Now().Add(2*time.Minute), false; !restarted; time.Sleep(500 * time.Millisecond) {
+		if currentPod, currentRestarts, podErr := daemonPodOnNode(node1, "objectfs-node-daemon"); podErr == nil && (currentPod != daemonPod || currentRestarts > restartsBefore) {
+			daemonPod = currentPod
+			restarted = true
+		} else if !time.Now().Before(deadline) {
+			t.Fatalf("objectfs-node-daemon on %s did not restart after kill -9", node1)
+		}
+	}
+	if err := h.WaitForPodReady(daemonPod, "default", 2*time.Minute); err != nil {
+		t.Fatalf("objectfs-node-daemon pod %s failed to become ready after kill -9: %v", daemonPod, err)
+	}
+	if holderPodAfter, holderRestartsAfter, holderErr := daemonPodOnNode(node1, "objectfs-fuse-holder"); holderErr != nil || holderPodAfter != holderPodBefore || holderRestartsAfter != holderRestartsBefore {
+		t.Fatalf("objectfs-fuse-holder changed across node-daemon kill: before=(%s,%d) after=(%s,%d) err=%v",
+			holderPodBefore, holderRestartsBefore, holderPodAfter, holderRestartsAfter, holderErr)
+	}
+	mountDeviceAfter, err := runInPodWithTimeout(t, h, writerPod, "default", 30*time.Second, "stat", "-c", "%d", "/data")
+	if err != nil || strings.TrimSpace(mountDeviceAfter) != mountDeviceBefore {
+		t.Fatalf("/data mount device check failed after node-daemon kill: before=%s after=%s err=%v", mountDeviceBefore, strings.TrimSpace(mountDeviceAfter), err)
+	}
+	if _, err := waitForFsyncRecovery(ctx, t, h, writerPod, 2*time.Minute); err != nil {
+		t.Fatalf("Fsync recovery failed after node-daemon kill: %v", err)
+	}
+
+	// Wait for fsx to finish cleanly and verify zero corruption and zero EIO.
+	exitCode, hasExitCode, hung := waitForFsxExit(h, instance, time.Now().Add(fsxDuration+2*time.Minute))
+	logOutput := readOptionalPodFile(t, h, writerPod, instance.logFile())
+	t.Logf("fsx finished: exit=%d hasExit=%v hung=%v last=%q", exitCode, hasExitCode, hung, lastLines(logOutput, 2))
+	if hung || !hasExitCode || exitCode != 0 {
+		exitDesc := strconv.Itoa(exitCode)
+		if hung {
+			exitDesc = "hung"
+		} else if !hasExitCode {
+			exitDesc = "unknown"
+		}
+		opsDump := readOptionalPodFile(t, h, writerPod, instance.operationsFile())
+		t.Fatalf("fsx failed under ReadWriteOncePod chaos:\n%s", formatFsxFailureDetail(instance, exitDesc, logOutput, opsDump))
+	}
+	if strings.Contains(logOutput, "Input/output error") {
+		t.Fatalf("fsx log reported EIO despite exit=0:\n%s", logOutput)
+	}
+
+	fileCheck := func(pod string) string {
+		t.Helper()
+		out, checkErr := runInPodWithTimeout(t, h, pod, "default", 30*time.Second,
+			"/bin/sh", "-c", fmt.Sprintf("set -e; stat -c %%s %s; sha256sum %s | awk '{print $1}'", instance.fileName, instance.fileName))
+		if checkErr != nil {
+			t.Fatalf("Failed to hash %s in %s: %v (%s)", instance.fileName, pod, checkErr, out)
+		}
+		return strings.TrimSpace(out)
+	}
+	expectedCheck := fileCheck(writerPod)
+	t.Logf("Final fsx file on %s (size/sha256): %s", writerPod, strings.ReplaceAll(expectedCheck, "\n", " "))
+
+	// Unmount on node1 and remount the ReadWriteOncePod PVC on node2 to verify byte-for-byte durability.
+	deletePodBounded(t, h, writerPod, "default", 2*time.Minute)
+	h.KubectlApplyContent(verifierPod, torturePVCPodYAML(verifierPod, node2, pvcName, 3600))
+	if err := h.WaitForPodReady(verifierPod, "default", 2*time.Minute); err != nil {
+		t.Fatalf("Verifier pod %s failed to start on %s: %v", verifierPod, node2, err)
+	}
+	if actualCheck := fileCheck(verifierPod); actualCheck != expectedCheck {
+		t.Fatalf("Cross-node remount checksum mismatch for %s:\ngot:\n%s\nwant:\n%s", instance.fileName, actualCheck, expectedCheck)
+	}
+	t.Logf("Verified ReadWriteOncePod fsx file matches byte-for-byte after remount on %s", node2)
+}
+
 // runInPodWithTimeout executes a command in a pod and aborts with a diagnostic dump if it exceeds timeout.
 func runInPodWithTimeout(t *testing.T, h *Harness, podName, namespace string, timeout time.Duration, cmd ...string) (string, error) {
 	t.Helper()
