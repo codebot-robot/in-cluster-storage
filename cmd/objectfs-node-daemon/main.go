@@ -48,9 +48,11 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/options"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped/otlp"
+	"github.com/go-logr/logr"
 	gofuse "github.com/hanwen/go-fuse/v2/fuse"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -315,9 +317,18 @@ type objectFSDriver struct {
 	clientConn *grpc.ClientConn
 	client     pb.ObjectFSControllerClient
 	dialHolder func(socketPath string) (fuseHolderClient, error)
+	baseLogger logr.Logger
 
 	mu     sync.Mutex
 	mounts map[string]*activeMount
+}
+
+func (d *objectFSDriver) mountLogger(volumeID, targetPath string) logr.Logger {
+	base := d.baseLogger
+	if base.GetSink() == nil {
+		base = scoped.Log(context.Background())
+	}
+	return base.WithValues("volume", volumeID, "target", targetPath)
 }
 
 func dialFuseHolder(socketPath string) (fuseHolderClient, error) {
@@ -362,6 +373,7 @@ func newDriver(ctx context.Context, nodeID, controllerAddress, cacheDir string, 
 		insecure:               insecure,
 		fuseHolderSocket:       fuseHolderSocket,
 		dialHolder:             dialFuseHolder,
+		baseLogger:             scoped.Log(trace.ContextWithSpanContext(ctx, trace.SpanContext{})),
 		mounts:                 make(map[string]*activeMount),
 	}, nil
 }
@@ -645,7 +657,7 @@ func (d *objectFSDriver) serveFUSE(ctx context.Context, holder fuseHolderClient,
 		ExtraCapabilities: extraCapabilities,
 	}
 
-	mountLogger := scoped.Log(context.Background()).WithValues("volume", volumeID, "target", targetPath)
+	mountLogger := d.mountLogger(volumeID, targetPath)
 	rawFS.SetLogger(mountLogger)
 
 	mountPoint := fmt.Sprintf("/dev/fd/%d", descriptor)

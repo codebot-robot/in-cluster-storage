@@ -38,7 +38,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/test/bufconn"
-	"k8s.io/klog/v2"
 )
 
 type sharedNodeLogState struct {
@@ -145,11 +144,9 @@ func (s *nodeLoggingTestSink) FindEntry(message string) (map[string]any, bool) {
 }
 
 func TestNodeDaemon_FuseMountContext_LoggerHasVolumeAndTarget(t *testing.T) {
-	ctx := t.Context()
 	sink := newNodeLoggingTestSink()
 	rootLogger := logr.New(sink)
-	klog.SetLogger(rootLogger)
-	defer klog.ClearLogger()
+	ctx := scoped.WithLog(t.Context(), rootLogger)
 
 	server := controllertest.NewTestServer(controller.NewMemoryBackend())
 	volumeID := "test-fuse-logging-vol"
