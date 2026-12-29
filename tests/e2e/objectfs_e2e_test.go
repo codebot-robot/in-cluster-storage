@@ -18,6 +18,7 @@ package e2e
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"math/rand"
 	"os"
@@ -2945,6 +2946,194 @@ spec:
 		if strings.Contains(logLine, "sync completed in") {
 			t.Logf("Controller: %s", logLine)
 		}
+	}
+}
+
+func TestObjectFSMultiNodeConcurrentWritersAndOrphanE2E(t *testing.T) {
+	requireE2EGroup(t, "multinode")
+
+	harness, node1, node2 := setupObjectFSMultiNodeCluster(t)
+	const (
+		namespace        = "default"
+		sharedClaim      = "concurrent-shared-pvc"
+		closeToOpenClaim = "concurrent-c2o-pvc"
+		pod1             = "concurrent-writer-node1"
+		pod2             = "concurrent-writer-node2"
+	)
+
+	for _, claim := range []struct{ name, storageClass string }{
+		{sharedClaim, "objectfs-standard"},
+		{closeToOpenClaim, "objectfs-close-to-open"},
+	} {
+		manifest := fmt.Sprintf("apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata: {name: %s, namespace: %s}\nspec:\n  accessModes: [ReadWriteMany]\n  storageClassName: %s\n  resources: {requests: {storage: 1Gi}}\n",
+			claim.name, namespace, claim.storageClass)
+		harness.KubectlApplyContent(claim.name, manifest)
+		t.Cleanup(func() { harness.DeletePVC(claim.name, namespace) })
+	}
+
+	for _, pod := range []struct{ name, node string }{{pod1, node1}, {pod2, node2}} {
+		manifest := fmt.Sprintf(`apiVersion: v1
+kind: Pod
+metadata: {name: %s, namespace: %s}
+spec:
+  terminationGracePeriodSeconds: 1
+  nodeSelector: {kubernetes.io/hostname: %s}
+  containers:
+    - {name: app, image: %s, imagePullPolicy: Never, command: ["/bin/sh", "-c", "sleep 3600"], volumeMounts: [{name: shared, mountPath: /data}, {name: close-to-open, mountPath: /c2o}]}
+  volumes:
+    - {name: shared, persistentVolumeClaim: {claimName: %s}}
+    - {name: close-to-open, persistentVolumeClaim: {claimName: %s}}`,
+			pod.name, namespace, pod.node, e2eTestClientImage, sharedClaim, closeToOpenClaim)
+		harness.KubectlApplyContent(pod.name, manifest)
+		t.Cleanup(func() { harness.DeletePod(pod.name, namespace) })
+	}
+
+	t.Cleanup(func() {
+		if t.Failed() {
+			harness.DumpDiagnosticLogs(t)
+			t.Logf("Node Daemon Logs:\n%s\n", harness.GetPodLogs("app=objectfs-node-daemon", namespace))
+			t.Logf("Controller Logs:\n%s\n", harness.GetPodLogsByName("objectfs-controller-0", namespace))
+		}
+	})
+
+	for _, pod := range []string{pod1, pod2} {
+		if err := harness.WaitForPodReady(pod, namespace, 2*time.Minute); err != nil {
+			t.Fatalf("pod %s failed to become ready: %v", pod, err)
+		}
+	}
+
+	systemRestarts := func() string {
+		t.Helper()
+		output, err := runCommandStdout(t.Context(), "kubectl", "get", "pods", "-n", namespace, "-l", "app in (objectfs-controller,objectfs-node-daemon)", "-o", "jsonpath={range .items[*]}{.metadata.name}={.status.containerStatuses[*].restartCount} {end}")
+		if err != nil {
+			t.Fatalf("query system pod restart counts: %v", err)
+		}
+		return strings.TrimSpace(output)
+	}
+	restartsBefore := systemRestarts()
+
+	mustRun := func(pod, script string) string {
+		t.Helper()
+		output, err := harness.RunInPod(pod, namespace, "/bin/sh", "-c", script)
+		if err != nil {
+			t.Fatalf("command failed in %s: %v (output: %q)", pod, err, output)
+		}
+		return strings.TrimSpace(output)
+	}
+
+	runConcurrent := func(timeout time.Duration, command1, command2 string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), timeout)
+		defer cancel()
+		start := make(chan struct{})
+		tasks := [2]struct{ pod, command string }{{pod1, command1}, {pod2, command2}}
+		var outputs [2]string
+		var errs [2]error
+		var wg sync.WaitGroup
+		wg.Add(len(tasks))
+		for i, task := range tasks {
+			go func() {
+				defer wg.Done()
+				<-start
+				outputs[i], errs[i] = harness.RunInPodContext(ctx, task.pod, namespace, "/bin/sh", "-c", task.command)
+			}()
+		}
+		close(start)
+		wg.Wait()
+		for i, task := range tasks {
+			if errs[i] != nil {
+				t.Fatalf("pod %s concurrent command failed: %v (output: %q)", task.pod, errs[i], outputs[i])
+			}
+		}
+	}
+
+	pollUntil := func(timeout time.Duration, check func() (bool, string)) {
+		t.Helper()
+		for deadline := time.Now().Add(timeout); ; {
+			if ok, detail := check(); ok {
+				return
+			} else if time.Now().After(deadline) {
+				t.Fatalf("timed out after %v: %s", timeout, detail)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+
+	// 1. Concurrent multi-node writers to non-overlapping 64 KiB-aligned regions of the same file.
+	t.Log("1. Testing concurrent non-overlapping same-file writes across nodes")
+	expectedRegion1 := mustRun(pod1, "set -e; dd if=/dev/zero of=/data/nonoverlap.bin bs=65536 count=8 conv=fsync status=none; dd if=/dev/urandom of=/tmp/region1.bin bs=65536 count=4 status=none; sha256sum /tmp/region1.bin | awk '{print $1}'")
+	expectedRegion2 := mustRun(pod2, "set -e; cat /data/nonoverlap.bin > /dev/null; dd if=/dev/urandom of=/tmp/region2.bin bs=65536 count=4 status=none; sha256sum /tmp/region2.bin | awk '{print $1}'")
+	expectedCombined := fmt.Sprintf("524288 %s %s", expectedRegion1, expectedRegion2)
+
+	runConcurrent(2*time.Minute,
+		"set -e; for r in 1 2 3 4; do for i in 0 1 2 3; do dd if=/tmp/region1.bin of=/data/nonoverlap.bin bs=65536 skip=$i seek=$i count=1 conv=notrunc,fsync status=none; done; done",
+		"set -e; for r in 1 2 3 4; do for i in 0 1 2 3; do dd if=/tmp/region2.bin of=/data/nonoverlap.bin bs=65536 skip=$i seek=$((i+4)) count=1 conv=notrunc,fsync status=none; done; done",
+	)
+
+	readNonOverlap := `set -e; size=$(stat -c %s /data/nonoverlap.bin); dd if=/data/nonoverlap.bin of=/tmp/read1.bin bs=65536 skip=0 count=4 status=none; dd if=/data/nonoverlap.bin of=/tmp/read2.bin bs=65536 skip=4 count=4 status=none; echo "$size $(sha256sum /tmp/read1.bin | awk '{print $1}') $(sha256sum /tmp/read2.bin | awk '{print $1}')"`
+	for _, pod := range []string{pod1, pod2} {
+		pollUntil(10*time.Second, func() (bool, string) {
+			got := mustRun(pod, readNonOverlap)
+			return got == expectedCombined, fmt.Sprintf("non-overlapping read mismatch on %s: got %q, want %q", pod, got, expectedCombined)
+		})
+	}
+
+	// 2. Concurrent multi-node overlapping writers to the same range.
+	t.Log("2. Testing concurrent overlapping same-file writes across nodes")
+	zeroOverlap := mustRun(pod1, "set -e; dd if=/dev/zero of=/data/overlap.bin bs=65536 count=2 conv=fsync status=none; dd if=/dev/urandom of=/tmp/overlap1.bin bs=65536 count=2 status=none; echo \"131072 $(sha256sum /data/overlap.bin | awk '{print $1}')\"")
+	mustRun(pod2, "dd if=/dev/urandom of=/tmp/overlap2.bin bs=65536 count=2 status=none")
+
+	runConcurrent(2*time.Minute,
+		"set -e; i=0; while [ $i -lt 16 ]; do dd if=/tmp/overlap1.bin of=/data/overlap.bin bs=65536 seek=0 count=2 conv=notrunc,fsync status=none; i=$((i+1)); done",
+		"set -e; i=0; while [ $i -lt 16 ]; do dd if=/tmp/overlap2.bin of=/data/overlap.bin bs=65536 seek=0 count=2 conv=notrunc,fsync status=none; i=$((i+1)); done",
+	)
+
+	readOverlap := `set -e; size=$(stat -c %s /data/overlap.bin); dd if=/data/overlap.bin of=/tmp/overlap_read.bin bs=65536 status=none; echo "$size $(sha256sum /tmp/overlap_read.bin | awk '{print $1}')"`
+	pollUntil(10*time.Second, func() (bool, string) {
+		digest1, digest2 := mustRun(pod1, readOverlap), mustRun(pod2, readOverlap)
+		return digest1 == digest2 && strings.HasPrefix(digest1, "131072 ") && digest1 != zeroOverlap,
+			fmt.Sprintf("overlapping writes did not converge: %s=%q, %s=%q", pod1, digest1, pod2, digest2)
+	})
+
+	// 3. Cross-node unlink-while-open on a CLOSE_TO_OPEN volume.
+	t.Log("3. Testing cross-node unlink-while-open on CLOSE_TO_OPEN volume")
+	expectedOrphanHash := mustRun(pod2, "set -e; dd if=/dev/urandom of=/c2o/orphan.bin bs=65536 count=4 conv=fsync status=none; sha256sum /c2o/orphan.bin | awk '{print $1}'")
+	mustRun(pod1, `(
+		exec 3< /c2o/orphan.bin || { echo open_failed > /tmp/orphan_ready; exit 1; }
+		echo ready > /tmp/orphan_ready
+		i=0; while [ ! -f /tmp/orphan_go ] && [ $i -lt 300 ]; do usleep 100000 2>/dev/null || sleep 0.1; i=$((i+1)); done
+		if hash=$(sha256sum <&3); then exec 3<&-; printf 'ok %s\n' "${hash%% *}" > /tmp/orphan_result; else exec 3<&-; echo read_failed > /tmp/orphan_result; fi
+	) </dev/null >/dev/null 2>&1 &`)
+
+	waitForFileValue := func(path string) string {
+		t.Helper()
+		var value string
+		pollUntil(15*time.Second, func() (bool, string) {
+			if output, err := harness.RunInPod(pod1, namespace, "cat", path); err == nil && strings.TrimSpace(output) != "" {
+				value = strings.TrimSpace(output)
+				return true, ""
+			}
+			return false, fmt.Sprintf("waiting for %s on %s", path, pod1)
+		})
+		return value
+	}
+
+	if state := waitForFileValue("/tmp/orphan_ready"); state != "ready" {
+		t.Fatalf("open-descriptor holder on %s failed to open /c2o/orphan.bin: %q", pod1, state)
+	}
+	mustRun(pod2, "rm /c2o/orphan.bin && test ! -e /c2o/orphan.bin")
+	mustRun(pod1, "touch /tmp/orphan_go")
+	if got, want := waitForFileValue("/tmp/orphan_result"), "ok "+expectedOrphanHash; got != want {
+		t.Fatalf("open-descriptor read after cross-node unlink mismatch on %s: got %q, want %q", pod1, got, want)
+	}
+	for _, pod := range []string{pod1, pod2} {
+		pollUntil(10*time.Second, func() (bool, string) {
+			_, err := harness.RunInPod(pod, namespace, "test", "!", "-e", "/c2o/orphan.bin")
+			return err == nil, fmt.Sprintf("/c2o/orphan.bin still exists on %s after unlink and close", pod)
+		})
+	}
+	if restartsAfter := systemRestarts(); restartsAfter != restartsBefore {
+		t.Fatalf("unexpected controller/daemon restart during concurrent test: before=%q after=%q", restartsBefore, restartsAfter)
 	}
 }
 
