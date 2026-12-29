@@ -88,7 +88,7 @@ E2E test scripts format output via `gotestsum`, pinned via Go's `tool` directive
 
 ### Race Detection Gate (`ap-test-race`)
 
-`dev/ci/presubmits/ap-test-race` is the race gate that runs unit and integration tests with the Go race detector enabled (`-race -count=1 -short`). Packages are added to it as they become race-clean (currently `pkg/sds/...`, `pkg/wal/...`, `pkg/objectfs/fuse/...`, `pkg/objectfs/blob/...`, and `pkg/objectfs/controller/...`). Always run `ap-test-race` locally (e.g., `GOTOOLCHAIN=auto ./dev/ci/presubmits/ap-test-race`) before pushing changes to those packages.
+`dev/ci/presubmits/ap-test-race` is the race gate that runs unit and integration tests with the Go race detector enabled (`-race -count=1 -short`). Packages are added to it as they become race-clean (currently `pkg/crypto/...`, `pkg/healthz/...`, `pkg/lifecycle/...`, `pkg/spiffe/...`, `pkg/sds/...`, `pkg/wal/...`, `pkg/objectfs/fuse/...`, `pkg/objectfs/blob/...`, `pkg/objectfs/controller/...`, and `cmd/...`). Always run `ap-test-race` locally (e.g., `GOTOOLCHAIN=auto ./dev/ci/presubmits/ap-test-race`) before pushing changes to those packages.
 
 ### Repository-Local Linters (`ap-lint-local`)
 
