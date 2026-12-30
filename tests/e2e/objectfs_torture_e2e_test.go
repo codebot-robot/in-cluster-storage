@@ -20,7 +20,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/base64"
-	"encoding/xml"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"math"
@@ -895,44 +895,49 @@ func setupObjectFSTortureCluster(t *testing.T, clusterName string) (*Harness, st
 		}
 	}
 
-	// Deploy FakeS3
-	fakes3Manifest := `
+	// Deploy fakegcs with GCS-like read/write latency (15-30ms).
+	fakegcsManifest := `
 apiVersion: v1
 kind: Service
 metadata:
-  name: fakes3
+  name: fakegcs
   namespace: default
 spec:
   ports:
-    - port: 9000
-      targetPort: 9000
+    - port: 4443
+      targetPort: 4443
   selector:
-    app: fakes3
+    app: fakegcs
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: fakes3
+  name: fakegcs
   namespace: default
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: fakes3
+      app: fakegcs
   template:
     metadata:
       labels:
-        app: fakes3
+        app: fakegcs
     spec:
       containers:
-        - name: fakes3
-          image: fakes3
-          args: ["--listen=0.0.0.0:9000", "--buckets=objectfs-bucket", "--quiet", "--latency=25ms", "--latency-jitter=15ms"]
+        - name: fakegcs
+          image: fakegcs
+          args: ["--listen=0.0.0.0:4443", "--buckets=objectfs-bucket", "--latency=15ms", "--latency-jitter=15ms"]
           ports:
-            - containerPort: 9000
+            - containerPort: 4443
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 4443
+            periodSeconds: 1
 `
 
-	backendURL := "s3://objectfs-bucket?endpoint=http://fakes3:9000&region=us-east-1&s3ForcePathStyle=true"
+	backendURL := "gs://objectfs-bucket"
 	if useExternalBackend {
 		backendURL = externalBackendURL
 	}
@@ -955,9 +960,7 @@ spec:
 	}
 	if !useExternalBackend {
 		controllerEnvironment = append([][2]string{
-			{"AWS_ACCESS_KEY_ID", "fakes3"},
-			{"AWS_SECRET_ACCESS_KEY", "fakes3"},
-			{"AWS_REGION", "us-east-1"},
+			{"STORAGE_EMULATOR_HOST", "http://fakegcs:4443"},
 		}, controllerEnvironment...)
 	}
 	objectfsManifest = prependEnvBefore(objectfsManifest, "POD_NAMESPACE", controllerEnvironment)
@@ -992,9 +995,7 @@ spec:
 	walManifest = strings.ReplaceAll(walManifest, "serviceAccountName: streamserver", walNodeSelectorNode1)
 	if !useExternalBackend {
 		walManifest = prependEnvBefore(walManifest, "POD_NAMESPACE", [][2]string{
-			{"AWS_ACCESS_KEY_ID", "fakes3"},
-			{"AWS_SECRET_ACCESS_KEY", "fakes3"},
-			{"AWS_REGION", "us-east-1"},
+			{"STORAGE_EMULATOR_HOST", "http://fakegcs:4443"},
 		})
 	}
 	var otelDeployed bool
@@ -1019,13 +1020,13 @@ spec:
 		"streamserver": walManifest,
 	}
 	if !useExternalBackend {
-		manifests["fakes3"] = fakes3Manifest
+		manifests["fakegcs"] = fakegcsManifest
 	}
 	h.ApDeploy(t, manifests)
 
 	if !useExternalBackend {
-		if err := h.WaitForDeployment("fakes3", "default", 2*time.Minute); err != nil {
-			t.Fatalf("FakeS3 deployment failed to start: %v", err)
+		if err := h.WaitForDeployment("fakegcs", "default", 2*time.Minute); err != nil {
+			t.Fatalf("fakegcs deployment failed to start: %v", err)
 		}
 	}
 
@@ -1085,35 +1086,34 @@ spec:
 func listVolumePacks(ctx context.Context, h *Harness, podName, volumeID string) (map[string]struct{}, error) {
 	prefix := "packs/" + volumeID + "/"
 	packs := make(map[string]struct{})
-	var continuationToken string
+	var pageToken string
 	for {
-		listURL := "http://fakes3.default.svc:9000/objectfs-bucket?list-type=2&prefix=" + url.QueryEscape(prefix)
-		if continuationToken != "" {
-			listURL += "&continuation-token=" + url.QueryEscape(continuationToken)
+		listURL := "http://fakegcs.default.svc:4443/storage/v1/b/objectfs-bucket/o?prefix=" + url.QueryEscape(prefix)
+		if pageToken != "" {
+			listURL += "&pageToken=" + url.QueryEscape(pageToken)
 		}
 		out, err := runInPodWithDeadline(ctx, h, podName, "list_volume_packs", 30*time.Second, nil, "wget", "-q", "-O", "-", listURL)
 		if err != nil {
 			return nil, fmt.Errorf("list %s: %w", prefix, err)
 		}
 		var page struct {
-			IsTruncated           bool   `xml:"IsTruncated"`
-			NextContinuationToken string `xml:"NextContinuationToken"`
-			Contents              []struct {
-				Key string `xml:"Key"`
-			} `xml:"Contents"`
+			Items []struct {
+				Name string `json:"name"`
+			} `json:"items"`
+			NextPageToken string `json:"nextPageToken"`
 		}
-		if err := xml.Unmarshal([]byte(out), &page); err != nil {
+		if err := json.Unmarshal([]byte(out), &page); err != nil {
 			return nil, fmt.Errorf("parse list response for %s: %w", prefix, err)
 		}
-		for _, item := range page.Contents {
-			if strings.HasSuffix(item.Key, ".pack") {
-				packs[item.Key] = struct{}{}
+		for _, item := range page.Items {
+			if strings.HasSuffix(item.Name, ".pack") {
+				packs[item.Name] = struct{}{}
 			}
 		}
-		if !page.IsTruncated {
+		if page.NextPageToken == "" {
 			return packs, nil
 		}
-		continuationToken = page.NextContinuationToken
+		pageToken = page.NextPageToken
 	}
 }
 
@@ -1138,30 +1138,29 @@ for proc in /proc/[0-9]*; do
 done
 echo "no matching process found for $target" >&2; exit 1`
 
-func countFakeS3Objects(ctx context.Context, h *Harness, podName string) (int, error) {
-	count, token := 0, ""
+func countFakeGCSObjects(ctx context.Context, h *Harness, podName string) (int, error) {
+	count, pageToken := 0, ""
 	for {
-		listURL := "http://fakes3.default.svc:9000/objectfs-bucket?list-type=2"
-		if token != "" {
-			listURL += "&continuation-token=" + url.QueryEscape(token)
+		listURL := "http://fakegcs.default.svc:4443/storage/v1/b/objectfs-bucket/o"
+		if pageToken != "" {
+			listURL += "?pageToken=" + url.QueryEscape(pageToken)
 		}
 		output, err := h.RunInPodContext(ctx, podName, "default", "wget", "-q", "-O", "-", listURL)
 		if err != nil {
 			return 0, err
 		}
 		var page struct {
-			IsTruncated           bool       `xml:"IsTruncated"`
-			NextContinuationToken string     `xml:"NextContinuationToken"`
-			Contents              []struct{} `xml:"Contents"`
+			Items         []struct{} `json:"items"`
+			NextPageToken string     `json:"nextPageToken"`
 		}
-		if err := xml.Unmarshal([]byte(output), &page); err != nil {
+		if err := json.Unmarshal([]byte(output), &page); err != nil {
 			return 0, err
 		}
-		count += len(page.Contents)
-		if !page.IsTruncated {
+		count += len(page.Items)
+		if page.NextPageToken == "" {
 			return count, nil
 		}
-		token = page.NextContinuationToken
+		pageToken = page.NextPageToken
 	}
 }
 
@@ -1244,7 +1243,7 @@ func (s *tortureResourceSampler) Sample(ctx context.Context, t *testing.T, phase
 		if s.externalBackendURL != "" {
 			objectCount, objectCountErr = countObjectsInStore(sampleCtx, s.externalBackendURL)
 		} else {
-			objectCount, objectCountErr = countFakeS3Objects(sampleCtx, s.harness, s.objectStorePod)
+			objectCount, objectCountErr = countFakeGCSObjects(sampleCtx, s.harness, s.objectStorePod)
 		}
 	})
 	waitGroup.Wait()
@@ -2194,7 +2193,7 @@ disruptionLoop:
 				continue
 			}
 
-			// Disruption 4: Object store outage (fakes3 503) with a stream server
+			// Disruption 4: Object store outage (fakegcs 503) with a stream server
 			// restart inside it.
 			// Checked before the higher-frequency controller/wal-buffer kills so they
 			// cannot starve this rarer disruption.
@@ -2202,22 +2201,22 @@ disruptionLoop:
 			// Fsync and read/punch RPCs pause until the object store and stream
 			// server recover.
 			if externalBackendURL == "" && now.After(nextObjectStoreOutage) && time.Until(runDeadline) > objectStoreOutageDuration+30*time.Second {
-				t.Logf("[%s] DISRUPTION: Starting %v object store outage via fakes3 (starting outage window)", time.Now().Format("15:04:05"), objectStoreOutageDuration)
+				t.Logf("[%s] DISRUPTION: Starting %v object store outage via fakegcs (starting outage window)", time.Now().Format("15:04:05"), objectStoreOutageDuration)
 				tracker.StartOutage()
-				outageURL := fmt.Sprintf("http://fakes3.default.svc:9000/_fakes3/outage?duration=%s", objectStoreOutageDuration)
-				out, err := runInPodWithDeadline(testCtx, h, pod1Name, "start_fakes3_outage", 30*time.Second, nil, "wget", "-q", "-O", "-", "--post-data=", outageURL)
+				outageURL := fmt.Sprintf("http://fakegcs.default.svc:4443/_fakegcs/outage?duration=%s", objectStoreOutageDuration)
+				out, err := runInPodWithDeadline(testCtx, h, pod1Name, "start_fakegcs_outage", 30*time.Second, nil, "wget", "-q", "-O", "-", "--post-data=", outageURL)
 				if err != nil {
 					if testCtx.Err() != nil {
 						break disruptionLoop
 					}
-					failWithDiagnostics("Failed to start fakes3 outage: %v (out: %s)", err, strings.TrimSpace(out))
+					failWithDiagnostics("Failed to start fakegcs outage: %v (out: %s)", err, strings.TrimSpace(out))
 				}
 				outageEnd := time.Now().Add(objectStoreOutageDuration)
-				t.Logf("[%s] DISRUPTION: fakes3 outage active (remaining: %s)", time.Now().Format("15:04:05"), strings.TrimSpace(out))
+				t.Logf("[%s] DISRUPTION: fakegcs outage active (remaining: %s)", time.Now().Format("15:04:05"), strings.TrimSpace(out))
 
 				// Wait ~1/3 into the outage so local-only WAL records accumulate while
 				// still leaving time for kubelet teardown and data-dir lock handoff so
-				// the replacement wal-buffer-0 starts while fakes3 is still returning 503.
+				// the replacement wal-buffer-0 starts while fakegcs is still returning 503.
 				killDelay := objectStoreOutageDuration / 3
 				killTimer := time.NewTimer(killDelay)
 				select {
@@ -2705,7 +2704,7 @@ spec:
 	}
 	t.Logf("Invariant 5: PASS (no unexpected container restarts and tree hashes are byte-identical across all nodes and fresh mount verifier)")
 
-	// Verify deferred compaction cleanup directly against fakes3 once the oldest
+	// Verify deferred compaction cleanup directly against fakegcs once the oldest
 	// merged pass has matured past the delete grace period (+2s margin for
 	// second-precision LastModified timestamps). Run one final compaction pass
 	// after controller kills have stopped so cleanup is never left incomplete
