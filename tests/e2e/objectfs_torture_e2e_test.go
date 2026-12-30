@@ -567,6 +567,23 @@ func formatFsxFailureDetail(instance fsxInstance, exitDescription, logOutput, op
 	return builder.String()
 }
 
+func startFsxInstance(ctx context.Context, h *Harness, instance fsxInstance, durationSeconds int, timeout time.Duration) error {
+	startCommand := fmt.Sprintf(
+		"rm -f %s %s %s %s %s.tmp %s /tmp/%s.bin.fsxgood /tmp/%s.bin.fsxlog; ("+
+			"/usr/local/bin/fsx -P /tmp --duration=%d -S %d -l 16777216 -o 65536 -p 200 -C -I -0 -B -J -E %s > %s 2>&1 & "+
+			"pid=$!; echo \"$pid\" > %s; wait \"$pid\"; rc=$?; printf '%%d\\n' \"$rc\" > %s.tmp && mv %s.tmp %s"+
+			") </dev/null >/dev/null 2>&1 & "+
+			"i=0; while [ ! -s %s ] && [ \"$i\" -lt 50 ]; do sleep 0.1 || sleep 1; i=$((i + 1)); done; [ -s %s ]",
+		instance.fileName, instance.logFile(), instance.pidFile(), instance.exitFile(), instance.exitFile(),
+		instance.operationsFile(), instance.name, instance.name,
+		durationSeconds, instance.seed, instance.fileName, instance.logFile(),
+		instance.pidFile(), instance.exitFile(), instance.exitFile(), instance.exitFile(),
+		instance.pidFile(), instance.pidFile(),
+	)
+	_, err := runInPodWithDeadline(ctx, h, instance.pod, fmt.Sprintf("start_fsx_%s_%d", instance.pod, instance.instance), timeout, nil, "/bin/sh", "-c", startCommand)
+	return err
+}
+
 func waitForFsxExit(h *Harness, instance fsxInstance, deadline time.Time) (int, bool, bool) {
 	checkCommand := fmt.Sprintf(
 		"if [ -s %s ]; then cat %s; elif kill -0 \"$(cat %s 2>/dev/null)\" 2>/dev/null; then echo RUNNING; else echo MISSING; fi",
@@ -1690,20 +1707,7 @@ spec:
 	}
 
 	for _, instance := range fsxList {
-		startCommand := fmt.Sprintf(
-			"rm -f %s %s %s %s %s.tmp %s /tmp/%s.bin.fsxgood /tmp/%s.bin.fsxlog; ("+
-				"/usr/local/bin/fsx -P /tmp --duration=%d -S %d -l 16777216 -o 65536 -p 200 -C -I -0 -B -J -E %s > %s 2>&1 & "+
-				"pid=$!; echo \"$pid\" > %s; wait \"$pid\"; rc=$?; printf '%%d\\n' \"$rc\" > %s.tmp && mv %s.tmp %s"+
-				") </dev/null >/dev/null 2>&1 & "+
-				"i=0; while [ ! -s %s ] && [ \"$i\" -lt 50 ]; do sleep 0.1 || sleep 1; i=$((i + 1)); done; [ -s %s ]",
-			instance.fileName, instance.logFile(), instance.pidFile(), instance.exitFile(), instance.exitFile(),
-			instance.operationsFile(), instance.name, instance.name,
-			fsxDurationSeconds, instance.seed, instance.fileName, instance.logFile(),
-			instance.pidFile(), instance.exitFile(), instance.exitFile(), instance.exitFile(),
-			instance.pidFile(), instance.pidFile(),
-		)
-		_, err := runInPodWithDeadline(testCtx, h, instance.pod, fmt.Sprintf("start_fsx_%s_%d", instance.pod, instance.instance), stepDeadline, nil, "/bin/sh", "-c", startCommand)
-		if err != nil {
+		if err := startFsxInstance(testCtx, h, instance, fsxDurationSeconds, stepDeadline); err != nil {
 			t.Fatalf("Failed to launch fsx instance %d on %s: %v", instance.instance, instance.pod, err)
 		}
 	}

@@ -4081,6 +4081,30 @@ func daemonPodOnNode(nodeName, appName string) (string, int, error) {
 	return fields[0], restartCount, nil
 }
 
+func killNodeDaemonOnNode(t *testing.T, harness *Harness, nodeName string) {
+	t.Helper()
+	daemonPod, restartsBefore, err := daemonPodOnNode(nodeName, "objectfs-node-daemon")
+	if err != nil {
+		t.Fatalf("Failed to inspect objectfs-node-daemon pod on %s before kill: %v", nodeName, err)
+	}
+	t.Logf("Sending SIGKILL to objectfs-node-daemon on %s (pod=%s, restarts=%d)", nodeName, daemonPod, restartsBefore)
+	killScript := `killed=0; for process in /proc/[0-9]*; do case "$(tr '\0' ' ' < "$process/cmdline" 2>/dev/null)" in /usr/local/bin/objectfs-node-daemon*) kill -9 "${process#/proc/}" && killed=1 ;; esac; done; [ "$killed" = "1" ]`
+	if killOutput, killErr := exec.Command("docker", "exec", nodeName, "sh", "-c", killScript).CombinedOutput(); killErr != nil {
+		t.Fatalf("Failed to kill -9 objectfs-node-daemon on %s: %v (%s)", nodeName, killErr, strings.TrimSpace(string(killOutput)))
+	}
+	for deadline, restarted := time.Now().Add(2*time.Minute), false; !restarted; time.Sleep(500 * time.Millisecond) {
+		if currentPod, currentRestarts, podErr := daemonPodOnNode(nodeName, "objectfs-node-daemon"); podErr == nil && (currentPod != daemonPod || currentRestarts > restartsBefore) {
+			daemonPod = currentPod
+			restarted = true
+		} else if !time.Now().Before(deadline) {
+			t.Fatalf("objectfs-node-daemon container on %s did not record a restart after kill -9", nodeName)
+		}
+	}
+	if err := harness.WaitForPodReady(daemonPod, "default", 2*time.Minute); err != nil {
+		t.Fatalf("objectfs-node-daemon pod %s failed to become ready after kill -9: %v", daemonPod, err)
+	}
+}
+
 func TestObjectFSNodeDaemonKillAndRestartE2E(t *testing.T) {
 	requireE2EGroup(t, "chaos")
 
@@ -4227,28 +4251,7 @@ EOF`)
 
 	// Phase 1: kill -9 the node-daemon container on node1 while the loop runs.
 	startLoop()
-	daemonPod, restartsBefore, err := daemonPodOnNode(node1, "objectfs-node-daemon")
-	if err != nil {
-		t.Fatalf("Failed to inspect node daemon pod on %s before kill: %v", node1, err)
-	}
-	t.Logf("Sending SIGKILL to objectfs-node-daemon on %s (pod=%s, restarts=%d)", node1, daemonPod, restartsBefore)
-	killScript := `killed=0; for process in /proc/[0-9]*; do case "$(tr '\0' ' ' < "$process/cmdline" 2>/dev/null)" in /usr/local/bin/objectfs-node-daemon*) kill -9 "${process#/proc/}" && killed=1 ;; esac; done; [ "$killed" = "1" ]`
-	if killOutput, killErr := exec.Command("docker", "exec", node1, "sh", "-c", killScript).CombinedOutput(); killErr != nil {
-		t.Fatalf("Failed to kill -9 objectfs-node-daemon on %s: %v (%s)", node1, killErr, strings.TrimSpace(string(killOutput)))
-	}
-	if !pollUntil(2*time.Minute, 500*time.Millisecond, func() bool {
-		currentPod, currentRestarts, podErr := daemonPodOnNode(node1, "objectfs-node-daemon")
-		if podErr == nil && (currentPod != daemonPod || currentRestarts > restartsBefore) {
-			daemonPod = currentPod
-			return true
-		}
-		return false
-	}) {
-		t.Fatalf("Node daemon container on %s did not record a restart after kill -9", node1)
-	}
-	if err := harness.WaitForPodReady(daemonPod, "default", 2*time.Minute); err != nil {
-		t.Fatalf("Node daemon pod %s failed to become ready after kill -9: %v", daemonPod, err)
-	}
+	killNodeDaemonOnNode(t, harness, node1)
 	verifyAfterRestart("kill")
 
 	// Phase 2: rolling restart of objectfs-node-daemon DaemonSet with buffered writes flushed on SIGTERM.
@@ -4274,6 +4277,152 @@ EOF`)
 		t.Fatalf("Buffered write mismatch on writer after rollout: got %q want %q", bufferedOnWriter, bufferedContent)
 	}
 	runChecked(writerPod, 15*time.Second, "/bin/sh", "-c", "kill $(cat /tmp/holder.pid)")
+}
+
+func TestObjectFSReadWriteOncePodFsxChaosE2E(t *testing.T) {
+	requireE2EGroup(t, "chaos")
+
+	harness, node1, node2 := setupObjectFSMultiNodeCluster(t)
+	ctx := t.Context()
+
+	const (
+		pvcName     = "rwop-fsx-chaos-pvc"
+		writerPod   = "rwop-fsx-writer"
+		verifierPod = "rwop-fsx-verifier"
+		fsxDuration = 60 * time.Second
+		fsxSeed     = 2026
+	)
+	t.Cleanup(func() {
+		deletePodBounded(t, harness, writerPod, "default", 2*time.Minute)
+		deletePodBounded(t, harness, verifierPod, "default", 2*time.Minute)
+		if output, err := exec.Command("kubectl", "delete", "pvc", pvcName, "-n", "default", "--ignore-not-found").CombinedOutput(); err != nil {
+			t.Logf("Warning: failed to delete pvc %s: %v (%s)", pvcName, err, strings.TrimSpace(string(output)))
+		}
+	})
+
+	pvcYAML := fmt.Sprintf(`
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: %s
+  namespace: default
+spec:
+  accessModes:
+    - ReadWriteOncePod
+  storageClassName: objectfs-standard
+  resources:
+    requests:
+      storage: 10Gi
+`, pvcName)
+	harness.KubectlApplyContent(pvcName, pvcYAML)
+	harness.KubectlApplyContent(writerPod, torturePVCPodYAML(writerPod, node1, pvcName, 3600))
+	if err := harness.WaitForPodReady(writerPod, "default", 2*time.Minute); err != nil {
+		t.Fatalf("Writer pod %s failed to start on %s: %v", writerPod, node1, err)
+	}
+
+	copyFsxToPod(t, harness, writerPod)
+
+	mountDeviceBefore, err := runInPodWithTimeout(t, harness, writerPod, "default", 30*time.Second, "stat", "-c", "%d", "/data")
+	if err != nil {
+		t.Fatalf("Failed to read /data mount device on %s: %v (%s)", writerPod, err, mountDeviceBefore)
+	}
+	mountDeviceBefore = strings.TrimSpace(mountDeviceBefore)
+
+	holderPodBefore, holderRestartsBefore, err := daemonPodOnNode(node1, "objectfs-fuse-holder")
+	if err != nil {
+		t.Fatalf("Failed to inspect objectfs-fuse-holder on %s: %v", node1, err)
+	}
+
+	instance := fsxInstance{
+		name:     "rwop_fsx",
+		pod:      writerPod,
+		instance: 0,
+		seed:     fsxSeed,
+		fileName: "/data/rwop_fsx.bin",
+	}
+	t.Logf("Starting fsx on %s (ReadWriteOncePod, duration=%v, seed=%d, file=%s, mountDevice=%s)",
+		writerPod, fsxDuration, instance.seed, instance.fileName, mountDeviceBefore)
+	if err := startFsxInstance(ctx, harness, instance, int(fsxDuration/time.Second), 2*time.Minute); err != nil {
+		t.Fatalf("Failed to start fsx on %s: %v", writerPod, err)
+	}
+
+	// Let fsx accumulate dirty writeback pages and mutations before injecting faults.
+	time.Sleep(4 * time.Second)
+
+	forceKillStatefulSet := func(step, statefulSet, podName string) {
+		t.Helper()
+		oldUID := getPodUID(podName, "default")
+		t.Logf("%s: force-killing %s (UID=%s)", step, podName, oldUID)
+		harness.RunCommand("kubectl", "delete", "pod", podName, "-n", "default", "--force", "--grace-period=0")
+		if err := waitForNewPodReady(t, harness, podName, "default", oldUID, 2*time.Minute); err != nil {
+			t.Fatalf("%s failed to recover: %v", podName, err)
+		}
+		if err := harness.WaitForStatefulSet(statefulSet, "default", 2*time.Minute); err != nil {
+			t.Fatalf("%s StatefulSet failed to recover: %v", statefulSet, err)
+		}
+		if _, err := waitForFsyncRecovery(ctx, t, harness, writerPod, 2*time.Minute); err != nil {
+			t.Fatalf("Fsync recovery failed after %s kill: %v", podName, err)
+		}
+	}
+
+	forceKillStatefulSet("Disruption 1/3", "objectfs-controller", "objectfs-controller-0")
+	forceKillStatefulSet("Disruption 2/3", "streamserver", "streamserver-0")
+
+	// Disruption 3: kill -9 objectfs-node-daemon on node1 for FUSE fd handoff.
+	t.Logf("Disruption 3/3: kill -9 objectfs-node-daemon on %s", node1)
+	killNodeDaemonOnNode(t, harness, node1)
+	if holderPodAfter, holderRestartsAfter, holderErr := daemonPodOnNode(node1, "objectfs-fuse-holder"); holderErr != nil || holderPodAfter != holderPodBefore || holderRestartsAfter != holderRestartsBefore {
+		t.Fatalf("objectfs-fuse-holder changed across node-daemon kill: before=(%s,%d) after=(%s,%d) err=%v",
+			holderPodBefore, holderRestartsBefore, holderPodAfter, holderRestartsAfter, holderErr)
+	}
+	mountDeviceAfter, err := runInPodWithTimeout(t, harness, writerPod, "default", 30*time.Second, "stat", "-c", "%d", "/data")
+	if err != nil || strings.TrimSpace(mountDeviceAfter) != mountDeviceBefore {
+		t.Fatalf("/data mount device check failed after node-daemon kill: before=%s after=%s err=%v", mountDeviceBefore, strings.TrimSpace(mountDeviceAfter), err)
+	}
+	if _, err := waitForFsyncRecovery(ctx, t, harness, writerPod, 2*time.Minute); err != nil {
+		t.Fatalf("Fsync recovery failed after node-daemon kill: %v", err)
+	}
+
+	// Wait for fsx to finish cleanly and verify zero corruption and zero EIO.
+	exitCode, hasExitCode, hung := waitForFsxExit(harness, instance, time.Now().Add(fsxDuration+2*time.Minute))
+	logOutput := readOptionalPodFile(t, harness, writerPod, instance.logFile())
+	t.Logf("fsx finished: exit=%d hasExit=%v hung=%v last=%q", exitCode, hasExitCode, hung, lastLines(logOutput, 2))
+	if hung || !hasExitCode || exitCode != 0 {
+		exitDescription := strconv.Itoa(exitCode)
+		if hung {
+			exitDescription = "hung"
+		} else if !hasExitCode {
+			exitDescription = "unknown"
+		}
+		operationsDump := readOptionalPodFile(t, harness, writerPod, instance.operationsFile())
+		t.Fatalf("fsx failed under ReadWriteOncePod chaos:\n%s", formatFsxFailureDetail(instance, exitDescription, logOutput, operationsDump))
+	}
+	if strings.Contains(logOutput, "Input/output error") {
+		t.Fatalf("fsx log reported EIO despite exit=0:\n%s", logOutput)
+	}
+
+	fileCheck := func(pod string) string {
+		t.Helper()
+		output, checkErr := runInPodWithTimeout(t, harness, pod, "default", 30*time.Second,
+			"/bin/sh", "-c", fmt.Sprintf("set -e; stat -c %%s %s; sha256sum %s | awk '{print $1}'", instance.fileName, instance.fileName))
+		if checkErr != nil {
+			t.Fatalf("Failed to hash %s in %s: %v (%s)", instance.fileName, pod, checkErr, output)
+		}
+		return strings.TrimSpace(output)
+	}
+	expectedCheck := fileCheck(writerPod)
+	t.Logf("Final fsx file on %s (size/sha256): %s", writerPod, strings.ReplaceAll(expectedCheck, "\n", " "))
+
+	// Unmount on node1 and remount the ReadWriteOncePod PVC on node2 to verify byte-for-byte durability.
+	deletePodBounded(t, harness, writerPod, "default", 2*time.Minute)
+	harness.KubectlApplyContent(verifierPod, torturePVCPodYAML(verifierPod, node2, pvcName, 3600))
+	if err := harness.WaitForPodReady(verifierPod, "default", 2*time.Minute); err != nil {
+		t.Fatalf("Verifier pod %s failed to start on %s: %v", verifierPod, node2, err)
+	}
+	if actualCheck := fileCheck(verifierPod); actualCheck != expectedCheck {
+		t.Fatalf("Cross-node remount checksum mismatch for %s:\ngot:\n%s\nwant:\n%s", instance.fileName, actualCheck, expectedCheck)
+	}
+	t.Logf("Verified ReadWriteOncePod fsx file matches byte-for-byte after remount on %s", node2)
 }
 
 // runInPodWithTimeout executes a command in a pod and aborts with a diagnostic dump if it exceeds timeout.
