@@ -19,6 +19,7 @@ limitations under the License.
 package fakegcs
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
@@ -45,10 +46,28 @@ var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
 type Server struct {
 	mu             sync.RWMutex
 	buckets        map[string]map[string]*storedObject
+	uploads        map[string]*resumableUpload
 	nextGeneration int64
+	nextUploadID   int64
+	outageUntil    time.Time
 	maxPageSize    int
 	latency        time.Duration
 	latencyJitter  time.Duration
+}
+
+type resumableUpload struct {
+	bucket         string
+	name           string
+	contentType    string
+	expectedCRC32C string
+	data           []byte
+	finalized      *objectResource
+}
+
+type objectMetadata struct {
+	Name        string `json:"name"`
+	ContentType string `json:"contentType"`
+	CRC32C      string `json:"crc32c"`
 }
 
 type storedObject struct {
@@ -107,12 +126,45 @@ func WithLatency(base, jitter time.Duration) Option {
 func New(options ...Option) *Server {
 	server := &Server{
 		buckets:     make(map[string]map[string]*storedObject),
+		uploads:     make(map[string]*resumableUpload),
 		maxPageSize: 1000,
 	}
 	for _, option := range options {
 		option(server)
 	}
 	return server
+}
+
+func (s *Server) outageRemaining() time.Duration {
+	s.mu.RLock()
+	until := s.outageUntil
+	s.mu.RUnlock()
+	return max(0, time.Until(until))
+}
+
+func (s *Server) handleOutage(writer http.ResponseWriter, request *http.Request) {
+	if request.Method != http.MethodGet && request.Method != http.MethodPost {
+		writer.Header().Set("Allow", "GET, POST")
+		http.Error(writer, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if request.Method == http.MethodPost {
+		duration, err := time.ParseDuration(request.URL.Query().Get("duration"))
+		if err != nil || duration < 0 {
+			http.Error(writer, "invalid or missing duration query parameter", http.StatusBadRequest)
+			return
+		}
+		s.mu.Lock()
+		s.outageUntil = time.Time{}
+		if duration > 0 {
+			s.outageUntil = time.Now().Add(duration)
+		}
+		s.mu.Unlock()
+	}
+	writer.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	if _, err := io.WriteString(writer, s.outageRemaining().String()+"\n"); err != nil {
+		log.Printf("fakegcs: write outage response: %v", err)
+	}
 }
 
 // waitLatency sleeps for the configured base latency plus optional jitter,
@@ -142,13 +194,39 @@ func (s *Server) waitLatency(ctx context.Context) bool {
 func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	escapedPath := request.URL.EscapedPath()
 
+	if escapedPath == "/_fakegcs" || strings.HasPrefix(escapedPath, "/_fakegcs/") {
+		if escapedPath == "/_fakegcs/outage" || escapedPath == "/_fakegcs/outage/" {
+			s.handleOutage(writer, request)
+		} else {
+			writeJSONError(writer, http.StatusNotFound, "not found")
+		}
+		return
+	}
+	if s.outageRemaining() > 0 {
+		if !s.waitLatency(request.Context()) {
+			return
+		}
+		if request.Method == http.MethodHead {
+			writer.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		writeJSONError(writer, http.StatusServiceUnavailable, "service unavailable")
+		return
+	}
+
 	if rest, found := strings.CutPrefix(escapedPath, "/upload/storage/v1/b/"); found {
 		bucket, suffix, ok := splitBucketPath(rest, "/o")
-		if !ok || (suffix != "" && suffix != "/") || request.Method != http.MethodPost {
+		uploadID := request.URL.Query().Get("upload_id")
+		validMethod := request.Method == http.MethodPost || (request.Method == http.MethodPut && uploadID != "")
+		if !ok || (suffix != "" && suffix != "/") || !validMethod {
 			if !s.waitLatency(request.Context()) {
 				return
 			}
 			writeJSONError(writer, http.StatusNotFound, "not found")
+			return
+		}
+		if uploadID != "" {
+			s.handleResumableChunk(writer, request, bucket, uploadID)
 			return
 		}
 		s.handleUpload(writer, request, bucket)
@@ -218,13 +296,18 @@ func splitBucketPath(escaped, separator string) (string, string, bool) {
 }
 
 func (s *Server) handleUpload(writer http.ResponseWriter, request *http.Request, bucket string) {
+	uploadType := request.URL.Query().Get("uploadType")
+	if uploadType == "resumable" {
+		s.handleResumableInit(writer, request, bucket)
+		return
+	}
 	name := request.URL.Query().Get("name")
 	contentType := request.Header.Get("Content-Type")
 	var expectedCRC32C string
 	var data []byte
 	var err error
 
-	switch request.URL.Query().Get("uploadType") {
+	switch uploadType {
 	case "multipart":
 		name, contentType, expectedCRC32C, data, err = readMultipartUpload(request, name)
 	case "", "media":
@@ -237,14 +320,6 @@ func (s *Server) handleUpload(writer http.ResponseWriter, request *http.Request,
 		writeJSONError(writer, http.StatusBadRequest, "invalid upload request")
 		return
 	}
-	computedCRC32C := encodeCRC32C(data)
-	if expectedCRC32C != "" && expectedCRC32C != computedCRC32C {
-		writeJSONError(writer, http.StatusBadRequest, "crc32c mismatch")
-		return
-	}
-	if contentType == "" {
-		contentType = "application/octet-stream"
-	}
 
 	// Wait after reading the body so net/http enables background client-disconnect detection.
 	if !s.waitLatency(request.Context()) {
@@ -252,25 +327,185 @@ func (s *Server) handleUpload(writer http.ResponseWriter, request *http.Request,
 	}
 
 	s.mu.Lock()
+	resource, status, message := s.storeObjectLocked(bucket, name, contentType, expectedCRC32C, data)
+	s.mu.Unlock()
+	if status != http.StatusOK {
+		writeJSONError(writer, status, message)
+		return
+	}
+	writeJSON(writer, http.StatusOK, resource)
+}
+
+func (s *Server) storeObjectLocked(bucket, name, contentType, expectedCRC32C string, data []byte) (objectResource, int, string) {
 	objects, exists := s.buckets[bucket]
 	if !exists {
-		s.mu.Unlock()
-		writeJSONError(writer, http.StatusNotFound, "bucket not found")
-		return
+		return objectResource{}, http.StatusNotFound, "bucket not found"
+	}
+	computedCRC32C := encodeCRC32C(data)
+	if expectedCRC32C != "" && expectedCRC32C != computedCRC32C {
+		return objectResource{}, http.StatusBadRequest, "crc32c mismatch"
 	}
 	s.nextGeneration++
 	stored := &storedObject{
 		data:        data,
-		contentType: contentType,
+		contentType: cmp.Or(contentType, "application/octet-stream"),
 		crc32c:      computedCRC32C,
 		generation:  s.nextGeneration,
 		updated:     time.Now().UTC(),
 	}
 	objects[name] = stored
-	resource := buildObjectResource(bucket, name, stored)
+	return buildObjectResource(bucket, name, stored), http.StatusOK, ""
+}
+
+func (s *Server) handleResumableInit(writer http.ResponseWriter, request *http.Request, bucket string) {
+	body, err := io.ReadAll(request.Body)
+	var metadata objectMetadata
+	if err != nil || (len(body) > 0 && json.Unmarshal(body, &metadata) != nil) {
+		writeJSONError(writer, http.StatusBadRequest, "invalid upload request")
+		return
+	}
+	name := cmp.Or(metadata.Name, request.URL.Query().Get("name"))
+	if name == "" {
+		writeJSONError(writer, http.StatusBadRequest, "missing object name")
+		return
+	}
+	if !s.waitLatency(request.Context()) {
+		return
+	}
+
+	s.mu.Lock()
+	if _, exists := s.buckets[bucket]; !exists {
+		s.mu.Unlock()
+		writeJSONError(writer, http.StatusNotFound, "bucket not found")
+		return
+	}
+	s.nextUploadID++
+	uploadID := strconv.FormatInt(s.nextUploadID, 10)
+	s.uploads[uploadID] = &resumableUpload{
+		bucket:         bucket,
+		name:           name,
+		contentType:    cmp.Or(metadata.ContentType, request.Header.Get("X-Upload-Content-Type")),
+		expectedCRC32C: metadata.CRC32C,
+	}
 	s.mu.Unlock()
 
+	scheme := "http"
+	if request.TLS != nil {
+		scheme = "https"
+	}
+	writer.Header().Set("Location", fmt.Sprintf("%s://%s/upload/storage/v1/b/%s/o?uploadType=resumable&upload_id=%s",
+		scheme, request.Host, url.PathEscape(bucket), url.QueryEscape(uploadID)))
+	writer.WriteHeader(http.StatusOK)
+}
+
+func (s *Server) handleResumableChunk(writer http.ResponseWriter, request *http.Request, bucket, uploadID string) {
+	chunk, err := io.ReadAll(request.Body)
+	probe, start, end, total, ok := parseContentRange(request.Header.Get("Content-Range"), int64(len(chunk)))
+	if err != nil || !ok {
+		writeJSONError(writer, http.StatusBadRequest, "invalid resumable upload chunk")
+		return
+	}
+	if !s.waitLatency(request.Context()) {
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	session := s.uploads[uploadID]
+	if session == nil || session.bucket != bucket {
+		writeJSONError(writer, http.StatusNotFound, "upload session not found")
+		return
+	}
+	if session.finalized != nil {
+		writeJSON(writer, http.StatusOK, *session.finalized)
+		return
+	}
+
+	received := int64(len(session.data))
+	if probe {
+		if total >= 0 && total < received {
+			writeJSONError(writer, http.StatusBadRequest, "invalid total size")
+			return
+		}
+	} else {
+		if start > received || (total >= 0 && received > total) {
+			writeJSONError(writer, http.StatusBadRequest, "invalid chunk offset")
+			return
+		}
+		if end+1 > received {
+			session.data = append(session.data, chunk[received-start:]...)
+			received = int64(len(session.data))
+		}
+	}
+	if total < 0 || received != total {
+		writeResumeIncomplete(writer, request, received)
+		return
+	}
+
+	expectedCRC32C := cmp.Or(parseCRC32CHash(request.Header), session.expectedCRC32C)
+	if session.expectedCRC32C != "" && expectedCRC32C != session.expectedCRC32C {
+		writeJSONError(writer, http.StatusBadRequest, "crc32c mismatch")
+		return
+	}
+	resource, status, message := s.storeObjectLocked(session.bucket, session.name, session.contentType, expectedCRC32C, session.data)
+	if status != http.StatusOK {
+		writeJSONError(writer, status, message)
+		return
+	}
+	session.finalized = &resource
+	session.data = nil
 	writeJSON(writer, http.StatusOK, resource)
+}
+
+func writeResumeIncomplete(writer http.ResponseWriter, request *http.Request, received int64) {
+	if received > 0 {
+		writer.Header().Set("Range", fmt.Sprintf("bytes=0-%d", received-1))
+	}
+	if strings.EqualFold(request.Header.Get("X-GUploader-No-308"), "yes") {
+		writer.Header().Set("X-Http-Status-Code-Override", "308")
+		writer.WriteHeader(http.StatusOK)
+		return
+	}
+	writer.WriteHeader(http.StatusPermanentRedirect)
+}
+
+func parseContentRange(header string, chunkLength int64) (probe bool, start, end, total int64, ok bool) {
+	if header == "" {
+		return chunkLength == 0, 0, max(0, chunkLength-1), chunkLength, true
+	}
+	spec, hasBytes := strings.CutPrefix(strings.TrimSpace(header), "bytes ")
+	rangePart, totalPart, hasSlash := strings.Cut(spec, "/")
+	if !hasBytes || !hasSlash {
+		return false, 0, 0, 0, false
+	}
+	total = -1
+	if totalPart != "*" {
+		var err error
+		if total, err = strconv.ParseInt(totalPart, 10, 64); err != nil || total < 0 {
+			return false, 0, 0, 0, false
+		}
+	}
+	if rangePart == "*" {
+		return true, 0, 0, total, chunkLength == 0
+	}
+	startText, endText, hasDash := strings.Cut(rangePart, "-")
+	start, startErr := strconv.ParseInt(startText, 10, 64)
+	end, endErr := strconv.ParseInt(endText, 10, 64)
+	if !hasDash || startErr != nil || endErr != nil || start < 0 || end < start || (total >= 0 && end >= total) || chunkLength != end-start+1 {
+		return false, 0, 0, 0, false
+	}
+	return false, start, end, total, true
+}
+
+func parseCRC32CHash(header http.Header) string {
+	for _, raw := range header.Values("X-Goog-Hash") {
+		for part := range strings.SplitSeq(raw, ",") {
+			if value, ok := strings.CutPrefix(strings.TrimSpace(part), "crc32c="); ok {
+				return value
+			}
+		}
+	}
+	return ""
 }
 
 func readMultipartUpload(request *http.Request, fallbackName string) (string, string, string, []byte, error) {
@@ -284,11 +519,7 @@ func readMultipartUpload(request *http.Request, fallbackName string) (string, st
 	if err != nil {
 		return "", "", "", nil, err
 	}
-	var metadata struct {
-		Name        string `json:"name"`
-		ContentType string `json:"contentType"`
-		CRC32C      string `json:"crc32c"`
-	}
+	var metadata objectMetadata
 	if err := json.Unmarshal(metadataBytes, &metadata); err != nil {
 		return "", "", "", nil, err
 	}

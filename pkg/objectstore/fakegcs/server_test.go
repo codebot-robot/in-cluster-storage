@@ -17,6 +17,7 @@ limitations under the License.
 package fakegcs
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -25,6 +26,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"cloud.google.com/go/storage"
+	"google.golang.org/api/option"
 )
 
 func TestLatency(t *testing.T) {
@@ -104,5 +108,134 @@ func TestLatency(t *testing.T) {
 	handler.mu.RUnlock()
 	if stored {
 		t.Errorf("cancelled upload stored object in bucket")
+	}
+}
+
+func TestResumableUpload(t *testing.T) {
+	ctx := t.Context()
+	server := httptest.NewServer(New(WithBuckets("b")))
+	t.Cleanup(server.Close)
+
+	client, err := storage.NewClient(ctx, option.WithEndpoint(server.URL+"/storage/v1/"), option.WithHTTPClient(server.Client()), option.WithoutAuthentication())
+	if err != nil {
+		t.Fatalf("storage.NewClient: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := client.Close(); closeErr != nil {
+			t.Errorf("close client: %v", closeErr)
+		}
+	})
+
+	for _, testCase := range []struct {
+		name string
+		size int
+	}{
+		{name: "exact-multiple", size: 512 * 1024},
+		{name: "partial-final", size: 600 * 1024},
+	} {
+		payload := bytes.Repeat([]byte("0123456789abcdef"), testCase.size/16)
+		writer := client.Bucket("b").Object(testCase.name).NewWriter(ctx)
+		writer.ChunkSize = 256 * 1024
+		if _, err := writer.Write(payload); err != nil {
+			t.Fatalf("%s write: %v", testCase.name, err)
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatalf("%s close: %v", testCase.name, err)
+		}
+
+		reader, err := client.Bucket("b").Object(testCase.name).NewReader(ctx)
+		if err != nil {
+			t.Fatalf("%s NewReader: %v", testCase.name, err)
+		}
+		got, readErr := io.ReadAll(reader)
+		if closeErr := reader.Close(); closeErr != nil {
+			t.Errorf("%s close reader: %v", testCase.name, closeErr)
+		}
+		if readErr != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("%s readback mismatch (err=%v, len=%d, want=%d)", testCase.name, readErr, len(got), len(payload))
+		}
+	}
+}
+
+func TestResumableOutageRecovery(t *testing.T) {
+	ctx := t.Context()
+	server := httptest.NewServer(New(WithBuckets("b")))
+	t.Cleanup(server.Close)
+
+	doRequest := func(method, targetURL, contentRange, body string) (int, http.Header, string) {
+		t.Helper()
+		request, err := http.NewRequestWithContext(ctx, method, targetURL, strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("NewRequest(%s %s): %v", method, targetURL, err)
+		}
+		if contentRange != "" {
+			request.Header.Set("Content-Range", contentRange)
+		}
+		response, err := server.Client().Do(request)
+		if err != nil {
+			t.Fatalf("Do(%s %s): %v", method, targetURL, err)
+		}
+		payload, readErr := io.ReadAll(response.Body)
+		if closeErr := response.Body.Close(); closeErr != nil {
+			t.Errorf("close body: %v", closeErr)
+		}
+		if readErr != nil {
+			t.Fatalf("ReadAll(%s %s): %v", method, targetURL, readErr)
+		}
+		return response.StatusCode, response.Header, string(payload)
+	}
+
+	outageURL := server.URL + "/_fakegcs/outage"
+	if status, _, body := doRequest(http.MethodGet, outageURL, "", ""); status != http.StatusOK || body != "0s\n" {
+		t.Fatalf("initial GET outage = %d %q, want 200 \"0s\\n\"", status, body)
+	}
+	if status, _, _ := doRequest(http.MethodPost, outageURL, "", ""); status != http.StatusBadRequest {
+		t.Fatalf("POST outage without duration = %d, want 400", status)
+	}
+
+	status, headers, _ := doRequest(http.MethodPost, server.URL+"/upload/storage/v1/b/b/o?uploadType=resumable&name=pack", "", "")
+	if status != http.StatusOK {
+		t.Fatalf("resumable init status = %d, want 200", status)
+	}
+	uploadURL := headers.Get("Location")
+	if uploadURL == "" {
+		t.Fatalf("resumable init missing Location header")
+	}
+
+	if status, headers, _ := doRequest(http.MethodPut, uploadURL, "bytes */*", ""); status != http.StatusPermanentRedirect || headers.Get("Range") != "" {
+		t.Fatalf("initial probe = %d Range=%q, want 308 without Range", status, headers.Get("Range"))
+	}
+	if status, headers, _ := doRequest(http.MethodPut, uploadURL, "bytes 0-3/*", "abcd"); status != http.StatusPermanentRedirect || headers.Get("Range") != "bytes=0-3" {
+		t.Fatalf("chunk 1 = %d Range=%q, want 308 bytes=0-3", status, headers.Get("Range"))
+	}
+
+	// Enable outage and confirm both upload chunks and object reads fail with 503.
+	if status, _, body := doRequest(http.MethodPost, outageURL+"?duration=1m", "", ""); status != http.StatusOK || body == "0s\n" {
+		t.Fatalf("enable outage = %d %q, want 200 non-zero", status, body)
+	}
+	if status, _, _ := doRequest(http.MethodPut, uploadURL, "bytes 4-7/8", "efgh"); status != http.StatusServiceUnavailable {
+		t.Fatalf("chunk 2 during outage = %d, want 503", status)
+	}
+	if status, _, _ := doRequest(http.MethodGet, server.URL+"/b/pack", "", ""); status != http.StatusServiceUnavailable {
+		t.Fatalf("GET during outage = %d, want 503", status)
+	}
+
+	// Clear outage, probe with bytes */* and bytes */8, then resume and verify finalized state.
+	if status, _, body := doRequest(http.MethodPost, outageURL+"?duration=0s", "", ""); status != http.StatusOK || body != "0s\n" {
+		t.Fatalf("clear outage = %d %q, want 200 \"0s\\n\"", status, body)
+	}
+	for _, probe := range []string{"bytes */*", "bytes */8"} {
+		if status, headers, _ := doRequest(http.MethodPut, uploadURL, probe, ""); status != http.StatusPermanentRedirect || headers.Get("Range") != "bytes=0-3" {
+			t.Fatalf("probe %q = %d Range=%q, want 308 bytes=0-3", probe, status, headers.Get("Range"))
+		}
+	}
+	if status, _, _ := doRequest(http.MethodPut, uploadURL, "bytes 4-7/8", "efgh"); status != http.StatusOK {
+		t.Fatalf("resumed chunk 2 = %d, want 200", status)
+	}
+	if status, _, _ := doRequest(http.MethodPut, uploadURL, "bytes */*", ""); status != http.StatusOK {
+		t.Fatalf("post-finalize probe = %d, want 200", status)
+	}
+	if status, _, body := doRequest(http.MethodGet, server.URL+"/b/pack", "", ""); status != http.StatusOK || body != "abcdefgh" {
+		t.Fatalf("GET finalized pack = %d %q, want 200 \"abcdefgh\"", status, body)
 	}
 }
