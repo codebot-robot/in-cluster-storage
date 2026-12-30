@@ -464,7 +464,7 @@ func (d *objectFSDriver) registerExclusiveLocalMount(
 	leaseID string,
 ) {
 	var syncWg sync.WaitGroup
-	mountLogger := scoped.Log(context.Background()).WithValues("volume", volumeID, "target", targetPath)
+	mountLogger := d.mountLogger(volumeID, targetPath)
 	watchCtx, cancel := context.WithCancel(scoped.WithLog(context.Background(), mountLogger))
 	var renewWg sync.WaitGroup
 	renewCtx, renewCancel := context.WithCancel(scoped.WithLog(context.Background(), mountLogger))
